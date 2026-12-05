@@ -20,7 +20,60 @@ namespace Glass
         public static string Mode
         {
             get { return Notify.Dnd ? "dnd" : Settings.Get("focus", ""); }
-            set { Notify.Dnd = value == "dnd"; Settings.Set("focus", value == "dnd" ? "" : value); }
+            set { Notify.Dnd = value == "dnd"; Settings.Set("focus", value == "dnd" ? "" : value); SetUntil(null); }
+        }
+
+        // ---------------------------------------------------------- Focus that ends on its own
+        // The end is saved (UTC ticks) so a restart keeps it; a timer checks the clock (not a countdown: sleep doesn't stall it)
+
+        public static DateTime? Until
+        {
+            get { long t; return long.TryParse(Settings.Get("focus_until", ""), out t) && t > 0 ? new DateTime(t, DateTimeKind.Utc).ToLocalTime() : (DateTime?)null; }
+        }
+
+        static System.Windows.Threading.DispatcherTimer ender;
+        static Focus() { if (App.Wpf != null) App.Wpf.Dispatcher.BeginInvoke(new Action(Arm)); } // after a restart (Glass touches Focus at once)
+
+        static void SetUntil(DateTime? end)
+        {
+            Settings.Set("focus_until", end == null ? "" : end.Value.ToUniversalTime().Ticks.ToString());
+            Arm();
+        }
+
+        static void Arm()
+        {
+            DateTime? end = Until;
+            if (end == null) { if (ender != null) ender.Stop(); return; }
+            if (DateTime.Now >= end.Value || Mode == "") { Mode = ""; return; } // (the setter clears the end and stops the timer)
+            if (ender == null)
+            {
+                ender = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+                ender.Tick += (s, e) => Arm();
+            }
+            ender.Start();
+        }
+
+        // "For 1 hour", "Until this evening" (6 PM; 9 PM once it's past 6; not offered after 9), "Until tomorrow morning" (the next 8 AM)
+        public static DateTime? EndFor(string choice, DateTime now)
+        {
+            switch (choice)
+            {
+                case "hour": return now.AddHours(1);
+                case "evening": return now.Hour < 18 ? now.Date.AddHours(18) : now.Hour < 21 ? now.Date.AddHours(21) : (DateTime?)null;
+                case "morning": return now.Date.AddHours(now.Hour < 8 ? 8 : 32);
+                default: return null;
+            }
+        }
+
+        static string When(DateTime t) { return (t.Date == DateTime.Today ? "" : "tomorrow, ") + t.ToString("t", System.Globalization.CultureInfo.CurrentCulture); }
+
+        public static string TimerCheck()
+        {
+            DateTime d = new DateTime(2026, 12, 5);
+            bool ok = EndFor("hour", d.AddHours(18.5)) == d.AddHours(19.5) && EndFor("hour", d.AddHours(23.5)) == d.AddHours(24.5)
+                && EndFor("evening", d.AddHours(10)) == d.AddHours(18) && EndFor("evening", d.AddHours(18)) == d.AddHours(21) && EndFor("evening", d.AddHours(21)) == null
+                && EndFor("morning", d.AddHours(2)) == d.AddHours(8) && EndFor("morning", d.AddHours(8)) == d.AddHours(32) && EndFor("morning", d.AddHours(23.9)) == d.AddHours(32);
+            return (ok ? "PASS" : "FAIL") + " focus timer check: 1 hour, this evening (6 PM / 9 PM / none), next 8 AM";
         }
 
         public static string Name(string m)
@@ -181,10 +234,23 @@ namespace Glass
             if (editing != null) { Edit(d); return; }
             d.Add(Dropdown.Header("Focus", null));
             string now = Mode;
+            DateTime? until = Until;
+            if (now != "" && until != null) d.Add(Dropdown.Info("On until " + When(until.Value)));
             foreach (string m in Modes)
             {
                 string mode = m;
                 d.Add(Dropdown.Row(Glyph(m), Name(m), null, m == now, () => { Mode = mode; d.Rebuild(); }));
+            }
+            // Timed: the mode that's on (Do Not Disturb when Focus is off), ending by itself
+            d.Add(Dropdown.Section(Name(now == "" ? "dnd" : now)));
+            DateTime clock = DateTime.Now;
+            foreach (string c in new[] { "hour", "evening", "morning" })
+            {
+                string choice = c;
+                DateTime? end = EndFor(c, clock);
+                if (end == null) continue;
+                string label = c == "hour" ? "For 1 hour" : c == "evening" ? "Until this evening" : clock.Hour < 8 ? "Until this morning" : "Until tomorrow morning";
+                d.Add(Dropdown.Row(null, label, When(end.Value), false, () => { Mode = now == "" ? "dnd" : now; SetUntil(EndFor(choice, DateTime.Now)); d.Rebuild(); }));
             }
             d.Add(Dropdown.Line());
             foreach (string m in new[] { "work", "gaming", "sleep" })

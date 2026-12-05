@@ -86,7 +86,6 @@ namespace Glass
             right.Children.Add(nowBar.Capsule);
             right.Children.Add(tray);
             right.Children.Add(Menu("sound", sound));
-            right.Children.Add(Menu("bt", bluetooth));
             var batt = new StackPanel { Orientation = Orientation.Horizontal };
             batt.Children.Add(batteryText);
             var body = new Grid { Width = 24, Height = 12, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
@@ -96,8 +95,8 @@ namespace Glass
             batt.Children.Add(body);
             batt.Children.Add(new Border { Width = 1.6, Height = 4.5, Margin = new Thickness(1, 0, 0, 0), CornerRadius = new CornerRadius(0, 1, 1, 0), Background = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center });
             right.Children.Add(Menu("battery", batt));
+            right.Children.Add(Menu("bt", bluetooth)); // (Bluetooth beside Wi-Fi)
             right.Children.Add(Menu("wifi", wifi));
-            right.Children.Add(Privacy.Dots);
             right.Children.Add(Menu("cc", Switches()));
             right.Children.Add(Menu("cal", date));
             right.Children.Add(Menu("nc", clock)); // the time opens Notification Center
@@ -106,15 +105,27 @@ namespace Glass
             var logo = new Border { Width = 15, Height = 11, CornerRadius = new CornerRadius(3.5), Background = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center };
             var left = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 0, 0, 0) };
             left.Children.Add(Item(logo, () => LogoMenu.Open(), null));
+            left.Children.Add(Item(Glyph("\uE721"), () => App.Spotlight.Toggle(), "Search (Alt+Space)")); // (no need to press the Windows key)
             RenderOptions.SetBitmapScalingMode(appIcon, BitmapScalingMode.HighQuality);
-            left.Children.Add(appIcon);
-            left.Children.Add(app);
+            var front = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent }; // the app in front: right-click for its options
+            front.Children.Add(appIcon);
+            front.Children.Add(app);
+            front.MouseRightButtonUp += (s, e) => { e.Handled = true; AppMenu(); };
+            front.MouseLeftButtonUp += (s, e) => { e.Handled = true; AppMenu(); }; // (a click too, like the app menu on a Mac)
+            left.Children.Add(front);
+            Privacy.Dots.Margin = new Thickness(10, 0, 0, 0);
+            left.Children.Add(Privacy.Dots); // mic / camera dots on the left, near the middle
             bar.Children.Add(left);
             if (islands)
             {
                 bar.Children.Clear();
                 right.Children.Remove(nowBar.Capsule);
                 bar.Children.Add(rightIsland = Island(right, System.Windows.Controls.Dock.Right));
+                right.Children.Remove(tray);
+                trayIsland = Island(tray, System.Windows.Controls.Dock.Right);
+                trayIsland.Margin = new Thickness(0, 0, 8, 0);
+                trayIsland.Padding = new Thickness(4, 0, 4, 0);
+                bar.Children.Add(trayIsland); // (tray icons on their own island)
                 nowBar.Capsule.Margin = new Thickness(0);
                 // The Now Bar is its own island just left of the icons (centred, it ran into them when the tray was
                 // expanded); gone when there's nothing to show
@@ -202,7 +213,7 @@ namespace Glass
         // the wallpaper shows and clicks go through, while the bar stays an ordinary GPU-drawn window. (A see-through
         // layered window did the same but was copied through the CPU on every frame: hovers, menus and the music bars
         // lagged.) Region edges aren't smoothed, but at this screen's 200% scaling the corner steps are tiny.
-        Border leftIsland, middleIsland, rightIsland;
+        Border leftIsland, middleIsland, rightIsland, trayIsland;
         string shaped;
         [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern int CombineRgn(IntPtr dest, IntPtr a, IntPtr b, int mode);
@@ -212,9 +223,9 @@ namespace Glass
             if (Handle == IntPtr.Zero || leftIsland == null || !IsVisible) return;
             double dpi = Dpi;
             var rects = new List<Int32Rect>();
-            foreach (Border b in new[] { leftIsland, middleIsland, rightIsland })
+            foreach (Border b in new[] { leftIsland, middleIsland, trayIsland, rightIsland })
             {
-                if (!b.IsVisible || b.ActualWidth <= 0) continue;
+                if (!b.IsVisible || b.ActualWidth <= 0 || (b == trayIsland && tray.Children.Count == 0)) continue; // (no tray icons yet: no blob)
                 Rect r = b.TransformToAncestor(this).TransformBounds(new Rect(0, 0, b.ActualWidth, b.ActualHeight)); // (includes the OLED shift)
                 rects.Add(new Int32Rect((int)Math.Round(r.X * dpi), (int)Math.Round(r.Y * dpi), (int)Math.Round(r.Width * dpi), (int)Math.Round(r.Height * dpi)));
             }
@@ -243,6 +254,39 @@ namespace Glass
             };
             DockPanel.SetDock(b, side);
             return b;
+        }
+
+        // Right-click the app name: what the taskbar's menu offered, for the app in front
+        void AppMenu()
+        {
+            IntPtr h = foregroundApp;
+            int pid; Native.GetWindowThreadProcessId(h, out pid);
+            string exe = Native.ProcessPath(pid), name = app.Text;
+            if (h == IntPtr.Zero || exe == null || exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase) && Native.ClassOf(h) != "CabinetWClass") return;
+            var wins = Glass.Windows.List().Where(w => string.Equals(w.Exe, exe, StringComparison.OrdinalIgnoreCase)).ToList();
+            string version = null;
+            try { var vi = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe); version = vi.ProductVersion ?? vi.FileVersion; } catch { }
+            var rows = new List<GlassMenu.Row>
+            {
+                new GlassMenu.Row("About " + name, new List<GlassMenu.Row>
+                {
+                    new GlassMenu.Row(version != null ? "Version " + version : "No version info", () => { }),
+                    new GlassMenu.Row(System.IO.Path.GetFileName(exe), () => { }),
+                }),
+                // Most apps open their settings with Ctrl+comma (Chrome, Edge, VS Code, Slack, Discord, Spotify...)
+                new GlassMenu.Row("Settings…", () => Dispatcher.BeginInvoke(new Action(() => { Native.SetForegroundWindow(h); Keys(0x11, 0xBC); }), System.Windows.Threading.DispatcherPriority.Background)),
+                GlassMenu.Row.Line,
+                new GlassMenu.Row("New Window", () => { AppEntry a = Catalog.Find(exe, Native.WindowAumid(h) ?? Native.ProcessAumid(pid)); if (a != null && a.Id != a.Exe) Catalog.Launch(a); else Catalog.Open(exe); }), // (Store apps keep their identity)
+                new GlassMenu.Row("Minimize", () => Native.ShowWindow(h, 6)),
+                new GlassMenu.Row("Close Window", () => Glass.Windows.Close(h)),
+                GlassMenu.Row.Line,
+                new GlassMenu.Row("Show in File Explorer", () => { try { System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + exe + "\""); } catch (Exception ex) { Log.Write(ex); } }), // (Explorer hands it to your own Explorer window)
+                GlassMenu.Row.Line,
+                new GlassMenu.Row(wins.Count > 1 ? "Quit " + name + " (" + wins.Count + " windows)" : "Quit " + name, () => { foreach (AppWindow w in wins) Glass.Windows.Close(w.Handle); }),
+            };
+            if (!exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)) rows.Add(new GlassMenu.Row("Force Quit " + name, () => LogoMenu.Kill(exe))); // (killing Explorer takes the whole shell down)
+            POINT p; Native.GetCursorPos(out p);
+            GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi), false, true);
         }
 
         static TextBlock Label(string s) { return new TextBlock { Text = s, FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center }; }
@@ -351,11 +395,23 @@ namespace Glass
             int iconPixels = (int)Math.Ceiling(16 * Dpi);
             if (pid == 0 || pid == System.Diagnostics.Process.GetCurrentProcess().Id ||
                 (h == foregroundApp && iconPixels == foregroundIconPixels)) return;
+            string cls = Native.ClassOf(h), exe = Native.ProcessPath(pid);
+            // A hidden helper window or tool popup taking the front (ASUS Monitor Control on the desktop) isn't an app:
+            // with no app window open it's the desktop, otherwise the name stays as it was. It's never remembered as
+            // the app in front (the app menu would act on it).
+            RECT wr;
+            bool desk = cls == "Progman" || cls == "WorkerW";
+            bool real = desk || (Native.IsWindowVisible(h) && !Native.IsIconic(h) && (Native.GetWindowLong(h, Native.GWL_EXSTYLE) & 0x80) == 0 &&
+                Native.GetWindowRect(h, out wr) && wr.Right - wr.Left > 100 && wr.Bottom - wr.Top > 60); // (0x80: WS_EX_TOOLWINDOW)
+            if (!real)
+            {
+                if (!Glass.Windows.List().Any(w => !Native.IsIconic(w.Handle))) { foregroundApp = IntPtr.Zero; SetApp("Desktop", null); }
+                return;
+            }
             if (h != foregroundApp && !trayTesting) Expand(false);
             foregroundApp = h;
             foregroundIconPixels = iconPixels;
-            string cls = Native.ClassOf(h), exe = Native.ProcessPath(pid);
-            if (cls == "Progman" || cls == "WorkerW") { SetApp("Desktop", null); return; }
+            if (desk) { SetApp("Desktop", null); return; }
             if (cls == "CabinetWClass") { SetApp("File Explorer", exe != null ? Glass.Icons.Get(exe, iconPixels) : null); return; }
             AppEntry a = Catalog.Find(exe, Native.WindowAumid(h) ?? Native.ProcessAumid(pid));
             string name = a != null ? a.Name : null;
@@ -414,11 +470,24 @@ namespace Glass
         // taskbar in Windows Settings, then the newest.
         readonly List<TrayIcon> pinnedTray = new List<TrayIcon>(), hiddenTray = new List<TrayIcon>();
 
-        void BuildTray() { UpdateTray(Enumerable.Reverse(TrayService.Shown).ToList(), Promoted()); }
+        public void BuildTray() { UpdateTray(Enumerable.Reverse(TrayService.Shown).ToList(), Promoted()); }
+
+        // Tray icons you keep out in the bar (by program file name: Slack's folder changes with every update), besides the ones Windows shows in its corner
+        public static HashSet<string> TrayPins = new HashSet<string>(Settings.Get("tray_pins", "").Split('|').Where(p => p.Length > 0), StringComparer.OrdinalIgnoreCase);
+        public static void PinTray(string exe, bool on)
+        {
+            if (string.IsNullOrEmpty(exe)) return;
+            if (on) TrayPins.Add(exe); else TrayPins.Remove(exe);
+            Settings.Set("tray_pins", string.Join("|", TrayPins));
+            if (Current != null) Current.BuildTray();
+        }
 
         void UpdateTray(List<TrayIcon> all, HashSet<string> promoted)
         {
-            var pinned = all.Where(t => promoted.Contains(t.Exe)).Concat(all).Distinct().Take(2).ToList();
+            // A stable order (by app, not by when each icon last re-registered: they jumped around)
+            all = all.OrderBy(t => System.IO.Path.GetFileNameWithoutExtension(t.Exe ?? ""), StringComparer.OrdinalIgnoreCase).ThenBy(t => t.Id).ToList();
+            var chosen = all.Where(t => promoted.Contains(t.Exe) || TrayPins.Contains(System.IO.Path.GetFileName(t.Exe ?? ""))).ToList(); // Windows' "show in corner" + Glass's pins
+            var pinned = chosen.Concat(all).Distinct().Take(Math.Max(2, chosen.Count)).ToList();
             var hidden = all.Except(pinned).ToList();
             if (pinnedTray.SequenceEqual(pinned) && hiddenTray.SequenceEqual(hidden))
             {
@@ -516,7 +585,7 @@ namespace Glass
             icon.Image = pixel;
             UpdateTray(icons, promoted);
             bool stable = ReferenceEquals(extra.Children[0], button) && ReferenceEquals(image.Source, pixel) &&
-                Equals(button.ToolTip, icon.Tip) && image.Width * Dpi <= pixel.PixelWidth + 0.01;
+                Equals(button.ToolTip, icon.Tip) && image.Width == 16; // (every icon fills its 16-unit slot now: small ones were drawn at half size at 200%)
             var clock = Expand(true, true);
             // WPF applies a clock's initial state on its first dispatcher tick, even with a paused clock.
             var ready = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(25) };
@@ -606,7 +675,7 @@ namespace Glass
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             var slot = new Grid { Width = 16, Height = 16 };
             slot.Children.Add(img);
-            var b = new Border { Padding = new Thickness(7, 0, 7, 0), Height = BarHeight - 6, Margin = new Thickness(0, 3, 0, 3), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Child = slot };
+            var b = new Border { Padding = new Thickness(7, 0, 7, 0), Height = BarHeight - 6, Margin = islands ? new Thickness(0, 1, 0, 1) : new Thickness(0, 3, 0, 3), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Child = slot };
             RefreshTrayButton(b, icon);
             Theme.Hover(b, Brushes.Transparent);
             bool doubled = false;

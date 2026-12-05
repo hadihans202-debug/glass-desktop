@@ -50,6 +50,7 @@ namespace Glass
                 new Kind("system", "System", () => new SystemWidget(), mid, top, false),
                 new Kind("screentime", "Screen Time", () => new ScreenTimeWidget(), mid, top + 150, false),
                 new Kind("worldclock", "World Clock", () => new WorldClockWidget(), mid, top + 320, false),
+                new Kind("stacks", "Desktop Stacks", () => new DesktopStacksWidget(), mid, top + 480, true), // (shown by default: the owner asked for it)
             };
         }
 

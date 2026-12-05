@@ -162,7 +162,9 @@ namespace Glass
         // place, and every window using them follows at once
         public static readonly SolidColorBrush Primary = new SolidColorBrush(), Secondary = new SolidColorBrush(), Faint = new SolidColorBrush(),
             Fill = new SolidColorBrush(), FillHover = new SolidColorBrush(), FillHover2 = new SolidColorBrush(), Bar = new SolidColorBrush(), // Bar: the menu bar
-            BarInk = new SolidColorBrush(); // the menu bar's text and icons: soft ~80% white on the dark bar (less OLED wear, all day on screen)
+            BarInk = new SolidColorBrush(), // the menu bar's text and icons
+            OnFill = new SolidColorBrush(), OnInk = new SolidColorBrush(); // a switched-on button: white on dark glass, accent blue on light (white vanished there)
+        // BarInk: soft ~80% white on the dark bar (less OLED wear, all day on screen)
         public static bool Light { get; private set; }
 
         static Theme() { SetLight(false); }
@@ -179,6 +181,8 @@ namespace Glass
             FillHover2.Color = Color.FromArgb(light ? (byte)52 : (byte)76, c, c, c); // hover on something already light
             Bar.Color = light ? Color.FromRgb(236, 236, 240) : Colors.Black;
             BarInk.Color = light ? Primary.Color : Color.FromRgb(205, 205, 208);
+            OnFill.Color = light ? Color.FromRgb(10, 132, 255) : Color.FromArgb(240, 255, 255, 255);
+            OnInk.Color = light ? Colors.White : Color.FromRgb(28, 28, 34);
         }
         public static readonly Brush Selected = Freeze(new SolidColorBrush(Color.FromArgb(70, 120, 170, 255)));
         public static readonly Brush Accent = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
@@ -258,7 +262,7 @@ namespace Glass
             Content = frame;
 
             Root.SizeChanged += (s, e) => PlaceGlass();
-            SizeChanged += (s, e) => { PlaceGlass(); if (IsVisible) QueueBackdrop(); };
+            SizeChanged += (s, e) => { PlaceGlass(); if (IsVisible && !CaptureOnce) QueueBackdrop(); };
             resized.Tick += (s, e) => { resized.Stop(); if (IsVisible) Refresh(); };
             // Skipped while something covers the window (a maximized app over a widget): nothing to see, and each
             // capture briefly stalls the UI thread (the dock's magnification would hitch)
@@ -276,10 +280,10 @@ namespace Glass
                 // The first glass is read right away, before anything of this window is on screen (only queued, it came
                 // 200-420 ms late: menus showed their toggles before their glass). The queued read still refreshes it.
                 if (backdrop.Background == null) CaptureNow(false);
-                QueueBackdrop();
+                if (!CaptureOnce) QueueBackdrop();
                 if (LiveSeconds > 0) { live.Interval = TimeSpan.FromSeconds(LiveSeconds + BackdropOffset); live.Start(); }
             };
-            IsVisibleChanged += (s, e) => { if (IsVisible && IsLoaded) QueueBackdrop(); };
+            IsVisibleChanged += (s, e) => { if (IsVisible && IsLoaded && !CaptureOnce) QueueBackdrop(); };
 
             MouseMove += (s, e) =>
             {
@@ -309,6 +313,11 @@ namespace Glass
             l.W = Mix(Milk);
             l.Z = Highlight;
             glass.SetValue(LiquidEffect.LightProperty, l);
+            if (softTint != null) // (re-coloured on every light/dark switch and slider move: picked once, the labels became unreadable)
+            {
+                byte a = (byte)Math.Round(110 + 80 * Tint);
+                softTint.Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(a, 246, 246, 248) : Color.FromArgb(a, 16, 16, 20));
+            }
         }
 
         static DispatcherTimer saveTint;
@@ -331,6 +340,17 @@ namespace Glass
             base.OnSourceInitialized(e);
             Handle = new WindowInteropHelper(this).Handle;
             Native.ToolStyle(Handle, NoActivate, ClickThrough);
+            if (SoftwareDraw)
+            {
+                // Drawn by the CPU: each big GPU-drawn window left 50-100 MB in the graphics driver's pool, which on the
+                // integrated Radeon is ordinary RAM. The glass shader needs the GPU, so a plain tint over the blurred
+                // picture stands in (macOS's Launchpad / Mission Control look much the same)
+                HwndSource.FromHwnd(Handle).CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
+                backdrop.Effect = null;
+                softTint = new Border { IsHitTestVisible = false };
+                frame.Children.Insert(1, softTint);
+                ApplyLight();
+            }
             if (PassOutside)
                 HwndSource.FromHwnd(Handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
                 {
@@ -344,6 +364,10 @@ namespace Glass
         }
 
         protected bool CustomShape; // the window moves its own glass shape (the Now Bar card's morph)
+        protected bool SoftwareDraw; // full-screen, square, seldom-open windows only (Apps grid, Mission Control): see OnSourceInitialized
+        Border softTint; // SoftwareDraw: the plain tint standing in for the glass shader
+        protected bool CaptureOnce; // glass read once on opening and never again: no visible refresh
+        protected double CaptureHeight; // CaptureOnce windows: read this tall (WPF units) so the window can grow without a re-read
 
         // Menus and the Now Bar card: clicks outside the glass itself (the see-through shadow edge, or the empty part
         // of a window bigger than its glass) go to Glass's windows underneath, i.e. the menu bar icons right next to
@@ -399,8 +423,15 @@ namespace Glass
         {
             RECT r;
             if (Handle == IntPtr.Zero || !Native.GetWindowRect(Handle, out r)) return;
-            BitmapSource bs = Backdrop.Capture(Handle, new Int32Rect(r.Left, r.Top, r.Width, r.Height), visible, Soften);
-            if (bs != null) { var brush = new ImageBrush(bs) { Stretch = Stretch.Fill }; RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (!AllowsTransparency) Background = brush; } // a solid window fades in over the blurred screen, not black
+            double dpi = Dpi;
+            int height = CaptureOnce && CaptureHeight > 0 ? Math.Max(r.Height, (int)Math.Ceiling(CaptureHeight * dpi)) : r.Height;
+            BitmapSource bs = Backdrop.Capture(Handle, new Int32Rect(r.Left, r.Top, r.Width, height), visible, Soften);
+            if (bs != null)
+            {
+                var brush = new ImageBrush(bs) { Stretch = Stretch.Fill };
+                if (CaptureOnce) { brush.ViewportUnits = BrushMappingMode.Absolute; brush.Viewport = new Rect(0, 0, r.Width / dpi, height / dpi); brush.TileMode = TileMode.None; brush.AlignmentY = AlignmentY.Top; } // (pinned to the screen spot it came from, whatever the window's size)
+                RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (!AllowsTransparency) Background = brush; // a solid window fades in over the blurred screen, not black
+            }
             PlaceGlass();
         }
 
@@ -409,6 +440,12 @@ namespace Glass
         {
             openingUntil = DateTime.UtcNow.AddMilliseconds(420);
             QueueBackdrop();
+            if (SoftwareDraw) // (a full-screen zoom drawn by the CPU would stutter: a short fade instead)
+            {
+                scale.ScaleX = scale.ScaleY = 1;
+                frame.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
+                return;
+            }
             frame.Opacity = 0;
             scale.ScaleX = scale.ScaleY = from;
             var grow = new DoubleAnimation(from, 1, TimeSpan.FromMilliseconds(420)) { EasingFunction = new Spring() };
@@ -422,8 +459,11 @@ namespace Glass
             var shrink = new DoubleAnimation(1, to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             var fade = new DoubleAnimation(frame.Opacity, 0, TimeSpan.FromMilliseconds(140));
             fade.Completed += (s, e) => { if (done != null) done(); };
-            scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
-            scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            if (!SoftwareDraw) // (a full-screen zoom drawn by the CPU stutters: fade only)
+            {
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            }
             frame.BeginAnimation(OpacityProperty, fade);
         }
 
@@ -448,6 +488,7 @@ namespace Glass
     public static class Icons
     {
         static readonly Dictionary<string, ImageSource> cache = new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
+        static long cachedBytes;
         static readonly Guid ImageFactoryId = new Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b");
 
         [StructLayout(LayoutKind.Sequential)]
@@ -464,8 +505,11 @@ namespace Glass
             ImageSource img;
             if (cache.TryGetValue(key, out img)) return img;
             img = Load(parsingName, px);
-            if (cache.Count > 300) cache.Clear(); // Spotlight file results would otherwise pile up forever
+            var bmp = img as BitmapSource;
+            long size = bmp != null ? (long)bmp.PixelWidth * bmp.PixelHeight * 4 : 0;
+            if (cache.Count > 300 || cachedBytes + size > 32L << 20) { cache.Clear(); cachedBytes = 0; } // Spotlight file results would otherwise pile up forever; 256 px icons are 256 KB each
             cache[key] = img;
+            cachedBytes += size;
             return img;
         }
 
@@ -846,6 +890,7 @@ namespace Glass
         {
             if (args.Length >= 2 && args[0] == "--drag") { DragOut.Run(args[1]); return; } // the drag helper (DragOut.cs), running as you
             if (args.Length >= 2 && args[0] == "--trash") { DragOut.Recycle(args[1]); return; } // the Trash helper, running as you
+            if (args.Length >= 2 && args[0] == "--do") { DesktopMenu.Send(args[1]); return; } // desktop right-click (Nilesoft): hand the verb to the running Glass
             bool fresh;
             single = new Mutex(true, args.Length >= 2 && args[0] == "--shot" ? "Local\\GlassShot" : "Local\\GlassDesktop", out fresh); // shots can run next to the live copy
             if (!fresh)
@@ -854,6 +899,7 @@ namespace Glass
                 if (args.Length == 0 || (args[0] != "--wait" && args[0] != "--restart")) return; // (--restart: a setting that needs a fresh start)
                 try { if (!single.WaitOne(8000)) { Log.Write("started with --wait, but the running copy didn't close within 8 s"); return; } } catch (AbandonedMutexException) { }
             }
+            Watchdog.AfterHang = args.Length >= 2 && args[0] == "--restart" && args[1] == "--hung";
             Wpf = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             Wpf.DispatcherUnhandledException += (s, e) => { Log.Write(e.Exception); e.Handled = true; };
             bool fromUpdate = args.Length > 0 && args[0] == "--wait";
@@ -889,31 +935,52 @@ namespace Glass
             var keysBack = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; // (a game can go fullscreen without the front window changing)
             keysBack.Tick += (s, e) => Hotkeys.Pause(Glass.Focus.GameHold() != null);
             keysBack.Start();
-            ThreadPool.QueueUserWorkItem(_ => GameLib.Scan()); // games in Spotlight from the start
-            BuildTray();
-            Updater.Start();
-            Hud.Start(); // Glass's volume/brightness HUD (Windows' own popup hidden)
+            // Games in Spotlight, and Focus knows game folders from the start (also after a freeze-guard restart mid-game)
+            new Thread(() => GameLib.Scan()) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
             Appearance.Start(); // dark / light / auto (Glass and Windows' theme)
             Media.Start(); // what's playing, for the Now Bar, widget and Control Center
             Lyrics.Start();
-            Calendar.Start(); // your next meeting in the Now Bar (when a Google Calendar link is set)
-            Bluetooth.Watch(); // a device connecting shows in the Now Bar
             Privacy.Start(); // orange / green dots while the mic / camera is in use
             ShowDesktop.Start(); // top-right hot corner and click-on-empty-wallpaper
+            DesktopMenu.Start(); // "Glass.exe --do <verb>" from the desktop right-click menu
+            Screenshot.Start(); // floating thumbnail after a screenshot (Lightshot, Win+Shift+S, PrtSc)
             ScreenTime.Start(); // counted from the start, so the widget has today's numbers whenever it's added
+            // Nothing on screen waits for these: started one at a time once the menu bar, dock and widgets are up
+            // (Glass usually starts with Windows, when every other app is starting too)
+            Later(
+                BuildTray,
+                Hud.Start, // Glass's volume/brightness HUD (Windows' own popup hidden); its WMI watcher is slow to connect
+                Calendar.Start, // your next meeting in the Now Bar (when a Google Calendar link is set)
+                Bluetooth.Watch, // a device connecting shows in the Now Bar
+                Updater.Start);
 
             // Keep memory low between uses: Windows takes back unused pages after things settle
             var trim = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
             trim.Tick += (s, e) =>
             {
                 if (Busy) return;
-                // Backdrop captures leave big temporary buffers; compact them away before trimming
+                // Icon reads leave big temporary buffers (256 KB each); compact them away before trimming
                 System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
                 GC.Collect();
                 Native.TrimMemory();
             };
             trim.Start();
+            Watchdog.Start(Wpf.Dispatcher);
             Wpf.Run();
+        }
+
+        // Runs each step 0.5 s apart from 2 s after start, when the UI thread has nothing else to do
+        static void Later(params Action[] steps)
+        {
+            int next = 0;
+            var t = new DispatcherTimer(DispatcherPriority.ApplicationIdle) { Interval = TimeSpan.FromSeconds(2) };
+            t.Tick += (s, e) =>
+            {
+                t.Interval = TimeSpan.FromMilliseconds(500);
+                if (next >= steps.Length) { t.Stop(); return; }
+                try { steps[next++](); } catch (Exception ex) { Log.Write(ex); }
+            };
+            t.Start();
         }
 
         public static bool Busy { get { return (spotlight != null && spotlight.IsVisible) || (launchpad != null && launchpad.IsVisible); } }
@@ -996,6 +1063,7 @@ namespace Glass
 
         public static void Quit(bool forUpdate)
         {
+            Watchdog.Stop(); // (closing down isn't a freeze)
             try
             {
                 if (!forUpdate) Settings.Set("quit", "1"); // quit on purpose: ModePicker leaves it closed

@@ -40,9 +40,11 @@ namespace Glass
             return (ok ? "PASS" : "FAIL") + " silent update check: swaps only when locked or idle 10 min, never during a game";
         }
 
+        static readonly string Exe = Process.GetCurrentProcess().MainModule.FileName; // (read once: it lists every loaded module)
+
         static void Check()
         {
-            string exe = Process.GetCurrentProcess().MainModule.FileName;
+            string exe = Exe;
             string dir = Path.GetDirectoryName(exe), next = Path.Combine(dir, "Glass.next.exe"), prev = Path.Combine(dir, "Glass.previous.exe");
             if (!File.Exists(next) || !Quiet(locked, Native.IdleSeconds(), false, App.Busy) || Focus.GameInSession()) return;
             if (!Swap(exe, next, prev)) { Log.Write("update not applied (will try again): " + lastError); return; }

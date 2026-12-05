@@ -213,10 +213,16 @@ namespace Glass
             catch { return null; }
         }
 
-        public static void Remove(Note x)
+        public static void Remove(Note x) { RemoveAll(new[] { x }); }
+
+        // Several at once (one app's "Clear"): one change message at the end, not one per notification
+        public static void RemoveAll(IEnumerable<Note> notes)
         {
-            try { listener.RemoveNotification(x.Id); } catch (Exception e) { Log.Write(e); }
-            Current.Remove(x);
+            foreach (Note x in notes.ToList())
+            {
+                try { listener.RemoveNotification(x.Id); } catch (Exception e) { Log.Write(e); }
+                Current.Remove(x);
+            }
             Tell();
         }
 
@@ -327,26 +333,168 @@ namespace Glass
 
         // ---- the clock's menu: Notification Center
 
-        public static void Center(Dropdown d)
+        // Grouped by app like macOS: one app's several notifications are a stack (the newest card, thin layers under it,
+        // "3 more"); a click opens the stack in place under a header with "Show less" and x (clears that app's).
+        // Only ~30 cards are built at first (lists of 200+ opened slowly); "Show more" builds the next ones.
+        const int Page = 30;
+        static object centerFor; // the open menu the state below belongs to (forgotten when another one opens)
+        static readonly Dictionary<string, int> opened = new Dictionary<string, int>(); // open stacks: app -> cards shown
+        static int budget;
+
+        static string GroupKey(Note x) { return x.Aumid ?? x.App; }
+
+        // Per app, the app with the newest notification first, newest first inside each
+        public static List<List<Note>> Groups(IEnumerable<Note> notes)
         {
-            d.Add(Dropdown.Header("Notifications", Current.Count > 0 ? (UIElement)Dropdown.Row(null, "Clear All", null, false, () => { ClearAll(); d.Rebuild(); }) : null));
-            if (Current.Count == 0) d.Add(Dropdown.Info("No notifications"));
+            return notes.OrderByDescending(x => x.When).GroupBy(GroupKey).Select(g => g.ToList()).ToList();
+        }
+
+        // How many groups from start fit in budget cards (a closed stack is one card); at least one
+        static int Fitting(List<List<Note>> groups, int start, int budget, Func<List<Note>, int> cards)
+        {
+            int n = 0;
+            for (int i = start; i < groups.Count && (n == 0 || budget > 0); i++, n++) budget -= cards(groups[i]);
+            return n;
+        }
+
+        static int Cards(List<Note> g)
+        {
+            int shown;
+            return g.Count > 1 && opened.TryGetValue(GroupKey(g[0]), out shown) ? Math.Min(g.Count, shown) : 1;
+        }
+
+        public static void Center(Dropdown d) { Center(d, d.Body, d.Rebuild, d.Fit); }
+
+        // (the panel, refill and resize apart from Dropdown so a test can render it off-screen)
+        public static void Center(object menu, Panel body, Action rebuild, Action fit)
+        {
+            if (centerFor != menu) { centerFor = menu; opened.Clear(); budget = Page; }
+            body.Children.Add(Dropdown.Header("Notifications", Current.Count > 0 ? (UIElement)Dropdown.Row(null, "Clear All", null, false, () => { ClearAll(); rebuild(); }) : null));
+            if (Current.Count == 0) body.Children.Add(Dropdown.Info("No notifications"));
             string held = Focus.Held();
-            if (held != null) d.Add(Dropdown.Info("Banners paused: " + held));
-            foreach (var group in Current.GroupBy(x => x.App))
+            if (held != null) body.Children.Add(Dropdown.Info("Banners paused: " + held));
+            var groups = Groups(Current);
+            var list = new StackPanel();
+            body.Children.Add(list);
+            Action<int> page = null;
+            page = start =>
             {
-                d.Add(Dropdown.Section(group.Key));
-                foreach (Note x in group.Take(5))
+                int n = Fitting(groups, start, start == 0 ? budget : Page, Cards);
+                for (int i = start; i < start + n; i++) list.Children.Add(Group(groups[i], rebuild, fit));
+                int rest = groups.Skip(start + n).Sum(g => g.Count);
+                if (rest == 0) return;
+                Border more = null;
+                more = Dropdown.Row(null, "Show more", rest + " more", false, () => { list.Children.Remove(more); budget += Page; page(start + n); fit(); });
+                list.Children.Add(more);
+            };
+            if (groups.Count > 0) page(0);
+            body.Children.Add(Dropdown.Line());
+            body.Children.Add(Dropdown.Row(null, (Dnd ? "Turn off" : "Turn on") + " Do Not Disturb", null, false, () => { Focus.Mode = Dnd ? "" : "dnd"; rebuild(); })); // (through Focus: any Focus timer is cleared)
+            body.Children.Add(Dropdown.Link("Notification Settings…", "ms-settings:notifications"));
+        }
+
+        // One app's notifications. Opening/closing a stack refills only its own panel (no full rebuild, the scroll stays)
+        static FrameworkElement Group(List<Note> g, Action rebuild, Action fit)
+        {
+            string key = GroupKey(g[0]);
+            var box = new StackPanel { Background = Brushes.Transparent };
+            Border hoverClear = null; // a closed stack's "Clear", shown while the mouse is on the stack
+            box.MouseEnter += (s, e) => { if (hoverClear != null) hoverClear.Opacity = 1; };
+            box.MouseLeave += (s, e) => { if (hoverClear != null) hoverClear.Opacity = 0; };
+            Action clear = () => { RemoveAll(g); rebuild(); };
+            Action fill = null;
+            Action<int> show = shown => { if (shown > 0) opened[key] = shown; else opened.Remove(key); fill(); fit(); };
+            fill = () =>
+            {
+                box.Children.Clear();
+                box.Margin = new Thickness(0);
+                hoverClear = null;
+                int shown;
+                if (g.Count == 1) { box.Children.Add(CenterCard(g[0], null, () => { Remove(g[0]); rebuild(); })); return; }
+                if (!opened.TryGetValue(key, out shown))
                 {
-                    Note note = x;
-                    var card = Banner.Card(x, () => { Dropdown.CloseAll(); Open(note); }, () => { Remove(note); d.Rebuild(); });
-                    card.Margin = new Thickness(4, 2, 4, 4);
-                    d.Add(card);
+                    // Closed stack: a click anywhere on it opens it; the card's x (and "Clear" on hover) clears the app's
+                    var card = CenterCard(g[0], () => show(Page), clear);
+                    card.Margin = new Thickness(4, 2, 4, 0);
+                    box.Children.Add(card);
+                    for (int i = 1; i <= Math.Min(2, g.Count - 1); i++)
+                    {
+                        var layer = Banner.StackLayer(i, 4);
+                        layer.Background = Theme.Fill; // (the banner's dark plates looked like holes on the menu's glass)
+                        box.Children.Add(layer);
+                    }
+                    var foot = new DockPanel { Margin = new Thickness(14, 3, 8, 4), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+                    var x = Pill("Clear", clear);
+                    x.Opacity = 0;
+                    DockPanel.SetDock(x, System.Windows.Controls.Dock.Right);
+                    foot.Children.Add(x);
+                    foot.Children.Add(Dropdown.Text((g.Count - 1) + " more", 11.5, Theme.Secondary, false));
+                    foot.MouseLeftButtonUp += (s, e) => show(Page);
+                    box.Children.Add(foot);
+                    hoverClear = x;
+                    return;
                 }
-            }
-            d.Add(Dropdown.Line());
-            d.Add(Dropdown.Row(null, (Dnd ? "Turn off" : "Turn on") + " Do Not Disturb", null, false, () => { Dnd = !Dnd; d.Rebuild(); }));
-            d.Add(Dropdown.Link("Notification Settings…", "ms-settings:notifications"));
+                // Open stack: header (app icon and name, "Show less", x), then its cards, a gap before the next app
+                box.Margin = new Thickness(0, 0, 0, 8);
+                var head = new DockPanel { Margin = new Thickness(10, 6, 6, 4), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+                var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+                buttons.Children.Add(Pill("Show less", () => show(0)));
+                var x2 = Theme.Hover(new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(11), Margin = new Thickness(6, 0, 0, 0), Child = Dropdown.Glyph("", 9, Theme.Primary), Cursor = Cursors.Hand, ToolTip = "Clear" }, Theme.Fill);
+                x2.MouseLeftButtonUp += (s, e) => { clear(); e.Handled = true; };
+                buttons.Children.Add(x2);
+                DockPanel.SetDock(buttons, System.Windows.Controls.Dock.Right);
+                head.Children.Add(buttons);
+                var icon = new Image { Source = Banner.AppIcon(g[0]), Width = 18, Height = 18, Margin = new Thickness(0, 0, 8, 0) };
+                RenderOptions.SetBitmapScalingMode(icon, BitmapScalingMode.HighQuality);
+                DockPanel.SetDock(icon, System.Windows.Controls.Dock.Left);
+                head.Children.Add(icon);
+                head.Children.Add(Dropdown.Text(g[0].App, 13, Theme.Primary, true));
+                head.MouseLeftButtonUp += (s, e) => show(0);
+                box.Children.Add(head);
+                foreach (Note n in g.Take(shown))
+                {
+                    Note note = n;
+                    box.Children.Add(CenterCard(note, null, () => { Remove(note); rebuild(); }));
+                }
+                if (g.Count > shown) box.Children.Add(Dropdown.Row(null, "Show more", (g.Count - shown) + " more", false, () => show(shown + Page)));
+            };
+            fill();
+            return box;
+        }
+
+        // A notification card on the menu's glass (open = null: opens the app)
+        static Border CenterCard(Note x, Action open, Action close)
+        {
+            var card = Banner.Card(x, open ?? (() => { Dropdown.CloseAll(); Open(x); }), close);
+            card.Margin = new Thickness(4, 2, 4, 4);
+            card.Background = Theme.Fill;
+            return card;
+        }
+
+        // A small rounded text button ("Show less", "Clear")
+        static Border Pill(string text, Action click)
+        {
+            var b = Theme.Hover(new Border { CornerRadius = new CornerRadius(11), Padding = new Thickness(9, 2, 9, 3), Child = Dropdown.Text(text, 11.5, Theme.Primary, false), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center }, Theme.Fill);
+            b.MouseLeftButtonUp += (s, e) => { click(); e.Handled = true; };
+            return b;
+        }
+
+        // Self-check of the grouping and the first page (no Windows, no UI)
+        public static string GroupCheck()
+        {
+            DateTime t = new DateTime(2026, 1, 1, 12, 0, 0);
+            Func<string, string, int, Note> note = (app, aumid, min) => new Note { App = app, Aumid = aumid, Title = app + min, When = t.AddMinutes(min) };
+            Note a1 = note("Mail", "mail!App", 1), b2 = note("Teams", null, 2), a3 = note("Mail", "mail!App", 3), c4 = note("Chat", "chat!App", 4), m5 = note("Mail", "other!App", 5);
+            var groups = Groups(new[] { a1, b2, a3, c4, m5 });
+            bool order = groups.Count == 4 && groups[0].SequenceEqual(new[] { m5 }) && groups[1].SequenceEqual(new[] { c4 }) &&
+                groups[2].SequenceEqual(new[] { a3, a1 }) && groups[3].SequenceEqual(new[] { b2 }); // same name, different app: apart
+            var many = Enumerable.Range(0, 220).Select(i => note("App" + (i % 40), "app" + (i % 40), -i)).ToList();
+            var big = Groups(many);
+            Func<List<Note>, int> closed = g => 1, open = g => g.Count;
+            bool paging = big.Count == 40 && big.All(g => g.Count >= 5) && big[0][0] == many[0] &&
+                Fitting(big, 0, Page, closed) == 30 && Fitting(big, 30, Page, closed) == 10 &&
+                Fitting(big, 0, 3, open) == 1 && Fitting(big, 0, 0, closed) == 1 && Fitting(big, 40, Page, closed) == 0;
+            return (order && paging ? "PASS" : "FAIL") + " notification groups: per app newest first, ~30 cards per page";
         }
     }
 
@@ -409,6 +557,7 @@ namespace Glass
         Note latest;
         readonly StackPanel pile = new StackPanel(); // the card, then the thin layers of a stack peeking out below it
         static readonly Brush Layer = Freeze(new SolidColorBrush(Color.FromArgb(215, 78, 78, 88))), LayerRim = Freeze(new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)));
+        static readonly Brush LayerLight = Freeze(new SolidColorBrush(Color.FromArgb(215, 222, 222, 228))), LayerRimLight = Freeze(new SolidColorBrush(Color.FromArgb(40, 0, 0, 0))); // (the dark layers looked like a shadow under light cards)
         static Brush Freeze(Brush b) { b.Freeze(); return b; }
 
         Banner(Note x)
@@ -495,11 +644,16 @@ namespace Glass
             pile.Children.Add(card);
             card.Measure(new Size(Width0, double.PositiveInfinity));
             cardHeight = card.DesiredSize.Height;
-            for (int i = 1; i <= Math.Min(2, count - 1); i++)
-                pile.Children.Add(new Border { Height = 7, Margin = new Thickness(14 * i, 0, 14 * i, 0), CornerRadius = new CornerRadius(0, 0, 10, 10), Background = Layer, BorderBrush = LayerRim, BorderThickness = new Thickness(1, 0, 1, 1), Opacity = 1 - 0.25 * (i - 1) });
+            for (int i = 1; i <= Math.Min(2, count - 1); i++) pile.Children.Add(StackLayer(i, 0));
             pile.Measure(new Size(Width0, double.PositiveInfinity));
             Root.Height = pile.DesiredSize.Height;
             Height = Root.Height + 2 * Shadow;
+        }
+
+        // The i-th thin layer peeking out under a stack's card (inset: the card's own side margin)
+        public static Border StackLayer(int i, double inset)
+        {
+            return new Border { Height = 7, Margin = new Thickness(inset + 14 * i, 0, inset + 14 * i, 0), CornerRadius = new CornerRadius(0, 0, 10, 10), Background = Theme.Light ? LayerLight : Layer, BorderBrush = Theme.Light ? LayerRimLight : LayerRim, BorderThickness = new Thickness(1, 0, 1, 1), Opacity = 1 - 0.25 * (i - 1) };
         }
 
         void PlaceCard() { PlaceGlassAt(new Rect(0, 0, Width0, cardHeight), Radius); }
@@ -532,8 +686,7 @@ namespace Glass
         {
             var app = new Image { Width = 34, Height = 34 };
             RenderOptions.SetBitmapScalingMode(app, BitmapScalingMode.HighQuality);
-            app.Source = !string.IsNullOrEmpty(x.Aumid) ? Icons.Get("shell:AppsFolder\\" + x.Aumid, 64) : null;
-            if (app.Source == null) app.Source = IconLayer.AppsIcon();
+            app.Source = AppIcon(x);
             var icon = new Grid { Width = 34, Height = 34, Margin = new Thickness(0, 2, 12, 0), VerticalAlignment = VerticalAlignment.Top };
             icon.Children.Add(app);
             // The sender's photo (when the notification has one) replaces the app icon, which moves to a small badge
@@ -577,6 +730,11 @@ namespace Glass
             card.MouseLeave += (s, e) => { x1.Opacity = 0; actions.Visibility = Visibility.Collapsed; time.Visibility = Visibility.Visible; };
             card.MouseLeftButtonUp += (s, e) => open();
             return card;
+        }
+
+        public static ImageSource AppIcon(Note x)
+        {
+            return (!string.IsNullOrEmpty(x.Aumid) ? Icons.Get("shell:AppsFolder\\" + x.Aumid, 64) : null) ?? IconLayer.AppsIcon();
         }
 
         static TextBlock Lines(TextBlock t, double lineHeight, int lines)

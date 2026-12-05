@@ -1,6 +1,6 @@
 // Now Bar (Samsung One UI 8 style, inside the menu bar; no fake notch): a small capsule showing what's going on:
 // music (album art, moving bars), a timer (countdown), charging (bolt, progress to the limit), the file shelf,
-// your next meeting (Calendar.cs) and a Bluetooth device that just connected. Several at once: the newest shows, small dots for the rest, scroll on it to switch; something new
+// your next meeting (Calendar.cs), a Bluetooth device that just connected and downloads (Downloads.cs). Several at once: the newest shows, small dots for the rest, scroll on it to switch; something new
 // briefly widens it, then it settles. Click: the capsule itself grows into a glass card under the bar (one spring
 // for size and corner radius, content cross-fading) with full controls. The card's backdrop is read once before
 // the morph, so nothing re-captures while it moves.
@@ -44,6 +44,7 @@ namespace Glass
         bool peeking, dropHint;
         string lastTrack;
         bool wasCharging;
+        HashSet<string> dlSeen = new HashSet<string>();
         NowCard card;
         public static NowBar Current;
 
@@ -71,6 +72,15 @@ namespace Glass
                 Update();
             };
             Countdown.Changed += () => { if (Countdown.Running && !order.Contains("timer")) Event("timer"); else Update(); };
+            Downloads.Changed += () =>
+            {
+                // A new download, or one that just finished: brief widen ("Done" shows ~8 s, then it goes away)
+                var now = new HashSet<string>(Downloads.List.Select(d => d.Key + d.Finished));
+                bool fresh = now.Any(k => !dlSeen.Contains(k));
+                dlSeen = now;
+                if (fresh) Event("download"); else Update();
+            };
+            Downloads.Start();
             Update();
             tick.Start();
         }
@@ -90,6 +100,7 @@ namespace Glass
                 case "calendar": return Calendar.Next != null;
                 case "bluetooth": return DateTime.UtcNow < btUntil;
                 case "rain": return DateTime.UtcNow < rainUntil;
+                case "download": return Downloads.List.Count > 0;
             }
             return false;
         }
@@ -152,7 +163,7 @@ namespace Glass
             Calendar.Event meeting = Calendar.Next;
             string ck = meeting != null ? meeting.Uid + meeting.Start.Ticks + (meeting.Start <= DateTime.Now ? "+" : "") : null;
             if (ck != calShown) { calShown = ck; if (ck != null) { Event("calendar"); return; } }
-            foreach (string k in new[] { "music", "timer", "charging", "shelf", "calendar", "bluetooth", "rain" })
+            foreach (string k in new[] { "music", "timer", "charging", "shelf", "calendar", "bluetooth", "rain", "download" })
             {
                 bool on = Active(k);
                 if (on && !order.Contains(k)) { order.Add(k); if (k == "charging" && !wasCharging) { wasCharging = true; Event(k); return; } }
@@ -188,6 +199,12 @@ namespace Glass
                     break;
                 case "rain":
                     Show("\u2614", rainText, -1, false);
+                    break;
+                case "download": // the biggest (or the one just done), "+2" for the others
+                    Downloads.Item d = Downloads.List[0];
+                    string more = Downloads.List.Count > 1 ? "  +" + (Downloads.List.Count - 1) : "";
+                    if (d.Finished) Show("\ue73e", "Done  \u00b7  " + (peeking ? d.Name : Short(d.Name, 18)) + more, -1, false);
+                    else Show("\ue896", (peeking ? d.Name : Short(d.Name, 18)) + "  \u00b7  " + (d.Frac >= 0 ? (int)(d.Frac * 100) + "%" : d.Done > 0 ? Downloads.Size(d.Done) : d.Source) + more, d.Frac, false);
                     break;
             }
             if (dots.Children.Count != order.Count - 1) // (only when the number changes, not every tick)
@@ -299,6 +316,8 @@ namespace Glass
             this.bar = bar;
             Topmost = true;
             CustomShape = true;
+            CaptureOnce = true; // (it re-read its glass after opening and whenever its height changed: the card flickered)
+            CaptureHeight = MaxH + MenuBar.BarHeight + 2 * Shadow; // (read at the tallest the card can get)
             PassOutside = true; // (its window reaches up over the menu bar, so the card can grow out of the pill)
             Milk = -0.45; // darker frost than menus: white text stays readable over bright pages
             Highlight = Dropdown.Look[2];
@@ -397,6 +416,7 @@ namespace Glass
                 case "calendar": body = CalendarCard(); break;
                 case "bluetooth": body = BluetoothCard(); break;
                 case "rain": body = RainCard(); break;
+                case "download": body = DownloadsCard(); break;
                 default: body = ShelfCard(); break;
             }
             var wrap = new Border { Width = W, Padding = new Thickness(16, 14, 16, 14), Child = body };
@@ -487,6 +507,11 @@ namespace Glass
             controls.Children.Add(play);
             controls.Children.Add(Button("\uE893", 15, Media.Next));
             col.Children.Add(controls);
+            // Sleep timer: tap to cycle Off -> 15 -> 30 -> 60 min; the music pauses when it runs out
+            var sleep = Pill("", () => { SleepTimer.Next(); });
+            sleep.HorizontalAlignment = HorizontalAlignment.Center;
+            sleep.Margin = new Thickness(0, 2, 0, 0);
+            col.Children.Add(sleep);
             // Lyrics, Apple Music style (LyricReel, below)
             var reel = new LyricReel { Margin = new Thickness(0, 10, 0, 0) };
             col.Children.Add(reel);
@@ -497,6 +522,8 @@ namespace Glass
                 artist.Text = Media.Artist ?? "";
                 if (Media.Art != null && shownArt != Media.Title) { shownArt = Media.Title; art.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; }
                 ((TextBlock)play.Child).Text = Media.Playing ? "\uE769" : "\uE768";
+                string st = SleepTimer.Label();
+                if (((TextBlock)sleep.Child).Text != st) ((TextBlock)sleep.Child).Text = st;
                 TimeSpan p = Media.Position, d = Media.Duration;
                 fill.Width = d.TotalSeconds > 0 && track.ActualWidth > 0 ? track.ActualWidth * p.TotalSeconds / d.TotalSeconds : 0;
                 at.Text = Clock(p);
@@ -672,6 +699,51 @@ namespace Glass
             link.Margin = new Thickness(-6, 8, 0, 0);
             col.Children.Add(link);
             refresh = () => { };
+            return col;
+        }
+
+        // Each download: name, "Steam · 42% · 3.1 MB/s · 2 min left", a progress bar; finished files: Open, Show in Folder
+        UIElement DownloadsCard()
+        {
+            var col = new StackPanel();
+            col.Children.Add(Dropdown.Text("Downloads", 14, Theme.Primary, true));
+            List<Downloads.Item> list = Downloads.List.Take(5).ToList(); // (the card has room for about five)
+            Func<List<Downloads.Item>, string> keys = l => string.Join("|", l.Take(5).Select(x => x.Key + x.Finished));
+            string built = keys(list);
+            var rows = new Dictionary<string, Action<Downloads.Item>>();
+            foreach (Downloads.Item d in list)
+            {
+                var item = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+                var name = Dropdown.Text(d.Name ?? "", 13, Theme.Primary, true);
+                name.TextTrimming = TextTrimming.CharacterEllipsis;
+                var line = Dropdown.Text("", 11.5, Theme.Secondary, false);
+                item.Children.Add(name); item.Children.Add(line);
+                var p = Progress();
+                p.Item1.Margin = new Thickness(0, 6, 0, 0);
+                item.Children.Add(p.Item1);
+                if (d.Finished && d.Path != null)
+                {
+                    string path = d.Path;
+                    var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-6, 6, 0, 0) };
+                    buttons.Children.Add(Pill("Open", () => { Collapse(); Catalog.Open(path); }));
+                    buttons.Children.Add(Pill("Show in Folder", () => { Collapse(); Search.Reveal(new Hit { File = path }); }));
+                    item.Children.Add(buttons);
+                }
+                rows[d.Key + d.Finished] = x =>
+                {
+                    line.Text = Downloads.Describe(x);
+                    p.Item1.Visibility = x.Frac >= 0 && !x.Finished ? Visibility.Visible : Visibility.Collapsed;
+                    p.Item2(x.Frac);
+                };
+                col.Children.Add(item);
+            }
+            refresh = () =>
+            {
+                List<Downloads.Item> now = Downloads.List;
+                if (now.Count == 0) { Collapse(); return; }
+                if (keys(now) != built) { Show("download"); return; } // one started, finished or left: build it again
+                foreach (Downloads.Item x in now.Take(5)) rows[x.Key + x.Finished](x);
+            };
             return col;
         }
 
@@ -1084,6 +1156,40 @@ namespace Glass
             Color[] c = From(art, false);
             bool ok = c != null && c[0].R > 200 && c[0].B < 150 && c[1].B > 200 && c[1].R < 150 && From(grey, false) == null;
             return (ok ? "PASS" : "FAIL") + " album colour check";
+        }
+    }
+
+    // Music sleep timer (Now Bar card): pauses whatever plays when it runs out; not kept across a Glass restart
+    public static class SleepTimer
+    {
+        static DateTime? until;
+        static System.Windows.Threading.DispatcherTimer tick;
+        static readonly int[] Steps = { 15, 30, 60 };
+
+        public static void Next()
+        {
+            int left = until == null ? 0 : (int)Math.Ceiling((until.Value - DateTime.UtcNow).TotalMinutes);
+            int next = Steps.FirstOrDefault(m => m > left + 1); // the next step up, or off after 60
+            until = next > 0 ? DateTime.UtcNow.AddMinutes(next) : (DateTime?)null;
+            if (tick == null)
+            {
+                tick = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+                tick.Tick += (s, e) =>
+                {
+                    if (until == null) { tick.Stop(); return; }
+                    if (DateTime.UtcNow < until.Value) return;
+                    until = null; tick.Stop();
+                    Media.Pause(); // (pause, not toggle: a stale Playing flag would start the music; Play picks up where it was)
+                };
+            }
+            if (until != null) tick.Start(); else tick.Stop();
+        }
+
+        public static string Label()
+        {
+            if (until == null) return "\u263E  Sleep timer";
+            int m = Math.Max(1, (int)Math.Ceiling((until.Value - DateTime.UtcNow).TotalMinutes));
+            return "\u263E  Stops in " + m + " min";
         }
     }
 }

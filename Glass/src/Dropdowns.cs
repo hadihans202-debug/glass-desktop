@@ -31,9 +31,7 @@ namespace Glass
 
         // The menus' glass ("Mac frost", picked by the user from three): blur (capture shrink factor), tint (<0 darker), rim light
         public static readonly double[] Look = { 28, -0.18, 0.25 };
-        static readonly Brush On = Freeze(new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)));
-        static readonly Brush Ink = Freeze(new SolidColorBrush(Color.FromRgb(28, 28, 34)));
-        static Brush Freeze(Brush b) { b.Freeze(); return b; }
+        static readonly Brush On = Theme.OnFill, Ink = Theme.OnInk;
 
         // Opens the panel for key under anchor (null = top right), or closes it if it's the one open
         public static void Toggle(string key, FrameworkElement anchor, double width, Action<Dropdown> fill)
@@ -179,7 +177,7 @@ namespace Glass
         // macOS switch: white with a dark knob on the right when on
         public static Border Switch(bool on, Action flip)
         {
-            var knob = new Ellipse { Width = 16, Height = 16, Fill = on ? Ink : On, HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left, Margin = new Thickness(2) };
+            var knob = new Ellipse { Width = 16, Height = 16, Fill = on ? Ink : Brushes.White, HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left, Margin = new Thickness(2) };
             var b = new Border { Width = 36, Height = 20, CornerRadius = new CornerRadius(10), Background = on ? On : Theme.FillHover, Child = knob, Cursor = Cursors.Hand };
             b.MouseLeftButtonUp += (s, e) => { try { flip(); } catch (Exception ex) { Log.Write(ex); } e.Handled = true; };
             return b;
@@ -209,6 +207,7 @@ namespace Glass
         {
             Radios.Load();
             bool on = Radios.On(Radios.Wifi);
+            speed.Stop(); // (Live starts it again while still connected)
             d.Add(Dropdown.Header("Wi-Fi", Dropdown.Switch(on, () => { Radios.Toggle(Radios.Wifi); Later(d, 1200); })));
             if (Radios.Wifi != null && on)
             {
@@ -218,14 +217,133 @@ namespace Glass
                 {
                     d.Add(Dropdown.Section("Connected"));
                     d.Add(Dropdown.Row("", now, null, true, null));
+                    Live(d);
                 }
                 Networks(d, now);
                 if (message != null) d.Add(Dropdown.Info(message));
                 if (adapter == null) Find(d);
                 else if (!scanning && askFor == null && (DateTime.UtcNow - scanned).TotalSeconds > 15) Scan(d); // never while you type a password
             }
+            Tools(d);
             d.Add(Dropdown.Line());
             d.Add(Dropdown.Link("Wi-Fi Settings…", "ms-settings:network-wifi"));
+        }
+
+        // Live ↓/↑ speed and link details under the network you're on. The interface and netsh's details are read once
+        // per open off the UI thread; the byte counters are sampled each second only while this menu is open.
+        static readonly System.Windows.Threading.DispatcherTimer speed = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        static System.Net.NetworkInformation.NetworkInterface nic;
+        static long lastRx, lastTx;
+        static DateTime lastAt;
+        static string rates, details;
+        static TextBlock ratesLabel, detailsLabel; // the ones in the current build of the menu (a scan rebuilds it)
+        static Dropdown liveFor;
+
+        static void Live(Dropdown d)
+        {
+            if (liveFor != d)
+            {
+                liveFor = d;
+                nic = null;
+                rates = "↓ …   ↑ …";
+                details = "…";
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    var n = NetTools.Active();
+                    string s = NetTools.Details(n);
+                    d.Dispatcher.BeginInvoke(new Action(() => { if (liveFor != d) return; nic = n; details = s; detailsLabel.Text = s; lastAt = DateTime.MinValue; Sample(null, null); }));
+                });
+            }
+            d.Add(ratesLabel = Under(rates));
+            d.Add(detailsLabel = Under(details));
+            speed.Tick -= Sample;
+            speed.Tick += Sample;
+            speed.Start();
+            d.Closed -= StopLive;
+            d.Closed += StopLive;
+        }
+
+        static TextBlock Under(string text)
+        {
+            var t = (TextBlock)Dropdown.Info(text);
+            t.FontSize = 11.5;
+            t.Margin = new Thickness(44, 0, 10, 1); // lined up with the network name above
+            return t;
+        }
+
+        static void Sample(object s, EventArgs e)
+        {
+            long rx, tx;
+            DateTime at = DateTime.UtcNow;
+            if (nic == null || !NetTools.Bytes(nic, out rx, out tx)) return;
+            if (lastAt != DateTime.MinValue)
+            {
+                double sec = Math.Max(0.1, (at - lastAt).TotalSeconds);
+                ratesLabel.Text = rates = "↓ " + NetTools.Rate(Math.Max(0, rx - lastRx) / sec) + "   ↑ " + NetTools.Rate(Math.Max(0, tx - lastTx) / sec);
+            }
+            lastRx = rx; lastTx = tx; lastAt = at;
+        }
+
+        static void StopLive(object s, EventArgs e) { speed.Stop(); nic = null; liveFor = null; }
+
+        // Network tools: each runs off the UI thread and shows its result in its row for a few seconds;
+        // the ones that drop the connection (Renew, Reset) want a second click
+        static readonly Dictionary<string, string> toolStatus = new Dictionary<string, string>();
+        static readonly Dictionary<string, TextBlock> toolLabels = new Dictionary<string, TextBlock>();
+        const string Confirm = "Click again to confirm", Working = "Working…";
+
+        static void Tools(Dropdown d)
+        {
+            d.Add(Dropdown.Section("Network Tools"));
+            Tool(d, "", "Flush DNS", "", false, NetTools.FlushDns);
+            Tool(d, "", "Renew IP", "drops Wi-Fi a few seconds", true, NetTools.RenewIp);
+            Tool(d, "", "Reset Winsock…", "needs a restart", true, NetTools.ResetWinsock);
+            Tool(d, "", "Copy IP Address", "", false, null);
+            d.Add(Dropdown.Row("", "Speed Test", "fast.com", false, () => { Dropdown.CloseAll(); Catalog.Open("https://fast.com"); }));
+        }
+
+        // work == null: Copy IP Address (the clipboard wants the UI thread)
+        static void Tool(Dropdown d, string glyph, string name, string hint, bool confirm, Func<string> work)
+        {
+            string status;
+            toolStatus.TryGetValue(name, out status);
+            Border row = Dropdown.Row(glyph, name, status ?? hint, false, () =>
+            {
+                string now;
+                toolStatus.TryGetValue(name, out now);
+                if (now == Working) return;
+                if (work == null)
+                {
+                    string ip = NetTools.Ip(NetTools.Active());
+                    try { if (ip == null) throw new InvalidOperationException("no IPv4 address"); Clipboard.SetText(ip); ToolStatus(name, "Copied " + ip, 3000); }
+                    catch (Exception ex) { Log.Write(ex); ToolStatus(name, "Failed", 3000); }
+                    return;
+                }
+                if (confirm && now != Confirm) { ToolStatus(name, Confirm, 4000); return; }
+                ToolStatus(name, Working, 0);
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    string r;
+                    try { r = work(); } catch (Exception ex) { Log.Write(ex); r = "Failed"; }
+                    App.Wpf.Dispatcher.BeginInvoke(new Action(() => ToolStatus(name, r, r == "Restart to finish" ? 0 : 4000)));
+                });
+            });
+            var label = (TextBlock)((DockPanel)row.Child).Children[1]; // the detail on the right
+            label.Tag = hint;
+            toolLabels[name] = label;
+            d.Add(row);
+        }
+
+        // Shows text in the tool's row; after ms (> 0) it goes back to the hint unless something replaced it
+        static void ToolStatus(string name, string text, int ms)
+        {
+            toolStatus[name] = text;
+            TextBlock label;
+            if (toolLabels.TryGetValue(name, out label)) label.Text = text ?? (string)label.Tag;
+            if (ms <= 0) return;
+            var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
+            t.Tick += (s, e) => { t.Stop(); string cur; if (toolStatus.TryGetValue(name, out cur) && cur == text) ToolStatus(name, null, 0); };
+            t.Start();
         }
 
         static void Networks(Dropdown d, string current)
@@ -416,6 +534,7 @@ namespace Glass
                 TrayIcon picker = ModePicker();
                 d.Add(Dropdown.Row("", mode, picker != null ? "Change" : null, true, picker == null ? (Action)null : () => { Dropdown.CloseAll(); POINT p; Native.GetCursorPos(out p); TrayService.Click(picker, false, p); }));
             }
+            Energy.AddTo(d);
             d.Add(Dropdown.Line());
             d.Add(Dropdown.Link("Battery Settings…", "ms-settings:batterysaver"));
         }
@@ -441,7 +560,7 @@ namespace Glass
             }
         }
 
-        // ---- Sound: volume and the outputs
+        // ---- Sound: volume, per-app volume, outputs and microphones (click switches the default in place)
 
         public static void Sound(Dropdown d)
         {
@@ -465,16 +584,58 @@ namespace Glass
                 if (apps.Count == 0) d.Add(Dropdown.Info("No apps are using sound"));
             }
             d.Add(Dropdown.Section("Output"));
-            // shortcut: picking another output opens Settings, since switching it needs an undocumented Windows API
-            foreach (Tuple<string, bool> o in Volume.Outputs())
-                d.Add(Dropdown.Row(o.Item1.IndexOf("Headphone", StringComparison.OrdinalIgnoreCase) >= 0 || o.Item1.IndexOf("WH-", StringComparison.OrdinalIgnoreCase) >= 0 ? "" : "",
-                    o.Item1, null, o.Item2, () => { Dropdown.CloseAll(); Catalog.Open("ms-settings:sound"); }));
+            foreach (Tuple<string, bool, string> o in Volume.Devices(false))
+            {
+                string id = o.Item3;
+                d.Add(Dropdown.Row(o.Item1.IndexOf("Headphone", StringComparison.OrdinalIgnoreCase) >= 0 || o.Item1.IndexOf("WH-", StringComparison.OrdinalIgnoreCase) >= 0 ? "\uE7F6" : "\uE7F5",
+                    o.Item1, o.Item2 ? "\u2713" : null, o.Item2, () => { Volume.SetDefault(id); d.Rebuild(); }));
+            }
+            Input(d);
             d.Add(Dropdown.Line());
             d.Add(Dropdown.Link("Sound Settings…", "ms-settings:sound"));
         }
 
         static bool showApps; // the per-app list under the volume slider, unfolded or not (kept between opens)
         static void FreeApps(object s, EventArgs e) { Volume.ReleaseApps(); }
+
+        // Microphones (click = make it the default), then the default one's mute button and live level
+        static readonly System.Windows.Threading.DispatcherTimer meter = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(66) };
+        static EventHandler meterTick;
+
+        static void Input(Dropdown d)
+        {
+            var mics = Volume.Devices(true);
+            d.Add(Dropdown.Section("Input"));
+            foreach (Tuple<string, bool, string> m in mics)
+            {
+                string id = m.Item3;
+                d.Add(Dropdown.Row("", m.Item1, m.Item2 ? "✓" : null, m.Item2, () => { Volume.SetDefault(id); d.Rebuild(); }));
+            }
+            if (mics.Count == 0) { d.Add(Dropdown.Info("No microphone")); meter.Stop(); return; }
+            Volume.WatchMic();
+            bool muted = Volume.MicMuted;
+            var glyph = Dropdown.Glyph(muted ? "" : "", 13, Theme.Primary); // mic off / mic
+            var mute = Theme.Hover(new Border { Width = 28, Height = 28, CornerRadius = new CornerRadius(14), Child = glyph, Cursor = Cursors.Hand, Margin = new Thickness(0, 0, 8, 0), ToolTip = "Mute microphone" }, Brushes.Transparent);
+            var level = new Border { Height = 6, Width = 0, CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left, Background = Theme.Primary };
+            var track = new Grid { VerticalAlignment = VerticalAlignment.Center, Opacity = muted ? 0.35 : 1 };
+            track.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = Theme.FillHover });
+            track.Children.Add(level);
+            mute.MouseLeftButtonUp += (s, e) => { muted = !muted; Volume.SetMicMute(muted); glyph.Text = muted ? "" : ""; track.Opacity = muted ? 0.35 : 1; e.Handled = true; };
+            var dp = new DockPanel { Margin = new Thickness(8, 2, 14, 4) };
+            DockPanel.SetDock(mute, System.Windows.Controls.Dock.Left);
+            dp.Children.Add(mute);
+            dp.Children.Add(track);
+            d.Add(dp);
+            // Polled only while this menu is open; square root so normal speech (peaks ~0.05-0.3) moves the bar visibly
+            meter.Tick -= meterTick;
+            meterTick = (s, e) => level.Width = track.ActualWidth * Math.Sqrt(Math.Min(1, Volume.MicPeak()));
+            meter.Tick += meterTick;
+            meter.Start();
+            d.Closed -= StopMeter;
+            d.Closed += StopMeter;
+        }
+
+        static void StopMeter(object s, EventArgs e) { meter.Stop(); Volume.ReleaseMeter(); }
 
         // App icon, its name over its own slider, a mute button; changes apply as you drag
         static FrameworkElement AppRow(Volume.AppAudio a)
@@ -577,17 +738,14 @@ namespace Glass
             d.Add(Module("Glass", tint, null));
 
             // Appearance: Dark / Light / Auto (sunrise to sunset); Glass and Windows follow
-            var look = new System.Windows.Controls.Primitives.UniformGrid { Columns = 3, Margin = new Thickness(2, 0, 2, 0) };
-            foreach (string[] m in new[] { new[] { "dark", "Dark" }, new[] { "light", "Light" }, new[] { "auto", "Auto" } })
-            {
-                string mode = m[0];
-                bool on = Appearance.Mode == mode;
-                var chip = new Border { Height = 28, Margin = new Thickness(2, 0, 2, 0), CornerRadius = new CornerRadius(14), Background = on ? Theme.FillHover2 : Theme.Fill, Cursor = Cursors.Hand, Child = Dropdown.Text(m[1], 12.5, Theme.Primary, on) };
-                ((TextBlock)chip.Child).HorizontalAlignment = HorizontalAlignment.Center;
-                chip.MouseLeftButtonUp += (s, e) => { Appearance.Set(mode); d.Rebuild(); };
-                look.Children.Add(chip);
-            }
-            d.Add(Module("Appearance", look, null));
+            string[] modes = { "dark", "light", "auto" };
+            d.Add(Module("Appearance", Chips(new[] { "Dark", "Light", "Auto" }, Array.IndexOf(modes, Appearance.Mode), i => { Appearance.Set(modes[i]); d.Rebuild(); }), null));
+
+            // Keyboard light: Off / Low / Med / High (G-Helper restores its own level on plug/unplug and wake)
+            d.Add(Module("Keyboard Light", Chips(new[] { "Off", "Low", "Med", "High" }, KeyboardLight.Level, i => { KeyboardLight.Set(i); d.Rebuild(); }), null));
+
+            // Keep awake: no sleep and the screen stays on, for an hour, while plugged in, or until switched off
+            d.Add(Module("☕ Keep Awake", Chips(new[] { "Off", "1 hour", "Plugged", "Always" }, Toggles.Awake, i => { Toggles.SetAwake(i); d.Rebuild(); }), null));
 
             var playing = new NowPlaying();
             d.Add(playing.Card);
@@ -633,8 +791,8 @@ namespace Glass
         static FrameworkElement Switch(string glyph, string name, bool on, Action flip)
         {
             var c = new Grid { Width = 38, Height = 38 };
-            c.Children.Add(new Ellipse { Fill = on ? new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)) : Theme.FillHover });
-            c.Children.Add(Dropdown.Glyph(glyph, 15, on ? new SolidColorBrush(Color.FromRgb(28, 28, 34)) : Theme.Primary));
+            c.Children.Add(new Ellipse { Fill = on ? Theme.OnFill : Theme.FillHover });
+            c.Children.Add(Dropdown.Glyph(glyph, 15, on ? Theme.OnInk : Theme.Primary));
             var stack = new StackPanel { Cursor = Cursors.Hand, Background = Brushes.Transparent, Margin = new Thickness(0, 4, 0, 4) };
             stack.Children.Add(c);
             var t = Dropdown.Text(name, 10.5, Theme.Secondary, false);
@@ -661,6 +819,21 @@ namespace Glass
             stack.MouseLeave += (s, e) => fill.Fill = Theme.FillHover;
             stack.MouseLeftButtonUp += (s, e) => { Dropdown.CloseAll(); run(); };
             return stack;
+        }
+
+        // A row of pill choices, the chosen one (index on, -1 none) lit; pick gets the index
+        static FrameworkElement Chips(string[] names, int on, Action<int> pick)
+        {
+            var row = new System.Windows.Controls.Primitives.UniformGrid { Columns = names.Length, Margin = new Thickness(2, 0, 2, 0) };
+            for (int i = 0; i < names.Length; i++)
+            {
+                int k = i;
+                var chip = new Border { Height = 28, Margin = new Thickness(2, 0, 2, 0), CornerRadius = new CornerRadius(14), Background = i == on ? Theme.FillHover2 : Theme.Fill, Cursor = Cursors.Hand, Child = Dropdown.Text(names[i], 12.5, Theme.Primary, i == on) };
+                ((TextBlock)chip.Child).HorizontalAlignment = HorizontalAlignment.Center;
+                chip.MouseLeftButtonUp += (s, e) => { try { pick(k); } catch (Exception ex) { Log.Write(ex); } };
+                row.Children.Add(chip);
+            }
+            return row;
         }
 
         // A titled card around a slider; the title row opens that menu (more = null: plain title)

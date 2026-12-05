@@ -45,6 +45,7 @@ namespace Glass
         {
             Topmost = true;
             RoundCorners = false;
+            SoftwareDraw = true; // (seldom open: its GPU surfaces stayed in the driver's pool = RAM on the integrated GPU)
             AllowsTransparency = false; // full screen: a see-through window this big would be copied by the CPU every frame
             Milk = -0.25;
             Soften = 14;

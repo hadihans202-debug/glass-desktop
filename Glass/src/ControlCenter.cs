@@ -126,18 +126,19 @@ namespace Glass
         [StructLayout(LayoutKind.Explicit, Size = 24)] struct PropVariant { [FieldOffset(0)] public short Vt; [FieldOffset(8)] public IntPtr Ptr; }
         [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
 
-        // Active outputs (speakers, headphones…) by name, and whether each is the one in use
-        public static System.Collections.Generic.List<Tuple<string, bool>> Outputs()
+        // Active outputs (speakers, headphones…) or microphones: name, whether it's the default, endpoint id
+        public static System.Collections.Generic.List<Tuple<string, bool, string>> Devices(bool capture)
         {
-            var list = new System.Collections.Generic.List<Tuple<string, bool>>();
+            var list = new System.Collections.Generic.List<Tuple<string, bool, string>>();
+            int flow = capture ? 1 : 0;
             var en = NewEnumerator();
             try
             {
                 string def = null;
                 IMMDevice d;
-                if (en.GetDefaultAudioEndpoint(0, 1, out d) == 0 && d != null) { d.GetId(out def); Marshal.ReleaseComObject(d); }
+                if (en.GetDefaultAudioEndpoint(flow, 1, out d) == 0 && d != null) { d.GetId(out def); Marshal.ReleaseComObject(d); }
                 IMMDeviceCollection all;
-                en.EnumAudioEndpoints(0, 1, out all); // render, DEVICE_STATE_ACTIVE
+                en.EnumAudioEndpoints(flow, 1, out all); // DEVICE_STATE_ACTIVE
                 int n;
                 all.GetCount(out n);
                 var name = new PropKey { Fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), Pid = 14 };
@@ -152,7 +153,7 @@ namespace Glass
                         PropVariant v;
                         if (store != null && store.GetValue(ref name, out v) == 0)
                         {
-                            if (v.Vt == 31) list.Add(Tuple.Create(Marshal.PtrToStringUni(v.Ptr), id == def)); // VT_LPWSTR
+                            if (v.Vt == 31) list.Add(Tuple.Create(Marshal.PtrToStringUni(v.Ptr), id == def, id)); // VT_LPWSTR
                             PropVariantClear(ref v);
                         }
                     }
@@ -183,7 +184,7 @@ namespace Glass
             void _SetChannelVolumeLevelScalar();
             void _GetChannelVolumeLevel();
             void _GetChannelVolumeLevelScalar();
-            void _SetMute();
+            int SetMute([MarshalAs(UnmanagedType.Bool)] bool muted, ref Guid context);
             [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool muted);
         }
 
@@ -351,6 +352,91 @@ namespace Glass
                 }
             });
         }
+    }
+
+    // Keyboard backlight, Off/Low/Med/High (0-3), sent like G-Helper does on non-TUF ROG laptops such as this G14: HID
+    // feature report 0x5A "BA C5 C4 level" to the ASUS keyboard (its ATKACPI 0x00050021 call is only used on TUF models).
+    // There's no way to read the light back, so the level shown is G-Helper's saved one unless Glass set one since.
+    public static class KeyboardLight
+    {
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_List_Size(out int length, ref Guid cls, string device, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_List(ref Guid cls, string device, char[] buffer, int length, int flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
+        [DllImport("hid.dll")] static extern bool HidD_SetFeature(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] buffer, int length);
+        [DllImport("hid.dll")] static extern bool HidD_GetPreparsedData(Microsoft.Win32.SafeHandles.SafeFileHandle h, out IntPtr data);
+        [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr data);
+        [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr data, byte[] caps); // HIDP_CAPS: 64 bytes, FeatureReportByteLength at 8
+
+        // G-Helper's MAIN_AURA_PIDS (this G14's keyboard is 19b6)
+        static readonly string[] Pids = { "1a30", "1854", "1869", "1866", "19b6", "1822", "1837", "184a", "183d", "8502", "1807", "17e0", "1abe", "1b4c", "1b6e", "1b2c", "8854", "1ce7", "1ce6", "1bf2", "1bf3", "1cd7", "1cd8", "4b42" };
+        static readonly object gate = new object();
+        static int mine = -1;
+        static DateTime mineAt;
+        static bool mineOnAc;
+
+        static bool Plugged { get { return System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online; } }
+
+        // 0-3, -1 unknown. G-Helper puts its saved level back on plug/unplug and wake, and saves F-key changes:
+        // its config (note its naming: "keyboard_brightness_ac" is the battery level) wins once it's newer than Glass's change.
+        public static int Level
+        {
+            get
+            {
+                bool ac = Plugged;
+                DateTime saved = DateTime.MinValue;
+                try { saved = System.IO.File.GetLastWriteTimeUtc(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"GHelper\config.json")); } catch { }
+                if (mine >= 0 && ac == mineOnAc && mineAt > saved) return mine;
+                int v = Charge.GHelper(ac ? "keyboard_brightness" : "keyboard_brightness_ac");
+                return v < 0 ? -1 : Math.Min(3, v);
+            }
+        }
+
+        public static void Set(int level)
+        {
+            mine = level = Math.Max(0, Math.Min(3, level));
+            mineAt = DateTime.UtcNow;
+            mineOnAc = Plugged;
+            ThreadPool.QueueUserWorkItem(_ => { lock (gate) if (Send(level) == 0) Log.Write("keyboard light: no ASUS keyboard took the level"); });
+        }
+
+        // Writes to every matching keyboard collection, like G-Helper; returns how many took it
+        static int Send(int level)
+        {
+            int ok = 0;
+            foreach (string p in Paths())
+                using (var h = CreateFile(p, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                {
+                    int length = FeatureLength(h);
+                    if (length < 5) continue;
+                    var buf = new byte[length];
+                    buf[0] = 0x5A; buf[1] = 0xBA; buf[2] = 0xC5; buf[3] = 0xC4; buf[4] = (byte)level;
+                    if (HidD_SetFeature(h, buf, length)) ok++; // (collections without report 0x5A refuse it)
+                }
+            return ok;
+        }
+
+        static int FeatureLength(Microsoft.Win32.SafeHandles.SafeFileHandle h)
+        {
+            IntPtr data;
+            if (h.IsInvalid || !HidD_GetPreparsedData(h, out data)) return 0;
+            try { var caps = new byte[64]; return HidP_GetCaps(data, caps) == 0x00110000 ? BitConverter.ToUInt16(caps, 8) : 0; }
+            finally { HidD_FreePreparsedData(data); }
+        }
+
+        // HID interface paths of ASUS keyboards that are plugged in
+        public static System.Collections.Generic.List<string> Paths()
+        {
+            var hid = new Guid("4D1E55B2-F16F-11CF-88CB-001111000030");
+            var list = new System.Collections.Generic.List<string>();
+            int n;
+            if (CM_Get_Device_Interface_List_Size(out n, ref hid, null, 0) != 0 || n <= 1) return list;
+            var buf = new char[n];
+            if (CM_Get_Device_Interface_List(ref hid, null, buf, n, 0) != 0) return list;
+            foreach (string p in new string(buf).Split('\0'))
+                if (Pids.Any(id => p.IndexOf("vid_0b05&pid_" + id, StringComparison.OrdinalIgnoreCase) >= 0)) list.Add(p);
+            return list;
+        }
+
     }
 
     // Big rounded slider: white fill grows from the left, icon on top. Drag, click or scroll.

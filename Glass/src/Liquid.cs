@@ -110,44 +110,56 @@ float4 main(float2 uv : TEXCOORD) : COLOR
     {
         [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, int affinity);
         [DllImport("dwmapi.dll")] static extern int DwmFlush();
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc, int mode);
+        [DllImport("gdi32.dll")] static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, IntPtr old);
+        [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int rop);
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER { public int biSize, biWidth, biHeight; public short biPlanes, biBitCount; public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant; }
+        [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr dc, IntPtr bmp, int start, int lines, byte[] bits, ref BITMAPINFOHEADER bi, int usage);
 
         // rect is in physical pixels. visible = the window is on screen and must hide itself from the capture.
         // shortcut: while hidden from capture (~2 frames) screen recorders miss this window; fine at a few captures a minute
+        // Read straight at the small size (GDI halftone = averaging, like the old full-size copy + bilinear shrink):
+        // no full-size picture (a full-screen read held ~40 MB for a moment), about a third of the CPU
         public static BitmapSource Capture(IntPtr h, Int32Rect rect, bool visible, int soften)
         {
             if (rect.Width <= 0 || rect.Height <= 0) return null;
+            int w = Math.Max(1, rect.Width / soften), hgt = Math.Max(1, rect.Height / soften);
+            IntPtr screen = IntPtr.Zero, mem = IntPtr.Zero, bmp = IntPtr.Zero;
             try
             {
                 if (visible) { SetWindowDisplayAffinity(h, 0x11); DwmFlush(); DwmFlush(); } // WDA_EXCLUDEFROMCAPTURE
-                int w = Math.Max(1, rect.Width / soften), hgt = Math.Max(1, rect.Height / soften);
-                using (var full = new System.Drawing.Bitmap(rect.Width, rect.Height))
-                {
-                    using (var g = System.Drawing.Graphics.FromImage(full)) g.CopyFromScreen(rect.X, rect.Y, 0, 0, full.Size);
-                    if (visible) SetWindowDisplayAffinity(h, 0);
-                    using (var small = new System.Drawing.Bitmap(w, hgt))
-                    {
-                        using (var g = System.Drawing.Graphics.FromImage(small))
-                        {
-                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
-                            g.DrawImage(full, 0, 0, w, hgt);
-                        }
-                        IntPtr hb = small.GetHbitmap();
-                        try
-                        {
-                            BitmapSource bs = Imaging.CreateBitmapSourceFromHBitmap(hb, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                            bs.Freeze();
-                            return bs;
-                        }
-                        finally { Native.DeleteObject(hb); }
-                    }
-                }
+                screen = GetDC(IntPtr.Zero);
+                mem = CreateCompatibleDC(screen);
+                bmp = CreateCompatibleBitmap(screen, w, hgt);
+                if (mem == IntPtr.Zero || bmp == IntPtr.Zero) return null;
+                IntPtr old = SelectObject(mem, bmp);
+                SetStretchBltMode(mem, 4); // HALFTONE
+                SetBrushOrgEx(mem, 0, 0, IntPtr.Zero);
+                bool read = StretchBlt(mem, 0, 0, w, hgt, screen, rect.X, rect.Y, rect.Width, rect.Height, 0x00CC0020); // SRCCOPY
+                SelectObject(mem, old);
+                if (visible) { SetWindowDisplayAffinity(h, 0); visible = false; }
+                if (!read) return null; // lock screen or a permission prompt: nothing to capture
+                var bi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)), biWidth = w, biHeight = -hgt, biPlanes = 1, biBitCount = 32 };
+                var bits = new byte[w * hgt * 4];
+                if (GetDIBits(mem, bmp, 0, hgt, bits, ref bi, 0) != hgt) return null;
+                BitmapSource bs = BitmapSource.Create(w, hgt, 96, 96, PixelFormats.Bgr32, null, bits, w * 4); // (GDI leaves alpha 0: Bgr32 ignores it)
+                bs.Freeze();
+                return bs;
             }
-            catch (Exception e)
+            catch (Exception e) { Log.Write(e); return null; }
+            finally
             {
                 if (visible) SetWindowDisplayAffinity(h, 0);
-                var w = e as System.ComponentModel.Win32Exception;
-                if (w == null || w.NativeErrorCode != 6) Log.Write(e); // 6 "handle is invalid" = lock screen or a permission prompt: nothing to capture
-                return null;
+                if (bmp != IntPtr.Zero) Native.DeleteObject(bmp);
+                if (mem != IntPtr.Zero) DeleteDC(mem);
+                if (screen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screen);
             }
         }
     }

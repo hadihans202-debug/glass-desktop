@@ -1,5 +1,5 @@
 // The menu under the menu bar's logo (like the Apple menu): About, Settings, Task Manager, Force Quit,
-// Sleep / Restart / Shut Down, and Glass's own settings. Submenus replace the menu in place.
+// Sleep / Restart / Shut Down, and Glass Settings (its own window). Submenus replace the menu in place.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -14,6 +14,7 @@ namespace Glass
         static void Show(List<GlassMenu.Row> rows) { GlassMenu.Show(rows, new Point(6, MenuBar.BarHeight + 2), false, true); }
         static GlassMenu.Row R(string text, Action run) { return new GlassMenu.Row(text, run); }
 
+        // Submenus (›) open when the mouse rests on them, like macOS
         public static void Open()
         {
             Show(new List<GlassMenu.Row>
@@ -21,24 +22,44 @@ namespace Glass
                 R("About This Laptop", () => Catalog.Open("ms-settings:about")),
                 GlassMenu.Row.Line,
                 R("System Settings…", () => Catalog.Open("ms-settings:")),
+                R("App Store", () => Catalog.Open("ms-windows-store:")),
+                R("Check for Updates…", () => Catalog.Open("ms-settings:windowsupdate-action")),
+                GlassMenu.Row.Line,
+                new GlassMenu.Row("Recent Items", RecentRows()),
+                GlassMenu.Row.Line,
                 R("Task Manager", () => Run("taskmgr.exe", "")),
                 R("Force Quit…", ForceQuit),
                 GlassMenu.Row.Line,
-                R("Sleep, Restart, Shut Down   ›", Power),
+                new GlassMenu.Row("Sleep, Restart, Shut Down", new List<GlassMenu.Row>
+                {
+                    R("Sleep", Sleep),
+                    GlassMenu.Row.Line,
+                    R("Restart…", () => Confirm("Restart now", "/r /t 0")),
+                    R("Shut Down…", () => Confirm("Shut down now", "/s /t 0")),
+                }),
+                R("Lock Screen", () => Native.LockWorkStation()),
+                R("Log Out…", () => Confirm("Log out now", "/l")),
                 GlassMenu.Row.Line,
-                R("Glass Settings   ›", GlassSettings),
+                R("Glass Settings…", () => SettingsWindow.Open()), // (SettingsWindow.cs: every Glass setting in one window)
             });
         }
 
-        static void Power()
+        // The files you opened last (Windows' Recent folder), newest first
+        static List<GlassMenu.Row> RecentRows()
         {
-            Show(new List<GlassMenu.Row>
+            var rows = new List<GlassMenu.Row>();
+            try
             {
-                R("Sleep", Sleep),
-                GlassMenu.Row.Line,
-                R("Restart…", () => Confirm("Restart now", "/r /t 0")),
-                R("Shut Down…", () => Confirm("Shut down now", "/s /t 0")),
-            });
+                string dir = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
+                foreach (FileInfo f in new DirectoryInfo(dir).GetFiles("*.lnk").OrderByDescending(f => f.LastWriteTimeUtc).Take(10))
+                {
+                    string path = f.FullName;
+                    rows.Add(R(Path.GetFileNameWithoutExtension(f.Name), () => Catalog.Open(path)));
+                }
+            }
+            catch (Exception e) { Log.Write(e); }
+            if (rows.Count == 0) rows.Add(R("No recent items", () => { }));
+            return rows;
         }
 
         public static void Confirm(string text, string args)
@@ -69,35 +90,12 @@ namespace Glass
             Show(rows);
         }
 
-        static void Kill(string exe)
+        public static void Kill(string exe)
         {
             foreach (Process p in Process.GetProcesses())
                 try { if (string.Equals(Native.ProcessPath(p.Id), exe, StringComparison.OrdinalIgnoreCase)) p.Kill(); }
                 catch (Exception e) { Log.Write(e); } // apps running as admin can't be closed from here
                 finally { p.Dispose(); }
-        }
-
-        static void GlassSettings()
-        {
-            var rows = new List<GlassMenu.Row>();
-            foreach (string[] s in new[] {
-                new[] { "Menu bar", "menubar" }, new[] { "Hide Windows taskbar", "hide_taskbar" }, new[] { "Dock", "dock" },
-                new[] { "Desktop widgets", "widgets" }, new[] { "Dock magnification", "magnify" },
-                new[] { "Minimize into dock", "minimize_fx" }, new[] { "Glass highlights", "highlights" } })
-            {
-                string key = s[1];
-                bool on = Settings.On(key, true);
-                rows.Add(R((on ? "✓   " : "      ") + s[0], () => App.Apply(key, !on)));
-            }
-            rows.Add(GlassMenu.Row.Line);
-            rows.Add(R((Appearance.OnBattery ? "      " : "✓   ") + "Auto appearance only when plugged in", () => Appearance.SetOnBattery(!Appearance.OnBattery)));
-            bool islands = Settings.On("islands", false);
-            rows.Add(R((islands ? "✓   " : "      ") + "Menu bar islands (Glass restarts)", () => { Settings.Set("islands", islands ? "0" : "1"); App.Restart(); }));
-            rows.Add(R(Calendar.Urls.Count > 0 ? "Add Google Calendar… (" + Calendar.Urls.Count + " connected)" : "Connect Google Calendar…", Calendar.Ask));
-            rows.Add(R("Edit Widgets…", WidgetGallery.Open));
-            rows.Add(R("Weather City…", Weather.AskCity));
-            rows.Add(R("Quit Glass", App.Quit));
-            Show(rows);
         }
 
         static void Run(string file, string args)

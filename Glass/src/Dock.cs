@@ -455,6 +455,7 @@ namespace Glass
         {
             hoverItem = it;
             hoverTimer.Stop();
+            Jump(it, 0); // read its jump list now, so a right-click finds it ready
             bool has = it.Kind == DockKind.App && it.Wins.Count > 0 && pressed == null;
             if (Previews.IsOpen)
             {
@@ -629,15 +630,29 @@ namespace Glass
             }
             else if (it.Kind == DockKind.App)
             {
-                foreach (AppWindow w in it.Wins.Take(8))
+                // Like the taskbar's jump list: the app's documents, then its tasks (read off the UI thread, see Jump)
+                List<JumpItem> jump = Jump(it, 100) ?? new List<JumpItem>();
+                foreach (bool task in new[] { false, true })
                 {
-                    AppWindow win = w;
-                    string t = win.Title.Length > 46 ? win.Title.Substring(0, 45) + "…" : win.Title;
-                    rows.Add(new GlassMenu.Row(t, () => Glass.Windows.Activate(win.Handle)));
+                    foreach (JumpItem j in jump.Where(j => j.Task == task))
+                    {
+                        JumpItem item = j;
+                        rows.Add(new GlassMenu.Row(Short(j.Name), () => JumpLists.Run(item)) { Icon = j.Icon });
+                    }
+                    if (jump.Any(j => j.Task == task)) rows.Add(GlassMenu.Row.Line);
                 }
-                if (it.Wins.Count > 0) rows.Add(GlassMenu.Row.Line);
+                if (it.Wins.Count > 1)
+                {
+                    foreach (AppWindow w in it.Wins.Take(8))
+                    {
+                        AppWindow win = w;
+                        rows.Add(new GlassMenu.Row(Short(win.Title), () => Glass.Windows.Activate(win.Handle)));
+                    }
+                    rows.Add(GlassMenu.Row.Line);
+                }
                 bool listed = Catalog.ById(it.App.Id) != null; // not so for items made from a window (Chrome profiles): nothing to launch or pin
-                if (listed || it.App.Id == it.App.Exe)
+                bool hasNew = it.Wins.Count > 0 && jump.Any(j => j.Task && j.Name.IndexOf("new window", StringComparison.OrdinalIgnoreCase) >= 0); // (Chrome's own)
+                if ((listed || it.App.Id == it.App.Exe) && !hasNew)
                     rows.Add(new GlassMenu.Row(it.Wins.Count > 0 ? "New window" : "Open", () =>
                     {
                         if (it.App.Id == it.App.Exe) Catalog.Open(it.App.Exe); else Catalog.Launch(it.App);
@@ -652,13 +667,26 @@ namespace Glass
                 if (it.Wins.Count > 0)
                 {
                     rows.Add(GlassMenu.Row.Line);
-                    rows.Add(new GlassMenu.Row("Quit", () => { foreach (AppWindow w in it.Wins) Glass.Windows.Close(w.Handle); }));
+                    rows.Add(new GlassMenu.Row(it.Wins.Count > 1 ? "Close all windows" : "Close window", () => { foreach (AppWindow w in it.Wins) Glass.Windows.Close(w.Handle); }));
                 }
             }
             if (rows.Count == 0) return;
+            if (rows[rows.Count - 1] == GlassMenu.Row.Line) rows.RemoveAt(rows.Count - 1); // (a jump list with nothing under it)
             Rect r = IconRect(it);
             double dpi = layer.Dpi;
             GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - 10), true);
+        }
+
+        static string Short(string s) { return s.Length > 46 ? s.Substring(0, 45) + "…" : s; }
+
+        // The item's jump list (JumpLists.cs), waiting at most waitMs; null if not read yet. Running: the window's own AppID
+        // (Chrome profiles, apps that set one), else Start's
+        static List<JumpItem> Jump(DockItem it, int waitMs)
+        {
+            if (it.Kind != DockKind.App) return null;
+            string exe = it.Wins.Select(w => w.Exe).FirstOrDefault(e => e != null) ?? it.App.Exe;
+            string id = JumpLists.AppId(it.Wins.Select(w => w.Aumid).FirstOrDefault(a => a != null) ?? it.App.Aumid, it.App.Id, exe);
+            return id != null ? JumpLists.Get(id, exe, waitMs) : null;
         }
 
         // An item's icon on screen, in physical pixels
@@ -1098,8 +1126,11 @@ namespace Glass
         public class Row
         {
             public string Text; public Action Run;
+            public List<Row> Sub;        // a submenu: "›" on the right, opens beside the row on hover (macOS) or click
+            public ImageSource Icon;     // optional, 16 units, left of the text
             public Row(string text, Action run) { Text = text; Run = run; }
-            public static readonly Row Line = new Row(null, null);
+            public Row(string text, List<Row> sub) { Text = text; Sub = sub; }
+            public static readonly Row Line = new Row(null, (Action)null);
         }
 
         static MenuWindow current;
@@ -1110,6 +1141,8 @@ namespace Glass
         // (otherwise it's centred on it)
         public static void Show(List<Row> rows, Point anchor, bool above, bool left = false)
         {
+            rows = rows.Where((r, i) => r != Row.Line || (i > 0 && rows[i - 1] != Row.Line)).ToList(); // (no doubled separators)
+            while (rows.Count > 0 && rows[rows.Count - 1] == Row.Line) rows.RemoveAt(rows.Count - 1);
             if (current != null) current.Close();
             current = new MenuWindow(rows, anchor, above, left);
             current.Closed += (s, e) => { current = null; if (MenuClosed != null) MenuClosed(); };
@@ -1119,29 +1152,68 @@ namespace Glass
 
         class MenuWindow : GlassWindow
         {
-            readonly Point anchor;
-            readonly bool above;
+            readonly MenuWindow parent; // set on a submenu
             bool closing;
+            MenuWindow sub;             // the open submenu, and the row it belongs to
+            Border subRow, rested;      // rested: the row the mouse rests on (opens its submenu, or closes the open one, after 200 ms)
+            readonly DispatcherTimer rest = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
 
-            public MenuWindow(List<Row> rows, Point anchor, bool above, bool left)
+            public MenuWindow(List<Row> rows, Point anchor, bool above, bool left) : this(rows, anchor, above, left, null, Rect.Empty) { }
+
+            // beside: a submenu's row on screen (WPF units): it opens to the right of it, or to the left without room
+            MenuWindow(List<Row> rows, Point anchor, bool above, bool left, MenuWindow parent, Rect beside)
             {
-                this.anchor = anchor;
-                this.above = above;
+                this.parent = parent;
                 PassOutside = true;
                 Topmost = true;
                 Milk = -0.15;
                 Radius = 14;
                 Soften = 8;
+                // A submenu never takes activation: the main menu stays active, so it doesn't see a Deactivated and close
+                if (parent != null)
+                {
+                    NoActivate = true;
+                    ShowActivated = false;
+                    MouseEnter += (s, e) => parent.rest.Stop(); // reached it across another row: keep it open
+                    Closed += (s, e) => { if (parent.sub == this) parent.sub = null; };
+                }
+                rest.Tick += (s, e) => { rest.Stop(); OpenSub(rested); };
+                bool icons = rows.Any(r => r.Icon != null);
                 var stack = new StackPanel { Margin = new Thickness(5) };
                 foreach (Row r in rows)
                 {
                     if (r.Text == null) { stack.Children.Add(new Rectangle { Height = 1, Margin = new Thickness(10, 4, 10, 4), Fill = Theme.Faint }); continue; }
                     Row row = r;
-                    var b = new Border { CornerRadius = new CornerRadius(5), Padding = new Thickness(12, 5, 24, 6), Background = Brushes.Transparent, MinWidth = 170 };
-                    b.Child = new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 13.5, Foreground = Theme.Primary };
-                    b.MouseEnter += (s, e) => b.Background = Theme.FillHover;
-                    b.MouseLeave += (s, e) => b.Background = Brushes.Transparent;
-                    b.MouseLeftButtonUp += (s, e) => { Dismiss(); try { row.Run(); } catch (Exception ex) { Log.Write(ex); } };
+                    var b = new Border { CornerRadius = new CornerRadius(5), Padding = new Thickness(12, 5, r.Sub != null ? 10 : 24, 6), Background = Brushes.Transparent, MinWidth = 170, Tag = r };
+                    var line = new DockPanel { LastChildFill = true };
+                    if (r.Sub != null)
+                    {
+                        var more = new TextBlock { Text = "›", FontFamily = Theme.Text, FontSize = 15, Foreground = Theme.Secondary, Margin = new Thickness(18, -2, 0, 0) };
+                        DockPanel.SetDock(more, System.Windows.Controls.Dock.Right);
+                        line.Children.Add(more);
+                    }
+                    if (icons) // (a column for them on every row, so the texts line up)
+                    {
+                        var img = new Image { Width = 16, Height = 16, Source = r.Icon, Margin = new Thickness(-3, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+                        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                        line.Children.Add(img);
+                    }
+                    line.Children.Add(new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 13.5, Foreground = Theme.Primary });
+                    b.Child = line;
+                    b.MouseEnter += (s, e) =>
+                    {
+                        b.Background = Theme.FillHover;
+                        rested = row.Sub != null ? b : null;
+                        rest.Stop();
+                        if (rested != subRow) rest.Start();
+                    };
+                    b.MouseLeave += (s, e) => { if (b != subRow) b.Background = Brushes.Transparent; };
+                    b.MouseLeftButtonUp += (s, e) =>
+                    {
+                        if (row.Sub != null) { rest.Stop(); OpenSub(b); return; }
+                        Dismiss();
+                        try { row.Run(); } catch (Exception ex) { Log.Write(ex); }
+                    };
                     stack.Children.Add(b);
                 }
                 Root.Children.Add(stack);
@@ -1152,20 +1224,57 @@ namespace Glass
                 Height = stack.DesiredSize.Height + 2 * Shadow;
                 Deactivated += (s, e) => Dismiss();
                 KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
+                Closed += (s, e) => { rest.Stop(); if (sub != null) sub.Close(); };
                 Loaded += (s, e) =>
                 {
-                    double x = left ? anchor.X - Shadow : anchor.X - ActualWidth / 2;
-                    Left = Math.Max(4 - Shadow, Math.Min(SystemParameters.PrimaryScreenWidth - ActualWidth + Shadow - 4, x));
-                    Top = above ? anchor.Y - ActualHeight + Shadow : anchor.Y - Shadow;
+                    double sw = SystemParameters.PrimaryScreenWidth, x;
+                    if (parent != null)
+                    {
+                        double w = ActualWidth - 2 * Shadow, h = ActualHeight - 2 * Shadow;
+                        x = beside.Right + 8; // the glass just right of the main menu's (its rows sit 5 in)
+                        if (x + w > sw - 4) x = beside.Left - 8 - w;
+                        Left = Math.Max(4, x) - Shadow;
+                        Top = Math.Min(beside.Top - 5, SystemParameters.PrimaryScreenHeight - 4 - h) - Shadow; // first row level with its row
+                    }
+                    else
+                    {
+                        x = left ? anchor.X - Shadow : anchor.X - ActualWidth / 2;
+                        Left = Math.Max(4 - Shadow, Math.Min(sw - ActualWidth + Shadow - 4, x));
+                        Top = above ? anchor.Y - ActualHeight + Shadow : anchor.Y - Shadow;
+                    }
                     Refresh(); // the glass read what was behind it before it moved here
                     SpringIn(0.92);
                 };
             }
 
+            // b's submenu beside it (closing any other); null closes the open one
+            void OpenSub(Border b)
+            {
+                if (b == subRow || closing) return;
+                if (sub != null) { sub.Close(); sub = null; }
+                if (subRow != null && !subRow.IsMouseOver) subRow.Background = Brushes.Transparent;
+                subRow = b;
+                if (b == null) return;
+                b.Background = Theme.FillHover;
+                Point p = b.PointToScreen(new Point(0, 0));
+                double dpi = Dpi;
+                sub = new MenuWindow(((Row)b.Tag).Sub, new Point(), false, false, this, new Rect(p.X / dpi, p.Y / dpi, b.ActualWidth, b.ActualHeight));
+                sub.Show();
+            }
+
+            // A click in a submenu closes the whole menu
             void Dismiss()
+            {
+                if (parent != null) { parent.Dismiss(); return; }
+                Fold();
+            }
+
+            void Fold()
             {
                 if (closing) return;
                 closing = true;
+                rest.Stop();
+                if (sub != null) sub.SpringOut(0.96, null); // (closed with this one, in Closed)
                 SpringOut(0.96, Close);
             }
         }

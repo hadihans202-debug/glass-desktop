@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -51,15 +52,17 @@ namespace Glass
                 .OrderByDescending(h => h.Score).ThenBy(h => h.Name.Length).Take(max).ToList();
         }
 
-        // Windows Search index: file and folder names in your user folder (not AppData)
+        // Windows Search index: files and folders in your user folder (not AppData) by name or by what's inside;
+        // name matches first, newest first
         public static List<Hit> Files(string q, int max)
         {
             var list = new List<Hit>();
-            if (q.Trim().Length < 2) return list;
+            q = q.Trim();
+            if (q.Length < 2 || max <= 0) return list;
             string safe = q.Replace("'", "''").Replace("%", "").Replace("[", "");
             string scope = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).Replace('\\', '/');
-            string sql = "SELECT TOP " + max + " System.ItemPathDisplay, System.ItemNameDisplay FROM SystemIndex WHERE SCOPE='file:" + scope +
-                "' AND (System.ItemNameDisplay LIKE '" + safe + "%' OR System.ItemNameDisplay LIKE '% " + safe + "%')" +
+            string sql = "SELECT TOP " + (max * 2) + " System.ItemPathDisplay, System.ItemNameDisplay FROM SystemIndex WHERE SCOPE='file:" + scope +
+                "' AND (System.ItemNameDisplay LIKE '" + safe + "%' OR System.ItemNameDisplay LIKE '% " + safe + "%' OR CONTAINS(*, '\"" + safe.Replace("\"", "") + "*\"'))" +
                 " AND NOT System.ItemPathDisplay LIKE '%\\AppData\\%' AND NOT System.ItemPathDisplay LIKE '%\\node_modules\\%'" +
                 " ORDER BY System.DateModified DESC";
             try
@@ -72,16 +75,27 @@ namespace Glass
                         while (r.Read())
                         {
                             string path = r.GetValue(0) as string, name = r.GetValue(1) as string;
-                            if (path == null) continue;
-                            string parent = Path.GetDirectoryName(path) ?? "";
-                            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                            if (parent.StartsWith(home, StringComparison.OrdinalIgnoreCase)) parent = "~" + parent.Substring(home.Length);
-                            list.Add(new Hit { Name = name ?? Path.GetFileName(path), Detail = parent, File = path, Icon = path });
+                            if (path != null) list.Add(FileHit(path, name));
                         }
                 }
             }
-            catch (Exception e) { Log.Write("search: " + e.Message); }
-            return list;
+            catch (Exception e)
+            {
+                Log.Write("search: " + e.Message);
+                // shortcut: names at the top of Desktop/Documents/Downloads only, when the index can't be asked
+                foreach (string dir in new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                                               Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads") })
+                    try { list.AddRange(Directory.EnumerateFileSystemEntries(dir, "*" + q + "*").Take(max).Select(p => FileHit(p, null))); } catch { }
+            }
+            return list.OrderBy(h => ScoreName(h.Name, q) > 0 ? 0 : 1).Take(max).ToList();
+        }
+
+        static Hit FileHit(string path, string name)
+        {
+            string parent = Path.GetDirectoryName(path) ?? "";
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (parent.StartsWith(home, StringComparison.OrdinalIgnoreCase)) parent = "~" + parent.Substring(home.Length);
+            return new Hit { Name = name ?? Path.GetFileName(path), Detail = parent, File = path, Icon = path };
         }
 
         public static void Open(Hit h)
@@ -166,6 +180,7 @@ namespace Glass
         readonly Border divider = new Border { Height = 1, Background = Theme.Faint, Margin = new Thickness(14, 0, 14, 4), Visibility = Visibility.Collapsed };
         readonly DispatcherTimer typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(110) };
         List<Hit> hits = new List<Hit>();
+        readonly List<Border> rows = new List<Border>(); // one per hit (results also holds the "Documents" heading)
         int selected;
         int searchId;
         bool hiding, browsing; // browsing: arrowed into the results (Space previews instead of typing)
@@ -267,22 +282,39 @@ namespace Glass
             if (Actions.WantsClipboard(q))
             {
                 Show(results, new List<Hit>());
-                Actions.ClipHistory(list => { if (id == searchId && IsVisible) Show(results, list); });
+                string filter = System.Text.RegularExpressions.Regex.Replace(q, @"^(clip|clipboard|paste)\b\s*", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase); // "clip invoice": only items with "invoice"
+                Actions.ClipHistory(filter, list => { if (id == searchId && IsVisible) Show(results, list); });
                 return;
             }
-            // The answer (math, units) on top, then apps, commands, Settings pages and games by how well they match
-            Hit answer = q.Length == 0 ? null : Actions.Answer(q);
+            // The answer (math, units, cached currency/definition, a web address) on top, then apps, commands, Settings pages
+            // and games by how well they match, then Documents, then "Search the web"
+            Hit answer = q.Length == 0 ? null : Actions.Answer(q) ?? Actions.OnlineAnswer(q, false) ?? Actions.UrlHit(q);
             List<Hit> apps = q.Length == 0 ? new List<Hit>() : Search.Apps(q, 5).Concat(Actions.Matches(q)).OrderByDescending(h => h.Score).ThenBy(h => h.Name.Length).Take(6).ToList();
             if (answer != null) apps.Insert(0, answer);
-            Show(results, apps);
+            var web = q.Length == 0 ? new List<Hit>() : new List<Hit> { Actions.WebHit(q) };
+            Show(results, apps.Concat(web).ToList());
             if (q.Length < 2 || answer != null) return;
+            bool online = Actions.WantsOnline(q); // currency or "define": ask the web instead of the index
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                List<Hit> files = Search.Files(q, 9 - apps.Count);
+                Hit net = null;
+                var files = new List<Hit>();
+                if (online)
+                {
+                    Thread.Sleep(250); // only what you stopped typing goes to the network
+                    if (id != searchId) return;
+                    net = Actions.OnlineAnswer(q, true);
+                }
+                else
+                {
+                    var find = Task.Factory.StartNew(() => Search.Files(q, 9 - apps.Count));
+                    if (find.Wait(1000)) files = find.Result; // a slow index mustn't leave old results up
+                }
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (id != searchId || !IsVisible) return;
-                    Show(results, apps.Concat(files).ToList());
+                    var top = net == null ? apps : new[] { net }.Concat(apps).ToList();
+                    Show(results, top.Concat(files).Concat(web).ToList());
                 }));
             });
         }
@@ -291,11 +323,14 @@ namespace Glass
         {
             hits = list;
             panel.Children.Clear();
+            rows.Clear();
             divider.Visibility = list.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             for (int n = 0; n < list.Count; n++)
             {
                 Hit h = list[n];
                 int index = n;
+                if (h.File != null && (n == 0 || list[n - 1].File == null))
+                    panel.Children.Add(new TextBlock { Text = "Documents", FontFamily = Theme.Text, FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Theme.Secondary, Margin = new Thickness(10, 6, 0, 2) });
                 var b = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(10, 6, 12, 6), Background = Brushes.Transparent };
                 var dp = new DockPanel();
                 ImageSource src = Icons.Get(h.Icon, 64);
@@ -325,6 +360,7 @@ namespace Glass
                     e.Handled = true;
                 };
                 panel.Children.Add(b);
+                rows.Add(b);
             }
             Select(0);
         }
@@ -335,8 +371,8 @@ namespace Glass
         void Select(int n)
         {
             selected = n;
-            for (int i = 0; i < results.Children.Count; i++)
-                ((Border)results.Children[i]).Background = i == n ? Theme.Selected : Brushes.Transparent;
+            for (int i = 0; i < rows.Count; i++)
+                rows[i].Background = i == n ? Theme.Selected : Brushes.Transparent;
         }
     }
 

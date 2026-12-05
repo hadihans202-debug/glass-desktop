@@ -10,7 +10,7 @@ using Windows.ApplicationModel.DataTransfer;
 
 namespace Glass
 {
-    public static class Actions
+    public static partial class Actions // (online answers, web and URL rows: SpotlightPlus.cs)
     {
         // ---------------------------------------------------------- the answer row (math, units)
 
@@ -173,7 +173,10 @@ namespace Glass
         public static bool WantsClipboard(string q) { return Regex.IsMatch(q.Trim(), @"^(clip|clipboard|paste)\b", RegexOptions.IgnoreCase); }
 
         // Windows' own clipboard history (Win+V), newest first; picking one puts it back on the clipboard
-        public static void ClipHistory(Action<List<Hit>> done)
+        public static void ClipHistory(Action<List<Hit>> done) { ClipHistory("", done); }
+
+        // filter: only items containing it (what you typed after "clip"); picking one also pastes it
+        public static void ClipHistory(string filter, Action<List<Hit>> done)
         {
             WinRt.Then(global::Windows.ApplicationModel.DataTransfer.Clipboard.GetHistoryItemsAsync(), r =>
             {
@@ -182,12 +185,12 @@ namespace Glass
                     done(new List<Hit> { new Hit { Name = "Turn on clipboard history", Detail = "Settings", Glyph = "", Run = () => Catalog.Open("ms-settings:clipboard") } });
                     return;
                 }
-                var items = r.Items.Where(i => i.Content.Contains(StandardDataFormats.Text)).Take(8).ToList();
+                var items = r.Items.Where(i => i.Content.Contains(StandardDataFormats.Text)).Take(filter.Length > 0 ? 40 : 8).ToList();
                 var hits = new Hit[items.Count];
                 int left = items.Count;
                 if (left == 0) { done(new List<Hit>()); return; }
                 bool given = false;
-                Action give = () => { if (given) return; given = true; done(hits.Where(h => h != null && h.Name.Length > 0).ToList()); };
+                Action give = () => { if (given) return; given = true; done(hits.Where(h => h != null && h.Name.Length > 0).Take(8).ToList()); };
                 // An item that never answers mustn't hold the list back: after 1.5 s, show what's there
                 var late = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
                 late.Tick += (s, e) => { late.Stop(); give(); };
@@ -199,7 +202,14 @@ namespace Glass
                     WinRt.Then(item.Content.GetTextAsync(), text =>
                     {
                         string one = Regex.Replace(text ?? "", @"\s+", " ").Trim();
-                        hits[at] = new Hit { Name = one.Length > 70 ? one.Substring(0, 69) + "…" : one, Detail = "Clipboard", Glyph = "", Run = () => global::Windows.ApplicationModel.DataTransfer.Clipboard.SetHistoryItemAsContent(item) };
+                        if (filter.Length == 0 || one.IndexOf(filter, StringComparison.CurrentCultureIgnoreCase) >= 0)
+                            hits[at] = new Hit { Name = one.Length > 70 ? one.Substring(0, 69) + "…" : one, Detail = "Clipboard · Enter pastes", Glyph = "", Run = () =>
+                            {
+                                global::Windows.ApplicationModel.DataTransfer.Clipboard.SetHistoryItemAsContent(item);
+                                var paste = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) }; // (once Spotlight has gone and your app is in front again)
+                                paste.Tick += (s2, e2) => { paste.Stop(); MenuBar.Keys(0x11, 0x56); }; // Ctrl+V
+                                paste.Start();
+                            } };
                         if (--left == 0) { late.Stop(); give(); }
                     });
                 }

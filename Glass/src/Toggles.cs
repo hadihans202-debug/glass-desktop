@@ -1,5 +1,5 @@
 // The Control Center's switches that Windows doesn't give apps a simple on/off for: Airplane mode, Mobile hotspot,
-// Night light, Energy saver, Nearby sharing. Each reads the real state and changes the real setting.
+// Night light, Energy saver, Nearby sharing, Keep awake. Each reads the real state and changes the real setting.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -189,6 +189,29 @@ namespace Glass
                 return o;
             }
             catch (Exception e) { Log.Write(e); return null; }
+        }
+
+        // ---- Keep awake: 0 off, 1 for an hour, 2 while plugged in, 3 until switched off. The request belongs to the thread
+        // that makes it, so it's made on the UI thread (alive as long as Glass); never saved, so after a restart the
+        // laptop can always sleep again.
+
+        [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+        public static int Awake { get; private set; }
+        static DateTime awakeUntil;
+        static System.Windows.Threading.DispatcherTimer awakeTimer;
+
+        public static void SetAwake(int mode)
+        {
+            if (mode == 2 && !Plugged) mode = 0; // (unplugged: "while plugged in" is already over)
+            Awake = mode;
+            awakeUntil = DateTime.UtcNow.AddHours(1);
+            SetThreadExecutionState(mode == 0 ? 0x80000000u : 0x80000003u); // ES_CONTINUOUS alone clears; | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED holds
+            if (awakeTimer == null)
+            {
+                awakeTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+                awakeTimer.Tick += (s, e) => { if ((Awake == 1 && DateTime.UtcNow >= awakeUntil) || (Awake == 2 && !Plugged)) SetAwake(0); };
+            }
+            awakeTimer.IsEnabled = mode == 1 || mode == 2;
         }
 
         // ---- Nearby sharing (send files to nearby PCs): off, or with your devices only

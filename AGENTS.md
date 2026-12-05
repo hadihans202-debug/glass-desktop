@@ -1,7 +1,14 @@
 # AGENTS.md: rules for every AI working here (Codex, Claude, any other)
 
-Two or more AIs work on this folder, sometimes at the same time. There is no git here, so the only thing that
-prevents one AI overwriting the other's work is **`WORKLOG.md`**. Follow these steps every time.
+Two or more AIs work on this folder, sometimes at the same time. **`WORKLOG.md`** is what prevents one AI
+overwriting the other's work (it stays local, it is not in git). Follow these steps every time.
+
+The folder is also a **public** git repo: https://github.com/hadihans202-debug/glass-desktop (branch `main`).
+- Commit only finished, working changes, with a clear message; never commit what `.gitignore` excludes
+  (`HANDOFF.md`, `GLASS-PLAN.md`, `WORKLOG.md`, settings, logs, exes, backups): they hold personal details.
+- Push only when the owner asks. Before pushing, check the diff for personal details (names, emails, Wi-Fi names,
+  account names, keys).
+- `git diff` / `git log` show what the other agent changed since the last commit: use them before editing a file.
 
 First read `START-HERE.md` (what the apps are, where they live, how to build/deploy, the owner's rules).
 

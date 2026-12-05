@@ -70,3 +70,7 @@ A personal project, shaped around one laptop and one person's preferences. It wo
 not packaged for general use: read the code before running it, and use it at your own risk.
 
 Not affiliated with Apple, ASUS or the G-Helper project. No Apple artwork, icons, fonts or sounds are included.
+
+## License
+
+[MIT](LICENSE): use, change and share it freely; keep the copyright notice.

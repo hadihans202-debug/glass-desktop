@@ -31,9 +31,7 @@ namespace Glass
 
         // The menus' glass ("Mac frost", picked by the user from three): blur (capture shrink factor), tint (<0 darker), rim light
         public static readonly double[] Look = { 28, -0.18, 0.25 };
-        static readonly Brush On = Freeze(new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)));
-        static readonly Brush Ink = Freeze(new SolidColorBrush(Color.FromRgb(28, 28, 34)));
-        static Brush Freeze(Brush b) { b.Freeze(); return b; }
+        static readonly Brush On = Theme.OnFill, Ink = Theme.OnInk;
 
         // Opens the panel for key under anchor (null = top right), or closes it if it's the one open
         public static void Toggle(string key, FrameworkElement anchor, double width, Action<Dropdown> fill)
@@ -179,7 +177,7 @@ namespace Glass
         // macOS switch: white with a dark knob on the right when on
         public static Border Switch(bool on, Action flip)
         {
-            var knob = new Ellipse { Width = 16, Height = 16, Fill = on ? Ink : On, HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left, Margin = new Thickness(2) };
+            var knob = new Ellipse { Width = 16, Height = 16, Fill = on ? Ink : Brushes.White, HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left, Margin = new Thickness(2) };
             var b = new Border { Width = 36, Height = 20, CornerRadius = new CornerRadius(10), Background = on ? On : Theme.FillHover, Child = knob, Cursor = Cursors.Hand };
             b.MouseLeftButtonUp += (s, e) => { try { flip(); } catch (Exception ex) { Log.Write(ex); } e.Handled = true; };
             return b;
@@ -793,8 +791,8 @@ namespace Glass
         static FrameworkElement Switch(string glyph, string name, bool on, Action flip)
         {
             var c = new Grid { Width = 38, Height = 38 };
-            c.Children.Add(new Ellipse { Fill = on ? new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)) : Theme.FillHover });
-            c.Children.Add(Dropdown.Glyph(glyph, 15, on ? new SolidColorBrush(Color.FromRgb(28, 28, 34)) : Theme.Primary));
+            c.Children.Add(new Ellipse { Fill = on ? Theme.OnFill : Theme.FillHover });
+            c.Children.Add(Dropdown.Glyph(glyph, 15, on ? Theme.OnInk : Theme.Primary));
             var stack = new StackPanel { Cursor = Cursors.Hand, Background = Brushes.Transparent, Margin = new Thickness(0, 4, 0, 4) };
             stack.Children.Add(c);
             var t = Dropdown.Text(name, 10.5, Theme.Secondary, false);

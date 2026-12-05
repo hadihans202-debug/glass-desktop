@@ -162,7 +162,9 @@ namespace Glass
         // place, and every window using them follows at once
         public static readonly SolidColorBrush Primary = new SolidColorBrush(), Secondary = new SolidColorBrush(), Faint = new SolidColorBrush(),
             Fill = new SolidColorBrush(), FillHover = new SolidColorBrush(), FillHover2 = new SolidColorBrush(), Bar = new SolidColorBrush(), // Bar: the menu bar
-            BarInk = new SolidColorBrush(); // the menu bar's text and icons: soft ~80% white on the dark bar (less OLED wear, all day on screen)
+            BarInk = new SolidColorBrush(), // the menu bar's text and icons
+            OnFill = new SolidColorBrush(), OnInk = new SolidColorBrush(); // a switched-on button: white on dark glass, accent blue on light (white vanished there)
+        // BarInk: soft ~80% white on the dark bar (less OLED wear, all day on screen)
         public static bool Light { get; private set; }
 
         static Theme() { SetLight(false); }
@@ -179,6 +181,8 @@ namespace Glass
             FillHover2.Color = Color.FromArgb(light ? (byte)52 : (byte)76, c, c, c); // hover on something already light
             Bar.Color = light ? Color.FromRgb(236, 236, 240) : Colors.Black;
             BarInk.Color = light ? Primary.Color : Color.FromRgb(205, 205, 208);
+            OnFill.Color = light ? Color.FromRgb(10, 132, 255) : Color.FromArgb(240, 255, 255, 255);
+            OnInk.Color = light ? Colors.White : Color.FromRgb(28, 28, 34);
         }
         public static readonly Brush Selected = Freeze(new SolidColorBrush(Color.FromArgb(70, 120, 170, 255)));
         public static readonly Brush Accent = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
@@ -309,6 +313,11 @@ namespace Glass
             l.W = Mix(Milk);
             l.Z = Highlight;
             glass.SetValue(LiquidEffect.LightProperty, l);
+            if (softTint != null) // (re-coloured on every light/dark switch and slider move: picked once, the labels became unreadable)
+            {
+                byte a = (byte)Math.Round(110 + 80 * Tint);
+                softTint.Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(a, 246, 246, 248) : Color.FromArgb(a, 16, 16, 20));
+            }
         }
 
         static DispatcherTimer saveTint;
@@ -338,7 +347,9 @@ namespace Glass
                 // picture stands in (macOS's Launchpad / Mission Control look much the same)
                 HwndSource.FromHwnd(Handle).CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
                 backdrop.Effect = null;
-                frame.Children.Insert(1, new Border { IsHitTestVisible = false, Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(140, 246, 246, 248) : Color.FromArgb(150, 16, 16, 20)) });
+                softTint = new Border { IsHitTestVisible = false };
+                frame.Children.Insert(1, softTint);
+                ApplyLight();
             }
             if (PassOutside)
                 HwndSource.FromHwnd(Handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
@@ -354,9 +365,9 @@ namespace Glass
 
         protected bool CustomShape; // the window moves its own glass shape (the Now Bar card's morph)
         protected bool SoftwareDraw; // full-screen, square, seldom-open windows only (Apps grid, Mission Control): see OnSourceInitialized
+        Border softTint; // SoftwareDraw: the plain tint standing in for the glass shader
         protected bool CaptureOnce; // glass read once on opening and never again: no visible refresh
         protected double CaptureHeight; // CaptureOnce windows: read this tall (WPF units) so the window can grow without a re-read
-        Rect captured; // where the read picture belongs (WPF units, from the window's top-left)
 
         // Menus and the Now Bar card: clicks outside the glass itself (the see-through shadow edge, or the empty part
         // of a window bigger than its glass) go to Glass's windows underneath, i.e. the menu bar icons right next to
@@ -448,8 +459,11 @@ namespace Glass
             var shrink = new DoubleAnimation(1, to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             var fade = new DoubleAnimation(frame.Opacity, 0, TimeSpan.FromMilliseconds(140));
             fade.Completed += (s, e) => { if (done != null) done(); };
-            scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
-            scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            if (!SoftwareDraw) // (a full-screen zoom drawn by the CPU stutters: fade only)
+            {
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            }
             frame.BeginAnimation(OpacityProperty, fade);
         }
 

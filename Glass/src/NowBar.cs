@@ -1179,7 +1179,7 @@ namespace Glass
                     if (until == null) { tick.Stop(); return; }
                     if (DateTime.UtcNow < until.Value) return;
                     until = null; tick.Stop();
-                    if (Media.Playing) Media.Toggle(); // (pause, not stop: Play picks up where it was)
+                    Media.Pause(); // (pause, not toggle: a stale Playing flag would start the music; Play picks up where it was)
                 };
             }
             if (until != null) tick.Start(); else tick.Stop();

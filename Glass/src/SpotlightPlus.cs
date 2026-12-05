@@ -48,10 +48,10 @@ namespace Glass
         }
 
         static volatile Tuple<DateTime, Dictionary<string, object>> rates; // when fetched, units per 1 USD
-        static DateTime ratesTried;
+        static DateTime ratesTried, defineFailed;
         static readonly object fetching = new object();
 
-        // fetch false: only what's cached (the UI thread); true: may wait on the network (~2.5 s at most)
+        // fetch false: only what's cached (the UI thread); true: may wait on the network (~2.5 s; longer if the DNS lookup hangs)
         static Dictionary<string, object> Rates(bool fetch)
         {
             var r = rates;
@@ -102,8 +102,9 @@ namespace Glass
             if (word == null) return null;
             Hit h;
             lock (defined) if (defined.TryGetValue(word, out h) || !fetch) return h;
+            if (DateTime.UtcNow - defineFailed < TimeSpan.FromMinutes(1)) return null; // offline: don't wait again on every key
             string body = Get("https://api.dictionaryapi.dev/api/v2/entries/en/" + Uri.EscapeDataString(word));
-            if (body == null) return null; // offline: ask again next time
+            if (body == null) { defineFailed = DateTime.UtcNow; return null; } // offline: ask again in a minute
             try
             {
                 var entry = (Dictionary<string, object>)((object[])new JavaScriptSerializer().DeserializeObject(body))[0];

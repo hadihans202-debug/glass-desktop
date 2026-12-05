@@ -44,7 +44,8 @@ namespace Glass
                         if (Native.IdleSeconds() < 20 && (DateTime.UtcNow - powerChanged).TotalSeconds > 3) Pop(b / 100.0, false);
                     }));
                 };
-                bright.Start();
+                var w = bright;
+                System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { w.Start(); } catch (Exception e) { Log.Write(e); } }); // (WMI can take 20 s+ to connect at login: the freeze guard read that as a hang)
             }
             catch (Exception e) { Log.Write(e); }
             // If there was no corresponding Glass status change, restore the Windows notice after 0.7 s.

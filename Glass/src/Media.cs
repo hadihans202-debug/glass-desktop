@@ -159,6 +159,14 @@ namespace Glass
             Playing = !Playing; // shown at once; the app's own answer (PlaybackInfoChanged) confirms or corrects it
             Tell();
         }
+        public static void Pause()
+        {
+            if (session == null) return;
+            session.TryPauseAsync();
+            position = Position; positionAt = DateTime.UtcNow;
+            Playing = false;
+            Tell();
+        }
         public static void Next() { if (session != null) session.TrySkipNextAsync(); }
         public static void Previous() { if (session != null) session.TrySkipPreviousAsync(); }
         public static void Seek(TimeSpan to)

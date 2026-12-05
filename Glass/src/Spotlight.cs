@@ -61,22 +61,32 @@ namespace Glass
             if (q.Length < 2 || max <= 0) return list;
             string safe = q.Replace("'", "''").Replace("%", "").Replace("[", "");
             string scope = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).Replace('\\', '/');
-            string sql = "SELECT TOP " + (max * 2) + " System.ItemPathDisplay, System.ItemNameDisplay FROM SystemIndex WHERE SCOPE='file:" + scope +
-                "' AND (System.ItemNameDisplay LIKE '" + safe + "%' OR System.ItemNameDisplay LIKE '% " + safe + "%' OR CONTAINS(*, '\"" + safe.Replace("\"", "") + "*\"'))" +
-                " AND NOT System.ItemPathDisplay LIKE '%\\AppData\\%' AND NOT System.ItemPathDisplay LIKE '%\\node_modules\\%'" +
-                " ORDER BY System.DateModified DESC";
+            // Name matches in their own query, then content matches for the slots left (one query with OR let new files
+            // that merely mention the word fill the TOP and push out the file with that name)
+            // Word-prefix matches (CONTAINS), and the path filters below in C#: NOT LIKE '%\AppData\%' in the SQL took ~5 s, this ~0.2 s
+            string head = "SELECT TOP " + (max * 8) + " System.ItemPathDisplay, System.ItemNameDisplay FROM SystemIndex WHERE SCOPE='file:" + scope + "' AND ",
+                tail = " ORDER BY System.DateModified DESC", word = "'\"" + safe.Replace("\"", "") + "*\"')";
+            string byName = "CONTAINS(System.ItemNameDisplay, " + word, byText = "CONTAINS(*, " + word;
             try
             {
                 using (var con = new OleDbConnection("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';"))
                 {
                     con.Open();
-                    using (var cmd = new OleDbCommand(sql, con))
-                    using (OleDbDataReader r = cmd.ExecuteReader())
-                        while (r.Read())
-                        {
-                            string path = r.GetValue(0) as string, name = r.GetValue(1) as string;
-                            if (path != null) list.Add(FileHit(path, name));
-                        }
+                    foreach (string where in new[] { byName, byText })
+                    {
+                        if (list.Count >= max) break;
+                        using (var cmd = new OleDbCommand(head + where + tail, con))
+                        using (OleDbDataReader r = cmd.ExecuteReader())
+                            while (r.Read())
+                            {
+                                string path = r.GetValue(0) as string, name = r.GetValue(1) as string;
+                                // dot folders (~\.cache, ~\.vscode) hold tool files, not documents; nor do AppData and node_modules
+                                if (path == null || path.IndexOf("\\.", StringComparison.Ordinal) >= 0 || path.IndexOf("\\AppData\\", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || path.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) >= 0 || list.Any(h => h.File == path)) continue;
+                                list.Add(FileHit(path, name));
+                                if (list.Count >= max) break;
+                            }
+                    }
                 }
             }
             catch (Exception e)
@@ -292,19 +302,17 @@ namespace Glass
             List<Hit> apps = q.Length == 0 ? new List<Hit>() : Search.Apps(q, 5).Concat(Actions.Matches(q)).OrderByDescending(h => h.Score).ThenBy(h => h.Name.Length).Take(6).ToList();
             if (answer != null) apps.Insert(0, answer);
             var web = q.Length == 0 ? new List<Hit>() : new List<Hit> { Actions.WebHit(q) };
-            Show(results, apps.Concat(web).ToList());
-            if (q.Length < 2 || answer != null) return;
+            bool more = q.Length >= 2 && answer == null; // files or an online answer follow
+            Show(results, more ? apps : apps.Concat(web).ToList()); // (the web row waits for them: a quick Enter on it sent a file name to Google)
+            if (!more) return;
             bool online = Actions.WantsOnline(q); // currency or "define": ask the web instead of the index
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 Hit net = null;
                 var files = new List<Hit>();
-                if (online)
-                {
-                    Thread.Sleep(250); // only what you stopped typing goes to the network
-                    if (id != searchId) return;
-                    net = Actions.OnlineAnswer(q, true);
-                }
+                Thread.Sleep(online ? 250 : 120); // only what you stopped typing goes to the network / the index (a dropped index query kept running)
+                if (id != searchId) return;
+                if (online) net = Actions.OnlineAnswer(q, true);
                 else
                 {
                     var find = Task.Factory.StartNew(() => Search.Files(q, 9 - apps.Count));
@@ -391,6 +399,7 @@ namespace Glass
         {
             Topmost = true;
             RoundCorners = false;
+            SoftwareDraw = true; // (seldom open: its GPU surfaces stayed in the driver's pool = RAM on the integrated GPU)
             AllowsTransparency = false; // full screen anyway; a see-through window this big is copied by the CPU every frame (the lag)
             Milk = -0.18;
             Soften = 10;

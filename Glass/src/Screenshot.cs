@@ -101,7 +101,7 @@ namespace Glass
             return pid == 0 ? null : Native.ProcessPath(pid);
         }
 
-        static bool Recent { get { return current != null && !current.Closing && (DateTime.UtcNow - shownAt).TotalSeconds < MergeSeconds; } }
+        static bool Recent { get { return current != null && !current.Leaving && (DateTime.UtcNow - shownAt).TotalSeconds < MergeSeconds; } }
 
         static void Later(int ms, Action a)
         {
@@ -170,6 +170,7 @@ namespace Glass
         {
             if (current != null) current.Dismiss(); // the newest replaces the one before
             current = new ShotThumb(img, file, png);
+            current.Closed += (s, e) => { if (current == s) current = null; }; // (its picture and PNG bytes stayed in RAM)
             shownAt = DateTime.UtcNow;
             current.Show();
         }
@@ -238,7 +239,7 @@ namespace Glass
     {
         public string File;      // the saved screenshot (null: only on the clipboard so far)
         readonly byte[] png;     // the clipboard image, saved on first drag or click
-        public bool Closing;
+        public bool Leaving;
         bool draggingOut;
         readonly DispatcherTimer life = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
         readonly double width;
@@ -271,7 +272,7 @@ namespace Glass
                 BeginAnimation(LeftProperty, new DoubleAnimation(Rest + 70, Rest, TimeSpan.FromMilliseconds(320)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
                 life.Start();
             };
-            card.Children[0].MouseLeftButtonUp += (s, e) => { if (Closing || draggingOut) return; string f = Saved(); if (f != null) Screenshot.Edit(f); Dismiss(); };
+            card.Children[0].MouseLeftButtonUp += (s, e) => { if (Leaving || draggingOut) return; string f = Saved(); if (f != null) Screenshot.Edit(f); Dismiss(); };
             Gestures();
         }
 
@@ -293,7 +294,7 @@ namespace Glass
             PreviewMouseLeftButtonDown += (s, e) => { Native.GetCursorPos(out down); pressed = true; swiping = false; };
             PreviewMouseMove += (s, e) =>
             {
-                if (!pressed || Closing || e.LeftButton != MouseButtonState.Pressed) return;
+                if (!pressed || Leaving || e.LeftButton != MouseButtonState.Pressed) return;
                 POINT p; Native.GetCursorPos(out p);
                 double dx = (p.X - down.X) / Dpi, dy = (p.Y - down.Y) / Dpi;
                 if (!swiping)
@@ -345,7 +346,7 @@ namespace Glass
 
         void FlyAway()
         {
-            Closing = true;
+            Leaving = true;
             life.Stop();
             var away = new DoubleAnimation(SystemParameters.PrimaryScreenWidth + 10, TimeSpan.FromMilliseconds(180)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
             away.Completed += (s, e) => Close();
@@ -355,8 +356,8 @@ namespace Glass
 
         public void Dismiss()
         {
-            if (Closing) return;
-            Closing = true;
+            if (Leaving) return;
+            Leaving = true;
             life.Stop();
             SpringOut(0.95, Close);
         }

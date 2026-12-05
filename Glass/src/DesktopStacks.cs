@@ -267,7 +267,12 @@ namespace Glass
         static void Preview(Image img, string path)
         {
             string key;
-            try { key = path + "|" + File.GetLastWriteTimeUtc(path).Ticks; } catch { return; }
+            try
+            {
+                if (((int)File.GetAttributes(path) & (0x1000 | 0x400000)) != 0) return; // offline / recall-on-access (OneDrive online-only): reading it downloads it
+                key = path + "|" + File.GetLastWriteTimeUtc(path).Ticks;
+            }
+            catch { return; }
             ImageSource done;
             if (previews.TryGetValue(key, out done)) { if (done != null) img.Source = done; return; }
             ThreadPool.QueueUserWorkItem(_ =>

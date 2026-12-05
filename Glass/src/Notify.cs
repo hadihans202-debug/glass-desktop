@@ -557,6 +557,7 @@ namespace Glass
         Note latest;
         readonly StackPanel pile = new StackPanel(); // the card, then the thin layers of a stack peeking out below it
         static readonly Brush Layer = Freeze(new SolidColorBrush(Color.FromArgb(215, 78, 78, 88))), LayerRim = Freeze(new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)));
+        static readonly Brush LayerLight = Freeze(new SolidColorBrush(Color.FromArgb(215, 222, 222, 228))), LayerRimLight = Freeze(new SolidColorBrush(Color.FromArgb(40, 0, 0, 0))); // (the dark layers looked like a shadow under light cards)
         static Brush Freeze(Brush b) { b.Freeze(); return b; }
 
         Banner(Note x)
@@ -652,7 +653,7 @@ namespace Glass
         // The i-th thin layer peeking out under a stack's card (inset: the card's own side margin)
         public static Border StackLayer(int i, double inset)
         {
-            return new Border { Height = 7, Margin = new Thickness(inset + 14 * i, 0, inset + 14 * i, 0), CornerRadius = new CornerRadius(0, 0, 10, 10), Background = Layer, BorderBrush = LayerRim, BorderThickness = new Thickness(1, 0, 1, 1), Opacity = 1 - 0.25 * (i - 1) };
+            return new Border { Height = 7, Margin = new Thickness(inset + 14 * i, 0, inset + 14 * i, 0), CornerRadius = new CornerRadius(0, 0, 10, 10), Background = Theme.Light ? LayerLight : Layer, BorderBrush = Theme.Light ? LayerRimLight : LayerRim, BorderThickness = new Thickness(1, 0, 1, 1), Opacity = 1 - 0.25 * (i - 1) };
         }
 
         void PlaceCard() { PlaceGlassAt(new Rect(0, 0, Width0, cardHeight), Radius); }

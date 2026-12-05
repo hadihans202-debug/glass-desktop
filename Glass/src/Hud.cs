@@ -1,5 +1,5 @@
 // Glass shows volume and brightness at the top right, and microphone status at the top center.
-// Explorer's duplicate popup is briefly masked while Glass identifies what changed.
+// Explorer's and G-Helper's duplicate popups are briefly masked while Glass identifies what changed (in games, G-Helper's shows).
 using System;
 using System.Management;
 using System.Windows;
@@ -53,7 +53,11 @@ namespace Glass
             // shows it again on every step), an empty area stays invisible however often it's shown (tested: 0 of 38 samples)
             osdProc = (hook, ev, h, obj, child, thread, time) =>
             {
-                if (obj != 0 || !WindowsOsd(h)) return;
+                if (obj != 0) return;
+                bool helper = HelperOsd(h);
+                if (!helper && !WindowsOsd(h)) return;
+                // In a game G-Helper's popup is the one you see (Glass's stays out of games): its window is reused, so un-blank it
+                if (helper && Glass.Focus.Gaming()) { Native.SetWindowRgn(h, IntPtr.Zero, true); return; }
                 IntPtr region = Native.CreateRectRgn(0, 0, 0, 0);
                 if (region == IntPtr.Zero) return;
                 if (Native.SetWindowRgn(h, region, true) == 0) { Native.DeleteObject(region); return; }
@@ -87,6 +91,15 @@ namespace Glass
             if (!Native.GetWindowRect(h, out r) || r.Width == 0) return true;
             var screen = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
             return r.Width < screen.Width / 2 && r.Bottom >= screen.Bottom - 40;
+        }
+
+        // G-Helper's popup (mic on/off, modes): outside games blanked like Explorer's when Glass shows the same change
+        static bool HelperOsd(IntPtr h)
+        {
+            if (!Native.ClassOf(h).StartsWith("WindowsForms10.", StringComparison.Ordinal) || Native.Title(h) != "FloatingNativeWindow") return false;
+            int pid; Native.GetWindowThreadProcessId(h, out pid);
+            string exe = Native.ProcessPath(pid);
+            return exe != null && exe.EndsWith("\\GHelper.exe", StringComparison.OrdinalIgnoreCase);
         }
 
         public static void ShowForShot() { Pop(0.6, true); } // --shot

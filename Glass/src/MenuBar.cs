@@ -389,7 +389,9 @@ namespace Glass
             bool full = Glass.Focus.Fullscreen();
             Visibility = full ? Visibility.Hidden : Visibility.Visible;
             if (full) return;
-            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            // (not for a tray app's hidden window or a menu: the bar jumped above the right-click menu the app opened just after)
+            if (Native.IsWindowVisible(h) && Native.ClassOf(h) != "#32768")
+                Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             int pid;
             Native.GetWindowThreadProcessId(h, out pid);
             int iconPixels = (int)Math.Ceiling(16 * Dpi);
@@ -681,7 +683,8 @@ namespace Glass
             bool doubled = false;
             b.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (doubled) { doubled = false; return; } if (before != null) before(); POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, false, p); };
             b.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 2) { doubled = true; POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, false, p, true); } }; // (no extra click after the double-click)
-            b.MouseRightButtonUp += (s, e) => { if (before != null) before(); POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, true, p); e.Handled = true; };
+            // Right-click: the tray stays open (it tucked away under the menu), and the menu opens just under the bar, not over it
+            b.MouseRightButtonUp += (s, e) => { POINT p; Native.GetCursorPos(out p); RECT r; if (Native.GetWindowRect(Handle, out r)) p.Y = r.Bottom; TrayService.Click(icon, true, p); e.Handled = true; };
             return b;
         }
 

@@ -107,7 +107,8 @@ namespace Glass
             Func<string, List<string>> l = m => m == "work" ? new List<string> { "Slack" } : new List<string>();
             bool ok = Allows("", "Discord", l) && !Allows("dnd", "Slack", l) && Allows("work", "slack", l) && !Allows("work", "Discord", l) && !Allows("sleep", "Slack", l);
             bool fullscreen = !ShellFullscreen(2) && ShellFullscreen(3) && !ShellFullscreen(5);
-            return (ok && bars && fullscreen ? "PASS" : "FAIL") + " focus filter check (and share-bar titles)";
+            bool overlay = OverlayStyle(0x8080080) && OverlayStyle(0x8 | 0x80000 | 0x20) && !OverlayStyle(0x8) && !OverlayStyle(0x100);
+            return (ok && bars && fullscreen && overlay ? "PASS" : "FAIL") + " focus filter check (share-bar titles, game overlays)";
         }
 
         // ---------------------------------------------------------- automatic pauses (on top of the mode)
@@ -126,7 +127,7 @@ namespace Glass
         // anything of Glass drawing over a fullscreen game can knock it out of fullscreen or make it hitch.
         static DateTime shellAt;
         static bool shellFull;
-        static IntPtr shellFor;
+        static IntPtr shellFor, lastFull;
         static readonly int own = System.Diagnostics.Process.GetCurrentProcess().Id;
         public static bool Fullscreen()
         {
@@ -134,7 +135,18 @@ namespace Glass
             IntPtr fg = Native.GetForegroundWindow();
             Native.GetWindowThreadProcessId(fg, out pid);
             if (pid == own) return false; // (Glass's own Apps grid / Mission Control aren't a game)
-            if (Native.FullscreenInFront()) return true; // (cheap: checked every time, so F11 / Alt+Enter count at once)
+            if (Native.FullscreenInFront()) { lastFull = fg; return true; } // (cheap: checked every time, so F11 / Alt+Enter count at once)
+            // An overlay over the game took the front (Discord's in-game notification, Steam / NVIDIA / Game Bar): the game is
+            // still what you see. Read as "game left", the bar, dock and banners came up over it and knocked it out of fullscreen.
+            int ex = Native.GetWindowLong(fg, Native.GWL_EXSTYLE);
+            bool gameShown = lastFull != IntPtr.Zero && Native.IsWindow(lastFull) && Native.IsWindowVisible(lastFull) && !Native.IsIconic(lastFull);
+            if (OverlayStyle(ex) && gameShown) return true;
+            if (!OverlayStyle(ex) && lastFull != IntPtr.Zero) // (a real app in front: the game was left)
+            {
+                // logged so a window that pops over a game and isn't caught here can be named (class, exe, style: no titles)
+                if (gameShown) Log.Write("left fullscreen for " + Native.ClassOf(fg) + " " + Native.ProcessPath(pid) + " ex=0x" + ex.ToString("X"));
+                lastFull = IntPtr.Zero;
+            }
             if (fg != shellFor || (DateTime.UtcNow - shellAt).TotalMilliseconds >= 250) // (Windows' state costs ~0.2 ms and the dock asks many times a second; a new front window asks again)
             {
                 int state;
@@ -159,7 +171,9 @@ namespace Glass
         {
             int state;
             if (Native.SHQueryUserNotificationState(out state) == 0 && ShellFullscreen(state)) return true;
-            return GameInFront();
+            if (GameInFront()) return true;
+            // an overlay in front of a fullscreen game (Discord's in-game notification): still the game, so no Glass HUD over it
+            return OverlayStyle(Native.GetWindowLong(Native.GetForegroundWindow(), Native.GWL_EXSTYLE)) && Fullscreen();
         }
 
         public static string GameHold()
@@ -192,6 +206,10 @@ namespace Glass
             }
             finally { foreach (var process in processes) process.Dispose(); }
         }
+
+        // See-through / click-through / tool / no-activate: an overlay drawn over a game, not an app you switched to
+        // (not "always on top" too: NVIDIA's overlay here is 0x8080080, without it)
+        static bool OverlayStyle(int ex) { return (ex & (0x80000 | 0x20 | 0x80 | 0x8000000)) != 0; }
 
         // Windows can still report fullscreen when a small overlay owns the foreground.
         // QUNS_RUNNING_D3D_FULL_SCREEN only: this PC reports QUNS_BUSY (2) at a plain desktop, which held every banner

@@ -146,8 +146,11 @@ namespace Glass
                 IntPtr h = WindowFromPoint(new POINT { X = pt.X, Y = pt.Y });
                 int pid; Native.GetWindowThreadProcessId(h, out pid);
                 bool ours = pid == me;
-                if (ours != pt.Ours) pass = false;
-                lines.Add((ours == pt.Ours ? "PASS " : "FAIL ") + pt.Name + ": " + (ours ? "Glass" : Native.ClassOf(h)));
+                // a desktop widget you placed there is meant to be clicked (the "left middle" spot fell on Desktop Stacks)
+                var src = ours && !pt.Ours ? System.Windows.Interop.HwndSource.FromHwnd(h) : null;
+                bool widget = src != null && src.RootVisual is WidgetWindow;
+                if (ours != pt.Ours && !widget) pass = false;
+                lines.Add((ours == pt.Ours || widget ? "PASS " : "FAIL ") + pt.Name + ": " + (widget ? "Glass widget" : ours ? "Glass" : Native.ClassOf(h)));
             }
             // Dock cover check: nothing is off screen; the app window in front covers its own middle
             bool offScreen = Dock.Covered(new RECT { Left = -9000, Top = -9000, Right = -8000, Bottom = -8000 });

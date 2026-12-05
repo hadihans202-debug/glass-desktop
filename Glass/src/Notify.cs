@@ -1,0 +1,597 @@
+// macOS-style notifications. Windows lets Glass read the notifications apps send (the same list as Windows'
+// notification center), so Glass shows them as glass banners at the top right under the menu bar, and the clock
+// opens a glass Notification Center with them grouped by app. Windows' own banners are switched off per app while
+// Glass runs (so nothing shows twice) and switched back on when Glass quits. Do Not Disturb pauses the banners.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using Windows.UI.Notifications;
+using Windows.UI.Notifications.Management;
+
+namespace Glass
+{
+    public class Note
+    {
+        public uint Id;
+        public string App, Aumid, Title, Body;
+        public DateTime When;
+    }
+
+    public static class Notify
+    {
+        static UserNotificationListener listener;
+        static readonly History history = new History(System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime());
+        static System.Threading.Timer probe; // kept alive
+        public static List<Note> Current = new List<Note>(); // newest first
+        public static event Action Changed; // the list changed (the dock's red dots)
+        static void Tell() { if (Changed != null) Changed(); }
+        const string SettingsKey = @"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+
+        public static bool Dnd { get { return Settings.On("dnd", false); } set { Settings.Set("dnd", value ? "1" : "0"); } }
+
+        public static void Start()
+        {
+            try
+            {
+                listener = UserNotificationListener.Current;
+                WinRt.Then(listener.RequestAccessAsync(), status =>
+                {
+                    if (status != UserNotificationListenerAccessStatus.Allowed) { Log.Write("notifications: access " + status); return; }
+                    WindowsBanners(false);
+                    Poll(true);
+                    // Windows only sends change events to Store apps. Windows saves a notification ~0.3 s before it's in
+                    // the list Glass reads, so after a new one is seen the list is read again every 0.2 s for ~2 s.
+                    var soon = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+                    soon.Tick += (s, e) => { soon.Stop(); Poll(false); };
+                    retry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+                    retry.Tick += (s, e) => { retry.Stop(); Poll(false); };
+                    // 3x a second, read just the newest notification's number from Windows' notification file (cheap),
+                    // and read the full list (pulled from Windows piece by piece, costly) only when it changed. (A file
+                    // watcher heard nothing most of the time: Windows writes the file through a memory map.)
+                    long last = -2;
+                    probe = new System.Threading.Timer(_ =>
+                    {
+                        long k = Photos.Latest();
+                        if (k < 0 || k == last) return;
+                        bool first = last == -2, newer = k / 100000 > last / 100000;
+                        last = k;
+                        if (!first) App.Wpf.Dispatcher.BeginInvoke(new Action(() => { if (newer) retries = 10; if (!soon.IsEnabled) soon.Start(); })); // (a removal: one read)
+                    }, null, 300, 300);
+                    var t = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(30) }; // safety net (dismissals made elsewhere, an unreadable file)
+                    t.Tick += (s, e) => Poll(false);
+                    t.Start();
+                });
+            }
+            catch (Exception e) { Log.Write(e); }
+        }
+
+        public static void Stop() { WindowsBanners(true); }
+
+        // --shot: read the current list once, changing nothing
+        public static void Peek()
+        {
+            try { listener = UserNotificationListener.Current; Poll(true); } catch (Exception e) { Log.Write(e); }
+        }
+
+        static bool polling, again; // one read at a time; a change during a read reads once more after
+        static DateTime pollStarted;
+        static int pollSerial;
+
+        static DispatcherTimer retry;
+        static Dictionary<uint, Note> known = new Dictionary<uint, Note>(); // already read, by Windows' id
+        static int retries; // reads left after a save, until the new notification shows up in the list
+
+        static void Poll(bool first)
+        {
+            if (polling && (DateTime.UtcNow - pollStarted).TotalSeconds < 10) { again = true; return; } // (a read that never answered is given up after 10 s)
+            polling = true;
+            pollStarted = DateTime.UtcNow;
+            int request = ++pollSerial;
+            Action failed = () =>
+            {
+                if (request != pollSerial) return;
+                polling = false; // (it used to block reads for 10 s)
+                if (again) { again = false; Poll(false); return; } // (a change came in while this read was out)
+                if (retry != null && retries > 0) { retries--; retry.Start(); }
+            };
+            global::Windows.Foundation.IAsyncOperation<IReadOnlyList<UserNotification>> op;
+            try { op = listener.GetNotificationsAsync(NotificationKinds.Toast); }
+            catch (Exception e) { Log.Write(e); failed(); return; } // (e.g. notification access was taken away)
+            WinRt.Then(op, list =>
+            {
+                if (request != pollSerial) return;
+                polling = false;
+                if (again) { again = false; App.Wpf.Dispatcher.BeginInvoke(new Action(() => Poll(false))); }
+                // Only notifications not seen before are read in full (each read is a slow call into Windows; with a
+                // long list, reading them all every time made new banners late)
+                var notes = new List<Note>();
+                var still = new Dictionary<uint, Note>();
+                foreach (UserNotification n in list)
+                {
+                    Note x;
+                    if (!known.TryGetValue(n.Id, out x) || x.When != n.CreationTime.LocalDateTime) x = Read(n);
+                    if (x == null) continue;
+                    notes.Add(x);
+                    still[n.Id] = x;
+                }
+                known = still;
+                notes = notes.OrderByDescending(x => x.When).ToList();
+                var fresh = history.Fresh(notes, DateTime.UtcNow);
+                if (!Current.SequenceEqual(notes))
+                {
+                    Current = notes;
+                    Tell();
+                }
+                if (fresh.Count == 0)
+                {
+                    if (retries > 0 && retry != null) { retries--; retry.Start(); } // saved but not listed yet: look again shortly
+                    return;
+                }
+                retries = 0;
+                WindowsBanners(false, fresh.Select(x => x.Aumid).Where(id => !string.IsNullOrEmpty(id)).Distinct(StringComparer.OrdinalIgnoreCase));
+                if (Focus.Held() == null)
+                    foreach (Note x in fresh.Where(x => Focus.Allows(x) && !SystemToast(x.Aumid)).Take(3).Reverse()) Banner.Pop(x); // Focus / Do Not Disturb decide; Windows shows its own prompts
+            }, failed);
+        }
+
+        sealed class History
+        {
+            readonly DateTime started;
+            readonly Dictionary<Tuple<uint, DateTime>, DateTime> ids = new Dictionary<Tuple<uint, DateTime>, DateTime>();
+            readonly HashSet<Tuple<string, string, string, DateTime>> origins = new HashSet<Tuple<string, string, string, DateTime>>();
+            readonly Dictionary<Tuple<string, string, string>, DateTime> messages = new Dictionary<Tuple<string, string, string>, DateTime>();
+            public History(DateTime started) { this.started = started; }
+
+            public List<Note> Fresh(IEnumerable<Note> notes, DateTime now)
+            {
+                DateTime oldest = now.AddMinutes(-10), recent = now.AddSeconds(-30);
+                foreach (var key in ids.Where(p => p.Value < oldest).Select(p => p.Key).ToArray()) ids.Remove(key);
+                origins.RemoveWhere(key => key.Item4 < oldest);
+                foreach (var key in messages.Where(p => p.Value < recent).Select(p => p.Key).ToArray()) messages.Remove(key);
+                var result = new List<Note>();
+                foreach (Note note in notes)
+                {
+                    DateTime created = note.When.ToUniversalTime();
+                    if (created <= started || created < oldest) continue;
+                    var id = Tuple.Create(note.Id, created);
+                    if (ids.ContainsKey(id)) continue;
+                    ids.Add(id, created);
+                    string app = note.Aumid ?? note.App;
+                    var message = Tuple.Create(app, note.Title, note.Body);
+                    if (!origins.Add(Tuple.Create(app, note.Title, note.Body, created)) || messages.ContainsKey(message)) continue;
+                    messages.Add(message, now);
+                    result.Add(note);
+                }
+                return result;
+            }
+        }
+
+        public static string ReplayCheck()
+        {
+            DateTime now = DateTime.UtcNow;
+            var replay = new History(now.AddMinutes(-1));
+            var first = new Note { Id = 10, When = now, App = "WhatsApp", Title = "Alice", Body = "Hello" };
+            var copy = new Note { Id = 11, When = now.AddSeconds(2), App = first.App, Title = first.Title, Body = first.Body };
+            var other = new Note { Id = 12, When = now.AddSeconds(2), App = first.App, Title = "Bob", Body = first.Body };
+            var later = new Note { Id = 13, When = now.AddSeconds(35), App = first.App, Title = first.Title, Body = first.Body };
+            var replayedWithNewId = new Note { Id = 14, When = now, App = first.App, Title = first.Title, Body = first.Body };
+            bool ok = replay.Fresh(new[] { first }, now).Count == 1 &&
+                replay.Fresh(new Note[0], now.AddSeconds(1)).Count == 0 &&
+                replay.Fresh(new[] { first, copy, other }, now.AddSeconds(2)).SequenceEqual(new[] { other }) &&
+                replay.Fresh(new[] { replayedWithNewId, later }, now.AddSeconds(35)).SequenceEqual(new[] { later }) &&
+                replay.Fresh(new[] { first }, now.AddMinutes(11)).Count == 0;
+            return (ok ? "PASS" : "FAIL") + " notification replay: returning IDs and quick reissues stay silent while distinct alerts pass";
+        }
+
+        static Note Read(UserNotification n)
+        {
+            try
+            {
+                var binding = n.Notification.Visual.GetBinding(KnownNotificationBindings.ToastGeneric);
+                var texts = binding != null ? binding.GetTextElements().Select(t => t.Text).Where(t => !string.IsNullOrWhiteSpace(t)).ToList() : new List<string>();
+                string aumid = null, app = null;
+                try { aumid = n.AppInfo.AppUserModelId; } catch { }
+                try { app = n.AppInfo.DisplayInfo.DisplayName; } catch { } // (fails for some removed or unpackaged apps)
+                if (string.IsNullOrEmpty(app)) app = aumid != null ? aumid.Split('!')[0].Split('\\').Last() : "Notification";
+                return new Note
+                {
+                    Id = n.Id,
+                    App = app,
+                    Aumid = aumid,
+                    Title = texts.Count > 0 ? texts[0] : app,
+                    Body = string.Join("\n", texts.Skip(1)),
+                    When = n.CreationTime.LocalDateTime,
+                };
+            }
+            catch { return null; }
+        }
+
+        public static void Remove(Note x)
+        {
+            try { listener.RemoveNotification(x.Id); } catch (Exception e) { Log.Write(e); }
+            Current.Remove(x);
+            Tell();
+        }
+
+        public static void ClearAll()
+        {
+            try { listener.ClearNotifications(); } catch (Exception e) { Log.Write(e); }
+            Current.Clear();
+            Tell();
+        }
+
+        // Opens the app the notification came from
+        public static void Open(Note x) { if (!string.IsNullOrEmpty(x.Aumid)) Catalog.Open("shell:AppsFolder\\" + x.Aumid); }
+
+        // Windows' own banners per app (Settings > Notifications > an app > Show notification banners). Glass
+        // remembers which ones it turned off and only turns those back on.
+        // Known limit: Windows stores "off" the same way whether Glass or you set it, so a banner switch you change in
+        // Windows Settings while Glass runs is reset when Glass quits (while Glass runs those switches do nothing anyway).
+        static void WindowsBanners(bool on, IEnumerable<string> apps = null)
+        {
+            try
+            {
+                string before = Settings.Get("banners_off", "");
+                var mine = new HashSet<string>(before.Split('|').Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
+                using (RegistryKey root = Registry.CurrentUser.OpenSubKey(SettingsKey, true))
+                {
+                    if (root == null) return;
+                    if (on)
+                    {
+                        foreach (string app in mine) BannerBack(root, app);
+                        if (mine.Count > 0) Settings.TrySetPersisted("banners_off", "");
+                        return;
+                    }
+
+                    // Windows' own prompts (Bluetooth pairing, Swift Pair, Windows Hello, updates) keep their banners: they
+                    // have buttons a Glass banner can't press. Ones switched off by older builds are switched back on once.
+                    var system = mine.Where(SystemToast).ToList();
+                    foreach (string app in system) { BannerBack(root, app); mine.Remove(app); }
+                    if (system.Count > 0) Settings.TrySetPersisted("banners_off", string.Join("|", mine));
+                    var eligible = new List<string>();
+                    foreach (string app in apps ?? root.GetSubKeyNames())
+                    using (RegistryKey key = root.OpenSubKey(app))
+                        if (key != null && key.GetValue("ShowBanner") == null && !SystemToast(app)) eligible.Add(app);
+                    if (eligible.Count == 0) return;
+                    int priorCount = mine.Count;
+                    mine.UnionWith(eligible);
+                    if (mine.Count != priorCount && !Settings.TrySetPersisted("banners_off", string.Join("|", mine))) return;
+                    foreach (string app in eligible) BannerOff(root, app);
+                }
+            }
+            catch (Exception e) { Log.Write(e); }
+        }
+
+        // Turns one app's Windows banners off; false if it was already off (then it's the user's choice, not ours)
+        static bool SystemToast(string aumid) { return aumid != null && aumid.StartsWith("Windows.SystemToast.", StringComparison.OrdinalIgnoreCase); }
+
+        static bool BannerOff(RegistryKey root, string app)
+        {
+            using (RegistryKey k = root.OpenSubKey(app, true))
+            {
+                if (k == null || k.GetValue("ShowBanner") != null) return false;
+                k.SetValue("ShowBanner", 0, RegistryValueKind.DWord);
+                return true;
+            }
+        }
+
+        static void BannerBack(RegistryKey root, string app)
+        {
+            using (RegistryKey k = root.OpenSubKey(app, true))
+                if (k != null && Equals(k.GetValue("ShowBanner"), 0)) k.DeleteValue("ShowBanner", false);
+        }
+
+        // --shot self-check on a throwaway entry (never a real app): off, "already off" isn't taken over, back on
+        public static string BannerCheck()
+        {
+            const string test = "Glass.SelfTest";
+            try
+            {
+                using (RegistryKey root = Registry.CurrentUser.OpenSubKey(SettingsKey, true))
+                {
+                    if (root == null) return "SKIP banner switch check: no notification settings";
+                    root.CreateSubKey(test).Dispose();
+                    try
+                    {
+                        bool off = BannerOff(root, test), second = BannerOff(root, test);
+                        object value;
+                        using (RegistryKey k = root.OpenSubKey(test)) value = k.GetValue("ShowBanner");
+                        BannerBack(root, test);
+                        object after;
+                        using (RegistryKey k = root.OpenSubKey(test)) after = k.GetValue("ShowBanner");
+                        using (RegistryKey k = root.OpenSubKey(test, true)) k.SetValue("ShowBanner", 1, RegistryValueKind.DWord);
+                        BannerBack(root, test);
+                        object enabled;
+                        using (RegistryKey k = root.OpenSubKey(test)) enabled = k.GetValue("ShowBanner");
+                        bool ok = off && !second && Equals(value, 0) && after == null && Equals(enabled, 1);
+                        return (ok ? "PASS" : "FAIL") + " banner switch check: restore only Glass-owned disabled banners";
+                    }
+                    finally { root.DeleteSubKeyTree(test, false); }
+                }
+            }
+            catch (Exception e) { return "FAIL banner switch check: " + e.Message; }
+        }
+
+        // --shot: a sample banner
+        public static void Sample()
+        {
+            Banner.Pop(new Note { App = "Glass", Title = "Notifications look like this", Body = "They slide in at the top right and go away after a few seconds.", When = DateTime.Now });
+        }
+
+        // ---- the clock's menu: Notification Center
+
+        public static void Center(Dropdown d)
+        {
+            d.Add(Dropdown.Header("Notifications", Current.Count > 0 ? (UIElement)Dropdown.Row(null, "Clear All", null, false, () => { ClearAll(); d.Rebuild(); }) : null));
+            if (Current.Count == 0) d.Add(Dropdown.Info("No notifications"));
+            string held = Focus.Held();
+            if (held != null) d.Add(Dropdown.Info("Banners paused: " + held));
+            foreach (var group in Current.GroupBy(x => x.App))
+            {
+                d.Add(Dropdown.Section(group.Key));
+                foreach (Note x in group.Take(5))
+                {
+                    Note note = x;
+                    var card = Banner.Card(x, () => { Dropdown.CloseAll(); Open(note); }, () => { Remove(note); d.Rebuild(); });
+                    card.Margin = new Thickness(4, 2, 4, 4);
+                    d.Add(card);
+                }
+            }
+            d.Add(Dropdown.Line());
+            d.Add(Dropdown.Row(null, (Dnd ? "Turn off" : "Turn on") + " Do Not Disturb", null, false, () => { Dnd = !Dnd; d.Rebuild(); }));
+            d.Add(Dropdown.Link("Notification Settings…", "ms-settings:notifications"));
+        }
+    }
+
+    // A notification banner: glass card at the top right, app icon, app name, title, two lines of text.
+    // Slides in, stays 6 s (longer while the mouse is on it), click opens the app, the x closes it.
+    public class Banner : GlassWindow
+    {
+        static readonly List<Banner> shown = new List<Banner>();
+        const double Width0 = 356;
+        readonly DispatcherTimer life = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
+        bool closing;
+
+        static Banner()
+        {
+            Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) CloseForGame(); };
+        }
+
+        static void CloseForGame()
+        {
+            if (shown.Count == 0 || Glass.Focus.GameHold() == null) return;
+            foreach (Banner banner in shown.ToArray())
+            {
+                banner.closing = true;
+                banner.life.Stop();
+                shown.Remove(banner);
+                banner.Close();
+            }
+        }
+
+        public static void Pop(Note x)
+        {
+            if (Glass.Focus.GameHold() != null) return;
+            Banner same = shown.Find(y => !y.closing && y.from == (x.Aumid ?? x.App));
+            if (same != null) { shown.Remove(same); shown.Add(same); same.Add(x); return; }
+            while (shown.Count >= 3) shown[0].Dismiss();
+            var b = new Banner(x);
+            shown.Add(b);
+            b.Show();
+            Restack();
+        }
+
+        static void Restack()
+        {
+            double y = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 8;
+            for (int i = shown.Count - 1; i >= 0; i--) // newest on top
+            {
+                Banner b = shown[i];
+                if (b.Top != y - Shadow)
+                {
+                    b.Top = y - Shadow;
+                    b.BackdropFill = Theme.Bar;
+                    b.QueueBackdrop();
+                }
+                y += b.Height - 2 * Shadow + 8;
+            }
+        }
+
+        readonly string from; // the app (stacks are per app)
+        int count = 1;
+        Note latest;
+        readonly StackPanel pile = new StackPanel(); // the card, then the thin layers of a stack peeking out below it
+        static readonly Brush Layer = Freeze(new SolidColorBrush(Color.FromArgb(215, 78, 78, 88))), LayerRim = Freeze(new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)));
+        static Brush Freeze(Brush b) { b.Freeze(); return b; }
+
+        Banner(Note x)
+        {
+            from = x.Aumid ?? x.App;
+            latest = x;
+            CustomShape = true; // the glass covers the card only; the stack's layers below are plain see-through plates
+            NoActivate = true;
+            ShowActivated = false;
+            Topmost = true;
+            Milk = Dropdown.Look[1];
+            Highlight = Dropdown.Look[2];
+            Soften = (int)Dropdown.Look[0];
+            Radius = 18;
+            BackdropFill = Theme.Bar;
+            GlassWidth = Width0;
+            Root.Children.Add(pile);
+            Build();
+            Left = SystemParameters.PrimaryScreenWidth - 10 - Width0 - Shadow;
+            Top = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 8 - Shadow;
+            life.Tick += (s, e) => { if (!IsMouseOver || Glass.Focus.GameHold() != null) Dismiss(); };
+            Loaded += (s, e) => { PlaceCard(); SpringIn(0.9); life.Start(); };
+            Swipe();
+        }
+
+        // Swipe it away: drag sideways (to the right; leftwards only gives a little) and let go past 90 px.
+        // A press that doesn't move stays a click (opens the app)
+        void Swipe()
+        {
+            POINT down = new POINT();
+            double startLeft = 0;
+            bool pressed = false, dragging = false;
+            PreviewMouseLeftButtonDown += (s, e) => { Native.GetCursorPos(out down); startLeft = Left; pressed = true; dragging = false; };
+            PreviewMouseMove += (s, e) =>
+            {
+                if (!pressed || closing || e.LeftButton != MouseButtonState.Pressed) return;
+                POINT p; Native.GetCursorPos(out p);
+                double dx = (p.X - down.X) / Dpi;
+                if (!dragging && Math.Abs(dx) < 6) return;
+                if (!dragging) { dragging = true; CaptureMouse(); life.Stop(); BeginAnimation(LeftProperty, null); BeginAnimation(OpacityProperty, null); }
+                Left = startLeft + (dx > 0 ? dx : dx * 0.25);
+                Opacity = Math.Max(0.15, 1 - Math.Max(0, dx) / 260);
+            };
+            PreviewMouseLeftButtonUp += (s, e) =>
+            {
+                pressed = false;
+                if (!dragging) return;
+                dragging = false; // (before releasing: LostMouseCapture must not snap back a real swipe)
+                ReleaseMouseCapture();
+                e.Handled = true; // (not a click)
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                if (Left - startLeft > 90)
+                {
+                    closing = true;
+                    shown.Remove(this);
+                    var away = new DoubleAnimation(SystemParameters.PrimaryScreenWidth + 10, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease };
+                    away.Completed += (s2, e2) => { Close(); Restack(); };
+                    BeginAnimation(LeftProperty, away);
+                    BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(180)));
+                    return;
+                }
+                SnapBack(startLeft);
+            };
+            LostMouseCapture += (s, e) => { if (!dragging) return; dragging = pressed = false; SnapBack(startLeft); };
+        }
+
+        void SnapBack(double to)
+        {
+            var back = new DoubleAnimation(to, TimeSpan.FromMilliseconds(260)) { EasingFunction = new Spring() };
+            back.Completed += (s2, e2) => { BeginAnimation(LeftProperty, null); Left = to; };
+            BeginAnimation(LeftProperty, back);
+            BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(200)));
+            life.Start();
+        }
+
+        double cardHeight;
+
+        // The newest notification's card on top; behind it, one or two thin layers when it's a stack
+        void Build()
+        {
+            Note x = latest;
+            pile.Children.Clear();
+            Border card = Card(x, () => { Notify.Open(x); Dismiss(); }, Dismiss, count);
+            pile.Children.Add(card);
+            card.Measure(new Size(Width0, double.PositiveInfinity));
+            cardHeight = card.DesiredSize.Height;
+            for (int i = 1; i <= Math.Min(2, count - 1); i++)
+                pile.Children.Add(new Border { Height = 7, Margin = new Thickness(14 * i, 0, 14 * i, 0), CornerRadius = new CornerRadius(0, 0, 10, 10), Background = Layer, BorderBrush = LayerRim, BorderThickness = new Thickness(1, 0, 1, 1), Opacity = 1 - 0.25 * (i - 1) });
+            pile.Measure(new Size(Width0, double.PositiveInfinity));
+            Root.Height = pile.DesiredSize.Height;
+            Height = Root.Height + 2 * Shadow;
+        }
+
+        void PlaceCard() { PlaceGlassAt(new Rect(0, 0, Width0, cardHeight), Radius); }
+
+        // Another one from the same app: it becomes the top card, the count goes up, and the banner stays a while longer
+        void Add(Note x)
+        {
+            latest = x;
+            count++;
+            Build();
+            Dispatcher.BeginInvoke(new Action(PlaceCard), System.Windows.Threading.DispatcherPriority.Loaded);
+            life.Stop(); life.Start();
+            Restack();
+        }
+
+        void Dismiss()
+        {
+            if (closing) return;
+            closing = true;
+            life.Stop();
+            shown.Remove(this);
+            SpringOut(0.95, () => { Close(); Restack(); });
+        }
+
+        // The card inside a banner and in Notification Center
+        public static Border Card(Note x, Action open, Action close) { return Card(x, open, close, 1); }
+
+        // count > 1: a stack (several from this app in a row): "3 new" next to the app name
+        public static Border Card(Note x, Action open, Action close, int count)
+        {
+            var app = new Image { Width = 34, Height = 34 };
+            RenderOptions.SetBitmapScalingMode(app, BitmapScalingMode.HighQuality);
+            app.Source = !string.IsNullOrEmpty(x.Aumid) ? Icons.Get("shell:AppsFolder\\" + x.Aumid, 64) : null;
+            if (app.Source == null) app.Source = IconLayer.AppsIcon();
+            var icon = new Grid { Width = 34, Height = 34, Margin = new Thickness(0, 2, 12, 0), VerticalAlignment = VerticalAlignment.Top };
+            icon.Children.Add(app);
+            // The sender's photo (when the notification has one) replaces the app icon, which moves to a small badge
+            Photos.For(x, photo =>
+            {
+                icon.Children.Clear();
+                icon.Children.Add(new System.Windows.Shapes.Ellipse { Fill = new ImageBrush(photo) { Stretch = Stretch.UniformToFill } });
+                var badge = new Image { Source = app.Source, Width = 15, Height = 15, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, -3, -3) };
+                RenderOptions.SetBitmapScalingMode(badge, BitmapScalingMode.HighQuality);
+                icon.Children.Add(badge);
+                GlassWindow.Fade(icon, 1, 1);
+            });
+            DockPanel.SetDock(icon, System.Windows.Controls.Dock.Left);
+            var head = new DockPanel();
+            var time = Dropdown.Text(Ago(x.When), 11.5, Theme.Secondary, false);
+            // Reply and other buttons inside a notification can only be pressed in Windows' own list (Windows has no
+            // way for another app to press them), so on hover this opens that list with the notification and its buttons
+            var actions = Theme.Hover(new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(7, 1, 7, 2), Child = Dropdown.Text("Reply / actions", 11, Theme.Primary, false), Visibility = Visibility.Collapsed, Cursor = Cursors.Hand }, Theme.Fill);
+            actions.MouseLeftButtonUp += (s, e) => { Dropdown.CloseAll(); MenuBar.Keys(0x5B, 0x4E); e.Handled = true; }; // Win+N
+            var right = new Grid();
+            right.Children.Add(time);
+            right.Children.Add(actions);
+            DockPanel.SetDock(right, System.Windows.Controls.Dock.Right);
+            head.Children.Add(right);
+            head.Children.Add(Dropdown.Text(count > 1 ? x.App + "  ·  " + count + " new" : x.App, 11.5, Theme.Secondary, false));
+            var text = new StackPanel();
+            text.Children.Add(head);
+            // Long titles and messages wrap (title up to 2 lines, message up to 3) instead of running off as one line
+            text.Children.Add(Lines(Dropdown.Text(x.Title, 13.5, Theme.Primary, true), 18, 2));
+            if (!string.IsNullOrEmpty(x.Body)) text.Children.Add(Lines(Dropdown.Text(x.Body, 13, Theme.Primary, false), 17.5, 3));
+            var dp = new DockPanel();
+            dp.Children.Add(icon);
+            dp.Children.Add(text);
+            var grid = new Grid();
+            grid.Children.Add(dp);
+            var x1 = new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(11), Background = Theme.FillHover, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(-8, -8, 0, 0), Opacity = 0, Child = Dropdown.Glyph("", 9, Theme.Primary), Cursor = Cursors.Hand };
+            x1.MouseLeftButtonUp += (s, e) => { close(); e.Handled = true; };
+            grid.Children.Add(x1);
+            var card = new Border { Padding = new Thickness(14, 12, 14, 12), CornerRadius = new CornerRadius(16), Background = Brushes.Transparent, Child = grid, Cursor = Cursors.Hand };
+            card.MouseEnter += (s, e) => { x1.Opacity = 1; actions.Visibility = Visibility.Visible; time.Visibility = Visibility.Hidden; };
+            card.MouseLeave += (s, e) => { x1.Opacity = 0; actions.Visibility = Visibility.Collapsed; time.Visibility = Visibility.Visible; };
+            card.MouseLeftButtonUp += (s, e) => open();
+            return card;
+        }
+
+        static TextBlock Lines(TextBlock t, double lineHeight, int lines)
+        {
+            t.TextWrapping = TextWrapping.Wrap;
+            t.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+            t.LineHeight = lineHeight;
+            t.MaxHeight = lineHeight * lines; // the last line ends in "…" when there's more
+            return t;
+        }
+
+        static string Ago(DateTime when)
+        {
+            TimeSpan t = DateTime.Now - when;
+            return t.TotalMinutes < 1 ? "now" : t.TotalHours < 1 ? (int)t.TotalMinutes + "m ago" : t.TotalDays < 1 ? (int)t.TotalHours + "h ago" : when.ToString("d MMM");
+        }
+    }
+}

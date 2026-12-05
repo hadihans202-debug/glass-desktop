@@ -1,0 +1,1040 @@
+// Desktop widgets: Clock, Now Playing, Weather, Calendar, Batteries. Glass cards that live on the desktop
+// (above the wallpaper, below your windows), drift a few pixels every 10 minutes so the OLED never sees a
+// static image, and can be dragged anywhere (positions are saved).
+using System;
+using System.Collections.Generic;
+using Windows.Devices.Bluetooth;
+using Windows.Devices.Enumeration;
+using System.Globalization;
+using System.Linq;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace Glass
+{
+    public class Widgets
+    {
+        public readonly List<WidgetWindow> All = new List<WidgetWindow>();
+        public static bool OnTop; // screenshots only
+        int drift;
+        static readonly int[,] Drift = { { 0, 0 }, { 2, 1 }, { 3, -1 }, { 1, -2 }, { -2, -1 }, { -3, 1 }, { -1, 2 } };
+
+        // Every widget there is: its key, name in the gallery, where it starts, and whether it's on at first
+        public class Kind
+        {
+            public string Key, Name; public Func<WidgetWindow> Make; public double X, Y; public bool On;
+            public Kind(string key, string name, Func<WidgetWindow> make, double x, double y, bool on) { Key = key; Name = name; Make = make; X = x; Y = y; On = on; }
+        }
+
+        public static List<Kind> Kinds()
+        {
+            double sw = SystemParameters.PrimaryScreenWidth, m = 28, w = 288, top = m + (MenuBar.Current != null ? MenuBar.BarHeight : 0), mid = sw / 2 - w / 2;
+            return new List<Kind>
+            {
+                new Kind("clock", "Clock", () => new ClockWidget(), m, top, true),
+                new Kind("music", "Now Playing", () => new NowPlayingWidget(), m, top + 150, true),
+                new Kind("reminders", "Reminders", () => new RemindersWidget(), m, top + 300, true),
+                new Kind("weather", "Weather", () => new WeatherWidget(), sw - m - w, top, true),
+                new Kind("calendar", "Calendar", () => new CalendarWidget(), sw - m - w, top + 290, true), // (below the taller weather card)
+                new Kind("batteries", "Batteries", () => new BatteriesWidget(), sw - m - w, top + 290 + 360, true), // (the calendar grew an Up Next list)
+                new Kind("system", "System", () => new SystemWidget(), mid, top, false),
+                new Kind("screentime", "Screen Time", () => new ScreenTimeWidget(), mid, top + 150, false),
+                new Kind("worldclock", "World Clock", () => new WorldClockWidget(), mid, top + 320, false),
+            };
+        }
+
+        public static bool Enabled(Kind k) { return Settings.On("widget_" + k.Key, k.On); }
+
+        public void Start()
+        {
+            foreach (Kind k in Kinds()) if (Enabled(k)) Create(k);
+            var settle = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(125) };
+            settle.Tick += (s, e) => { settle.Stop(); Settle(); };
+            Events.Raised += (ev, h) =>
+            {
+                if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
+                settle.Stop();
+                settle.Start();
+            };
+            var t = new DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
+            t.Tick += (s, e) =>
+            {
+                drift = (drift + 1) % Drift.GetLength(0);
+                foreach (WidgetWindow x in All) x.Nudge(Drift[drift, 0], Drift[drift, 1]);
+            };
+            t.Start();
+            Settle();
+        }
+
+        void Create(Kind k)
+        {
+            WidgetWindow w = k.Make();
+            Add(w, k.X, k.Y);
+            if (!(w is NowPlayingWidget) && !Off) w.Show(); // Now Playing shows itself when something plays
+        }
+
+        // Added or removed in the gallery: made the first time it's added, then just shown or hidden
+        public void Set(Kind k, bool on)
+        {
+            Settings.Set("widget_" + k.Key, on ? "1" : "0");
+            WidgetWindow w = All.FirstOrDefault(x => x.Key == k.Key);
+            if (on && w == null) Create(k);
+            else if (w != null && !(w is NowPlayingWidget && on)) { if (on && !Off) w.Show(); else w.Hide(); }
+            if (w is NowPlayingWidget) ((NowPlayingWidget)w).Allowed = on;
+            Settle();
+        }
+
+        void Add(WidgetWindow w, double x, double y)
+        {
+            w.Home = new Point(Settings.Num("pos_" + w.Key + "_x", x - GlassWindow.Shadow), Settings.Num("pos_" + w.Key + "_y", y - GlassWindow.Shadow));
+            w.Left = w.Home.X; w.Top = w.Home.Y;
+            w.BackdropOffset = 0.5 * (All.Count % 10);
+            All.Add(w);
+        }
+
+        public static bool Off; // all widgets switched off in Glass's settings (Now Playing stays away too)
+
+        public void ShowAll(bool on)
+        {
+            Off = !on;
+            foreach (WidgetWindow w in All)
+                if (!on || !Settings.On("widget_" + w.Key, true)) w.Hide();
+                else if (!(w is NowPlayingWidget) || ((NowPlayingWidget)w).HasMedia) w.Show();
+            if (on) Settle();
+        }
+
+        // Keep every widget just above the desktop, so app windows cover them but "show desktop" doesn't
+        public void Settle()
+        {
+            if (OnTop || Off || All.Count == 0) return;
+            int pid;
+            Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
+            if (CaptureApp(Native.ProcessPath(pid))) return;
+            IntPtr host = DesktopHost();
+            if (host == IntPtr.Zero) return;
+            IntPtr above = Native.GetWindow(host, 3); // GW_HWNDPREV
+            var mine = new HashSet<IntPtr>(All.Select(w => w.Handle));
+            while (above != IntPtr.Zero && mine.Contains(above)) above = Native.GetWindow(above, 3);
+            // Inserting after a topmost window can promote a widget into the capture overlay's z-order band.
+            if (!SafeAnchor(above, above == IntPtr.Zero ? 0 : Native.GetWindowLong(above, Native.GWL_EXSTYLE))) return;
+            const int flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE;
+            foreach (WidgetWindow w in All)
+            {
+                if (w.Handle == IntPtr.Zero) continue;
+                if ((Native.GetWindowLong(w.Handle, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) != 0)
+                    Native.SetWindowPos(w.Handle, Native.HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                Native.SetWindowPos(w.Handle, above, 0, 0, 0, 0, flags);
+            }
+        }
+
+        static bool SafeAnchor(IntPtr window, int style)
+        {
+            return window != IntPtr.Zero && (style & Native.WS_EX_TOPMOST) == 0;
+        }
+
+        static bool CaptureApp(string path)
+        {
+            string exe = System.IO.Path.GetFileNameWithoutExtension(path);
+            return exe != null && new[] { "ScreenClippingHost", "SnippingTool", "ScreenSketch", "Lightshot", "Lightshot64" }
+                .Contains(exe, StringComparer.OrdinalIgnoreCase);
+        }
+
+        public static string StackingCheck()
+        {
+            var window = new IntPtr(1);
+            bool ok = CaptureApp("ScreenClippingHost.exe") && CaptureApp("Lightshot.exe") &&
+                !CaptureApp("Explorer.exe") && SafeAnchor(window, 0) &&
+                !SafeAnchor(window, Native.WS_EX_TOPMOST) && !SafeAnchor(IntPtr.Zero, 0);
+            return (ok ? "PASS" : "FAIL") + " widget stacking: ignores screenshots and unsafe z-order anchors";
+        }
+
+        // The window holding the desktop (icons layer): Progman or a WorkerW
+        static IntPtr DesktopHost()
+        {
+            IntPtr progman = Native.FindWindow("Progman", null);
+            if (Native.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero) return progman;
+            IntPtr found = IntPtr.Zero;
+            Native.EnumWindows((h, l) =>
+            {
+                if (Native.FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero) { found = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found != IntPtr.Zero ? found : progman;
+        }
+    }
+
+    public abstract class WidgetWindow : GlassWindow
+    {
+        public Point Home;
+        public abstract string Key { get; }
+        protected readonly StackPanel Body = new StackPanel { Margin = new Thickness(18, 14, 18, 16) };
+        bool dragged;
+
+        protected WidgetWindow()
+        {
+            NoActivate = true;
+            GlassWidth = Sizes[Math.Max(0, Math.Min(2, (int)Settings.Num("wsize_" + Key, 1)))];
+            SizeToContent = SizeToContent.Height;
+            LiveSeconds = 5; // the wallpaper is animated
+            Soften = 6;
+            Milk = 0.04;
+            Topmost = Widgets.OnTop;
+            Root.Children.Add(Body);
+            Root.Opacity = 0.9;
+            MouseEnter += (s, e) => Fade(Root, 1, 180);
+            MouseLeave += (s, e) => Fade(Root, 0.9, 400);
+            MouseLeftButtonDown += (s, e) =>
+            {
+                Point before = new Point(Left, Top);
+                try { DragMove(); } catch { }
+                if (Math.Abs(Left - before.X) > 2 || Math.Abs(Top - before.Y) > 2)
+                {
+                    dragged = true;
+                    Home = new Point(Left, Top);
+                    Settings.Set("pos_" + Key + "_x", Home.X);
+                    Settings.Set("pos_" + Key + "_y", Home.Y);
+                }
+                else try { OnClick(); } catch (Exception ex) { Log.Write(ex); } // a click, not a drag: open the widget's app
+            };
+            MouseRightButtonUp += (s, e) =>
+            {
+                List<GlassMenu.Row> rows = MenuRows() ?? new List<GlassMenu.Row>();
+                if (rows.Count > 0) rows.Add(GlassMenu.Row.Line);
+                rows.Add(new GlassMenu.Row("Edit Widgets…", WidgetGallery.Open));
+                POINT p;
+                Native.GetCursorPos(out p);
+                GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi), false, true);
+                e.Handled = true;
+            };
+        }
+
+        protected virtual void OnClick() { }
+
+        public static readonly double[] Sizes = { 230, 288, 360 }; // small, medium (as designed), large
+        public void Resize(int size) { Settings.Set("wsize_" + Key, size); GlassWidth = Sizes[size]; }
+
+        // Right-click: a small glass menu with what fits this widget (none = no menu)
+        protected virtual List<GlassMenu.Row> MenuRows() { return null; }
+
+        protected static GlassMenu.Row Row(string text, string target) { return new GlassMenu.Row(text, () => Catalog.Open(target)); }
+
+        public void Nudge(int dx, int dy) { Left = Home.X + dx; Top = Home.Y + dy; }
+
+        protected static TextBlock Text(string s, double size, Brush color, FontWeight weight)
+        {
+            return new TextBlock { Text = s, FontFamily = size >= 20 ? Theme.Display : Theme.Text, FontSize = size, Foreground = color, FontWeight = weight, TextTrimming = TextTrimming.CharacterEllipsis };
+        }
+
+        protected static TextBlock Glyph(string g, double size, Brush color)
+        {
+            return new TextBlock { Text = g, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = size, Foreground = color, VerticalAlignment = VerticalAlignment.Center };
+        }
+
+        protected static TextBlock Header(string s)
+        {
+            var t = Text(s.ToUpperInvariant(), 11, Theme.Secondary, FontWeights.SemiBold);
+            t.Margin = new Thickness(0, 0, 0, 8);
+            return t;
+        }
+    }
+
+    // ---------------------------------------------------------------- Clock
+
+    public class ClockWidget : WidgetWindow
+    {
+        public override string Key { get { return "clock"; } }
+        protected override void OnClick() { Catalog.Open("ms-clock:"); } // Windows Clock
+        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { Row("Open Clock", "ms-clock:"), Row("Date & Time Settings", "ms-settings:dateandtime") }; }
+        readonly TextBlock time = Text("", 64, Theme.Primary, FontWeights.Light);
+        readonly TextBlock date = Text("", 15, Theme.Secondary, FontWeights.Normal);
+        readonly TextBlock meeting = Text("", 13, Theme.Primary, FontWeights.Normal); // your next meeting (Google Calendar)
+        readonly DispatcherTimer tick = new DispatcherTimer();
+
+        public ClockWidget()
+        {
+            time.Margin = new Thickness(-3, -10, 0, -4);
+            Body.Children.Add(time);
+            Body.Children.Add(date);
+            meeting.Margin = new Thickness(0, 8, 0, 0);
+            meeting.Visibility = Visibility.Collapsed;
+            Body.Children.Add(meeting);
+            tick.Tick += (s, e) => Update();
+            Media.Changed += () => ArtColors.Tint(Sheet, Radius, Media.Playing ? 0.6 : 0); // a faint album glow while music plays
+            Update();
+        }
+
+        void Update()
+        {
+            TimeZoneInfo.ClearCachedData(); // (once a minute: a new time zone shows without restarting Glass)
+            DateTime now = DateTime.Now;
+            string t = now.ToString("h:mm", CultureInfo.CurrentCulture);
+            if (CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H")) t = now.ToString("HH:mm");
+            time.Text = t;
+            date.Text = now.ToString("dddd, MMMM d", CultureInfo.CurrentCulture);
+            Calendar.Event next = Calendar.Upcoming;
+            meeting.Text = next != null ? "\u25CF  " + Calendar.Brief(next) : "";
+            Visibility v = next != null ? Visibility.Visible : Visibility.Collapsed;
+            if (meeting.Visibility != v) meeting.Visibility = v;
+            tick.Interval = TimeSpan.FromSeconds(60 - now.Second + 0.2); // wake once a minute, on the minute
+            tick.Start();
+        }
+    }
+
+    // ---------------------------------------------------------------- Calendar
+
+    public class CalendarWidget : WidgetWindow
+    {
+        public override string Key { get { return "calendar"; } }
+        protected override void OnClick() { Catalog.Open("ms-actioncenter:"); } // Windows' calendar (no calendar app installed)
+        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { Row("Open Calendar", "ms-actioncenter:"), Row("Date & Time Settings", "ms-settings:dateandtime") }; }
+        readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
+        DateTime shown, month; // today when last drawn; the month on show (its 1st)
+        DateTime? picked; // a clicked day: its events show in place of Up Next
+        Ellipse glow; // today's soft halo; breathes (10 fps) only while the mouse is over the widget
+        static readonly Brush Red = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
+        static readonly Brush Halo = Freeze(new RadialGradientBrush(Color.FromArgb(150, 255, 69, 58), Color.FromArgb(0, 255, 69, 58)));
+        static Brush Freeze(Brush b) { b.Freeze(); return b; }
+
+        public CalendarWidget()
+        {
+            tick.Tick += (s, e) => { if (DateTime.Today != shown) { month = default(DateTime); picked = null; Build(0); } }; // a new day: back to this month
+            tick.Start();
+            Calendar.Changed += () => Build(0);
+            MouseEnter += (s, e) => Breathe(true);
+            MouseLeave += (s, e) => Breathe(false);
+            Build(0);
+        }
+
+        void Flip(int dir) { month = month.AddMonths(dir); picked = null; Build(dir); }
+
+        // dir: the month just flipped forward (1) or back (-1): the days slide in from that side
+        void Build(int dir)
+        {
+            CultureInfo ci = CultureInfo.CurrentCulture;
+            shown = DateTime.Today;
+            if (month.Year < 2) month = new DateTime(shown.Year, shown.Month, 1);
+            Body.Children.Clear();
+            glow = null;
+            var head = new DockPanel { Margin = new Thickness(2, 0, 0, 6) };
+            var next = Arrow("\uE76C", 1);
+            var prev = Arrow("\uE76B", -1);
+            DockPanel.SetDock(next, System.Windows.Controls.Dock.Right); DockPanel.SetDock(prev, System.Windows.Controls.Dock.Right);
+            head.Children.Add(next); head.Children.Add(prev);
+            head.Children.Add(Text(month.ToString(month.Year == shown.Year ? "MMMM" : "MMMM yyyy", ci).ToUpperInvariant(), 12, Red, FontWeights.SemiBold));
+            Body.Children.Add(head);
+
+            // A narrow column of ISO week numbers, then the seven days
+            var grid = new Grid { Background = Brushes.Transparent };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
+            for (int i = 0; i < 7; i++) grid.ColumnDefinitions.Add(new ColumnDefinition());
+            DayOfWeek first = ci.DateTimeFormat.FirstDayOfWeek;
+            for (int i = 0; i < 7; i++)
+            {
+                var t = Text(ci.DateTimeFormat.GetShortestDayName((DayOfWeek)(((int)first + i) % 7)).Substring(0, 1), 11, Theme.Secondary, FontWeights.SemiBold);
+                t.HorizontalAlignment = HorizontalAlignment.Center;
+                Put(grid, t, 0, i + 1);
+            }
+            DateTime d0 = month.AddDays(-(((int)month.DayOfWeek - (int)first + 7) % 7)); // the first row's first day
+            int rows = ((month - d0).Days + DateTime.DaysInMonth(month.Year, month.Month) + 6) / 7;
+            var busy = new HashSet<DateTime>();
+            foreach (Calendar.Event e in Calendar.Between(d0, d0.AddDays(rows * 7)))
+                for (DateTime x = e.Start.Date; x < e.End; x = x.AddDays(1)) busy.Add(x);
+            for (int r = 0; r < rows; r++)
+            {
+                // A row's week is its Thursday's (with Sunday or Saturday first, the row's other days are mostly in it too)
+                DateTime thu = d0.AddDays(r * 7 + ((int)DayOfWeek.Thursday - (int)first + 7) % 7);
+                var wk = Text(IsoWeek(thu).ToString(), 10, Theme.Faint, FontWeights.Normal);
+                wk.Margin = new Thickness(0, 6, 0, 0);
+                Put(grid, wk, r + 1, 0);
+                for (int c = 0; c < 7; c++)
+                {
+                    DateTime d = d0.AddDays(r * 7 + c);
+                    if (d.Month == month.Month) Put(grid, Day(d, busy.Contains(d)), r + 1, c + 1);
+                }
+            }
+            grid.MouseWheel += (s, e) => { Flip(e.Delta < 0 ? 1 : -1); e.Handled = true; };
+            Body.Children.Add(new Border { ClipToBounds = true, Child = grid });
+            if (dir != 0)
+            {
+                var move = new TranslateTransform();
+                grid.RenderTransform = move;
+                var slide = new DoubleAnimation(dir * 40, 0, TimeSpan.FromMilliseconds(260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260));
+                Timeline.SetDesiredFrameRate(slide, 30); Timeline.SetDesiredFrameRate(fade, 30); // (each frame redraws the whole see-through widget)
+                move.BeginAnimation(TranslateTransform.XProperty, slide);
+                grid.BeginAnimation(OpacityProperty, fade);
+            }
+
+            // Up Next (or the clicked day's events)
+            List<Calendar.Event> list;
+            if (picked != null) list = Calendar.Between(picked.Value, picked.Value.AddDays(1));
+            else { DateTime now = DateTime.Now; list = Calendar.Between(now, now.AddDays(70)); }
+            if (picked == null && list.Count == 0) { Breathe(IsMouseOver); return; }
+            var more = new StackPanel { Margin = new Thickness(2, 10, 0, 0) };
+            more.Children.Add(Header(picked != null ? picked.Value.ToString("dddd, MMM d", ci) : "Up Next"));
+            int max = picked != null ? 4 : 3;
+            foreach (Calendar.Event e in list.Take(max)) more.Children.Add(Line(e, picked == null));
+            if (list.Count > max) more.Children.Add(Text("+" + (list.Count - max) + " more", 11.5, Theme.Secondary, FontWeights.Normal));
+            if (list.Count == 0) more.Children.Add(Text("No events", 12.5, Theme.Secondary, FontWeights.Normal));
+            Body.Children.Add(more);
+            Breathe(IsMouseOver);
+        }
+
+        static void Put(Grid g, UIElement e, int row, int col)
+        {
+            while (g.RowDefinitions.Count <= row) g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(e, row); Grid.SetColumn(e, col);
+            g.Children.Add(e);
+        }
+
+        public static int IsoWeek(DateTime thursday) { return CultureInfo.InvariantCulture.Calendar.GetWeekOfYear(thursday, CalendarWeekRule.FirstFourDayWeek, DayOfWeek.Monday); }
+
+        // A day: today circled red (with a soft halo), a dot when it has events; a click shows its events below
+        FrameworkElement Day(DateTime d, bool busy)
+        {
+            bool today = d == shown;
+            var cell = new Grid { Height = 30, Background = Brushes.Transparent, Cursor = Cursors.Hand };
+            var face = new Grid { Height = 26, VerticalAlignment = VerticalAlignment.Top };
+            if (today)
+            {
+                glow = new Ellipse { Width = 32, Height = 32, Margin = new Thickness(-3), Fill = Halo, Opacity = 0.6, IsHitTestVisible = false };
+                face.Children.Add(glow);
+                face.Children.Add(new Ellipse { Width = 24, Height = 24, Fill = Red });
+            }
+            else if (picked == d) face.Children.Add(new Ellipse { Width = 24, Height = 24, Fill = Theme.FillHover });
+            var t = Text(d.Day.ToString(), 12.5, today ? Brushes.White : Theme.Primary, today || picked == d ? FontWeights.SemiBold : FontWeights.Normal);
+            t.HorizontalAlignment = HorizontalAlignment.Center; t.VerticalAlignment = VerticalAlignment.Center;
+            face.Children.Add(t);
+            cell.Children.Add(face);
+            if (busy) cell.Children.Add(new Ellipse { Width = 4, Height = 4, Fill = today ? Red : Theme.Secondary, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 1) });
+            cell.MouseLeftButtonDown += (s, e) => { e.Handled = true; picked = picked == d ? (DateTime?)null : d; Build(0); }; // (handled: not a drag)
+            return cell;
+        }
+
+        // An event: a thin coloured bar, its title, and when
+        static FrameworkElement Line(Calendar.Event e, bool upNext)
+        {
+            CultureInfo ci = CultureInfo.CurrentCulture;
+            string when = e.Start.ToString("t", ci);
+            if (upNext && e.Start <= DateTime.Now) when = "Now";
+            else if (upNext && e.Start.Date != DateTime.Today) when = e.Start.ToString("ddd", ci) + " " + when;
+            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var bar = new Border { Width = 3, CornerRadius = new CornerRadius(1.5), Background = Theme.Accent, Margin = new Thickness(0, 1, 8, 1) };
+            var time = Text(when, 11.5, Theme.Secondary, FontWeights.Normal);
+            time.Margin = new Thickness(8, 1, 0, 0);
+            DockPanel.SetDock(bar, System.Windows.Controls.Dock.Left); DockPanel.SetDock(time, System.Windows.Controls.Dock.Right);
+            row.Children.Add(bar); row.Children.Add(time); row.Children.Add(Text(e.Title, 12.5, Theme.Primary, FontWeights.Normal));
+            return row;
+        }
+
+        Border Arrow(string glyph, int dir)
+        {
+            var g = Glyph(glyph, 10, Theme.Secondary);
+            g.HorizontalAlignment = HorizontalAlignment.Center;
+            var b = new Border { Width = 22, Height = 18, CornerRadius = new CornerRadius(5), Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = g };
+            b.MouseEnter += (s, e) => b.Background = Theme.FillHover;
+            b.MouseLeave += (s, e) => b.Background = Brushes.Transparent;
+            b.MouseLeftButtonDown += (s, e) => { e.Handled = true; Flip(dir); }; // (handled: not a drag)
+            return b;
+        }
+
+        void Breathe(bool on)
+        {
+            if (glow == null) return;
+            if (!on) { glow.BeginAnimation(OpacityProperty, null); return; }
+            var a = new DoubleAnimation(0.3, 1, TimeSpan.FromSeconds(1.4)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase() };
+            Timeline.SetDesiredFrameRate(a, 10);
+            glow.BeginAnimation(OpacityProperty, a);
+        }
+    }
+
+    // ---------------------------------------------------------------- Batteries
+
+    public class BatteriesWidget : WidgetWindow
+    {
+        public override string Key { get { return "batteries"; } }
+        protected override void OnClick() { Catalog.Open("ms-settings:batterysaver"); }
+        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { Row("Battery Settings", "ms-settings:batterysaver"), Row("Bluetooth Settings", "ms-settings:bluetooth") }; }
+        readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+
+        public BatteriesWidget()
+        {
+            tick.Tick += (s, e) => Build();
+            tick.Start();
+            Build();
+        }
+
+        void Build()
+        {
+            Body.Children.Clear();
+            Body.Children.Add(Header("Batteries"));
+            var ps = System.Windows.Forms.SystemInformation.PowerStatus;
+            int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
+            bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
+            Row("", "This laptop", pct, plugged);
+            foreach (KeyValuePair<string, int> d in Bluetooth.Levels())
+            {
+                string glyph = d.Key == "Controller" ? "" : "";
+                Row(glyph, d.Key, d.Value, false);
+            }
+        }
+
+        void Row(string glyph, string name, int pct, bool charging)
+        {
+            var dp = new DockPanel { Margin = new Thickness(0, 3, 0, 5) };
+            var g = Glyph(glyph, 16, Theme.Primary);
+            g.Margin = new Thickness(0, 0, 10, 0);
+            DockPanel.SetDock(g, System.Windows.Controls.Dock.Left);
+            var p = Text(pct + "%" + (charging ? "  ⚡" : ""), 13, Theme.Secondary, FontWeights.Normal);
+            p.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI Symbol");
+            DockPanel.SetDock(p, System.Windows.Controls.Dock.Right);
+            var name1 = Text(name, 13.5, Theme.Primary, FontWeights.Normal);
+            dp.Children.Add(g); dp.Children.Add(p); dp.Children.Add(name1);
+            var bar = new Grid { Height = 4, Margin = new Thickness(26, 0, 0, 4) };
+            bar.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Theme.Fill });
+            bar.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = pct <= 20 ? Theme.Amber : Theme.Green, HorizontalAlignment = HorizontalAlignment.Left, Width = 2.3 * Math.Max(3, Math.Min(100, pct)) });
+            Body.Children.Add(dp);
+            Body.Children.Add(bar);
+        }
+    }
+
+    // Battery levels Windows reads from connected Bluetooth devices (same as Settings > Bluetooth)
+    public static class Bluetooth
+    {
+        [StructLayout(LayoutKind.Sequential)] struct DevInfo { public int Size; public Guid ClassGuid; public int DevInst; public IntPtr Reserved; }
+        [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid Fmtid; public uint Pid; public PropKey(string g, uint pid) { Fmtid = new Guid(g); Pid = pid; } }
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode)] static extern IntPtr SetupDiGetClassDevsW(IntPtr cls, string enumerator, IntPtr parent, int flags);
+        [DllImport("setupapi.dll")] static extern bool SetupDiEnumDeviceInfo(IntPtr set, int i, ref DevInfo info);
+        [DllImport("setupapi.dll")] static extern bool SetupDiGetDevicePropertyW(IntPtr set, ref DevInfo info, ref PropKey key, out uint type, byte[] buf, int size, out int need, int flags);
+        [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+        static PropKey BatteryKey = new PropKey("104EA319-6EE2-4701-BD47-8DDBF425BBE5", 2);
+        static PropKey NameKey = new PropKey("a45c254e-df1c-4efd-8020-67d146a850e0", 14);
+
+        public static List<KeyValuePair<string, int>> Levels()
+        {
+            var list = new List<KeyValuePair<string, int>>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (string bus in new[] { "BTHENUM", "BTHLE" })
+                {
+                    IntPtr set = SetupDiGetClassDevsW(IntPtr.Zero, bus, IntPtr.Zero, 0x2 | 0x4);
+                    if (set == IntPtr.Zero || set == new IntPtr(-1)) continue;
+                    try
+                    {
+                        var info = new DevInfo { Size = Marshal.SizeOf(typeof(DevInfo)) };
+                        for (int i = 0; SetupDiEnumDeviceInfo(set, i, ref info); i++)
+                        {
+                            uint type; int need; var b = new byte[4];
+                            if (!SetupDiGetDevicePropertyW(set, ref info, ref BatteryKey, out type, b, 4, out need, 0) || need < 1 || b[0] > 100) continue;
+                            var nb = new byte[512];
+                            string name = SetupDiGetDevicePropertyW(set, ref info, ref NameKey, out type, nb, nb.Length, out need, 0) && need > 2 ? Encoding.Unicode.GetString(nb, 0, need - 2) : null;
+                            if (string.IsNullOrWhiteSpace(name)) continue;
+                            name = System.Text.RegularExpressions.Regex.Replace(name, @"\s+(Hands-Free( AG)?|Avrcp Transport|Stereo)$", "").Trim();
+                            if (System.Text.RegularExpressions.Regex.IsMatch(name, "controller|gamepad", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) name = "Controller";
+                            if (seen.Add(name)) list.Add(new KeyValuePair<string, int>(name, b[0]));
+                        }
+                    }
+                    finally { SetupDiDestroyDeviceInfoList(set); }
+                }
+            }
+            catch (Exception e) { Log.Write(e); }
+            return OnlyConnected(list);
+        }
+
+        // Which paired devices are connected right now, from Windows' Bluetooth device watcher. Needed because Windows
+        // keeps the last battery level of paired devices that are switched off, so Levels() alone listed them as
+        // connected. A device that connects shows in the Now Bar (with its battery once Windows has read it).
+        static readonly Dictionary<string, string> names = new Dictionary<string, string>(); // device id -> name
+        static readonly HashSet<string> on = new HashSet<string>(); // ids connected now
+        static readonly Dictionary<string, Guid> boxes = new Dictionary<string, Guid>(); // id -> container id (finds the device's audio endpoints)
+        public static event Action Changed; // a paired device connected, disconnected, was added or removed (on the UI thread)
+        static bool ready; // both watchers finished their first listing (what's connected at start isn't "new")
+        static int listed;
+        static readonly List<DeviceWatcher> watchers = new List<DeviceWatcher>(); // (kept referenced, or they'd stop)
+
+        public static void Watch()
+        {
+            try
+            {
+                foreach (string aqs in new[] { BluetoothDevice.GetDeviceSelectorFromPairingState(true), BluetoothLEDevice.GetDeviceSelectorFromPairingState(true) })
+                {
+                    DeviceWatcher w = DeviceInformation.CreateWatcher(aqs, new[] { "System.Devices.Aep.IsConnected", "System.Devices.Aep.ContainerId" }, DeviceInformationKind.AssociationEndpoint);
+                    w.Added += (x, d) => { Seen(d.Id, d.Name, d.Properties); Tell(); };
+                    w.Updated += (x, u) => Seen(u.Id, null, u.Properties);
+                    w.Removed += (x, u) => { lock (names) { names.Remove(u.Id); on.Remove(u.Id); boxes.Remove(u.Id); } Tell(); };
+                    w.EnumerationCompleted += (x, o) => { lock (names) if (++listed == 2) ready = true; };
+                    watchers.Add(w);
+                    w.Start();
+                }
+            }
+            catch (Exception e) { Log.Write("bluetooth watch: " + e.Message); }
+        }
+
+        static void Seen(string id, string name, IReadOnlyDictionary<string, object> props)
+        {
+            object v, box;
+            if (props != null && props.TryGetValue("System.Devices.Aep.ContainerId", out box) && box is Guid) lock (names) boxes[id] = (Guid)box;
+            if (props == null || !props.TryGetValue("System.Devices.Aep.IsConnected", out v) || !(v is bool)) { if (name != null) lock (names) names[id] = name; return; }
+            string fresh = null;
+            bool was;
+            lock (names)
+            {
+                if (name != null) names[id] = name;
+                was = on.Contains(id);
+                if ((bool)v) on.Add(id); else on.Remove(id);
+                if ((bool)v && !was && ready) names.TryGetValue(id, out fresh);
+            }
+            if (fresh != null) App.Wpf.Dispatcher.BeginInvoke(new Action(() => Announce(fresh)));
+            if (was != (bool)v) Tell();
+        }
+
+        static void Tell() { Action c = Changed; if (c != null) App.Wpf.Dispatcher.BeginInvoke(c); }
+
+        // Paired devices for the Bluetooth menu: id, name, container id, connected now
+        public static List<Tuple<string, string, Guid, bool>> Paired()
+        {
+            lock (names) return names.Select(p => { Guid g; boxes.TryGetValue(p.Key, out g); return Tuple.Create(p.Key, p.Value, g, on.Contains(p.Key)); }).ToList();
+        }
+
+        // Shown a moment after connecting, once Windows has the battery level
+        static void Announce(string name)
+        {
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            t.Tick += (s, e) =>
+            {
+                t.Stop();
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    int level = -1;
+                    foreach (KeyValuePair<string, int> d in Levels()) if (Same(d.Key, name)) level = d.Value;
+                    App.Wpf.Dispatcher.BeginInvoke(new Action(() => { if (NowBar.Current != null) NowBar.Current.Connected(name, level); }));
+                });
+            };
+            t.Start();
+        }
+
+        // Levels() names ("WH-1000XM5", "Controller") against the watcher's ("WH-1000XM5", "Xbox Wireless Controller")
+        public static bool Same(string level, string device)
+        {
+            if (string.IsNullOrEmpty(level) || string.IsNullOrEmpty(device)) return false; // ("x".IndexOf("") is 0: an unnamed device took every battery level)
+            if (level == "Controller") return System.Text.RegularExpressions.Regex.IsMatch(device, "controller|gamepad", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return device.IndexOf(level, StringComparison.OrdinalIgnoreCase) >= 0 || level.IndexOf(device, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // Only the connected ones (until the watcher has its first list, everything Windows reports)
+        static List<KeyValuePair<string, int>> OnlyConnected(List<KeyValuePair<string, int>> list)
+        {
+            lock (names)
+            {
+                if (!ready) return list;
+                var now = on.Where(names.ContainsKey).Select(id => names[id]).ToList();
+                return list.Where(d => now.Any(n => Same(d.Key, n))).ToList();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- Weather (Open-Meteo, no account)
+
+    public class WeatherWidget : WidgetWindow
+    {
+        public override string Key { get { return "weather"; } }
+        protected override void OnClick() { if (Settings.Get("weather_city", "").Length > 0) Catalog.Open("msnweather:"); else Weather.AskCity(); } // no city yet: the click asks for one
+        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { Row("Open Weather", "msnweather:"), new GlassMenu.Row("Change City…", Weather.AskCity) }; }
+        public static WeatherWidget Current;
+        readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMinutes(30) };
+        bool rainTold; // the Now Bar announced the rain that's coming (once per spell)
+
+        public WeatherWidget()
+        {
+            Current = this;
+            tick.Tick += (s, e) => Refresh();
+            tick.Start();
+            Refresh();
+        }
+
+        public void Refresh()
+        {
+            string city = Settings.Get("weather_city", "");
+            if (city.Length == 0) { ShowSetup(); return; }
+            double lat = Settings.Num("weather_lat", 0), lon = Settings.Num("weather_lon", 0);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Weather.Report r = Weather.Fetch(lat, lon);
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    // Offline (e.g. right after sign-in, before Wi-Fi): say so and try again in 2 minutes, not 30
+                    tick.Interval = TimeSpan.FromMinutes(r != null ? 30 : 2);
+                    if (r != null) Show(city, r);
+                    else if (Body.Children.Count == 0) { Body.Children.Add(Header("Weather")); Body.Children.Add(Text(city + ": weather unavailable", 14, Theme.Primary, FontWeights.Normal)); }
+                }));
+            });
+        }
+
+        void ShowSetup()
+        {
+            Body.Children.Clear();
+            Body.Children.Add(Header("Weather"));
+            var t = Text("Click to set your city", 14, Theme.Primary, FontWeights.Normal);
+            Body.Children.Add(t);
+            MouseLeftButtonUp -= Ask;
+            MouseLeftButtonUp += Ask;
+        }
+
+        void Ask(object s, MouseButtonEventArgs e) { if (Settings.Get("weather_city", "").Length == 0) Weather.AskCity(); }
+
+        void Show(string city, Weather.Report r)
+        {
+            Body.Children.Clear();
+            var top = new DockPanel();
+            var big = Text(r.Temp + "°", 44, Theme.Primary, FontWeights.Light);
+            big.Margin = new Thickness(-2, -8, 0, -4);
+            DockPanel.SetDock(big, System.Windows.Controls.Dock.Left);
+            top.Children.Add(big);
+            top.Children.Add(new WeatherIcon { Code = r.Code, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center });
+            Body.Children.Add(Text(city, 14, Theme.Primary, FontWeights.SemiBold));
+            Body.Children.Add(top);
+            Body.Children.Add(Text(Weather.Describe(r.Code) + "   H:" + r.High[0] + "°  L:" + r.Low[0] + "°", 12.5, Theme.Secondary, FontWeights.Normal));
+            // The glass takes the sky's colour at the city's time of day; rain due within the hour gets a line (and the Now Bar says it once)
+            DateTime cityNow = DateTime.UtcNow + r.Offset;
+            TimeSpan rise, set;
+            if (TimeSpan.TryParse(r.Sunrise, out rise) && TimeSpan.TryParse(r.Sunset, out set)) ArtColors.Tint(Sheet, Radius, Weather.Sky(cityNow.TimeOfDay, rise, set), 0.7);
+            int rain = Weather.RainIn(r.WetNow, cityNow, r.Slots, r.Rain);
+            if (rain >= 0)
+            {
+                var line = Text("☂  " + Weather.RainLine(rain), 12.5, Theme.Primary, FontWeights.SemiBold);
+                line.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI Symbol");
+                line.Margin = new Thickness(0, 4, 0, 0);
+                Body.Children.Add(line);
+                if (!rainTold && NowBar.Current != null) NowBar.Current.Rain(Weather.RainLine(rain));
+                rainTold = true;
+                tick.Interval = TimeSpan.FromMinutes(5); // (keeps the minutes current while it's coming)
+            }
+            else if (r.WetNow < 0.1) rainTold = false; // the spell is over (or never came): the next one is told again
+            var more = Text("Feels " + r.Feels + "°   UV " + r.Uv + (r.Aqi >= 0 ? "   AQI " + r.Aqi + " " + Weather.AirWord(r.Aqi) : ""), 12, Theme.Secondary, FontWeights.Normal);
+            more.Margin = new Thickness(0, 4, 0, 0);
+            Body.Children.Add(more);
+            if (r.Sunrise.Length > 0) Body.Children.Add(Text("Sunrise " + r.Sunrise + "   Sunset " + r.Sunset, 12, Theme.Secondary, FontWeights.Normal));
+            var days = new UniformGrid { Columns = 4, Margin = new Thickness(0, 12, 0, 0) };
+            for (int i = 1; i < Math.Min(5, r.High.Length); i++)
+            {
+                var col = new StackPanel();
+                var dn = Text(DateTime.Today.AddDays(i).ToString("ddd", CultureInfo.CurrentCulture), 11.5, Theme.Secondary, FontWeights.SemiBold);
+                var ds = Text(Weather.Symbol(r.Codes[i]), 16, Theme.Primary, FontWeights.Normal);
+                ds.FontFamily = new FontFamily("Segoe UI Symbol");
+                var dt = Text(r.High[i] + "° " + r.Low[i] + "°", 11.5, Theme.Primary, FontWeights.Normal);
+                foreach (TextBlock tb in new[] { dn, ds, dt }) { tb.HorizontalAlignment = HorizontalAlignment.Center; col.Children.Add(tb); }
+                days.Children.Add(col);
+            }
+            Body.Children.Add(days);
+        }
+    }
+
+    // The weather as a small moving drawing: sun rays turning, clouds drifting, rain or snow falling, lightning.
+    // Each frame redraws the whole see-through widget, so: 10 fps, and only while it can be seen (not with the screen
+    // off, a fullscreen app in front, or a window over the widget)
+    public class WeatherIcon : FrameworkElement
+    {
+        public int Code;
+        readonly DispatcherTimer frames = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        readonly DateTime born = DateTime.UtcNow;
+        bool running;
+        int n;
+        static readonly Brush Sun = Freeze(new SolidColorBrush(Color.FromRgb(255, 204, 0))), Blue = Freeze(new SolidColorBrush(Color.FromRgb(100, 190, 255)));
+        static readonly Pen Ray = Freeze(new Pen(Sun, 2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round }), Rain = Freeze(new Pen(Blue, 1.6) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round });
+        static readonly Geometry Puff = Freeze(Shape()), Bolt = Freeze(Geometry.Parse("M24,23 L19,32 L23,32 L20,40 L28,29 L24,29 L27,23 Z"));
+        static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
+
+        // A cloud about 30 x 18 around (0, 0), flat at the bottom
+        static Geometry Shape()
+        {
+            var g = new GeometryGroup { FillRule = FillRule.Nonzero };
+            g.Children.Add(new EllipseGeometry(new Point(-6, 2), 7, 7));
+            g.Children.Add(new EllipseGeometry(new Point(3, -2), 9, 9));
+            g.Children.Add(new EllipseGeometry(new Point(10, 3), 6, 6));
+            g.Children.Add(new RectangleGeometry(new Rect(-13, 1, 29, 8), 4, 4));
+            return g;
+        }
+
+        public WeatherIcon()
+        {
+            Width = 46; Height = 40;
+            frames.Tick += (s, e) => Tick();
+            IsVisibleChanged += (s, e) => { if (IsVisible) { running = false; frames.Start(); } };
+        }
+
+        void Tick()
+        {
+            if (!IsVisible) { frames.Stop(); return; } // (hidden or replaced: starts again when shown)
+            // Checked every 3 s, not every frame (looking for covering windows walks them all)
+            if (!running || ++n % 30 == 0)
+            {
+                var w = Window.GetWindow(this) as GlassWindow;
+                RECT r;
+                running = Spectrum.ScreenIsOn && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront() && w != null && Native.GetWindowRect(w.Handle, out r) && (Widgets.OnTop || !Dock.Covered(r));
+                frames.Interval = TimeSpan.FromMilliseconds(running ? 100 : 3000);
+            }
+            if (running) InvalidateVisual();
+        }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            double t = (DateTime.UtcNow - born).TotalSeconds;
+            int c = Code;
+            bool snow = c >= 71 && c <= 77 || c == 85 || c == 86, storm = c >= 95, wet = c >= 51 && !snow;
+            if (c == 0) { DrawSun(dc, new Point(23, 20), 8.5, t); return; }
+            if (c <= 2) { DrawSun(dc, new Point(29, 14), 6.5, t); Cloud(dc, 17 + 2.5 * Math.Sin(t * 0.6), 24, 0.85, Theme.Primary); return; }
+            if (!wet && !snow) // cloudy, fog
+            {
+                Cloud(dc, 27 + 3 * Math.Sin(t * 0.4), 15, 0.75, Theme.Secondary);
+                Cloud(dc, 19 + 3 * Math.Sin(t * 0.55 + 2), 24, 0.95, Theme.Primary);
+                return;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                double x = 14 + i * 6, p = (t / (snow ? 2.4 : 0.9) + i * 0.27) % 1, y = 22 + p * 15;
+                dc.PushOpacity(1 - p);
+                if (snow) dc.DrawEllipse(Theme.Primary, null, new Point(x + 1.5 * Math.Sin(t * 2 + i), y), 1.7, 1.7);
+                else dc.DrawLine(Rain, new Point(x, y), new Point(x - 1, y + 4));
+                dc.Pop();
+            }
+            if (storm && t % 3.2 < 0.25) dc.DrawGeometry(Sun, null, Bolt); // a flash every few seconds
+            Cloud(dc, 23 + 1.5 * Math.Sin(t * 0.5), 14, 0.95, Theme.Primary);
+        }
+
+        static void DrawSun(DrawingContext dc, Point at, double r, double t)
+        {
+            dc.DrawEllipse(Sun, null, at, r, r);
+            double turn = t * 0.25; // radians a second: slow
+            for (int i = 0; i < 8; i++)
+            {
+                double a = turn + i * Math.PI / 4, cos = Math.Cos(a), sin = Math.Sin(a);
+                dc.DrawLine(Ray, new Point(at.X + cos * (r + 3), at.Y + sin * (r + 3)), new Point(at.X + cos * (r + 6), at.Y + sin * (r + 6)));
+            }
+        }
+
+        static void Cloud(DrawingContext dc, double x, double y, double scale, Brush fill)
+        {
+            dc.PushTransform(new MatrixTransform(scale, 0, 0, scale, x, y));
+            dc.DrawGeometry(fill, null, Puff);
+            dc.Pop();
+        }
+    }
+
+    public static class Weather
+    {
+        public class Report
+        {
+            public int Temp, Code, Feels, Uv, Aqi = -1; public int[] High, Low, Codes; public string Sunrise, Sunset;
+            public TimeSpan Offset; public double WetNow; public DateTime[] Slots; public double[] Rain; // the city's UTC offset; rain now and in 15-minute slots (mm)
+        }
+
+        static Weather() { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } // TLS 1.2
+
+        // US AQI bands, in words
+        public static string AirWord(int aqi) { return aqi <= 50 ? "Good" : aqi <= 100 ? "Moderate" : aqi <= 150 ? "Unhealthy for some" : aqi <= 200 ? "Unhealthy" : aqi <= 300 ? "Very unhealthy" : "Hazardous"; }
+
+        static Dictionary<string, object> Get(string url)
+        {
+            using (var wc = new WebClient { Encoding = Encoding.UTF8 })
+            {
+                wc.Headers[HttpRequestHeader.UserAgent] = "Glass-desktop-widget";
+                string json = wc.DownloadString(url);
+                return new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            }
+        }
+
+        static string Num(double d) { return d.ToString("0.####", CultureInfo.InvariantCulture); }
+
+        public static Report Fetch(double lat, double lon)
+        {
+            try
+            {
+                var d = Get("https://api.open-meteo.com/v1/forecast?latitude=" + Num(lat) + "&longitude=" + Num(lon) +
+                    "&current=temperature_2m,weather_code,apparent_temperature,uv_index,precipitation&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
+                    "&minutely_15=precipitation&forecast_minutely_15=8&timezone=auto&forecast_days=5");
+                var cur = (Dictionary<string, object>)d["current"];
+                var daily = (Dictionary<string, object>)d["daily"];
+                Func<string, int[]> arr = k => ((System.Collections.ArrayList)daily[k]).Cast<object>().Select(o => (int)Math.Round(Convert.ToDouble(o, CultureInfo.InvariantCulture))).ToArray();
+                Func<object, int> num = o => (int)Math.Round(Convert.ToDouble(o, CultureInfo.InvariantCulture));
+                Func<string, string> clock = k => { string iso = ((System.Collections.ArrayList)daily[k])[0] as string; return iso != null && iso.Length >= 16 ? iso.Substring(11, 5) : ""; };
+                var r = new Report
+                {
+                    Temp = num(cur["temperature_2m"]), Code = Convert.ToInt32(cur["weather_code"], CultureInfo.InvariantCulture),
+                    Feels = num(cur["apparent_temperature"]), Uv = num(cur["uv_index"]), Sunrise = clock("sunrise"), Sunset = clock("sunset"),
+                    High = arr("temperature_2m_max"), Low = arr("temperature_2m_min"), Codes = arr("weather_code")
+                };
+                // Rain in the next two hours (15-minute slots, the city's clock); the card still shows without it
+                try
+                {
+                    r.Offset = TimeSpan.FromSeconds(Convert.ToDouble(d["utc_offset_seconds"], CultureInfo.InvariantCulture));
+                    r.WetNow = Convert.ToDouble(cur["precipitation"] ?? 0, CultureInfo.InvariantCulture);
+                    var m = (Dictionary<string, object>)d["minutely_15"];
+                    r.Slots = ((System.Collections.ArrayList)m["time"]).Cast<object>().Select(o => DateTime.ParseExact((string)o, "yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture)).ToArray();
+                    r.Rain = ((System.Collections.ArrayList)m["precipitation"]).Cast<object>().Select(o => Convert.ToDouble(o ?? 0, CultureInfo.InvariantCulture)).ToArray();
+                }
+                catch (Exception e) { Log.Write("weather rain: " + e.Message); r.Slots = null; }
+                // Air quality comes from Open-Meteo's sister service; the card still shows without it
+                try { r.Aqi = num(((Dictionary<string, object>)Get("https://air-quality-api.open-meteo.com/v1/air-quality?latitude=" + Num(lat) + "&longitude=" + Num(lon) + "&current=us_aqi")["current"])["us_aqi"]); }
+                catch { } // (often down for a while; the card just leaves it out, no need to fill the error log)
+                return r;
+            }
+            catch (System.Net.WebException) { return null; } // offline or the service is busy: tries again in 2 minutes
+            catch (Exception e) { Log.Write("weather: " + e.Message); return null; }
+        }
+
+        // Looks up a city name; returns (name, lat, lon) or null
+        public static Tuple<string, double, double> Geocode(string city)
+        {
+            try
+            {
+                var d = Get("https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&name=" + Uri.EscapeDataString(city));
+                if (!d.ContainsKey("results")) return null;
+                var r = (Dictionary<string, object>)((System.Collections.ArrayList)d["results"])[0];
+                return Tuple.Create((string)r["name"], Convert.ToDouble(r["latitude"], CultureInfo.InvariantCulture), Convert.ToDouble(r["longitude"], CultureInfo.InvariantCulture));
+            }
+            catch (Exception e) { Log.Write("geocode: " + e.Message); return null; }
+        }
+
+        public static void AskCity()
+        {
+            var w = new CityPrompt();
+            w.Show();
+            Native.SetForegroundWindow(w.Handle);
+            w.Activate();
+        }
+
+        public static string Symbol(int code)
+        {
+            if (code == 0) return "☀";                    // ☀
+            if (code <= 2) return "⛅";                    // ⛅
+            if (code == 3 || code == 45 || code == 48) return "☁"; // ☁
+            if (code >= 71 && code <= 77 || code == 85 || code == 86) return "❄"; // ❄
+            if (code >= 95) return "⚡";                   // ⚡
+            return "☂";                                   // ☂ rain / drizzle / showers
+        }
+
+        // Minutes until rain starts within the hour, or -1 (none coming, or it's raining already). Open-Meteo's
+        // 15-minute slot at time T holds the rain of the 15 minutes before T. 0.1 mm is the least that counts as rain
+        public static int RainIn(double nowMm, DateTime now, DateTime[] slots, double[] mm)
+        {
+            if (nowMm >= 0.1 || slots == null || mm == null) return -1;
+            for (int i = 0; i < Math.Min(slots.Length, mm.Length); i++)
+            {
+                DateTime from = slots[i].AddMinutes(-15);
+                if (slots[i] <= now) continue; // over already
+                if (from > now.AddMinutes(60)) break;
+                if (mm[i] >= 0.1) return Math.Max(0, (int)Math.Round((from - now).TotalMinutes));
+            }
+            return -1;
+        }
+
+        public static string RainLine(int min) { return min < 5 ? "Rain starting in a few minutes" : "Rain starting in ~" + (min + 2) / 5 * 5 + " min"; }
+
+        // The glass's sky: deep navy at night, blue by day, warm orange and pink within an hour of sunrise or sunset
+        public static Color[] Sky(TimeSpan now, TimeSpan rise, TimeSpan set)
+        {
+            bool day = now > rise && now < set;
+            Color a = day ? Color.FromRgb(40, 130, 255) : Color.FromRgb(20, 34, 90), b = day ? Color.FromRgb(110, 190, 255) : Color.FromRgb(46, 28, 96);
+            double glow = Math.Max(0, 1 - Math.Min(Math.Abs((now - rise).TotalMinutes), Math.Abs((now - set).TotalMinutes)) / 60);
+            return new[] { ArtColors.Blend(a, Color.FromRgb(255, 140, 60), glow), ArtColors.Blend(b, Color.FromRgb(255, 80, 140), glow) };
+        }
+
+        // --shot self-check: rain due in 23 min is told (as ~25), not when it's raining already, past the hour, under 0.1 mm
+        // or only in a slot that's over; the slot holding now counts as "a few minutes"; noon is blue, dusk warm, night dark
+        public static string Check()
+        {
+            var t0 = new DateTime(2026, 12, 4, 10, 0, 0);
+            DateTime[] slots = Enumerable.Range(0, 8).Select(i => t0.AddMinutes(15 * i)).ToArray(); // 10:00 .. 11:45
+            DateTime now = t0.AddMinutes(7);
+            Func<double, double[], int> at = (wet, mm) => RainIn(wet, now, slots, mm);
+            int[] got =
+            {
+                at(0, new[] { 0, 0, 0, 0.4, 0, 0, 0, 0 }),   // 10:30-10:45: in 23 min
+                at(0.5, new[] { 0, 0, 0, 0.4, 0, 0, 0, 0 }), // raining now
+                at(0, new[] { 0, 0, 0, 0, 0, 0, 0.3, 0 }),   // 11:15: past the hour
+                at(0, new[] { 0.05, 0, 0.09, 0, 0, 0, 0, 0 }), // a trace
+                at(0, new[] { 0.3, 0, 0, 0, 0, 0, 0, 0 }),   // 9:45-10:00, over
+                at(0, new[] { 0, 0.2, 0, 0, 0, 0, 0, 0 }),   // 10:00-10:15, now
+            };
+            int[] want = { 23, -1, -1, -1, -1, 0 };
+            TimeSpan rise = new TimeSpan(6, 30, 0), set = new TimeSpan(17, 40, 0);
+            Color noon = Sky(new TimeSpan(12, 0, 0), rise, set)[0], dusk = Sky(new TimeSpan(17, 50, 0), rise, set)[0], night = Sky(new TimeSpan(23, 0, 0), rise, set)[0];
+            bool ok = got.SequenceEqual(want) && RainLine(23) == "Rain starting in ~25 min" && RainLine(0) == "Rain starting in a few minutes" &&
+                noon.B > noon.R && dusk.R > dusk.B && night.R + night.G + night.B < 200;
+            return (ok ? "PASS" : "FAIL [" + string.Join(",", got) + "]") + " weather rain alert and sky check";
+        }
+
+        public static string Describe(int code)
+        {
+            if (code == 0) return "Clear";
+            if (code <= 2) return "Partly cloudy";
+            if (code == 3) return "Cloudy";
+            if (code == 45 || code == 48) return "Fog";
+            if (code >= 51 && code <= 57) return "Drizzle";
+            if (code >= 61 && code <= 67) return "Rain";
+            if (code >= 71 && code <= 77) return "Snow";
+            if (code >= 80 && code <= 82) return "Showers";
+            if (code == 85 || code == 86) return "Snow showers";
+            if (code >= 95) return "Thunderstorm";
+            return "";
+        }
+
+        class CityPrompt : GlassWindow
+        {
+            readonly TextBox box = new TextBox();
+            readonly TextBlock status;
+
+            public CityPrompt()
+            {
+                Topmost = true;
+                GlassWidth = 360;
+                SizeToContent = SizeToContent.Height;
+                Milk = -0.12;
+                Soften = 8;
+                WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                var col = new StackPanel { Margin = new Thickness(20, 16, 20, 18) };
+                col.Children.Add(new TextBlock { Text = "Weather city", FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, Margin = new Thickness(0, 0, 0, 10) });
+                box.FontFamily = Theme.Text; box.FontSize = 15; box.Foreground = Theme.Primary; box.CaretBrush = Theme.Primary;
+                box.Background = Theme.Fill; box.BorderBrush = Theme.Faint; box.Padding = new Thickness(8, 5, 8, 6);
+                box.Text = Settings.Get("weather_city", "");
+                col.Children.Add(box);
+                status = new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 8, 0, 0), Text = "Type a city, then press Enter. Esc cancels." };
+                col.Children.Add(status);
+                Root.Children.Add(col);
+                Loaded += (s, e) => { Keyboard.Focus(box); box.SelectAll(); SpringIn(0.95); };
+                PreviewKeyDown += (s, e) =>
+                {
+                    if (e.Key == Key.Escape) Close();
+                    if (e.Key != Key.Enter) return;
+                    string q = box.Text.Trim();
+                    if (q.Length == 0) return;
+                    status.Text = "Looking it up…";
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        var hit = Geocode(q);
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (hit == null) { status.Text = "Couldn't find that city. Try another spelling."; return; }
+                            Settings.Set("weather_city", hit.Item1);
+                            Settings.Set("weather_lat", hit.Item2);
+                            Settings.Set("weather_lon", hit.Item3);
+                            if (WeatherWidget.Current != null) WeatherWidget.Current.Refresh();
+                            Close();
+                        }));
+                    });
+                };
+            }
+        }
+    }
+}

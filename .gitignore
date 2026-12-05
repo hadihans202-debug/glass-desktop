@@ -1,0 +1,22 @@
+# Local-only notes (personal details) and the shared AI work log
+HANDOFF.md
+WORKLOG.md
+GLASS-PLAN.md
+
+# Built apps, runtime settings, state and logs
+*.exe
+*.log
+*.reg
+*.tmp
+state.txt
+battery-stats.txt
+glass-settings*.txt
+
+# Old source snapshots and setting backups (git history replaces them)
+glass-backup/
+startup-backup/
+windowfx-backup/
+ModePicker.before-*.cs
+
+# Screenshot-test output
+shots*/

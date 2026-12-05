@@ -1,0 +1,1032 @@
+// Glass: a macOS 27 "Golden Gate"-style dock, Spotlight, Apps grid and desktop widgets for Windows 11.
+// Own process, no injection. Real live frosted glass (acrylic) on its own windows, spring animations.
+// Settings live next to the exe in glass-settings.txt.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+namespace Glass
+{
+    // ---------------------------------------------------------------- settings / log
+
+    public static class Settings
+    {
+        public static readonly string Dir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
+        static readonly string FilePath = Path.Combine(Dir, "glass-settings.txt");
+        static Dictionary<string, string> values;
+        static readonly object gate = new object(); // read from background threads too (games scan, crash handler)
+        static bool unread; // the file exists but couldn't be read: never write over it (that would wipe every setting)
+
+        static Dictionary<string, string> ReadSettings(string path, Dictionary<string, string> pending)
+        {
+            var disk = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string[] lines;
+            try { lines = File.ReadAllLines(path, Encoding.UTF8); }
+            catch (FileNotFoundException) { lines = new string[0]; }
+            foreach (string line in lines)
+            {
+                int i = line.IndexOf('=');
+                if (i > 0 && !line.StartsWith("#")) disk[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
+            }
+            if (pending != null) foreach (var entry in pending) disk[entry.Key] = entry.Value;
+            return disk;
+        }
+
+        static void Reload(int attempts)
+        {
+            if (values == null) values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            unread = true;
+            for (int i = 0; i < attempts; i++)
+            {
+                try { values = ReadSettings(FilePath, values); unread = false; return; }
+                catch (Exception e) { if (i + 1 == attempts) Log.Write(e); else System.Threading.Thread.Sleep(300); }
+            }
+        }
+
+        public static string Get(string key, string def)
+        {
+            lock (gate)
+            {
+                if (values == null) Reload(3);
+                string v;
+                return values.TryGetValue(key, out v) ? v : def;
+            }
+        }
+
+        public static bool On(string key, bool def) { return Get(key, def ? "1" : "0") == "1"; }
+        public static double Num(string key, double def)
+        {
+            double d;
+            return double.TryParse(Get(key, ""), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d) ? d : def;
+        }
+
+        public static void Set(string key, string value)
+        {
+            lock (gate)
+            {
+                if (values == null) Reload(3);
+                else if (unread) Reload(1);
+                values[key] = value;
+                if (!unread) Save(values);
+            }
+        }
+
+        // The banner registry changes must not start until their recovery list is on disk.
+        public static bool TrySetPersisted(string key, string value)
+        {
+            lock (gate)
+            {
+                if (values == null) Reload(3);
+                else if (unread) Reload(1);
+                if (unread) return false;
+                var next = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);
+                next[key] = value;
+                if (!Save(next)) return false;
+                values = next;
+                return true;
+            }
+        }
+
+        static bool Save(Dictionary<string, string> snapshot)
+        {
+            try
+            {
+                var sb = new StringBuilder("# Glass settings (key=value). Edit while Glass is closed, or use the tray menu.\r\n");
+                foreach (var kv in snapshot.OrderBy(k => k.Key)) sb.Append(kv.Key).Append('=').Append(kv.Value).Append("\r\n");
+                string tmp = FilePath + ".tmp";
+                byte[] bytes = new UTF8Encoding(false).GetBytes(sb.ToString());
+                using (var f = new FileStream(tmp, FileMode.Create, FileAccess.Write)) { f.Write(bytes, 0, bytes.Length); f.Flush(true); } // (on disk before the swap: a power cut could leave a zeroed file)
+                if (File.Exists(FilePath)) File.Replace(tmp, FilePath, FilePath + ".bak"); else File.Move(tmp, FilePath);
+                return true;
+            }
+            catch (Exception e) { Log.Write(e); return false; }
+        }
+
+        public static string RecoveryCheck()
+        {
+            string temp = Path.Combine(Path.GetTempPath(), "Glass-settings-check-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                File.WriteAllLines(temp, new[] { "keep=disk", "change=old" });
+                var pending = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { "change", "new" } };
+                bool blocked = false;
+                using (File.Open(temp, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    try { ReadSettings(temp, pending); }
+                    catch (IOException) { blocked = true; }
+                }
+                var merged = ReadSettings(temp, pending);
+                return (blocked && merged["keep"] == "disk" && merged["change"] == "new" ? "PASS" : "FAIL") +
+                    " settings recovery: merge session changes after a file lock clears";
+            }
+            finally { File.Delete(temp); }
+        }
+
+        public static void Set(string key, double v) { Set(key, v.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)); }
+    }
+
+    public static class Log
+    {
+        public static void Write(object e)
+        {
+            try
+            {
+                string path = Path.Combine(Settings.Dir, "glass-errors.log");
+                if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024) { File.Copy(path, path + ".old", true); File.Delete(path); } // kept to ~1 MB (+ the one before)
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + e + "\r\n");
+            }
+            catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- look
+
+    public static class Theme
+    {
+        public static readonly FontFamily Text = new FontFamily("Segoe UI Variable Text, Segoe UI");
+        public static readonly FontFamily Display = new FontFamily("Segoe UI Variable Display, Segoe UI");
+        // Text and fills: white on dark glass, dark on light glass. Not frozen: Appearance changes their colour in
+        // place, and every window using them follows at once
+        public static readonly SolidColorBrush Primary = new SolidColorBrush(), Secondary = new SolidColorBrush(), Faint = new SolidColorBrush(),
+            Fill = new SolidColorBrush(), FillHover = new SolidColorBrush(), FillHover2 = new SolidColorBrush(), Bar = new SolidColorBrush(), // Bar: the menu bar
+            BarInk = new SolidColorBrush(); // the menu bar's text and icons: soft ~80% white on the dark bar (less OLED wear, all day on screen)
+        public static bool Light { get; private set; }
+
+        static Theme() { SetLight(false); }
+
+        public static void SetLight(bool light)
+        {
+            Light = light;
+            byte c = light ? (byte)20 : (byte)255; // the ink: near-black or white
+            Primary.Color = Color.FromArgb(light ? (byte)235 : (byte)240, c, c, (byte)(light ? 26 : 255));
+            Secondary.Color = Color.FromArgb(light ? (byte)150 : (byte)160, c, c, c);
+            Faint.Color = Color.FromArgb(light ? (byte)80 : (byte)90, c, c, c);
+            Fill.Color = Color.FromArgb(light ? (byte)18 : (byte)26, c, c, c);
+            FillHover.Color = Color.FromArgb(light ? (byte)32 : (byte)46, c, c, c);
+            FillHover2.Color = Color.FromArgb(light ? (byte)52 : (byte)76, c, c, c); // hover on something already light
+            Bar.Color = light ? Color.FromRgb(236, 236, 240) : Colors.Black;
+            BarInk.Color = light ? Primary.Color : Color.FromRgb(205, 205, 208);
+        }
+        public static readonly Brush Selected = Freeze(new SolidColorBrush(Color.FromArgb(70, 120, 170, 255)));
+        public static readonly Brush Accent = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
+        public static readonly Brush Green = Freeze(new SolidColorBrush(Color.FromRgb(48, 209, 88)));
+        public static readonly Brush Amber = Freeze(new SolidColorBrush(Color.FromRgb(255, 179, 64)));
+
+        static Brush Freeze(Brush b) { b.Freeze(); return b; }
+
+        // Soft highlight while the mouse is over b (rest = its normal background)
+        public static Border Hover(Border b, Brush rest)
+        {
+            b.Background = rest;
+            b.MouseEnter += (s, e) => b.Background = FillHover;
+            b.MouseLeave += (s, e) => b.Background = rest;
+            return b;
+        }
+    }
+
+    // Damped spring: fast start, ~4% overshoot, settles (like SwiftUI's default spring)
+    public class Spring : EasingFunctionBase
+    {
+        public Spring() { EasingMode = EasingMode.EaseIn; }
+        protected override double EaseInCore(double t) { return 1 - Math.Exp(-7 * t) * Math.Cos(7 * t); }
+        protected override Freezable CreateInstanceCore() { return new Spring(); }
+    }
+
+    // ---------------------------------------------------------------- glass window base
+
+    // A Liquid Glass window: the glass itself is drawn by LiquidEffect over a capture of what's behind the
+    // window; Root (inside a margin that holds the shadow) is where content goes and defines the glass shape.
+    public class GlassWindow : Window
+    {
+        public IntPtr Handle { get; private set; }
+        protected readonly Grid Root = new Grid { VerticalAlignment = VerticalAlignment.Top };
+        protected readonly Border Sheet = new Border();
+        readonly Grid frame = new Grid();
+        // A Border painted with the captured picture, not an Image: an Image counts its picture's size toward the window's,
+        // so every capture made auto-sized windows bigger (widgets grew to 915 px tall, menus to the screen width)
+        readonly Border backdrop = new Border();
+        readonly LiquidEffect glass = new LiquidEffect();
+        readonly Border sheen = new Border { IsHitTestVisible = false, Opacity = 0 };
+        readonly RadialGradientBrush sheenBrush;
+        readonly ScaleTransform scale = new ScaleTransform(1, 1);
+        readonly DispatcherTimer live = new DispatcherTimer(DispatcherPriority.Background),
+            resized = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(200) };
+        internal double BackdropOffset;
+        protected bool NoActivate, ClickThrough, RoundCorners = true;
+        protected double Radius = 22, Milk = -0.05, LiveSeconds, Highlight = 0.55;  // Milk: >0 lighter, <0 darker glass (contrast for text); Highlight: rim light
+        protected int Soften = 3;                                // backdrop blur: capture downscale factor
+        public const double Shadow = 26;
+
+        public GlassWindow()
+        {
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            ResizeMode = ResizeMode.NoResize;
+            ShowInTaskbar = false;
+            Background = Brushes.Transparent;
+            UseLayoutRounding = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
+
+            Root.Children.Add(Sheet);
+            // Liquid-glass light: a soft highlight that follows the mouse while it's over the window
+            sheenBrush = new RadialGradientBrush { RadiusX = 0.55, RadiusY = 1.2, GradientOrigin = new Point(0.5, 0), Center = new Point(0.5, 0) };
+            sheenBrush.GradientStops.Add(new GradientStop(Color.FromArgb(30, 255, 255, 255), 0));
+            sheenBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1));
+            sheen.Background = sheenBrush;
+            Root.Children.Add(sheen);
+
+            RenderOptions.SetBitmapScalingMode(backdrop, BitmapScalingMode.Linear);
+            backdrop.Effect = glass;
+            frame.Children.Add(backdrop);
+            frame.Children.Add(Root);
+            frame.RenderTransformOrigin = new Point(0.5, 0.5);
+            frame.RenderTransform = scale;
+            Content = frame;
+
+            Root.SizeChanged += (s, e) => PlaceGlass();
+            SizeChanged += (s, e) => { PlaceGlass(); if (IsVisible) QueueBackdrop(); };
+            resized.Tick += (s, e) => { resized.Stop(); if (IsVisible) Refresh(); };
+            // Skipped while something covers the window (a maximized app over a widget): nothing to see, and each
+            // capture briefly stalls the UI thread (the dock's magnification would hitch)
+            live.Tick += (s, e) =>
+            {
+                var interval = TimeSpan.FromSeconds(LiveSeconds);
+                if (live.Interval != interval) live.Interval = interval;
+                if (IsVisible && Spectrum.ScreenIsOn && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront()) Refresh(); // (the second: Glass's own Apps grid / Mission Control, which Fullscreen() doesn't count)
+            };
+            Loaded += (s, e) =>
+            {
+                Root.Margin = new Thickness(RoundCorners ? Shadow : 0);
+                sheen.CornerRadius = new CornerRadius(RoundCorners ? Radius : 0);
+                ApplyLight();
+                // The first glass is read right away, before anything of this window is on screen (only queued, it came
+                // 200-420 ms late: menus showed their toggles before their glass). The queued read still refreshes it.
+                if (backdrop.Background == null) CaptureNow(false);
+                QueueBackdrop();
+                if (LiveSeconds > 0) { live.Interval = TimeSpan.FromSeconds(LiveSeconds + BackdropOffset); live.Start(); }
+            };
+            IsVisibleChanged += (s, e) => { if (IsVisible && IsLoaded) QueueBackdrop(); };
+
+            MouseMove += (s, e) =>
+            {
+                if (!Highlights || Root.ActualWidth <= 0) return;
+                Point p = e.GetPosition(Root);
+                var c = new Point(p.X / Root.ActualWidth, p.Y / Math.Max(1, Root.ActualHeight));
+                sheenBrush.Center = c;
+                sheenBrush.GradientOrigin = c;
+            };
+            MouseEnter += (s, e) => { if (Highlights) Fade(sheen, 1, 220); };
+            MouseLeave += (s, e) => Fade(sheen, 0, 380);
+        }
+
+        public static bool Highlights = true;
+
+        // The Glass slider (Control Center): 0 = clear (no tint at all), 0.5 = as designed, 1 = tinted (0.35 darker)
+        public static double Tint = Settings.Num("glass_tint", 0.5);
+        public static double Mix(double milk)
+        {
+            if (Theme.Light) milk = Math.Abs(milk) + 0.42; // light appearance: milky white glass (dark text sits on it)
+            return Tint <= 0.5 ? milk * Tint * 2 : milk + (Theme.Light ? 0.25 : -0.35) * (Tint - 0.5) * 2;
+        }
+
+        void ApplyLight()
+        {
+            var l = (System.Windows.Media.Media3D.Point4D)glass.GetValue(LiquidEffect.LightProperty);
+            l.W = Mix(Milk);
+            l.Z = Highlight;
+            glass.SetValue(LiquidEffect.LightProperty, l);
+        }
+
+        static DispatcherTimer saveTint;
+
+        // Every open glass window (and the dock) follows the slider while it moves
+        public static void SetTint(double t)
+        {
+            Tint = Math.Max(0, Math.Min(1, t));
+            if (saveTint == null) { saveTint = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) }; saveTint.Tick += (s, e) => { saveTint.Stop(); Settings.Set("glass_tint", Tint); }; }
+            saveTint.Stop(); saveTint.Start(); // saved once the slider rests, not on every pixel of a drag
+            foreach (Window w in App.Wpf.Windows) { var g = w as GlassWindow; if (g != null && g.IsLoaded) g.ApplyLight(); }
+            if (App.Dock != null) App.Dock.ApplyTint();
+        }
+
+        // Width of the glass itself (the window is wider by the shadow margin on each side)
+        public double GlassWidth { set { Width = value + 2 * Shadow; } }
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            Handle = new WindowInteropHelper(this).Handle;
+            Native.ToolStyle(Handle, NoActivate, ClickThrough);
+            if (PassOutside)
+                HwndSource.FromHwnd(Handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
+                {
+                    if (msg != 0x84 || !IsLoaded) return IntPtr.Zero; // WM_NCHITTEST
+                    long v = l.ToInt64();
+                    Point p = Root.PointFromScreen(new Point((short)(v & 0xFFFF), (short)((v >> 16) & 0xFFFF)));
+                    if (HitArea.Contains(p)) return IntPtr.Zero;
+                    handled = true;
+                    return new IntPtr(-1); // HTTRANSPARENT: the window below (in Glass) gets it
+                });
+        }
+
+        protected bool CustomShape; // the window moves its own glass shape (the Now Bar card's morph)
+
+        // Menus and the Now Bar card: clicks outside the glass itself (the see-through shadow edge, or the empty part
+        // of a window bigger than its glass) go to Glass's windows underneath, i.e. the menu bar icons right next to
+        // an open menu (the shadow edge overlapped them and swallowed the clicks)
+        protected bool PassOutside;
+        protected virtual Rect HitArea { get { return new Rect(0, 0, Root.ActualWidth, Root.ActualHeight); } }
+
+        // The glass shape at r (in Root's coordinates) with corner radius, for windows that animate it themselves
+        protected void PlaceGlassAt(Rect r, double radius)
+        {
+            // (called from Loaded, the shadow margin isn't laid out yet: the glass landed 26 px up-left of a banner's text)
+            if (!Root.IsMeasureValid || !Root.IsArrangeValid) UpdateLayout();
+            Point at = Root.TranslatePoint(new Point(0, 0), frame);
+            glass.Place(frame.ActualWidth, frame.ActualHeight, new Rect(at.X + r.X, at.Y + r.Y, Math.Max(1, r.Width), Math.Max(1, r.Height)), radius, true);
+        }
+
+        void PlaceGlass()
+        {
+            if (CustomShape || ActualWidth <= 0 || Root.ActualWidth <= 0) return;
+            Point at = Root.TranslatePoint(new Point(0, 0), frame);
+            glass.Place(frame.ActualWidth, frame.ActualHeight, new Rect(at, new Size(Root.ActualWidth, Root.ActualHeight)), RoundCorners ? Radius : 0, RoundCorners);
+        }
+
+        // No app window overlaps this one anywhere (widgets sit under every app, so even a corner of a window
+        // would end up copied into the glass; checking only the middle let that happen)
+        bool OnTop()
+        {
+            RECT r;
+            return Native.GetWindowRect(Handle, out r) && !Dock.Covered(r);
+        }
+
+        DateTime openingUntil;
+        protected Brush BackdropFill { get { return backdrop.Background; } set { backdrop.Background = value; } }
+
+        protected void QueueBackdrop()
+        {
+            resized.Stop();
+            resized.Interval = TimeSpan.FromMilliseconds(Math.Max(200, (openingUntil - DateTime.UtcNow).TotalMilliseconds));
+            resized.Start();
+        }
+
+        // Re-reads what's behind the window (on show, after resizing, and every LiveSeconds for widgets)
+        public void Refresh()
+        {
+            if (Handle == IntPtr.Zero) return;
+            if (DateTime.UtcNow < openingUntil) { QueueBackdrop(); return; }
+            // Widgets (LiveSeconds) keep their last clean glass while an app window overlaps them (first capture excepted)
+            if (LiveSeconds > 0 && backdrop.Background != null && !OnTop()) return;
+            CaptureNow(IsVisible);
+        }
+
+        void CaptureNow(bool visible)
+        {
+            RECT r;
+            if (Handle == IntPtr.Zero || !Native.GetWindowRect(Handle, out r)) return;
+            BitmapSource bs = Backdrop.Capture(Handle, new Int32Rect(r.Left, r.Top, r.Width, r.Height), visible, Soften);
+            if (bs != null) { var brush = new ImageBrush(bs) { Stretch = Stretch.Fill }; RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (!AllowsTransparency) Background = brush; } // a solid window fades in over the blurred screen, not black
+            PlaceGlass();
+        }
+
+        // Spring in: the glass grows from a little smaller and fades in
+        public void SpringIn(double from)
+        {
+            openingUntil = DateTime.UtcNow.AddMilliseconds(420);
+            QueueBackdrop();
+            frame.Opacity = 0;
+            scale.ScaleX = scale.ScaleY = from;
+            var grow = new DoubleAnimation(from, 1, TimeSpan.FromMilliseconds(420)) { EasingFunction = new Spring() };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+            frame.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160)));
+        }
+
+        public void SpringOut(double to, Action done)
+        {
+            var shrink = new DoubleAnimation(1, to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            var fade = new DoubleAnimation(frame.Opacity, 0, TimeSpan.FromMilliseconds(140));
+            fade.Completed += (s, e) => { if (done != null) done(); };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            frame.BeginAnimation(OpacityProperty, fade);
+        }
+
+        public static void Fade(UIElement e, double to, int ms)
+        {
+            e.BeginAnimation(OpacityProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(ms)) { EasingFunction = new QuadraticEase() });
+        }
+
+        // Physical pixels per WPF unit
+        public double Dpi
+        {
+            get
+            {
+                var src = PresentationSource.FromVisual(this);
+                return src != null ? src.CompositionTarget.TransformToDevice.M11 : Glass.App.SystemDpi;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- icons
+
+    public static class Icons
+    {
+        static readonly Dictionary<string, ImageSource> cache = new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
+        static readonly Guid ImageFactoryId = new Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b");
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER { public int biSize, biWidth, biHeight; public short biPlanes, biBitCount; public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant; }
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr dc, IntPtr bmp, int start, int lines, byte[] bits, ref BITMAPINFOHEADER bi, int usage);
+
+        // An icon for a file, folder or "shell:AppsFolder\<id>", at px physical pixels; null if none
+        public static ImageSource Get(string parsingName, int px)
+        {
+            if (string.IsNullOrEmpty(parsingName)) return null;
+            string key = parsingName + "|" + px;
+            ImageSource img;
+            if (cache.TryGetValue(key, out img)) return img;
+            img = Load(parsingName, px);
+            if (cache.Count > 300) cache.Clear(); // Spotlight file results would otherwise pile up forever
+            cache[key] = img;
+            return img;
+        }
+
+        // Uncached: for icons that change (the Recycle Bin's full / empty picture)
+        public static ImageSource Load(string name, int px)
+        {
+            IShellItemImageFactory f = null;
+            IntPtr hbm = IntPtr.Zero;
+            try
+            {
+                Native.SHCreateItemFromParsingName(name, IntPtr.Zero, ImageFactoryId, out f);
+                if (f.GetImage(new SIZE { cx = px, cy = px }, 0x4 | 0x1, out hbm) != 0 || hbm == IntPtr.Zero) // ICONONLY | BIGGERSIZEOK
+                    return null;
+                var bm = new Native.BITMAP();
+                Native.GetObject(hbm, Marshal.SizeOf(typeof(Native.BITMAP)), ref bm);
+                int w = bm.bmWidth, h = Math.Abs(bm.bmHeight);
+                var bi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)), biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32 };
+                var bits = new byte[w * h * 4];
+                IntPtr dc = GetDC(IntPtr.Zero);
+                try { GetDIBits(dc, hbm, 0, h, bits, ref bi, 0); }
+                finally { ReleaseDC(IntPtr.Zero, dc); }
+                var src = BitmapSource.Create(w, h, 96, 96, PixelFormats.Pbgra32, null, bits, w * 4);
+                src.Freeze();
+                return src;
+            }
+            catch { return null; }
+            finally
+            {
+                if (hbm != IntPtr.Zero) Native.DeleteObject(hbm);
+                if (f != null) Marshal.ReleaseComObject(f);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- installed apps
+
+    public class AppEntry
+    {
+        public string Name, Id;     // Id = the AppsFolder parsing name (an AUMID or a path)
+        public string Exe;          // resolved .exe for desktop apps, if known
+        public string Aumid;        // packaged (Store) apps
+        public bool Tool;           // Windows admin tools and vendor utilities: in Spotlight, not in the Apps grid
+        public ImageSource Icon;    // set for dock items made from a window (a Chrome profile's badged icon)
+        public string Parsing { get { return "shell:AppsFolder\\" + Id; } }
+        public bool Matches(string exe, string aumid)
+        {
+            if (aumid != null && Aumid != null && string.Equals(aumid, Aumid, StringComparison.OrdinalIgnoreCase)) return true;
+            if (aumid != null && string.Equals(aumid, Id, StringComparison.OrdinalIgnoreCase)) return true; // desktop apps with their own ID, like Chrome
+            return exe != null && Exe != null && string.Equals(exe, Exe, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    public static class Catalog
+    {
+        public static List<AppEntry> Apps = new List<AppEntry>();
+        public static event Action Loaded;
+        // Not apps at all: documents and links that installers drop into Start
+        static readonly string[] Junk = { "uninstall", "readme", "read me", "release notes", "website", "documentation", "license", "manual", "changelog", "tutorial", "crack", "keygen" };
+        static readonly string[] DocExt = { ".txt", ".nfo", ".pdf", ".htm", ".html", ".url", ".chm", ".rtf", ".ini", ".log", ".md", ".doc", ".docx" };
+        // Things nobody opens from a Mac-style app grid (Spotlight still finds them)
+        static readonly string[] ToolWords = { "bug report", "install manager", "software update", "privacy view", "updater", "diagnostic", "driver",
+            "(32-bit", "(64-bit", "repair", "setup", "help", "support", "feedback", "get started", "tips", "safe mode", "debug",
+            "reset", "skinned", "kernel", "preferences", "health check", "control panel", "audio console", "back up", "backup", "shared albums" };
+        static readonly HashSet<string> ToolNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Character Map", "Component Services", "Computer Management", "Control Panel", "Defragment and Optimise Drives", "Defragment and Optimize Drives",
+            "Disk Clean-up", "Disk Cleanup", "Event Viewer", "iSCSI Initiator", "Local Security Policy", "ODBC Data Sources (32-bit)", "ODBC Data Sources (64-bit)",
+            "Performance Monitor", "Print Management", "Recovery Drive", "Registry Editor", "Resource Monitor", "Services", "System Configuration",
+            "System Information", "Task Scheduler", "Windows Fax and Scan", "Windows Memory Diagnostic", "Windows PowerShell ISE", "Windows PowerShell ISE (x86)",
+            "Windows PowerShell (x86)", "Windows Media Player Legacy", "XPS Viewer", "Steps Recorder", "Quick Assist", "Remote Desktop Connection",
+            "On-Screen Keyboard", "Magnifier", "Narrator", "Windows Speech Recognition", "Math Input Panel", "WordPad", "Command Prompt", "Windows PowerShell",
+            "Click to Do", "Family", "Windows Backup", "Windows Tools", "Dev Home", "AltServer", "Alternative A2DP Driver", "Live captions",
+            "Voice access", "Windows Security", "Phone Link", "Media Player Legacy", "Run", "sharemouse.exe", "Git CMD", "Git GUI", "Power Automate",
+            "TranslucentTB", "Nilesoft Shell", "QuickLook", "LGHUB", "Lightshot", "Microsoft Defender", "MyASUS", "iloader", "Sticky Notes",
+            "Office Language Preferences", "Game Bar", "XBOX Game Bar"
+        };
+
+        static readonly Dictionary<string, Guid> Folders = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "{6D809377-6AF0-444B-8957-A3773F02200E}", new Guid("6D809377-6AF0-444B-8957-A3773F02200E") }, // Program Files
+            { "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", new Guid("7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E") }, // Program Files (x86)
+            { "{F38BF404-1D43-42F2-9305-67DE0B28FC23}", new Guid("F38BF404-1D43-42F2-9305-67DE0B28FC23") }, // Windows
+            { "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", new Guid("1AC14E77-02E7-4E5D-B744-2EB1AE5198B7") }, // System32
+            { "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}", new Guid("F1B32785-6FBA-4FCF-9D55-7B8E7F157091") }, // LocalAppData
+            { "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}", new Guid("3EB685DB-65F9-4CF6-A03A-E3EF65729F3D") }, // RoamingAppData
+            { "{5E6C858F-0E22-4760-9AFE-EA3317B67173}", new Guid("5E6C858F-0E22-4760-9AFE-EA3317B67173") }, // UserProfiles
+        };
+
+        // Reads Start's full app list (desktop and Store apps) on a background STA thread
+        static DateTime loadedAt = DateTime.MaxValue; // MaxValue while a load runs
+        // Apps installed or removed since: the list is read again when Spotlight or the Apps grid opens (at most every 5 minutes)
+        public static void Freshen() { if (loadedAt != DateTime.MaxValue && (DateTime.UtcNow - loadedAt).TotalMinutes > 5) LoadAsync(App.Wpf.Dispatcher); }
+
+        public static void LoadAsync(Dispatcher ui)
+        {
+            loadedAt = DateTime.MaxValue;
+            var t = new Thread(() =>
+            {
+                var list = new List<AppEntry>();
+                try
+                {
+                    Type shellType = Type.GetTypeFromProgID("Shell.Application");
+                    dynamic shell = Activator.CreateInstance(shellType);
+                    dynamic folder = shell.NameSpace("shell:::{4234d49b-0245-4df3-b780-3893943456e1}");
+                    foreach (dynamic item in folder.Items())
+                    {
+                        string name = item.Name, id = item.Path;
+                        if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(id)) continue;
+                        string lower = name.ToLowerInvariant();
+                        if (Junk.Any(j => lower.Contains(j)) || lower.StartsWith("=") || id.StartsWith("http", StringComparison.OrdinalIgnoreCase)) continue;
+                        string ext = Path.GetExtension(id).ToLowerInvariant();
+                        if (DocExt.Contains(ext)) continue;
+                        var app = new AppEntry { Name = name, Id = id };
+                        if (id.Contains("!")) app.Aumid = id;
+                        // File Explorer's Start entry has no exe and its windows no app ID: match them by explorer.exe
+                        else if (id == "Microsoft.Windows.Explorer") app.Exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                        else
+                        {
+                            app.Exe = ResolveExe(id);
+                            if (app.Exe == null)
+                            {
+                                try { string target = item.ExtendedProperty("System.Link.TargetParsingPath") as string; if (target != null) app.Exe = ResolveExe(target); }
+                                catch { }
+                            }
+                            // Left behind by an uninstalled app (the shortcut's .exe is gone): hidden, the shortcut itself is kept.
+                            // shortcut: a game on an unplugged drive is hidden too until the drive is back
+                            if (app.Exe == null && id.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && Path.IsPathRooted(id) && !File.Exists(id)) continue;
+                        }
+                        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                        app.Tool = ToolNames.Contains(name) || ToolWords.Any(w => lower.Contains(w)) || ext == ".msc" || ext == ".cpl"
+                            || (app.Exe != null && app.Exe.StartsWith(winDir, StringComparison.OrdinalIgnoreCase) && !lower.Contains("explorer"));
+                        list.Add(app);
+                    }
+                    Marshal.ReleaseComObject(shell);
+                }
+                catch (Exception e) { Log.Write(e); }
+                list = list.GroupBy(a => a.Name, StringComparer.OrdinalIgnoreCase).Select(g => g.First())
+                    .OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+                ui.BeginInvoke(new Action(() => { Apps = list; loadedAt = DateTime.UtcNow; if (Loaded != null) Loaded(); }));
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        static string ResolveExe(string id)
+        {
+            try
+            {
+                if (id.StartsWith("{"))
+                {
+                    int i = id.IndexOf('}');
+                    Guid g;
+                    if (i > 0 && Folders.TryGetValue(id.Substring(0, i + 1), out g))
+                    {
+                        string root = Native.KnownFolder(g);
+                        if (root != null) id = Path.Combine(root, id.Substring(i + 2));
+                    }
+                }
+                if (id.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(id)) return Path.GetFullPath(id);
+            }
+            catch { }
+            return null;
+        }
+
+        public static AppEntry Find(string exe, string aumid)
+        {
+            foreach (AppEntry a in Apps) if (a.Matches(exe, aumid)) return a;
+            return null;
+        }
+
+        public static AppEntry ById(string id)
+        {
+            foreach (AppEntry a in Apps) if (string.Equals(a.Id, id, StringComparison.OrdinalIgnoreCase)) return a;
+            return null;
+        }
+
+        public static void Launch(AppEntry a)
+        {
+            Usage.Bump(a.Id);
+            Open("shell:AppsFolder\\" + a.Id);
+        }
+
+        // Opens through Explorer so the app starts as a normal user, outside Glass's process tree
+        public static void Open(string target)
+        {
+            try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + target + "\"") { UseShellExecute = true }); }
+            catch (Exception e) { Log.Write(e); }
+        }
+    }
+
+    // How often each app/file is opened from Glass, so Spotlight ranks favourites first
+    public static class Usage
+    {
+        static Dictionary<string, int> counts;
+        static void Load()
+        {
+            counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (string part in Settings.Get("usage", "").Split('|'))
+            {
+                int i = part.LastIndexOf('*'); int n;
+                if (i > 0 && int.TryParse(part.Substring(i + 1), out n)) counts[part.Substring(0, i)] = n;
+            }
+        }
+        public static int Of(string id) { if (counts == null) Load(); int n; return counts.TryGetValue(id, out n) ? n : 0; }
+        public static void Bump(string id)
+        {
+            if (counts == null) Load();
+            counts[id] = Of(id) + 1;
+            Settings.Set("usage", string.Join("|", counts.OrderByDescending(k => k.Value).Take(60).Select(k => k.Key.Replace("|", "") + "*" + k.Value)));
+        }
+    }
+
+    // ---------------------------------------------------------------- open windows
+
+    public class AppWindow
+    {
+        public IntPtr Handle;
+        public string Exe, Aumid, Title;
+        public bool Minimized;
+    }
+
+    public static class Windows
+    {
+        // Top-level windows the taskbar would show
+        public static List<AppWindow> List()
+        {
+            var list = new List<AppWindow>();
+            int self = Process.GetCurrentProcess().Id;
+            Native.EnumWindows((h, l) =>
+            {
+                if (!Native.IsWindowVisible(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
+                int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                if ((ex & Native.WS_EX_TOOLWINDOW) != 0 && (ex & Native.WS_EX_APPWINDOW) == 0) return true;
+                if (Native.Cloaked(h) || Native.GetWindowTextLength(h) == 0) return true;
+                string cls = Native.ClassOf(h);
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Windows.UI.Core.CoreWindow") return true;
+                int pid;
+                Native.GetWindowThreadProcessId(h, out pid);
+                if (pid == self) return true;
+                string exe = Native.ProcessPath(pid);
+                // Store apps run inside ApplicationFrameHost; the real app is its CoreWindow child
+                if (exe != null && exe.EndsWith("\\ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    int inner = 0;
+                    Native.EnumChildWindows(h, (c, l2) =>
+                    {
+                        int p2; Native.GetWindowThreadProcessId(c, out p2);
+                        if (p2 != pid) { inner = p2; return false; }
+                        return true;
+                    }, IntPtr.Zero);
+                    if (inner == 0) return true;
+                    pid = inner;
+                    exe = Native.ProcessPath(pid);
+                }
+                list.Add(new AppWindow { Handle = h, Exe = exe, Aumid = Native.WindowAumid(h) ?? Native.ProcessAumid(pid), Title = Native.Title(h), Minimized = Native.IsIconic(h) });
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        public static void Activate(IntPtr h)
+        {
+            if (Native.IsIconic(h)) Native.ShowWindow(h, Native.SW_RESTORE);
+            // Alt tap lets us take the foreground from whatever app has it
+            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
+            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
+            Native.SetForegroundWindow(h);
+        }
+
+        public static void Close(IntPtr h) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); } // WM_CLOSE
+    }
+
+    // ---------------------------------------------------------------- window events (out of context, no injection)
+
+    public static class Events
+    {
+        public static event Action<int, IntPtr> Raised;
+        static readonly List<WinEventProc> keep = new List<WinEventProc>();
+        static readonly List<IntPtr> hooks = new List<IntPtr>();
+
+        public static void Start()
+        {
+            Hook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND);
+            Hook(Native.EVENT_SYSTEM_MINIMIZESTART, Native.EVENT_SYSTEM_MINIMIZEEND);
+            Hook(Native.EVENT_OBJECT_DESTROY, Native.EVENT_OBJECT_HIDE);
+            Hook(Native.EVENT_OBJECT_CLOAKED, Native.EVENT_OBJECT_UNCLOAKED);
+            Hook(Native.EVENT_OBJECT_LOCATIONCHANGE, Native.EVENT_OBJECT_LOCATIONCHANGE); // maximize/resize: the dock hides at once
+        }
+
+        static void Hook(int min, int max)
+        {
+            WinEventProc p = (hook, ev, h, obj, child, thread, time) =>
+            {
+                if (obj != 0 || child != 0 || h == IntPtr.Zero) return;
+                if (Raised != null) Raised(ev, h);
+            };
+            keep.Add(p);
+            hooks.Add(Native.SetWinEventHook(min, max, IntPtr.Zero, p, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS));
+        }
+
+        public static void Stop() { foreach (IntPtr h in hooks) Native.UnhookWinEvent(h); hooks.Clear(); }
+    }
+
+    // ---------------------------------------------------------------- hotkeys
+
+    public static class Hotkeys
+    {
+        static HwndSource sink;
+        static readonly Dictionary<int, Action> actions = new Dictionary<int, Action>();
+        static readonly Dictionary<int, int[]> keys = new Dictionary<int, int[]>();
+        static bool paused;
+
+        // While a game is in front Glass lets go of its shortcuts, so Ctrl+Up / Alt+F1 / Alt+Space reach the game
+        // (and NVIDIA's Alt+F1). Taken back when the game leaves the front.
+        static readonly HashSet<int> lost = new HashSet<int>(); // taken back but another app had it: tried again on each check
+
+        public static void Pause(bool pause)
+        {
+            if (sink == null) return;
+            if (pause != paused)
+            {
+                paused = pause;
+                lost.Clear();
+                foreach (int id in keys.Keys)
+                    if (pause) Native.UnregisterHotKey(sink.Handle, id);
+                    else Take(id);
+            }
+            else if (!pause) foreach (int id in lost.ToList()) Take(id);
+        }
+
+        static void Take(int id)
+        {
+            int[] k = keys[id];
+            if (Native.RegisterHotKey(sink.Handle, id, k[0] | 0x4000, k[1])) lost.Remove(id);
+            else if (lost.Add(id)) Log.Write("shortcut " + id + " is taken by another app; trying again every 2 s");
+        }
+
+        public static bool Add(int id, int mods, int vk, Action a)
+        {
+            if (sink == null)
+            {
+                sink = new HwndSource(new HwndSourceParameters("GlassHotkeys") { ParentWindow = new IntPtr(-3) }); // message-only
+                sink.AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
+                {
+                    Action act;
+                    if (msg == 0x312 && actions.TryGetValue(w.ToInt32(), out act)) { act(); handled = true; }
+                    return IntPtr.Zero;
+                });
+            }
+            actions[id] = a;
+            keys[id] = new[] { mods, vk };
+            return paused || Native.RegisterHotKey(sink.Handle, id, mods | 0x4000, vk); // MOD_NOREPEAT
+        }
+
+        public static void Clear() { if (sink != null) foreach (int id in actions.Keys) Native.UnregisterHotKey(sink.Handle, id); }
+    }
+
+    // ---------------------------------------------------------------- app
+
+    public static class App
+    {
+        public static Application Wpf;
+        public static Dock Dock;
+        public static Widgets Widgets;
+        public static double SystemDpi = 1;
+        public static bool ShotMode;
+        static Spotlight spotlight;
+        static Launchpad launchpad;
+        static System.Windows.Forms.NotifyIcon tray;
+        static Mutex single;
+
+        public static Spotlight Spotlight { get { if (spotlight == null) spotlight = new Spotlight(); return spotlight; } }
+        public static Launchpad Launchpad { get { if (launchpad == null) launchpad = new Launchpad(); return launchpad; } }
+
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            if (args.Length >= 2 && args[0] == "--drag") { DragOut.Run(args[1]); return; } // the drag helper (DragOut.cs), running as you
+            if (args.Length >= 2 && args[0] == "--trash") { DragOut.Recycle(args[1]); return; } // the Trash helper, running as you
+            bool fresh;
+            single = new Mutex(true, args.Length >= 2 && args[0] == "--shot" ? "Local\\GlassShot" : "Local\\GlassDesktop", out fresh); // shots can run next to the live copy
+            if (!fresh)
+            {
+                // A silent update (Updater) started this copy: wait for the old one to finish closing
+                if (args.Length == 0 || (args[0] != "--wait" && args[0] != "--restart")) return; // (--restart: a setting that needs a fresh start)
+                try { if (!single.WaitOne(8000)) { Log.Write("started with --wait, but the running copy didn't close within 8 s"); return; } } catch (AbandonedMutexException) { }
+            }
+            Wpf = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            Wpf.DispatcherUnhandledException += (s, e) => { Log.Write(e.Exception); e.Handled = true; };
+            bool fromUpdate = args.Length > 0 && args[0] == "--wait";
+            DateTime began = DateTime.UtcNow;
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            {
+                Log.Write(e.ExceptionObject); Taskbar.Restore(); Notify.Stop();
+                if (fromUpdate && (DateTime.UtcNow - began).TotalSeconds < 60) Updater.RollBack();
+            };
+            Timeline.DesiredFrameRateProperty.OverrideMetadata(typeof(Timeline), new FrameworkPropertyMetadata(120));
+            using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero)) SystemDpi = g.DpiX / 96.0;
+            GlassWindow.Highlights = Settings.On("highlights", true);
+
+            if (args.Length >= 2 && args[0] == "--shot") { ShotMode = true; Shots.Run(args[1]); return; }
+
+            Settings.Set("quit", "0"); // ModePicker restarts Glass if it dies without quit=1 (a crash)
+            Catalog.LoadAsync(Wpf.Dispatcher);
+            Events.Start();
+            if (Settings.On("menubar", true)) { TrayService.Start(); MenuBar.Current = new MenuBar(); MenuBar.Current.Show(); }
+            if (Settings.On("dock", true)) { Dock = new Dock(); Dock.Start(); }
+            // The dock and menu bar replace the taskbar (its tray icons are in the menu bar)
+            TaskbarRule();
+            if (Settings.On("widgets", true)) { Widgets = new Widgets(); Widgets.Start(); }
+            if (MenuBar.Current != null) Notify.Start(); // macOS-style banners and Notification Center
+            else Notify.Stop(); // (no Glass banners: Windows' own back on, even ones a killed Glass left off)
+            if (Settings.On("minimize_fx", true)) MinimizeFx.Start();
+            else MinimizeFx.SetWindowFx(true); // WindowFX does minimize/restore again
+            // (not over a game: a full-screen Glass window taking the foreground can knock it out of fullscreen)
+            Hotkeys.Add(1, 0x1, 0x20, () => { if (Glass.Focus.GameHold() == null) Spotlight.Toggle(); }); // Alt+Space
+            Hotkeys.Add(2, 0x1, 0x70, () => { if (Glass.Focus.GameHold() == null) Launchpad.Toggle(); }); // Alt+F1 (also NVIDIA's screenshot key)
+            Hotkeys.Add(3, 0x2, 0x26, () => { if (Glass.Focus.GameHold() == null) MissionControl.Toggle(); }); // Ctrl+Up (macOS's key; Alt+Up is Explorer's "up one folder")
+            Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) Hotkeys.Pause(Glass.Focus.GameHold() != null); };
+            var keysBack = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; // (a game can go fullscreen without the front window changing)
+            keysBack.Tick += (s, e) => Hotkeys.Pause(Glass.Focus.GameHold() != null);
+            keysBack.Start();
+            ThreadPool.QueueUserWorkItem(_ => GameLib.Scan()); // games in Spotlight from the start
+            BuildTray();
+            Updater.Start();
+            Hud.Start(); // Glass's volume/brightness HUD (Windows' own popup hidden)
+            Appearance.Start(); // dark / light / auto (Glass and Windows' theme)
+            Media.Start(); // what's playing, for the Now Bar, widget and Control Center
+            Lyrics.Start();
+            Calendar.Start(); // your next meeting in the Now Bar (when a Google Calendar link is set)
+            Bluetooth.Watch(); // a device connecting shows in the Now Bar
+            Privacy.Start(); // orange / green dots while the mic / camera is in use
+            ShowDesktop.Start(); // top-right hot corner and click-on-empty-wallpaper
+            ScreenTime.Start(); // counted from the start, so the widget has today's numbers whenever it's added
+
+            // Keep memory low between uses: Windows takes back unused pages after things settle
+            var trim = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
+            trim.Tick += (s, e) =>
+            {
+                if (Busy) return;
+                // Backdrop captures leave big temporary buffers; compact them away before trimming
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect();
+                Native.TrimMemory();
+            };
+            trim.Start();
+            Wpf.Run();
+        }
+
+        public static bool Busy { get { return (spotlight != null && spotlight.IsVisible) || (launchpad != null && launchpad.IsVisible); } }
+
+        static void BuildTray()
+        {
+            tray = new System.Windows.Forms.NotifyIcon { Text = "Glass", Visible = true, Icon = TrayIcon() };
+            var menu = new System.Windows.Forms.ContextMenuStrip();
+            menu.Items.Add("Spotlight  (Alt+Space)", null, (s, e) => Spotlight.Toggle());
+            menu.Items.Add("Apps  (Alt+F1)", null, (s, e) => Launchpad.Toggle());
+            menu.Items.Add("Control Center", null, (s, e) => ControlCenter.Toggle());
+            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            AddToggle(menu, "Menu bar", "menubar", true);
+            AddToggle(menu, "Hide Windows taskbar", "hide_taskbar", true);
+            AddToggle(menu, "Dock", "dock", true);
+            AddToggle(menu, "Desktop widgets", "widgets", true);
+            AddToggle(menu, "Dock magnification", "magnify", true);
+            AddToggle(menu, "Minimize into dock", "minimize_fx", true);
+            AddToggle(menu, "Glass highlights", "highlights", true);
+            menu.Items.Add("Weather city…", null, (s, e) => Weather.AskCity());
+            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            menu.Items.Add("Quit Glass", null, (s, e) => Quit());
+            tray.ContextMenuStrip = menu;
+            tray.MouseClick += (s, e) => { if (e.Button == System.Windows.Forms.MouseButtons.Left) Spotlight.Toggle(); };
+        }
+
+        static void AddToggle(System.Windows.Forms.ContextMenuStrip menu, string label, string key, bool def)
+        {
+            var item = new System.Windows.Forms.ToolStripMenuItem(label) { Checked = Settings.On(key, def), CheckOnClick = true };
+            item.Click += (s, e) => Apply(key, item.Checked);
+            menu.Opening += (s, e) => item.Checked = Settings.On(key, def); // also switchable from the Glass menu: show what's true now
+            menu.Items.Add(item);
+        }
+
+        // A Glass setting switched in the tray or Glass menu takes effect at once (Glass never restarts for it)
+        public static void Apply(string key, bool on)
+        {
+            Settings.Set(key, on ? "1" : "0");
+            try
+            {
+                switch (key)
+                {
+                    case "magnify": Glass.Dock.Magnify = on; break;
+                    case "highlights": GlassWindow.Highlights = on; break;
+                    case "minimize_fx": if (on) MinimizeFx.Start(); else { MinimizeFx.Stop(); MinimizeFx.SetWindowFx(true); } break;
+                    case "widgets":
+                        if (on && Widgets == null) { Widgets = new Widgets(); Widgets.Start(); }
+                        else if (Widgets != null) Widgets.ShowAll(on);
+                        break;
+                    case "dock":
+                        if (on && Dock == null) { Dock = new Dock(); Dock.Start(); }
+                        else if (Dock != null) Dock.SetOn(on);
+                        break;
+                    case "menubar":
+                        if (on && MenuBar.Current == null) { TrayService.Start(); MenuBar.Current = new MenuBar(); MenuBar.Current.Show(); Notify.Start(); }
+                        else if (MenuBar.Current != null) MenuBar.Current.SetOn(on);
+                        break;
+                }
+            }
+            catch (Exception e) { Log.Write(e); }
+            TaskbarRule();
+        }
+
+        // Explorer's taskbar stays hidden only while both the dock and the menu bar are on (they replace it)
+        static void TaskbarRule()
+        {
+            bool hide = Dock != null && !Dock.Off && MenuBar.Current != null && !MenuBar.Current.Off && Settings.On("hide_taskbar", true);
+            if (hide) Taskbar.Hide(); else Taskbar.Restore();
+        }
+
+        public static void Quit() { Quit(false); }
+
+        // A fresh copy takes over (it waits for this one to close): for settings that only apply at start
+        public static void Restart()
+        {
+            try { Process.Start(Process.GetCurrentProcess().MainModule.FileName, "--restart"); }
+            catch (Exception e) { Log.Write(e); return; }
+            Quit(true);
+        }
+
+        public static void Quit(bool forUpdate)
+        {
+            try
+            {
+                if (!forUpdate) Settings.Set("quit", "1"); // quit on purpose: ModePicker leaves it closed
+                MinimizeFx.Stop();
+                Taskbar.Restore();
+                Notify.Stop(); // Windows shows its own banners again
+                if (MenuBar.Current != null) MenuBar.Current.Unreserve();
+                TrayService.Stop();
+                Events.Stop();
+                Hotkeys.Clear();
+                if (tray != null) { tray.Visible = false; tray.Dispose(); }
+                single.ReleaseMutex();
+            }
+            catch { }
+            Wpf.Shutdown();
+        }
+
+        static System.Drawing.Icon TrayIcon()
+        {
+            using (var b = new System.Drawing.Bitmap(32, 32))
+            using (var g = System.Drawing.Graphics.FromImage(b))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    path.AddArc(3, 7, 10, 10, 180, 90); path.AddArc(19, 7, 10, 10, 270, 90);
+                    path.AddArc(19, 15, 10, 10, 0, 90); path.AddArc(3, 15, 10, 10, 90, 90); path.CloseFigure();
+                    using (var br = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(200, 255, 255, 255))) g.FillPath(br, path);
+                }
+                return System.Drawing.Icon.FromHandle(b.GetHicon());
+            }
+        }
+    }
+}

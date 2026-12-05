@@ -1,0 +1,193 @@
+// Glass shows volume and brightness at the top right, and microphone status at the top center.
+// Explorer's duplicate popup is briefly masked while Glass identifies what changed.
+using System;
+using System.Management;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+namespace Glass
+{
+    public class Hud : GlassWindow
+    {
+        static Hud current;
+        static WinEventProc osdProc;         // kept alive while hooked
+        static DateTime lastHudChange, powerChanged; // changes with a Glass indicator, and last plug/unplug
+        static ManagementEventWatcher bright; // kept alive while watching
+        readonly TextBlock glyph = Dropdown.Glyph("", 15, Theme.Primary), pct = Dropdown.Text("", 12.5, Theme.Primary, true);
+        readonly TextBlock micLabel = Dropdown.Text("", 12.5, Theme.Primary, true);
+        readonly Grid track = new Grid { Width = Track, Height = 6, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        readonly Border fill = new Border { CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left, Background = Theme.Primary };
+        readonly DispatcherTimer life = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        const double W = 230, Track = 120;
+        bool hiding;
+
+        public static void Start()
+        {
+            Volume.Changed += () => Pop(Volume.Muted ? 0 : Volume.Level, true);
+            Volume.MicChanged += muted => Pop(0, false, muted);
+            Volume.WatchMic();
+            var micDevices = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            micDevices.Tick += (s, e) => Volume.WatchMic();
+            micDevices.Start();
+            Microsoft.Win32.SystemEvents.PowerModeChanged += (s, e) => powerChanged = DateTime.UtcNow;
+            try
+            {
+                bright = new ManagementEventWatcher(new ManagementScope(@"root\wmi"), new EventQuery("SELECT * FROM WmiMonitorBrightnessEvent"));
+                bright.EventArrived += (s, e) =>
+                {
+                    int b = Convert.ToInt32(e.NewEvent["Brightness"]);
+                    App.Wpf.Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        // Not Windows dimming an idle screen, nor the brightness switching with the charger plugged/unplugged
+                        if (Native.IdleSeconds() < 20 && (DateTime.UtcNow - powerChanged).TotalSeconds > 3) Pop(b / 100.0, false);
+                    }));
+                };
+                bright.Start();
+            }
+            catch (Exception e) { Log.Write(e); }
+            // If there was no corresponding Glass status change, restore the Windows notice after 0.7 s.
+            // The popup gets an empty visible area instead of being hidden: hiding flashed while a key is held (Explorer
+            // shows it again on every step), an empty area stays invisible however often it's shown (tested: 0 of 38 samples)
+            osdProc = (hook, ev, h, obj, child, thread, time) =>
+            {
+                if (obj != 0 || !WindowsOsd(h)) return;
+                IntPtr region = Native.CreateRectRgn(0, 0, 0, 0);
+                if (region == IntPtr.Zero) return;
+                if (Native.SetWindowRgn(h, region, true) == 0) { Native.DeleteObject(region); return; }
+                DateTime blanked = DateTime.UtcNow;
+                var later = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+                later.Tick += (s, e) =>
+                {
+                    later.Stop();
+                    if (GlassHandledPopup(lastHudChange, blanked) || !Native.IsWindow(h)) return;
+                    Native.SetWindowRgn(h, IntPtr.Zero, true); // an unrelated Windows notice
+                };
+                later.Start();
+            };
+            Native.SetWinEventHook(0x8000, 0x8002, IntPtr.Zero, osdProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS); // created..shown
+        }
+
+        static bool GlassHandledPopup(DateTime changed, DateTime blanked)
+        {
+            return changed >= blanked.AddMilliseconds(-300);
+        }
+
+        // Explorer's hardware popup: that class, no title, from Explorer, popup-sized at the
+        // bottom of the screen (or not placed yet, the moment it's created)
+        static bool WindowsOsd(IntPtr h)
+        {
+            if (Native.ClassOf(h) != "XamlExplorerHostIslandWindow" || Native.GetWindowTextLength(h) != 0) return false;
+            int pid; Native.GetWindowThreadProcessId(h, out pid);
+            string exe = Native.ProcessPath(pid);
+            if (exe == null || !exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)) return false;
+            RECT r;
+            if (!Native.GetWindowRect(h, out r) || r.Width == 0) return true;
+            var screen = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+            return r.Width < screen.Width / 2 && r.Bottom >= screen.Bottom - 40;
+        }
+
+        public static void ShowForShot() { Pop(0.6, true); } // --shot
+
+        static void Pop(double level, bool volume, bool? micMuted = null)
+        {
+            if (Glass.Focus.Gaming() || (!micMuted.HasValue && Dropdown.IsOpen)) return; // (fullscreen video still gets it; games don't)
+            lastHudChange = DateTime.UtcNow; // Windows' own popup is hidden only when Glass's shows
+            if (current == null) current = new Hud();
+            current.Set(level, volume, micMuted);
+        }
+
+        public static string MicCheck()
+        {
+            Volume.WatchMic();
+            var hud = new Hud();
+            try
+            {
+                hud.SetContents(0, false, true);
+                double screenWidth = SystemParameters.PrimaryScreenWidth;
+                bool ok = Volume.MicAvailable && ReferenceEquals(hud.BackdropFill, Theme.Bar) &&
+                    hud.micLabel.Text == "Mic muted" && hud.track.Visibility == Visibility.Collapsed &&
+                    hud.pct.Visibility == Visibility.Collapsed && Math.Abs(hud.Left + hud.Width / 2 - screenWidth / 2) < 0.1;
+                hud.SetContents(0, false, false);
+                ok &= hud.micLabel.Text == "Mic on" && hud.micLabel.Visibility == Visibility.Visible;
+                hud.SetContents(0.5, true, null);
+                ok &= hud.micLabel.Visibility == Visibility.Collapsed && hud.track.Visibility == Visibility.Visible && hud.pct.Text == "50%" &&
+                    Math.Abs(hud.Left + hud.Width - (screenWidth + Shadow - 12)) < 0.1;
+                DateTime blanked = DateTime.UtcNow;
+                ok &= GlassHandledPopup(blanked.AddMilliseconds(100), blanked) && GlassHandledPopup(blanked.AddMilliseconds(-100), blanked) &&
+                    !GlassHandledPopup(blanked.AddMilliseconds(-700), blanked);
+                return (ok ? "PASS" : "FAIL") + " mic indicator: first-frame background, centered labels, duplicate popup timing, and right-side volume display";
+            }
+            finally { hud.Close(); }
+        }
+
+        Hud()
+        {
+            Topmost = true;
+            NoActivate = true;
+            ClickThrough = true;
+            ShowActivated = false;
+            Radius = 18;
+            BackdropFill = Theme.Bar;
+            Milk = Dropdown.Look[1];
+            Highlight = Dropdown.Look[2];
+            Soften = (int)Dropdown.Look[0];
+            var row = new DockPanel { Margin = new Thickness(14, 10, 14, 10) };
+            glyph.Width = 20;
+            DockPanel.SetDock(glyph, System.Windows.Controls.Dock.Left);
+            pct.Width = 38;
+            pct.TextAlignment = TextAlignment.Right;
+            DockPanel.SetDock(pct, System.Windows.Controls.Dock.Right);
+            track.Children.Add(new Border { CornerRadius = new CornerRadius(3), Background = Theme.Fill });
+            track.Children.Add(fill);
+            row.Children.Add(glyph);
+            row.Children.Add(pct);
+            DockPanel.SetDock(track, System.Windows.Controls.Dock.Left);
+            row.Children.Add(track);
+            micLabel.Margin = new Thickness(8, 0, 0, 0);
+            micLabel.VerticalAlignment = VerticalAlignment.Center;
+            micLabel.Visibility = Visibility.Collapsed;
+            row.Children.Add(micLabel);
+            Root.Children.Add(row);
+            GlassWidth = W;
+            row.Measure(new Size(W, double.PositiveInfinity));
+            Root.Height = row.DesiredSize.Height;
+            Height = Root.Height + 2 * Shadow;
+            Top = (MenuBar.Current != null && !MenuBar.Current.Off ? MenuBar.BarHeight : 0) + 8 - Shadow;
+            life.Tick += (s, e) => { life.Stop(); hiding = true; SpringOut(0.96, () => { if (hiding) { Hide(); hiding = false; } }); }; // (not if it popped up again meanwhile)
+        }
+
+        void SetContents(double level, bool volume, bool? micMuted)
+        {
+            double screenWidth = SystemParameters.PrimaryScreenWidth;
+            Left = micMuted.HasValue ? (screenWidth - Width) / 2 : screenWidth - W - 12 - Shadow;
+            track.Visibility = pct.Visibility = micMuted.HasValue ? Visibility.Collapsed : Visibility.Visible;
+            micLabel.Visibility = micMuted.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            if (micMuted.HasValue)
+            {
+                glyph.Text = "\uE720";
+                micLabel.Text = micMuted.Value ? "Mic muted" : "Mic on";
+                return;
+            }
+            level = Math.Max(0, Math.Min(1, level));
+            glyph.Text = volume ? (level < 0.01 ? "" : "") : ""; // mute, speaker, sun
+            fill.Width = Track * level;
+            pct.Text = (int)Math.Round(level * 100) + "%";
+        }
+
+        void Set(double level, bool volume, bool? micMuted)
+        {
+            double oldLeft = Left;
+            SetContents(level, volume, micMuted);
+            if (!IsVisible || oldLeft != Left)
+            {
+                BackdropFill = Theme.Bar;
+                if (IsVisible) QueueBackdrop();
+            }
+            life.Stop();
+            life.Start();
+            if (!IsVisible || hiding) { hiding = false; Show(); SpringIn(0.94); }
+        }
+    }
+}

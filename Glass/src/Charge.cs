@@ -1,0 +1,104 @@
+// Charging details for the battery menu and the menu bar's charging pill: the charge limit (G-Helper's, 80%),
+// time until the battery reaches it, and "Charging on hold" once it's there.
+using System;
+using System.IO;
+using System.Text.RegularExpressions;
+
+namespace Glass
+{
+    public static class Charge
+    {
+        // G-Helper's charge limit (its config's charge_limit), 100 if none
+        public static int Limit()
+        {
+            if ((DateTime.UtcNow - limitRead).TotalSeconds < 20) return limit; // (the charging card asks 10 times a second)
+            int v = GHelper("charge_limit");
+            limit = v >= 40 && v <= 100 ? v : 100;
+            limitRead = DateTime.UtcNow;
+            return limit;
+        }
+
+        static int limit = 100;
+        static DateTime limitRead;
+
+        // A number from G-Helper's config.json (only read, never written), or -1 (G-Helper may be rewriting it: ask again later)
+        public static int GHelper(string key)
+        {
+            try
+            {
+                return ConfigNumber(ReadConfig(), key);
+            }
+            catch { return -1; }
+        }
+
+        static string ReadConfig()
+        {
+            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"GHelper\config.json");
+            return File.ReadAllText(path);
+        }
+
+        static int ConfigNumber(string snapshot, string key)
+        {
+            Match m = Regex.Match(snapshot, "\"" + key + "\"\\s*:\\s*(\\d+)");
+            int v;
+            return m.Success && int.TryParse(m.Groups[1].Value, out v) ? v : -1;
+        }
+
+        static bool GamingConfig(string snapshot)
+        {
+            return ConfigNumber(snapshot, "performance_mode") == 0 && ConfigNumber(snapshot, "gpu_mode") == 1;
+        }
+
+        public static bool GamingReady()
+        {
+            try { return GamingConfig(ReadConfig()); }
+            catch { return false; }
+        }
+
+        public static string GamingSnapshotCheck()
+        {
+            bool ok = GamingConfig("{\"performance_mode\":0,\"gpu_mode\":1}") &&
+                !GamingConfig("{\"performance_mode\":0,\"gpu_mode\":0}") &&
+                !GamingConfig("{\"performance_mode\":2,\"gpu_mode\":1}") &&
+                !GamingConfig("{\"performance_mode\":0}");
+            return (ok ? "PASS" : "FAIL") + " Gaming mode requires both values in one G-Helper snapshot";
+        }
+
+        // Time until the battery reaches the limit at the current charge rate; null when not charging or unknown
+        public static TimeSpan? ToLimit(int limit)
+        {
+            try
+            {
+                var r = global::Windows.Devices.Power.Battery.AggregateBattery.GetReport();
+                if (r.ChargeRateInMilliwatts == null || r.RemainingCapacityInMilliwattHours == null || r.FullChargeCapacityInMilliwattHours == null) return null;
+                return Estimate(r.RemainingCapacityInMilliwattHours.Value, r.FullChargeCapacityInMilliwattHours.Value, r.ChargeRateInMilliwatts.Value, limit);
+            }
+            catch { return null; }
+        }
+
+        public static TimeSpan? Estimate(int remainingMwh, int fullMwh, int rateMw, int limit)
+        {
+            double left = fullMwh * limit / 100.0 - remainingMwh;
+            if (rateMw < 300 || left <= 0) return null; // trickle or done: no honest estimate
+            return TimeSpan.FromHours(left / rateMw);
+        }
+
+        public static string Status(int pct, bool charging)
+        {
+            int limit = Limit();
+            if (!charging) return pct < limit - 2 ? "Plugged in, not charging" : limit >= 100 ? "Fully charged" : "Charging on hold at the " + limit + "% limit";
+            TimeSpan? t = ToLimit(limit);
+            return t == null ? "Charging" : "Charging · " + Short(t.Value) + " to " + limit + "%";
+        }
+
+        public static string Short(TimeSpan t) { return t.TotalMinutes < 60 ? Math.Max(1, (int)t.TotalMinutes) + " min" : (int)t.TotalHours + " h " + t.Minutes + " min"; }
+
+        // --shot self-check for Estimate
+        public static string Check()
+        {
+            TimeSpan? a = Estimate(40000, 56000, 20000, 80), b = Estimate(45000, 56000, 20000, 80), c = Estimate(40000, 56000, 100, 80);
+            bool ok = a != null && Math.Abs(a.Value.TotalMinutes - 14.4) < 0.1 && b == null && c == null;
+            return (ok ? "PASS" : "FAIL") + " charging time check";
+        }
+    }
+}

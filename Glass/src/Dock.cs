@@ -1,0 +1,1173 @@
+// Glass dock: a floating glass pill at the bottom centre with pinned apps, open apps (dot underneath),
+// the Apps grid, Control Center and Trash. Icons magnify under the mouse and bounce while an app opens, like macOS.
+// Doesn't reserve screen space: it slides away while a window covers its spot (a maximized one, say) and
+// slides back up when the mouse touches the bottom edge.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace Glass
+{
+    public enum DockKind { App, Apps, Control, Trash, Separator, Divider, Downloads, Mission, Games } // Divider: the second line (before Control Center and Trash)
+
+    public class DockItem
+    {
+        public DockKind Kind;
+        public AppEntry App;
+        public bool Pinned;
+        public List<AppWindow> Wins = new List<AppWindow>();
+        public Grid Visual;
+        public Image Icon;
+        public Ellipse Dot;
+        public Ellipse Badge; // red dot: the app has notifications waiting
+        public double Scale = 1, X, Lift;
+        public DateTime BounceUntil;
+        public bool Attention; // the app flashed (wants you): it bounces until you switch to it
+        public string Key { get { return Kind == DockKind.App ? App.Id : Kind.ToString(); } }
+        public string Label
+        {
+            get
+            {
+                switch (Kind)
+                {
+                    case DockKind.Apps: return "Apps";
+                    case DockKind.Control: return "Control Center";
+                    case DockKind.Trash: return "Trash";
+                    case DockKind.Downloads: return "Downloads";
+                    case DockKind.Mission: return "Mission Control";
+                    case DockKind.Games: return "Games";
+                    default: return App.Name;
+                }
+            }
+        }
+        public bool IsLine { get { return Kind == DockKind.Separator || Kind == DockKind.Divider; } }
+        public bool Movable { get { return Kind == DockKind.App || Kind == DockKind.Apps; } }
+    }
+
+    public class Dock
+    {
+        public const double IconSize = 48, Slot = 58, Pad = 9, PillHeight = 66, Gap = 8, SepWidth = 15;
+        const double MaxScale = 1.55, Radius = 120, Headroom = 78;
+        IconLayer layer;
+        readonly List<DockItem> items = new List<DockItem>();
+        DispatcherTimer refreshDebounce;
+        bool hovering, animating, hidden, covered;
+        double mouseX;
+        DateTime lastFrame, coverChecked, keepUntil;
+        DispatcherTimer watch;
+        long trashCount = -1;
+
+        public static bool Magnify = true;
+        public bool Off { get; private set; } // switched off in Glass's settings: hidden, no longer watching
+
+        public void SetOn(bool on)
+        {
+            Off = !on;
+            Previews.CloseAll();
+            if (on) { hidden = true; coverChecked = DateTime.MinValue; Watch(); } // slides in unless something covers its spot
+            else { hidden = true; layer.Visibility = Visibility.Hidden; }
+        }
+
+        public void Start()
+        {
+            Magnify = Settings.On("magnify", true);
+            layer = new IconLayer(this);
+            layer.Show();
+            refreshDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            refreshDebounce.Tick += (s, e) => { refreshDebounce.Stop(); Refresh(); };
+            Events.Raised += (ev, h) =>
+            {
+                // Tooltips and menus showing/hiding don't matter; app windows moving, maximizing, opening or closing do
+                if ((ev == Native.EVENT_OBJECT_SHOW || ev == Native.EVENT_OBJECT_HIDE) && (Native.GetWindowLong(h, Native.GWL_EXSTYLE) & Native.WS_EX_TOOLWINDOW) != 0) return;
+                coverChecked = DateTime.MinValue; // check the dock's spot again
+                if (ev != Native.EVENT_OBJECT_LOCATIONCHANGE && !refreshDebounce.IsEnabled) refreshDebounce.Start();
+            };
+            // What's behind the dock changes (wallpaper animation, windows moving): re-read it now and then
+            var glassTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            glassTimer.Tick += (s, e) => { if (!animating && !hidden && Spectrum.ScreenIsOn) layer.Refresh(); };
+            glassTimer.Start();
+            Catalog.Loaded += Refresh;
+            Notify.Changed += Badges;
+            // Switching to an app that asked for attention stops its bounce
+            Events.Raised += (ev, h) =>
+            {
+                if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
+                foreach (DockItem i in items) if (i.Attention && i.Wins.Any(w => w.Handle == h)) { i.Attention = false; i.BounceUntil = DateTime.MinValue; }
+            };
+            var trashTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+            trashTimer.Tick += (s, e) => CheckTrash();
+            trashTimer.Start();
+            // Show/hide: the mouse is checked 5 times a second (cheap); the windows over the dock once a second
+            // or right after something changed
+            watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            watch.Tick += (s, e) => Watch();
+            if (!App.ShotMode) watch.Start();
+            hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            hoverTimer.Tick += (s, e) =>
+            {
+                hoverTimer.Stop();
+                if (hoverItem == null || hoverItem.Wins.Count == 0 || pressed != null || hidden) return;
+                layer.HideLabel();
+                Previews.Show(hoverItem, IconRect(hoverItem));
+            };
+            Refresh();
+        }
+
+        // ---------------------------------------------------------- items
+
+        List<string> Pins()
+        {
+            string saved = Settings.Get("dock_pins", null);
+            if (saved != null) return saved.Split('|').Where(p => p.Length > 0).ToList();
+            // First run: File Explorer, then the apps pinned to the taskbar, then common ones that are installed
+            var pins = new List<string>();
+            AppEntry explorer = Catalog.Apps.FirstOrDefault(a => a.Id == "Microsoft.Windows.Explorer");
+            if (explorer != null) pins.Add(explorer.Id);
+            foreach (string name in new[] { "Google Chrome", "Microsoft Edge", "Spotify", "Discord", "Steam", "WhatsApp", "Slack" })
+            {
+                AppEntry a = Catalog.Apps.FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (a != null && !pins.Contains(a.Id)) pins.Add(a.Id);
+                if (pins.Count >= 7) break;
+            }
+            return pins;
+        }
+
+        const string AppsToken = "::apps"; // where the Apps grid button sits among the pins
+
+        // The pinned part in the order shown (everything before the first line), then anything just pinned
+        // from the right-click menu ("Keep in Dock"), which still sits among the open apps
+        public string PinOrder()
+        {
+            var order = new List<string>();
+            bool before = true;
+            foreach (DockItem i in items)
+            {
+                if (i.IsLine) before = false;
+                else if (i.Kind == DockKind.Apps && before) order.Add(AppsToken);
+                else if (i.Kind == DockKind.App && i.Pinned) order.Add(i.App.Id);
+            }
+            return string.Join("|", order);
+        }
+
+        void SavePins() { Settings.Set("dock_pins", PinOrder()); }
+
+        // --shot self-check: "Keep in Dock" on an open, unpinned app must end up in the saved order
+        public string PinCheck()
+        {
+            DockItem open = items.SkipWhile(i => !i.IsLine).FirstOrDefault(i => i.Kind == DockKind.App && !i.Pinned);
+            if (open == null) return "SKIP dock pin check: no open unpinned app";
+            open.Pinned = true;
+            bool ok = PinOrder().Split('|').Contains(open.App.Id);
+            open.Pinned = false;
+            return (ok ? "PASS" : "FAIL") + " dock pin check: Keep in Dock saves " + open.App.Name;
+        }
+
+        // macOS order: File Explorer, Apps, pinned apps | open apps that aren't pinned | Control Center, Trash
+        public void Refresh()
+        {
+            if (Catalog.Apps.Count == 0 || dragging) return;
+            List<AppWindow> wins = Glass.Windows.List();
+            var wanted = new List<DockItem>();
+            List<string> pins = Pins();
+            foreach (string id in pins)
+            {
+                if (id == AppsToken) { wanted.Add(Existing(DockKind.Apps, null, true)); continue; }
+                AppEntry a = Catalog.ById(id);
+                if (a != null) wanted.Add(Existing(DockKind.App, a, true));
+            }
+            if (!pins.Contains(AppsToken)) // first run: right after File Explorer
+                wanted.Insert(wanted.FindIndex(i => i.Kind == DockKind.App && i.App.Id == "Microsoft.Windows.Explorer") + 1, Existing(DockKind.Apps, null, true));
+            int apps = wanted.FindIndex(i => i.Kind == DockKind.Apps); // Mission Control and Games sit right after Apps
+            wanted.InsertRange(apps + 1, new[] { Existing(DockKind.Mission, null, true), Existing(DockKind.Games, null, true) });
+            var open = new List<DockItem>();
+            foreach (AppWindow w in wins)
+            {
+                if (wanted.Concat(open).Any(i => i.Kind == DockKind.App && Owns(i.App, w))) continue;
+                AppEntry a = Catalog.Apps.FirstOrDefault(x => Owns(x, w)) ?? Profile(w) ?? Adhoc(w);
+                if (a != null) open.Add(Existing(DockKind.App, a, false));
+            }
+            wanted.Add(Existing(DockKind.Separator, null, true));
+            if (open.Count > 0) { wanted.AddRange(open); wanted.Add(Existing(DockKind.Divider, null, true)); }
+            wanted.Add(Existing(DockKind.Downloads, null, true));
+            wanted.Add(Existing(DockKind.Control, null, true));
+            wanted.Add(Existing(DockKind.Trash, null, true));
+            foreach (DockItem i in wanted) i.Wins = i.Kind == DockKind.App ? wins.Where(w => Owns(i.App, w)).ToList() : new List<AppWindow>();
+            // A launched app showed up: stop bouncing
+            foreach (DockItem i in wanted) if (i.Wins.Count > 0 && !i.Attention) i.BounceUntil = DateTime.MinValue;
+
+            bool changed = wanted.Count != items.Count || wanted.Where((w, n) => items[n] != w).Any();
+            items.Clear();
+            items.AddRange(wanted);
+            foreach (DockItem i in items) if (i.Visual == null) layer.Build(i);
+            foreach (DockItem i in items) if (i.Dot != null) i.Dot.Opacity = i.Wins.Count > 0 ? 1 : 0;
+            if (changed) layer.Sync(items);
+            Badges();
+            Kick();
+        }
+
+        // macOS-style red dot on apps with notifications still in the list (Windows' list, which Glass reads)
+        void Badges()
+        {
+            foreach (DockItem i in items)
+                if (i.Badge != null) i.Badge.Opacity = Notify.Current.Any(n => n.Aumid != null && i.App.Matches(null, n.Aumid)) ? 1 : 0;
+        }
+
+        DockItem Existing(DockKind kind, AppEntry app, bool pinned)
+        {
+            DockItem i = items.FirstOrDefault(x => x.Kind == kind && (kind != DockKind.App || x.App.Id == app.Id));
+            if (i == null) i = new DockItem { Kind = kind, App = app };
+            i.Pinned = pinned;
+            return i;
+        }
+
+        // Like Windows' taskbar, windows group by AppUserModelID: a window with an ID of its own (each Chrome profile has
+        // one) is a separate item even though its exe matches. Apps known only by path have no ID to compare: by exe.
+        static bool Owns(AppEntry a, AppWindow w)
+        {
+            if (!a.Matches(w.Exe, w.Aumid)) return false;
+            string id = a.Aumid ?? (a.Id.Contains("\\") ? null : a.Id);
+            return w.Aumid == null || id == null || string.Equals(id, w.Aumid, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // --shot self-check for Owns: Chrome's profile windows split off, path-only apps still group by exe
+        public static string OwnsCheck()
+        {
+            const string exe = @"C:\x\chrome.exe";
+            var chrome = new AppEntry { Id = "Chrome", Exe = exe };
+            var steam = new AppEntry { Id = @"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Steam\Steam.exe", Exe = @"C:\s\steam.exe" };
+            bool ok = Owns(chrome, new AppWindow { Exe = exe, Aumid = "Chrome" }) && !Owns(chrome, new AppWindow { Exe = exe, Aumid = "Chrome.Profile1" })
+                && Owns(chrome, new AppWindow { Exe = exe }) && Owns(steam, new AppWindow { Exe = steam.Exe, Aumid = "Valve.Steam" })
+                && Owns(new AppEntry { Id = "Chrome.Profile1", Aumid = "Chrome.Profile1", Exe = exe }, new AppWindow { Exe = exe, Aumid = "Chrome.Profile1" });
+            return (ok ? "PASS" : "FAIL") + " dock grouping check: Chrome profile windows get their own item";
+        }
+
+        // A window with its own ID whose app is installed under another one (a Chrome profile): its own item, with the
+        // name and badged icon the app gave that window (what Windows' taskbar shows), else its window icon
+        AppEntry Profile(AppWindow w)
+        {
+            if (w.Aumid == null) return null;
+            DockItem had = items.FirstOrDefault(i => i.Kind == DockKind.App && i.App.Id == w.Aumid);
+            if (had != null) return had.App;
+            AppEntry app = Catalog.Find(w.Exe, null);
+            if (app == null) return null;
+            string name = Native.WindowProp(w.Handle, 4);
+            return new AppEntry { Name = name != null && !name.StartsWith("@") ? name : app.Name, Id = w.Aumid, Aumid = w.Aumid, Exe = w.Exe, Icon = OwnIcon(w.Handle) };
+        }
+
+        static ImageSource OwnIcon(IntPtr h)
+        {
+            string res = Native.WindowProp(h, 3); // "path,index"
+            if (res != null)
+            {
+                int c = res.LastIndexOf(',');
+                ImageSource img = Icons.Get(c > 0 ? res.Substring(0, c) : res, 256);
+                if (img != null) return img;
+            }
+            IntPtr icon;
+            if (Native.SendMessageTimeout(h, 0x7F, (IntPtr)1, IntPtr.Zero, 2, 100, out icon) == IntPtr.Zero || icon == IntPtr.Zero) // WM_GETICON big, SMTO_ABORTIFHUNG
+                icon = Native.GetClassLongPtr(h, -14); // GCLP_HICON
+            if (icon == IntPtr.Zero) return null;
+            try
+            {
+                BitmapSource bs = Imaging.CreateBitmapSourceFromHIcon(icon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                bs.Freeze();
+                return bs;
+            }
+            catch { return null; }
+        }
+
+        // An open app that isn't in Start's list (portable apps): show it by its exe
+        static AppEntry Adhoc(AppWindow w)
+        {
+            if (w.Exe == null) return null;
+            string name = System.IO.Path.GetFileNameWithoutExtension(w.Exe);
+            try
+            {
+                var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(w.Exe);
+                if (!string.IsNullOrWhiteSpace(info.FileDescription)) name = info.FileDescription.Trim();
+            }
+            catch { }
+            return new AppEntry { Name = name, Id = w.Exe, Exe = w.Exe };
+        }
+
+        void CheckTrash()
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var info = new SHQUERYRBINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(SHQUERYRBINFO)) };
+                if (Native.SHQueryRecycleBin(null, ref info) != 0) return;
+                long n = info.i64NumItems;
+                App.Wpf.Dispatcher.BeginInvoke(new Action(() => TrashCount(n)));
+            });
+        }
+
+        void TrashCount(long count)
+        {
+            bool was = trashCount > 0, now = count > 0;
+            if (trashCount >= 0 && was == now) { trashCount = count; return; }
+            trashCount = count;
+            DockItem t = items.FirstOrDefault(i => i.Kind == DockKind.Trash);
+            if (t != null && t.Icon != null) t.Icon.Source = layer.TrashIcon(now);
+        }
+
+        // ---------------------------------------------------------- hide when covered or fullscreen
+
+        void Watch()
+        {
+            if (PresentationSource.FromVisual(layer) == null || Off) return; // closed (Glass is being stopped) or switched off
+            DateTime now = DateTime.UtcNow;
+            bool full = Glass.Focus.Fullscreen();
+            RECT spot = layer.Spot();
+            if (!full && (now - coverChecked).TotalSeconds >= 1)
+            {
+                covered = Covered(spot);
+                coverChecked = now;
+            }
+            POINT p;
+            Native.GetCursorPos(out p);
+            // The mouse at the very bottom edge under the dock, or still over it, keeps it up for a moment
+            bool wanted = p.Y >= spot.Bottom - 2 && p.X >= spot.Left && p.X <= spot.Right;
+            bool over = p.Y >= spot.Top && p.X >= spot.Left && p.X <= spot.Right;
+            DragHover(p, over && !full && !hidden, now);
+            if (!full && (wanted || (over && !hidden) || hovering || Previews.IsOpen)) keepUntil = now.AddSeconds(0.8);
+            bool hide = full || (covered && now > keepUntil);
+            if (hide == hidden) return;
+            hidden = hide;
+            if (hide) { Previews.CloseAll(); layer.SlideOut(full); }
+            else { layer.SlideIn(); Kick(); }
+        }
+
+        // ---------------------------------------------------------- files dragged onto the dock
+
+        bool dragHover;
+        DockItem springItem;
+        DateTime springSince;
+
+        // Windows sends an admin window nothing while a file is dragged over it (only the drop), so the dock watches
+        // the mouse itself: button held over the dock, not on our own icon, no window being moved = a drag.
+        // The icon under it magnifies; held ~1 s over a running app, that app's window comes forward (macOS spring-loading)
+        void DragHover(POINT p, bool over, DateTime now)
+        {
+            bool drag = over && pressed == null && !layer.IsMouseOver && (Native.GetAsyncKeyState(1) & 0x8000) != 0 && !Native.MovingWindow();
+            if (!drag)
+            {
+                if (dragHover) { dragHover = false; springItem = null; watch.Interval = TimeSpan.FromMilliseconds(200); MouseGone(); }
+                return;
+            }
+            if (!dragHover) { dragHover = true; watch.Interval = TimeSpan.FromMilliseconds(40); }
+            double x = layer.CanvasX(p.X);
+            MouseAt(x);
+            DockItem it = At(x);
+            if (it != springItem) { springItem = it; springSince = now; }
+            else if (it != null && it.Kind == DockKind.App && it.Wins.Count > 0 && (now - springSince).TotalSeconds >= 1)
+            {
+                springSince = DateTime.MaxValue; // once per hover
+                Glass.Windows.Activate(it.Wins[0].Handle);
+            }
+        }
+
+        DockItem At(double x) { return items.FirstOrDefault(i => !i.IsLine && Math.Abs(i.X - x) <= Width(i, i.Scale) / 2); }
+
+        // Dropped on an app: opened with it (started as you, not admin); on Trash: moved to the Recycle Bin (undoable)
+        public void DropFiles(double x, List<string> files)
+        {
+            DockItem it = At(x);
+            if (it == null || files.Count == 0) return;
+            if (it.Kind == DockKind.Trash)
+            {
+                DragOut.Trash(files); // recycled as you, not as admin (DragOut.cs)
+                var later = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+                later.Tick += (s, e) => { later.Stop(); CheckTrash(); }; // the full-bin picture
+                later.Start();
+                return;
+            }
+            if (it.Kind != DockKind.App || it.App.Aumid != null) return; // Store apps can't be handed a file by path
+            // The running copy's exe first (shortcuts like Discord's point at Update.exe, which isn't the app)
+            string exe = it.Wins.Select(w => w.Exe).FirstOrDefault(e => e != null) ?? it.App.Exe;
+            if (exe == null || System.IO.Path.GetFileName(exe).Equals("Update.exe", StringComparison.OrdinalIgnoreCase)) { Log.Write("drop: no program file for " + it.App.Name); return; }
+            Native.RunAsUser(exe, string.Join(" ", files.Select(Native.Quote)));
+            if (it.Wins.Count == 0) { it.BounceUntil = DateTime.UtcNow.AddSeconds(8); Kick(); }
+        }
+
+        // Any app window on top of the dock's spot (maximized windows always are)
+        public static bool Covered(RECT spot)
+        {
+            bool hit = false;
+            int self = System.Diagnostics.Process.GetCurrentProcess().Id;
+            Native.EnumWindows((h, l) =>
+            {
+                if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
+                int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                if ((ex & Native.WS_EX_TOOLWINDOW) != 0 && (ex & Native.WS_EX_APPWINDOW) == 0) return true;
+                if (Native.Cloaked(h)) return true;
+                string cls = Native.ClassOf(h);
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
+                int pid; Native.GetWindowThreadProcessId(h, out pid);
+                if (pid == self) return true;
+                RECT r;
+                if (Native.DwmGetWindowAttribute(h, 9, out r, System.Runtime.InteropServices.Marshal.SizeOf(typeof(RECT))) != 0 && !Native.GetWindowRect(h, out r)) return true; // DWMWA_EXTENDED_FRAME_BOUNDS
+                if (r.Right > spot.Left && r.Left < spot.Right && r.Bottom > spot.Top && r.Top < spot.Bottom) { hit = true; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return hit;
+        }
+
+        // ---------------------------------------------------------- magnification / bounce frame loop
+
+        public void MouseAt(double x)
+        {
+            mouseX = x;
+            hovering = true;
+            if (pressed != null && !dragging && pressed.Movable && Math.Abs(x - pressX) > 8 && Mouse.LeftButton == MouseButtonState.Pressed)
+            {
+                dragging = true;
+                layer.HideLabel();
+            }
+            if (dragging) Drag(x);
+            Kick();
+        }
+
+        // ---------------------------------------------------------- drag to rearrange (pinned part only)
+
+        DockItem pressed;
+        double pressX;
+        bool dragging;
+
+        public void Press(DockItem it, double x) { pressed = it; pressX = x; dragging = false; hoverTimer.Stop(); Previews.CloseAll(); }
+
+        // ---------------------------------------------------------- hover previews (Previews.cs)
+
+        DockItem hoverItem;
+        DispatcherTimer hoverTimer;
+
+        // The mouse reached an icon: previews after a short hover, or at once while another app's are open.
+        // True = previews shown (the name label stays hidden)
+        public bool Hover(DockItem it)
+        {
+            hoverItem = it;
+            hoverTimer.Stop();
+            bool has = it.Kind == DockKind.App && it.Wins.Count > 0 && pressed == null;
+            if (Previews.IsOpen)
+            {
+                if (has) { Previews.Show(it, IconRect(it)); return true; }
+                Previews.CloseAll();
+            }
+            else if (has) hoverTimer.Start();
+            return false;
+        }
+
+        public void Unhover(DockItem it) { if (hoverItem == it) { hoverItem = null; hoverTimer.Stop(); } }
+
+        // A preview was clicked: that window comes forward (flying out of the dock if it was minimized)
+        public void Open(DockItem it, AppWindow w)
+        {
+            if (Native.IsIconic(w.Handle) && MinimizeFx.Enabled) MinimizeFx.RestoreFromDock(w.Handle, IconRect(it));
+            else Glass.Windows.Activate(w.Handle);
+        }
+
+        // A window flashed (Windows' "needs attention", like an orange taskbar button): its app bounces, macOS-style
+        public void Attention(IntPtr h)
+        {
+            if (h == Native.GetForegroundWindow()) return;
+            DockItem it = items.FirstOrDefault(i => i.Kind == DockKind.App && i.Wins.Any(w => w.Handle == h));
+            if (it == null) return;
+            it.Attention = true;
+            it.BounceUntil = DateTime.UtcNow.AddSeconds(8);
+            // Not while the dock is hidden (a game in front): an 8 s animation redrew the hidden dock every frame and
+            // could knock the game out of fullscreen when Discord & co. flashed. It still shows the dot when the dock returns.
+            if (!hidden) Kick();
+        }
+
+        public void ApplyTint() { layer.ApplyTint(); }
+
+        // --shot: the Downloads stack open
+        public void StackForShot() { DockItem it = items.FirstOrDefault(i => i.Kind == DockKind.Downloads); if (it != null) Stack.Toggle(IconRect(it)); }
+
+        // --shot: previews of the first app with windows; false if none is open
+        public bool PreviewForShot()
+        {
+            DockItem it = items.FirstOrDefault(i => i.Kind == DockKind.App && i.Wins.Count > 0);
+            if (it == null) return false;
+            Previews.Show(it, IconRect(it));
+            return true;
+        }
+
+        // The dragged icon goes where the mouse is among the pinned ones; the others make room
+        void Drag(double x)
+        {
+            var rest = items.Where(i => i != pressed).ToList();
+            int line = rest.FindIndex(i => i.IsLine), to = 0;
+            while (to < line && rest[to].X < x) to++;
+            rest.Insert(to, pressed);
+            if (!rest.SequenceEqual(items)) { items.Clear(); items.AddRange(rest); }
+        }
+
+        // Let go: whatever is in front of the first line is pinned, in that order
+        void Drop()
+        {
+            if (pressed.Kind == DockKind.App) pressed.Pinned = true;
+            dragging = false;
+            pressed = null;
+            SavePins();
+            Refresh();
+        }
+        public void MouseGone() { hovering = false; layer.HideLabel(); Kick(); }
+
+        void Kick()
+        {
+            if (animating || hidden) return; // (SlideIn kicks it again)
+            animating = true;
+            lastFrame = DateTime.UtcNow;
+            CompositionTarget.Rendering += Frame;
+        }
+
+        void Frame(object s, EventArgs e)
+        {
+            if (hidden) { CompositionTarget.Rendering -= Frame; animating = false; return; } // (behind a game: no redraws)
+            DateTime now = DateTime.UtcNow;
+            double dt = Math.Min(0.05, (now - lastFrame).TotalSeconds);
+            lastFrame = now;
+            double k = 1 - Math.Exp(-dt * 20);
+            bool moving = false;
+
+            // Where each icon sits with no magnification (to measure distance from the mouse)
+            double x0 = 0;
+            var baseCenters = new double[items.Count];
+            for (int n = 0; n < items.Count; n++) { double w = Width(items[n], 1); baseCenters[n] = x0 + w / 2; x0 += w; }
+            double baseTotal = x0;
+            double layerCenter = layer.ActualWidth / 2;
+            double mouseRel = mouseX - (layerCenter - baseTotal / 2);
+
+            for (int n = 0; n < items.Count; n++)
+            {
+                DockItem it = items[n];
+                double target = 1;
+                if (hovering && Magnify && !it.IsLine)
+                {
+                    double d = Math.Abs(mouseRel - baseCenters[n]);
+                    if (d < Radius) target = 1 + (MaxScale - 1) * Math.Pow(Math.Cos(d / Radius * Math.PI / 2), 2);
+                }
+                it.Scale += (target - it.Scale) * k;
+                if (Math.Abs(target - it.Scale) > 0.002) moving = true; else it.Scale = target;
+
+                double lift = 0;
+                if (it.BounceUntil > now)
+                {
+                    double t = (now - (it.BounceUntil - TimeSpan.FromSeconds(8))).TotalSeconds;
+                    lift = Math.Abs(Math.Sin(t * Math.PI / 0.62)) * 20;
+                    moving = true;
+                }
+                it.Lift = lift;
+            }
+
+            double total = items.Sum(i => Width(i, i.Scale));
+            double x = layerCenter - total / 2;
+            foreach (DockItem it in items)
+            {
+                double w = Width(it, it.Scale);
+                it.X = x + w / 2;
+                x += w;
+            }
+            if (dragging) pressed.X = mouseX; // the dragged icon follows the mouse
+            layer.Place(items);
+            layer.Pill(total + Pad * 2);
+            if (!moving) { CompositionTarget.Rendering -= Frame; animating = false; } // (it ran every frame while the mouse rested on the dock)
+        }
+
+        static double Width(DockItem i, double scale) { return i.IsLine ? SepWidth : Slot * scale; }
+
+        // ---------------------------------------------------------- clicks
+
+        public void Click(DockItem it)
+        {
+            if (dragging) { Drop(); return; }
+            pressed = null;
+            switch (it.Kind)
+            {
+                case DockKind.Apps: App.Launchpad.Toggle(); return;
+                case DockKind.Control: ControlCenter.Toggle(); return;
+                case DockKind.Trash: Catalog.Open("shell:RecycleBinFolder"); return;
+                case DockKind.Mission: MissionControl.Toggle(); return;
+                case DockKind.Games: GamesWindow.Toggle(); return;
+                case DockKind.Downloads: Stack.Toggle(IconRect(it)); return;
+                case DockKind.Separator: case DockKind.Divider: return;
+            }
+            if (it.Wins.Count == 0)
+            {
+                it.BounceUntil = DateTime.UtcNow.AddSeconds(8);
+                Kick();
+                if (it.App.Id == it.App.Exe) Catalog.Open(it.App.Exe); else Catalog.Launch(it.App);
+                return;
+            }
+            AppWindow top = it.Wins[0]; // EnumWindows lists front-most first
+            if (it.Wins.All(w => w.Minimized) && MinimizeFx.Enabled) { MinimizeFx.RestoreFromDock(top.Handle, IconRect(it)); return; }
+            Glass.Windows.Activate(top.Handle);
+        }
+
+        public void Menu(DockItem it)
+        {
+            Previews.CloseAll();
+            var rows = new List<GlassMenu.Row>();
+            if (it.Kind == DockKind.Trash)
+            {
+                rows.Add(new GlassMenu.Row("Open", () => Catalog.Open("shell:RecycleBinFolder")));
+                rows.Add(new GlassMenu.Row("Empty Trash…", () => Native.SHEmptyRecycleBin(IntPtr.Zero, null, 0))); // Windows asks to confirm
+            }
+            else if (it.Kind == DockKind.Apps)
+            {
+                rows.Add(new GlassMenu.Row("Open Apps", () => App.Launchpad.Toggle()));
+                rows.Add(new GlassMenu.Row("Spotlight", () => App.Spotlight.Toggle()));
+            }
+            else if (it.Kind == DockKind.App)
+            {
+                foreach (AppWindow w in it.Wins.Take(8))
+                {
+                    AppWindow win = w;
+                    string t = win.Title.Length > 46 ? win.Title.Substring(0, 45) + "…" : win.Title;
+                    rows.Add(new GlassMenu.Row(t, () => Glass.Windows.Activate(win.Handle)));
+                }
+                if (it.Wins.Count > 0) rows.Add(GlassMenu.Row.Line);
+                bool listed = Catalog.ById(it.App.Id) != null; // not so for items made from a window (Chrome profiles): nothing to launch or pin
+                if (listed || it.App.Id == it.App.Exe)
+                    rows.Add(new GlassMenu.Row(it.Wins.Count > 0 ? "New window" : "Open", () =>
+                    {
+                        if (it.App.Id == it.App.Exe) Catalog.Open(it.App.Exe); else Catalog.Launch(it.App);
+                    }));
+                if (listed)
+                    rows.Add(new GlassMenu.Row(it.Pinned ? "Remove from Dock" : "Keep in Dock", () =>
+                    {
+                        it.Pinned = !it.Pinned;
+                        SavePins();
+                        Refresh();
+                    }));
+                if (it.Wins.Count > 0)
+                {
+                    rows.Add(GlassMenu.Row.Line);
+                    rows.Add(new GlassMenu.Row("Quit", () => { foreach (AppWindow w in it.Wins) Glass.Windows.Close(w.Handle); }));
+                }
+            }
+            if (rows.Count == 0) return;
+            Rect r = IconRect(it);
+            double dpi = layer.Dpi;
+            GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - 10), true);
+        }
+
+        // An item's icon on screen, in physical pixels
+        public Rect IconRect(DockItem it)
+        {
+            return layer.ScreenRect(it);
+        }
+
+        public Rect IconRectFor(string exe, string aumid)
+        {
+            DockItem it = items.FirstOrDefault(i => i.Kind == DockKind.App && Owns(i.App, new AppWindow { Exe = exe, Aumid = aumid }));
+            return it != null ? IconRect(it) : Rect.Empty;
+        }
+
+
+        public void Pin(AppEntry a)
+        {
+            List<string> pins = Pins();
+            if (!pins.Contains(a.Id)) pins.Add(a.Id);
+            Settings.Set("dock_pins", string.Join("|", pins));
+            Refresh();
+        }
+        public double LayerCenterForShot() { return layer.ActualWidth / 2; }
+    }
+
+    // ---------------------------------------------------------------- the dock window: Liquid Glass pill + icons
+
+    public class IconLayer : Window
+    {
+        readonly Dock dock;
+        readonly Canvas canvas = new Canvas();
+        readonly Border label = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(10, 4, 10, 5), Opacity = 0, IsHitTestVisible = false };
+        readonly TextBlock labelText = new TextBlock { FontFamily = Theme.Text, FontSize = 13, Foreground = Brushes.White }; // (its plate is dark in Light mode too)
+        // Nearly invisible strip over the pill, so the mouse is tracked between icons too (alpha 1 isn't click-through)
+        readonly Rectangle band = new Rectangle { Fill = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), Height = Dock.PillHeight };
+        readonly Image backdrop = new Image { Stretch = Stretch.Fill };
+        readonly LiquidEffect glass = new LiquidEffect();
+        readonly TranslateTransform slide = new TranslateTransform();
+        IntPtr handle;
+        const double LayerHeight = Dock.PillHeight + 78;
+
+        public IconLayer(Dock dock)
+        {
+            this.dock = dock;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            ShowInTaskbar = false;
+            Topmost = true;
+            ResizeMode = ResizeMode.NoResize;
+            ShowActivated = false;
+            UseLayoutRounding = true;
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
+            Width = Math.Min(SystemParameters.PrimaryScreenWidth, 1100);
+            Height = LayerHeight + Dock.Gap; // the gap under the pill holds its shadow
+            Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
+            Top = SystemParameters.PrimaryScreenHeight - Height;
+            label.Background = new SolidColorBrush(Color.FromArgb(200, 36, 34, 40));
+            label.BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255));
+            label.BorderThickness = new Thickness(1);
+            label.Child = labelText;
+            Canvas.SetTop(band, LayerHeight - Dock.PillHeight);
+            canvas.Children.Add(band);
+            canvas.Children.Add(label);
+            RenderOptions.SetBitmapScalingMode(backdrop, BitmapScalingMode.Linear);
+            backdrop.Effect = glass;
+            var root = new Grid();
+            root.Children.Add(backdrop);
+            root.Children.Add(canvas);
+            root.RenderTransform = slide;
+            Content = root;
+            Loaded += (s, e) => { ApplyTint(); Refresh(); };
+            // Resolution / Win+P changes: back to the bottom centre of the (new) screen
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                Width = Math.Min(SystemParameters.PrimaryScreenWidth, 1100);
+                Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
+                Top = SystemParameters.PrimaryScreenHeight - Height;
+                if (IsVisible) Refresh(); // (a game changing resolution: nothing to redo behind it)
+            }));
+            MouseMove += (s, e) => dock.MouseAt(e.GetPosition(canvas).X);
+            MouseLeave += (s, e) => dock.MouseGone();
+        }
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            handle = new WindowInteropHelper(this).Handle;
+            Native.ToolStyle(handle, true, false);
+            Native.NoTransitions(handle);
+            // Files dragged from Explorer: Windows blocks drag-and-drop into admin windows, but lets the older file drop
+            // through once these three messages are allowed
+            Native.DragAcceptFiles(handle, true);
+            // Windows' shell notices (the taskbar gets these): HSHELL_FLASH = an app wants attention
+            int shellMsg = Native.RegisterWindowMessage("SHELLHOOK");
+            Native.ChangeWindowMessageFilterEx(handle, shellMsg, 1, IntPtr.Zero);
+            Native.RegisterShellHookWindow(handle);
+            foreach (int m in new[] { 0x233, 0x49, 0x4A }) Native.ChangeWindowMessageFilterEx(handle, m, 1, IntPtr.Zero); // WM_DROPFILES, WM_COPYGLOBALDATA, WM_COPYDATA
+            HwndSource.FromHwnd(handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool done) =>
+            {
+                if (msg == shellMsg) { if (w.ToInt64() == 0x8006) dock.Attention(l); return IntPtr.Zero; } // HSHELL_FLASH
+                if (msg != 0x233) return IntPtr.Zero;
+                done = true;
+                var files = new List<string>();
+                POINT at;
+                Native.DragQueryPoint(w, out at); // client pixels
+                int n = Native.DragQueryFile(w, -1, null, 0);
+                for (int i = 0; i < n; i++) { var sb = new System.Text.StringBuilder(1024); Native.DragQueryFile(w, i, sb, sb.Capacity); files.Add(sb.ToString()); }
+                Native.DragFinish(w);
+                try { dock.DropFiles(at.X / Dpi, files); } catch (Exception ex) { Log.Write(ex); }
+                return IntPtr.Zero;
+            });
+        }
+
+        // The Glass slider: the dock's own glass (designed with a 0.05 milk) follows it
+        public void ApplyTint()
+        {
+            var l = (System.Windows.Media.Media3D.Point4D)glass.GetValue(LiquidEffect.LightProperty);
+            l.W = GlassWindow.Mix(0.05);
+            glass.SetValue(LiquidEffect.LightProperty, l);
+        }
+
+        // A screen pixel x in this window's own units (where the icons are laid out)
+        public double CanvasX(int screenX)
+        {
+            RECT r;
+            Native.GetWindowRect(handle, out r);
+            return (screenX - r.Left) / Dpi;
+        }
+
+        static readonly Brush Badge = Gradient(Color.FromRgb(255, 69, 58), Color.FromRgb(225, 40, 32));
+        static readonly Brush BadgeRim = new SolidColorBrush(Color.FromArgb(120, 255, 255, 255));
+
+        ImageSource IconFor(DockItem it)
+        {
+            switch (it.Kind)
+            {
+                case DockKind.Apps: return AppsIcon();
+                case DockKind.Control: return ControlIcon();
+                case DockKind.Trash: { var info = new SHQUERYRBINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(SHQUERYRBINFO)) }; return TrashIcon(Native.SHQueryRecycleBin(null, ref info) == 0 && info.i64NumItems > 0); }
+                case DockKind.Mission: return MissionIcon();
+                case DockKind.Games: return GamesIcon();
+                case DockKind.Downloads: return Icons.Get(Stack.Folder, 256);
+                default: return it.App.Icon ?? Icons.Get(it.App.Parsing, 256) ?? (it.App.Exe != null ? Icons.Get(it.App.Exe, 256) : null);
+            }
+        }
+
+        // Mission Control: three small windows on a dark tile
+        static ImageSource missionIcon;
+        static ImageSource MissionIcon()
+        {
+            if (missionIcon != null) return missionIcon;
+            missionIcon = Tile(Color.FromRgb(70, 96, 150), Color.FromRgb(36, 46, 78), dc =>
+            {
+                var white = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255));
+                var dim = new SolidColorBrush(Color.FromArgb(150, 255, 255, 255));
+                dc.DrawRoundedRectangle(dim, null, new Rect(46, 60, 72, 54), 9, 9);
+                dc.DrawRoundedRectangle(dim, null, new Rect(138, 60, 72, 54), 9, 9);
+                dc.DrawRoundedRectangle(white, null, new Rect(70, 132, 116, 72), 11, 11);
+            });
+            return missionIcon;
+        }
+
+        // Games: Windows' controller glyph on a purple tile
+        static ImageSource gamesIcon;
+        static ImageSource GamesIcon()
+        {
+            if (gamesIcon != null) return gamesIcon;
+            gamesIcon = Tile(Color.FromRgb(150, 82, 220), Color.FromRgb(72, 36, 140), dc =>
+            {
+                var text = new FormattedText("", System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                    new Typeface("Segoe Fluent Icons, Segoe MDL2 Assets"), 140, new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)), 1.0);
+                dc.DrawText(text, new Point(128 - text.Width / 2, 128 - text.Height / 2));
+            });
+            return gamesIcon;
+        }
+
+        static ImageSource Tile(Color top, Color bottom, Action<DrawingContext> draw)
+        {
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawRoundedRectangle(new LinearGradientBrush(top, bottom, 90), null, new Rect(4, 4, 248, 248), 56, 56);
+                draw(dc);
+            }
+            var bmp = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(dv);
+            bmp.Freeze();
+            return bmp;
+        }
+
+        public double Dpi { get { var s = PresentationSource.FromVisual(this); return s != null ? s.CompositionTarget.TransformToDevice.M11 : App.SystemDpi; } }
+
+        public void RaiseTop() { Native.SetWindowPos(handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE); }
+
+        // The glass pill, w wide, centred along the bottom of the window
+        public void Pill(double w)
+        {
+            glass.Place(ActualWidth, ActualHeight, new Rect((ActualWidth - w) / 2, LayerHeight - Dock.PillHeight, w, Dock.PillHeight), 24, true);
+        }
+
+        public void Refresh()
+        {
+            RECT r;
+            if (handle == IntPtr.Zero || !Native.GetWindowRect(handle, out r)) return;
+            var bs = Backdrop.Capture(handle, new Int32Rect(r.Left, r.Top, r.Width, r.Height), IsVisible, 5);
+            if (bs != null) backdrop.Source = bs;
+        }
+
+        // The dock's spot on screen in physical pixels: the strip at the bottom of this window holding the pill
+        public RECT Spot()
+        {
+            RECT r;
+            Native.GetWindowRect(handle, out r);
+            r.Top = r.Bottom - (int)Math.Round((Dock.PillHeight + Dock.Gap + 6) * Dpi);
+            return r;
+        }
+
+        // Slides down out of sight, then hides (so nothing of it can catch a click); fullscreen = at once
+        public void SlideOut(bool now)
+        {
+            HideLabel();
+            var anim = new DoubleAnimation(LayerHeight + Dock.Gap, TimeSpan.FromMilliseconds(now ? 1 : 220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            anim.Completed += (s, e) => { if (slide.Y > 1) Visibility = Visibility.Hidden; };
+            slide.BeginAnimation(TranslateTransform.YProperty, anim);
+        }
+
+        public void SlideIn()
+        {
+            Visibility = Visibility.Visible;
+            RaiseTop();
+            var anim = new DoubleAnimation(0, TimeSpan.FromMilliseconds(380)) { EasingFunction = new Spring() };
+            anim.Completed += (s, e) => { if (IsVisible && slide.Y == 0) Refresh(); };
+            slide.BeginAnimation(TranslateTransform.YProperty, anim);
+        }
+
+        public void Build(DockItem it)
+        {
+            var g = new Grid { Width = Dock.IconSize, Height = Dock.IconSize + 10, Background = Brushes.Transparent };
+            if (it.IsLine)
+            {
+                g.Width = 1;
+                g.Children.Add(new Rectangle { Width = 1, Height = 38, Fill = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255)), VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 5, 0, 0) });
+                it.Visual = g;
+                return;
+            }
+            var img = new Image { Width = Dock.IconSize, Height = Dock.IconSize, VerticalAlignment = VerticalAlignment.Top };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            img.Source = IconFor(it);
+            var dot = new Ellipse { Width = 4, Height = 4, Fill = Theme.Primary, VerticalAlignment = VerticalAlignment.Bottom, Opacity = 0 };
+            g.Children.Add(Squircle(img));
+            g.Children.Add(dot);
+            if (it.Kind == DockKind.App)
+            {
+                it.Badge = new Ellipse { Width = 13, Height = 13, Fill = Badge, Stroke = BadgeRim, StrokeThickness = 1, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3, -3, 0), Opacity = 0, IsHitTestVisible = false };
+                g.Children.Add(it.Badge);
+            }
+            g.RenderTransformOrigin = new Point(0.5, 1);
+            g.RenderTransform = new ScaleTransform(1, 1);
+            g.MouseEnter += (s, e) => { if (!dock.Hover(it)) ShowLabel(it); };
+            g.MouseLeftButtonUp += (s, e) => { g.ReleaseMouseCapture(); dock.Click(it); e.Handled = true; };
+            g.MouseRightButtonUp += (s, e) => { HideLabel(); dock.Menu(it); e.Handled = true; };
+            // Captured so a drag keeps following the mouse (and the drop arrives) even off the icon
+            g.MouseLeftButtonDown += (s, e) => { img.Opacity = 0.7; dock.Press(it, e.GetPosition(canvas).X); g.CaptureMouse(); };
+            g.MouseLeave += (s, e) => { img.Opacity = 1; dock.Unhover(it); };
+            g.PreviewMouseLeftButtonUp += (s, e) => { img.Opacity = 1; };
+            it.Visual = g;
+            it.Icon = img;
+            it.Dot = dot;
+        }
+
+        public void Sync(List<DockItem> items)
+        {
+            var keep = new HashSet<UIElement>(items.Select(i => (UIElement)i.Visual)) { label, band };
+            for (int n = canvas.Children.Count - 1; n >= 0; n--) if (!keep.Contains(canvas.Children[n])) canvas.Children.RemoveAt(n);
+            foreach (DockItem i in items)
+                if (!canvas.Children.Contains(i.Visual))
+                {
+                    canvas.Children.Insert(1, i.Visual); // above the band, below the label
+                    i.Visual.Opacity = 0;
+                    i.Visual.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(260)));
+                }
+        }
+
+        public void Place(List<DockItem> items)
+        {
+            double baseY = LayerHeight - Dock.PillHeight + (Dock.PillHeight - Dock.IconSize - 10) / 2 + 2;
+            foreach (DockItem it in items)
+            {
+                FrameworkElement v = it.Visual;
+                double w = it.IsLine ? 1 : Dock.IconSize;
+                Canvas.SetLeft(v, it.X - w / 2);
+                Canvas.SetTop(v, baseY - it.Lift);
+                var st = v.RenderTransform as ScaleTransform;
+                if (st != null) { st.ScaleX = st.ScaleY = it.Scale; }
+            }
+            if (label.Tag is DockItem) PlaceLabel((DockItem)label.Tag);
+            if (items.Count > 0)
+            {
+                DockItem a = items[0], b = items[items.Count - 1];
+                double left = a.X - Dock.Slot * a.Scale / 2 - Dock.Pad, right = b.X + Dock.Slot * b.Scale / 2 + Dock.Pad;
+                Canvas.SetLeft(band, left);
+                band.Width = Math.Max(0, right - left);
+            }
+        }
+
+        void ShowLabel(DockItem it)
+        {
+            if (it.IsLine) return;
+            labelText.Text = it.Label;
+            label.Tag = it;
+            label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            PlaceLabel(it);
+            GlassWindow.Fade(label, 1, 120);
+        }
+
+        void PlaceLabel(DockItem it)
+        {
+            double top = LayerHeight - Dock.PillHeight + 4 - Dock.IconSize * (it.Scale - 1) - it.Lift - label.DesiredSize.Height - 12;
+            Canvas.SetLeft(label, it.X - label.DesiredSize.Width / 2);
+            Canvas.SetTop(label, Math.Max(0, top));
+        }
+
+        public void HideLabel() { label.Tag = null; GlassWindow.Fade(label, 0, 120); }
+
+        public Rect ScreenRect(DockItem it)
+        {
+            if (it.Visual == null || !it.Visual.IsVisible) return Rect.Empty;
+            Point p = it.Visual.PointToScreen(new Point(0, 0));
+            double dpi = Dpi;
+            return new Rect(p.X, p.Y, Dock.IconSize * it.Scale * dpi, Dock.IconSize * it.Scale * dpi);
+        }
+
+        // ---------------------------------------------------------- generated icons (no Apple artwork)
+
+        // macOS 26 look: every dock icon is a squircle. Icons that already fill a square are clipped to one;
+        // other shapes (Chrome's circle, folders) sit centred on a solid dark squircle, so every icon has the same outline.
+        static readonly Brush TileFill = Gradient(Color.FromRgb(74, 76, 86), Color.FromRgb(42, 44, 52));
+        static readonly Brush TileRim = Gradient(Color.FromArgb(110, 255, 255, 255), Color.FromArgb(20, 255, 255, 255));
+
+        static Brush Gradient(Color top, Color bottom)
+        {
+            var b = new LinearGradientBrush(top, bottom, 90);
+            b.Freeze();
+            return b;
+        }
+
+        static FrameworkElement Squircle(Image img)
+        {
+            const double s = Dock.IconSize, r = 11;
+            var src = img.Source as BitmapSource;
+            if (src != null && FillsSquare(src)) { img.Clip = new RectangleGeometry(new Rect(0, 0, s, s), r, r); return img; }
+            img.Width = img.Height = s * 0.8;
+            img.VerticalAlignment = VerticalAlignment.Center;
+            img.HorizontalAlignment = HorizontalAlignment.Center;
+            return new Border
+            {
+                Width = s, Height = s, CornerRadius = new CornerRadius(r), VerticalAlignment = VerticalAlignment.Top,
+                Background = TileFill, BorderBrush = TileRim, BorderThickness = new Thickness(1), Child = img
+            };
+        }
+
+        // Opaque near 3+ of the 4 corners = the artwork is already a square/squircle
+        static bool FillsSquare(BitmapSource b)
+        {
+            if (b.Format != PixelFormats.Pbgra32 && b.Format != PixelFormats.Bgra32) b = new FormatConvertedBitmap(b, PixelFormats.Pbgra32, null, 0);
+            int hits = 0;
+            var px = new byte[4];
+            // 20% in from each corner: rounder squircles (WhatsApp, Slack) count as full icons too
+            foreach (double fx in new[] { 0.2, 0.8 })
+                foreach (double fy in new[] { 0.2, 0.8 })
+                {
+                    b.CopyPixels(new Int32Rect((int)(b.PixelWidth * fx), (int)(b.PixelHeight * fy), 1, 1), px, 4, 0);
+                    if (px[3] > 200) hits++;
+                }
+            return hits >= 3;
+        }
+
+        static ImageSource appsIcon;
+        public static ImageSource AppsIcon()
+        {
+            if (appsIcon != null) return appsIcon;
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                var bg = new LinearGradientBrush(Color.FromRgb(96, 112, 140), Color.FromRgb(52, 58, 76), 90);
+                dc.DrawRoundedRectangle(bg, null, new Rect(4, 4, 248, 248), 56, 56);
+                var tile = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255));
+                for (int r = 0; r < 3; r++)
+                    for (int c = 0; c < 3; c++)
+                        dc.DrawRoundedRectangle(tile, null, new Rect(52 + c * 56, 52 + r * 56, 40, 40), 11, 11);
+            }
+            var bmp = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(dv);
+            bmp.Freeze();
+            return appsIcon = bmp;
+        }
+
+        // Control Center: two white switches on a dark tile
+        static ImageSource controlIcon;
+        public static ImageSource ControlIcon()
+        {
+            if (controlIcon != null) return controlIcon;
+            var dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawRoundedRectangle(new LinearGradientBrush(Color.FromRgb(84, 90, 108), Color.FromRgb(40, 43, 56), 90), null, new Rect(4, 4, 248, 248), 56, 56);
+                var white = new SolidColorBrush(Color.FromArgb(240, 255, 255, 255));
+                var pen = new Pen(white, 12);
+                for (int i = 0; i < 2; i++)
+                {
+                    double y = 76 + i * 76;
+                    dc.DrawRoundedRectangle(null, pen, new Rect(52, y, 152, 52), 26, 26);
+                    dc.DrawEllipse(white, null, new Point(i == 0 ? 178 : 78, y + 26), 18, 18);
+                }
+            }
+            var bmp = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(dv);
+            bmp.Freeze();
+            return controlIcon = bmp;
+        }
+
+        // Windows' own Recycle Bin picture, read fresh when it turns full or empty (the icon cache would keep the first one)
+        static readonly ImageSource[] trash = new ImageSource[2];
+        public ImageSource TrashIcon(bool full)
+        {
+            int i = full ? 1 : 0;
+            if (trash[i] == null) trash[i] = Icons.Load("::{645FF040-5081-101B-9F08-00AA002F954E}", 256);
+            return trash[i];
+        }
+    }
+
+    // ---------------------------------------------------------------- glass right-click menu
+
+    public static class GlassMenu
+    {
+        public class Row
+        {
+            public string Text; public Action Run;
+            public Row(string text, Action run) { Text = text; Run = run; }
+            public static readonly Row Line = new Row(null, null);
+        }
+
+        static MenuWindow current;
+        public static bool IsOpen { get { return current != null; } }
+        public static event Action MenuClosed;
+
+        // anchor is in WPF units; above = open upwards from the anchor; left = the menu starts at anchor.X
+        // (otherwise it's centred on it)
+        public static void Show(List<Row> rows, Point anchor, bool above, bool left = false)
+        {
+            if (current != null) current.Close();
+            current = new MenuWindow(rows, anchor, above, left);
+            current.Closed += (s, e) => { current = null; if (MenuClosed != null) MenuClosed(); };
+            current.Show();
+            current.Activate();
+        }
+
+        class MenuWindow : GlassWindow
+        {
+            readonly Point anchor;
+            readonly bool above;
+            bool closing;
+
+            public MenuWindow(List<Row> rows, Point anchor, bool above, bool left)
+            {
+                this.anchor = anchor;
+                this.above = above;
+                PassOutside = true;
+                Topmost = true;
+                Milk = -0.15;
+                Radius = 14;
+                Soften = 8;
+                var stack = new StackPanel { Margin = new Thickness(5) };
+                foreach (Row r in rows)
+                {
+                    if (r.Text == null) { stack.Children.Add(new Rectangle { Height = 1, Margin = new Thickness(10, 4, 10, 4), Fill = Theme.Faint }); continue; }
+                    Row row = r;
+                    var b = new Border { CornerRadius = new CornerRadius(5), Padding = new Thickness(12, 5, 24, 6), Background = Brushes.Transparent, MinWidth = 170 };
+                    b.Child = new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 13.5, Foreground = Theme.Primary };
+                    b.MouseEnter += (s, e) => b.Background = Theme.FillHover;
+                    b.MouseLeave += (s, e) => b.Background = Brushes.Transparent;
+                    b.MouseLeftButtonUp += (s, e) => { Dismiss(); try { row.Run(); } catch (Exception ex) { Log.Write(ex); } };
+                    stack.Children.Add(b);
+                }
+                Root.Children.Add(stack);
+                // Exact size from the rows (letting WPF size these windows itself sometimes left them screen-wide)
+                stack.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                GlassWidth = stack.DesiredSize.Width;
+                Root.Height = stack.DesiredSize.Height;
+                Height = stack.DesiredSize.Height + 2 * Shadow;
+                Deactivated += (s, e) => Dismiss();
+                KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
+                Loaded += (s, e) =>
+                {
+                    double x = left ? anchor.X - Shadow : anchor.X - ActualWidth / 2;
+                    Left = Math.Max(4 - Shadow, Math.Min(SystemParameters.PrimaryScreenWidth - ActualWidth + Shadow - 4, x));
+                    Top = above ? anchor.Y - ActualHeight + Shadow : anchor.Y - Shadow;
+                    Refresh(); // the glass read what was behind it before it moved here
+                    SpringIn(0.92);
+                };
+            }
+
+            void Dismiss()
+            {
+                if (closing) return;
+                closing = true;
+                SpringOut(0.96, Close);
+            }
+        }
+    }
+}

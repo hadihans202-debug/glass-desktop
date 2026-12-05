@@ -1,0 +1,185 @@
+// Per-app volume for the Sound menu (like EarTrumpet): the current output's audio sessions, one entry per program
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Runtime.InteropServices;
+
+namespace Glass
+{
+    public static partial class Volume
+    {
+        [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IAudioSessionManager2 { void _GetAudioSessionControl(); void _GetSimpleAudioVolume(); void GetSessionEnumerator(out IAudioSessionEnumerator list); }
+        [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IAudioSessionEnumerator { void GetCount(out int n); void GetSession(int i, [MarshalAs(UnmanagedType.IUnknown)] out object session); }
+        [ComImport, Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IAudioSessionControl2
+        {
+            void GetState(out int state);
+            void _GetDisplayName(); void _SetDisplayName(); void _GetIconPath(); void _SetIconPath(); void _GetGroupingParam(); void _SetGroupingParam();
+            void _RegisterNotification(); void _UnregisterNotification(); void _GetSessionIdentifier(); void _GetSessionInstanceIdentifier();
+            void GetProcessId(out int pid);
+            [PreserveSig] int IsSystemSoundsSession(); // S_OK = yes
+        }
+        [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface ISimpleAudioVolume
+        {
+            void SetMasterVolume(float level, ref Guid context);
+            void GetMasterVolume(out float level);
+            void SetMute(bool mute, ref Guid context);
+            void GetMute(out bool mute);
+        }
+
+        // One program's sessions (Chrome has several); a change goes to all of them
+        public class AppAudio
+        {
+            public string Name, Path; // Path null = System sounds
+            internal readonly List<ISimpleAudioVolume> Parts = new List<ISimpleAudioVolume>();
+
+            // (a session can end while its slider is open: those errors are ignored)
+            public double Level
+            {
+                get { float l = 0; try { Parts[0].GetMasterVolume(out l); } catch { } return l; }
+                set { Guid g = Guid.Empty; foreach (ISimpleAudioVolume p in Parts) try { p.SetMasterVolume((float)Math.Max(0, Math.Min(1, value)), ref g); } catch { } }
+            }
+
+            public bool Muted
+            {
+                get { bool m = false; try { Parts[0].GetMute(out m); } catch { } return m; }
+                set { Guid g = Guid.Empty; foreach (ISimpleAudioVolume p in Parts) try { p.SetMute(value, ref g); } catch { } }
+            }
+        }
+
+        static readonly List<object> held = new List<object>(); // sessions behind the last Apps() list
+
+        // Programs with a live sound session on the current output, by name, System sounds last. Frees the previous list.
+        public static List<AppAudio> Apps()
+        {
+            ReleaseApps();
+            var apps = new Dictionary<string, AppAudio>(StringComparer.OrdinalIgnoreCase);
+            var en = NewEnumerator();
+            IMMDevice d = null; IAudioSessionManager2 mgr = null; IAudioSessionEnumerator list = null;
+            try
+            {
+                if (en.GetDefaultAudioEndpoint(0, 1, out d) != 0 || d == null) return new List<AppAudio>(); // render, multimedia
+                Guid iid = typeof(IAudioSessionManager2).GUID;
+                object o;
+                d.Activate(ref iid, 1, IntPtr.Zero, out o);
+                mgr = (IAudioSessionManager2)o;
+                mgr.GetSessionEnumerator(out list);
+                int n;
+                list.GetCount(out n);
+                for (int i = 0; i < n; i++)
+                {
+                    object s = null;
+                    bool keep = false;
+                    try
+                    {
+                        list.GetSession(i, out s);
+                        var c = (IAudioSessionControl2)s;
+                        int state, pid;
+                        c.GetState(out state);
+                        if (state == 2) continue; // expired
+                        c.GetProcessId(out pid);
+                        bool system = c.IsSystemSoundsSession() == 0;
+                        string path = system ? null : Native.ProcessPath(pid);
+                        if (!system && path == null) continue; // its program has quit
+                        AppAudio a;
+                        if (!apps.TryGetValue(path ?? "", out a)) apps[path ?? ""] = a = new AppAudio { Name = system ? "System sounds" : NameOf(path), Path = path };
+                        a.Parts.Add((ISimpleAudioVolume)s);
+                        keep = true;
+                    }
+                    catch (Exception e) { Log.Write(e); }
+                    finally { if (keep) held.Add(s); else if (s != null) Marshal.ReleaseComObject(s); }
+                }
+            }
+            catch (Exception e) { Log.Write(e); }
+            finally
+            {
+                if (list != null) Marshal.ReleaseComObject(list);
+                if (mgr != null) Marshal.ReleaseComObject(mgr);
+                if (d != null) Marshal.ReleaseComObject(d);
+                Marshal.ReleaseComObject(en);
+            }
+            return apps.Values.OrderBy(a => a.Path == null).ThenBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+        }
+
+        // Programs recording from any microphone right now (an active capture session), for the orange privacy dot:
+        // Windows' privacy registry doesn't update on this Windows build
+        public static List<string> Recording()
+        {
+            var names = new List<string>();
+            var en = NewEnumerator();
+            IMMDeviceCollection all = null;
+            try
+            {
+                en.EnumAudioEndpoints(1, 1, out all); // capture, DEVICE_STATE_ACTIVE
+                int n;
+                all.GetCount(out n);
+                for (int i = 0; i < n; i++)
+                {
+                    IMMDevice d = null; IAudioSessionManager2 mgr = null; IAudioSessionEnumerator list = null;
+                    try
+                    {
+                        all.Item(i, out d);
+                        var ev = EndpointVolume(d);
+                        bool silent = false;
+                        if (ev != null) { try { ev.GetMute(out silent); } finally { Marshal.ReleaseComObject(ev); } }
+                        if (silent) continue; // (a muted mic records silence: no dot for it)
+                        Guid iid = typeof(IAudioSessionManager2).GUID;
+                        object o;
+                        d.Activate(ref iid, 1, IntPtr.Zero, out o);
+                        mgr = (IAudioSessionManager2)o;
+                        mgr.GetSessionEnumerator(out list);
+                        int m;
+                        list.GetCount(out m);
+                        for (int k = 0; k < m; k++)
+                        {
+                            object s = null;
+                            try
+                            {
+                                list.GetSession(k, out s);
+                                var c = (IAudioSessionControl2)s;
+                                int state, pid;
+                                c.GetState(out state);
+                                if (state != 1) continue; // AudioSessionStateActive: recording now
+                                c.GetProcessId(out pid);
+                                string path = Native.ProcessPath(pid);
+                                names.Add(path != null ? NameOf(path) : "An app");
+                            }
+                            finally { if (s != null) Marshal.ReleaseComObject(s); }
+                        }
+                    }
+                    catch (Exception e) { Log.Write("mic sessions: " + e.Message); }
+                    finally
+                    {
+                        if (list != null) Marshal.ReleaseComObject(list);
+                        if (mgr != null) Marshal.ReleaseComObject(mgr);
+                        if (d != null) Marshal.ReleaseComObject(d);
+                    }
+                }
+            }
+            catch (Exception e) { Log.Write("mic sessions: " + e.Message); }
+            finally
+            {
+                if (all != null) Marshal.ReleaseComObject(all);
+                Marshal.ReleaseComObject(en);
+            }
+            return names.Distinct().ToList();
+        }
+
+        public static void ReleaseApps()
+        {
+            foreach (object o in held) try { Marshal.ReleaseComObject(o); } catch { }
+            held.Clear();
+        }
+
+        // "Google Chrome" from the exe's description, else the file name
+        static string NameOf(string path)
+        {
+            try { string s = FileVersionInfo.GetVersionInfo(path).FileDescription; if (!string.IsNullOrWhiteSpace(s)) return s.Trim(); } catch { }
+            return System.IO.Path.GetFileNameWithoutExtension(path);
+        }
+    }
+}

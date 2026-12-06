@@ -80,6 +80,21 @@ namespace Glass
             if (aumid != null) return aumid;
             if (startId != null && !startId.Contains(":")) return startId;
             if (exe == null) return null;
+            // (known-folder lookups and file checks: once per exe for 10 minutes, hovering the dock asks for every icon it passes)
+            lock (ids)
+            {
+                KeyValuePair<DateTime, string> had;
+                if (ids.TryGetValue(exe, out had) && (DateTime.UtcNow - had.Key).TotalMinutes < 10) return had.Value;
+            }
+            string found = FindId(exe);
+            lock (ids) { if (ids.Count > 200) ids.Clear(); ids[exe] = new KeyValuePair<DateTime, string>(DateTime.UtcNow, found); }
+            return found;
+        }
+
+        static readonly Dictionary<string, KeyValuePair<DateTime, string>> ids = new Dictionary<string, KeyValuePair<DateTime, string>>(StringComparer.OrdinalIgnoreCase);
+
+        static string FindId(string exe)
+        {
             foreach (Guid g in Folders)
             {
                 string root = Native.KnownFolder(g);

@@ -143,9 +143,17 @@ namespace Glass
         // The glass behind a window can't fade, so the card is shown or hidden as a whole
         void Show(bool on)
         {
-            if (on && !IsVisible && !Widgets.Off && Allowed) { Show(); SpringIn(0.96); if (App.Widgets != null) App.Widgets.Settle(); }
+            if (on && !IsVisible && !Widgets.Off && Allowed)
+            {
+                // Shown windows start in front of every app until Glass puts them back on the desktop, which it can't
+                // while a screenshot tool is open: it waits until the screenshot is done
+                if (Widgets.Capturing()) { if (later == null) { later = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; later.Tick += (s, e) => { later.Stop(); Update(); }; } later.Start(); return; }
+                Show(); SpringIn(0.96); if (App.Widgets != null) App.Widgets.Settle();
+            }
             else if (!on && IsVisible) SpringOut(0.97, Hide);
         }
+
+        System.Windows.Threading.DispatcherTimer later;
 
         public bool HasMedia { get { return Media.Has; } }
         public bool Allowed = true; // removed in the widget gallery: stays away even when music plays

@@ -65,7 +65,18 @@ namespace Glass
         }
 
         // Time until the battery reaches the limit at the current charge rate; null when not charging or unknown
+        static TimeSpan? toLimit;
+        static int toLimitFor = -1;
+        static DateTime toLimitRead;
         public static TimeSpan? ToLimit(int limit)
+        {
+            // (a WinRT battery report: the charging card asked 10 times a second on the UI thread, during its morph too)
+            if (limit == toLimitFor && (DateTime.UtcNow - toLimitRead).TotalSeconds < 20) return toLimit;
+            toLimitFor = limit; toLimitRead = DateTime.UtcNow;
+            return toLimit = ReadToLimit(limit);
+        }
+
+        static TimeSpan? ReadToLimit(int limit)
         {
             try
             {

@@ -38,9 +38,12 @@ namespace Glass
             Media.Changed += Check; // started / stopped playing
         }
 
+        // Settings > Menu bar: off = Glass doesn't listen to the sound at all (the bars stay still)
+        public static bool Allowed { get { return Settings.On("music_bars_sound", true); } }
+
         public static void Check()
         {
-            bool want = users > 0 && screenOn && Media.Playing;
+            bool want = users > 0 && screenOn && Media.Playing && Allowed;
             if (want && (thread == null || !thread.IsAlive)) { int g = ++gen; thread = new Thread(() => Loop(g)) { IsBackground = true, Name = "Glass spectrum" }; thread.Start(); }
             else if (!want && thread != null) { gen++; thread = null; Array.Clear(Bands, 0, Count); }
         }

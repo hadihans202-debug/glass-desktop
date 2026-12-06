@@ -117,10 +117,7 @@ namespace Glass
         // Keep every widget just above the desktop, so app windows cover them but "show desktop" doesn't
         public void Settle()
         {
-            if (OnTop || Off || All.Count == 0) return;
-            int pid;
-            Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
-            if (CaptureApp(Native.ProcessPath(pid))) return;
+            if (OnTop || Off || All.Count == 0 || Capturing()) return;
             IntPtr host = DesktopHost();
             if (host == IntPtr.Zero) return;
             IntPtr above = Native.GetWindow(host, 3); // GW_HWNDPREV
@@ -141,6 +138,14 @@ namespace Glass
         static bool SafeAnchor(IntPtr window, int style)
         {
             return window != IntPtr.Zero && (style & Native.WS_EX_TOPMOST) == 0;
+        }
+
+        // A screenshot tool is in front (widgets aren't restacked then, so one shown now would stay over the apps)
+        public static bool Capturing()
+        {
+            int pid;
+            Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
+            return CaptureApp(Native.ProcessPath(pid));
         }
 
         static bool CaptureApp(string path)

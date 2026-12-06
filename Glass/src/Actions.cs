@@ -18,6 +18,8 @@ namespace Glass
         {
             TimeSpan? timer = Countdown.Parse(q);
             if (timer != null) return new Hit { Name = "Start a " + Countdown.Text(timer.Value) + " timer", Detail = "Counts down in the menu bar", Glyph = "", Score = 1000, Run = () => Countdown.Start(timer.Value) };
+            Hit live = LiveHit(q); // stopwatch, follow / unfollow a team (LiveSources2.cs)
+            if (live != null) return live;
             string result = Calc(q) ?? Convert(q);
             if (result == null) return null;
             return new Hit { Name = "= " + result, Detail = "Enter copies it", Glyph = "", Score = 1000, Run = () => System.Windows.Clipboard.SetText(result) };

@@ -29,7 +29,7 @@ namespace Glass
         public Image Icon;
         public Ellipse Dot;
         public Ellipse Badge; // red dot: the app has notifications waiting
-        public double Scale = 1, X, Lift;
+        public double Scale = 1, X, Lift, Shift; // Shift: how far it still has to glide to its place
         public DateTime BounceUntil;
         public bool Attention; // the app flashed (wants you): it bounces until you switch to it
         public string Key { get { return Kind == DockKind.App ? App.Id : Kind.ToString(); } }
@@ -62,7 +62,9 @@ namespace Glass
         DispatcherTimer refreshDebounce;
         bool hovering, animating, hidden, covered;
         double mouseX;
-        DateTime lastFrame, coverChecked, keepUntil;
+        DateTime coverChecked, keepUntil;
+        TimeSpan lastRender;
+        bool relayout; // the icons' order or count changed: the next frame starts their glide to the new places
         DispatcherTimer watch;
         long trashCount = -1;
 
@@ -209,6 +211,7 @@ namespace Glass
             bool changed = wanted.Count != items.Count || wanted.Where((w, n) => items[n] != w).Any();
             items.Clear();
             items.AddRange(wanted);
+            if (changed) relayout = true;
             foreach (DockItem i in items) if (i.Visual == null) layer.Build(i);
             foreach (DockItem i in items) if (i.Dot != null) i.Dot.Opacity = i.Wins.Count > 0 ? 1 : 0;
             if (changed) layer.Sync(items);
@@ -287,17 +290,25 @@ namespace Glass
             catch { return null; }
         }
 
+        static readonly Dictionary<string, string> adhocNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         // An open app that isn't in Start's list (portable apps): show it by its exe
         static AppEntry Adhoc(AppWindow w)
         {
             if (w.Exe == null) return null;
-            string name = System.IO.Path.GetFileNameWithoutExtension(w.Exe);
-            try
+            string name;
+            if (!adhocNames.TryGetValue(w.Exe, out name)) // (read once: every Refresh asked again, during the launch bounce too)
             {
-                var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(w.Exe);
-                if (!string.IsNullOrWhiteSpace(info.FileDescription)) name = info.FileDescription.Trim();
+                name = System.IO.Path.GetFileNameWithoutExtension(w.Exe);
+                try
+                {
+                    var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(w.Exe);
+                    if (!string.IsNullOrWhiteSpace(info.FileDescription)) name = info.FileDescription.Trim();
+                }
+                catch { }
+                if (adhocNames.Count > 100) adhocNames.Clear();
+                adhocNames[w.Exe] = name;
             }
-            catch { }
             return new AppEntry { Name = name, Id = w.Exe, Exe = w.Exe };
         }
 
@@ -511,7 +522,7 @@ namespace Glass
             int line = rest.FindIndex(i => i.IsLine), to = 0;
             while (to < line && rest[to].X < x) to++;
             rest.Insert(to, pressed);
-            if (!rest.SequenceEqual(items)) { items.Clear(); items.AddRange(rest); }
+            if (!rest.SequenceEqual(items)) { items.Clear(); items.AddRange(rest); relayout = true; }
         }
 
         // Let go: whatever is in front of the first line is pinned, in that order
@@ -520,6 +531,7 @@ namespace Glass
             if (pressed.Kind == DockKind.App) pressed.Pinned = true;
             dragging = false;
             pressed = null;
+            relayout = true; // (the dropped icon glides from the mouse into its slot)
             SavePins();
             Refresh();
         }
@@ -529,7 +541,7 @@ namespace Glass
         {
             if (animating || hidden) return; // (SlideIn kicks it again)
             animating = true;
-            lastFrame = DateTime.UtcNow;
+            lastRender = TimeSpan.Zero;
             CompositionTarget.Rendering += Frame;
         }
 
@@ -537,8 +549,11 @@ namespace Glass
         {
             if (hidden) { CompositionTarget.Rendering -= Frame; animating = false; return; } // (behind a game: no redraws)
             DateTime now = DateTime.UtcNow;
-            double dt = Math.Min(0.05, (now - lastFrame).TotalSeconds);
-            lastFrame = now;
+            // dt from the frame's own clock: DateTime moves in 15.6 ms steps (frames of 0 and 31 ms: magnification juddered)
+            TimeSpan rt = ((RenderingEventArgs)e).RenderingTime;
+            if (rt == lastRender) return; // (called twice for one frame)
+            double dt = lastRender == TimeSpan.Zero ? 1 / 60.0 : Math.Min(0.05, (rt - lastRender).TotalSeconds);
+            lastRender = rt;
             double k = 1 - Math.Exp(-dt * 20);
             bool moving = false;
 
@@ -569,6 +584,7 @@ namespace Glass
                     lift = Math.Abs(Math.Sin(t * Math.PI / 0.62)) * 20;
                     moving = true;
                 }
+                else if (it.Lift > 0.3) { lift = it.Lift * (1 - k); moving = true; } // (stopped mid-air: lands)
                 it.Lift = lift;
             }
 
@@ -577,9 +593,14 @@ namespace Glass
             foreach (DockItem it in items)
             {
                 double w = Width(it, it.Scale);
-                it.X = x + w / 2;
+                double tx = x + w / 2;
+                if (relayout && it.X != 0) it.Shift = it.X - tx; // its place changed (an icon came, went or was dragged past): glide from where it is
+                else it.Shift *= 1 - k;
+                if (Math.Abs(it.Shift) < 0.3) it.Shift = 0; else moving = true;
+                it.X = tx + it.Shift;
                 x += w;
             }
+            relayout = false;
             if (dragging) pressed.X = mouseX; // the dragged icon follows the mouse
             layer.Place(items);
             layer.Pill(total + Pad * 2);

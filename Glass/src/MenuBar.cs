@@ -367,6 +367,10 @@ namespace Glass
             tick.Start();
         }
 
+        bool netReading;
+        int wifiShown = int.MinValue;
+        double soundShown = double.NaN;
+
         void UpdateStatus()
         {
             var ps = System.Windows.Forms.SystemInformation.PowerStatus;
@@ -377,13 +381,26 @@ namespace Glass
             batteryFill.Background = pct <= 20 && !charging ? Theme.Amber : charging ? Theme.Green : Theme.BarInk;
             bolt.Visibility = charging ? Visibility.Visible : Visibility.Collapsed;
             bolt.Foreground = pct >= 55 ? Brushes.Black : Theme.BarInk; // (below ~55% the fill doesn't reach the middle: a black bolt vanished)
-            int bars;
-            string net = Net.Name(out bars);
-            wifi.Child = BarIcons.Wifi(net == null ? -2 : bars); // -2 no network, -1 wired, 0-5 Wi-Fi signal
-            wifi.Opacity = net == null ? 0.55 : 1;
+            // The network through WinRT can take tens of ms: off the UI thread (it hitched the dock's magnification every 5 s)
+            if (!netReading)
+            {
+                netReading = true;
+                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    int bars;
+                    string net = Net.Name(out bars);
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        netReading = false;
+                        int show = net == null ? -2 : bars; // -2 no network, -1 wired, 0-5 Wi-Fi signal
+                        if (show != wifiShown) { wifiShown = show; wifi.Child = BarIcons.Wifi(show); } // (only when it changed)
+                        wifi.Opacity = net == null ? 0.55 : 1;
+                    }));
+                });
+            }
             Volume.Watch(); // (re-registers only if the output changed, e.g. headphones connected)
             double vol = Volume.Level;
-            sound.Child = BarIcons.Speaker(vol);
+            if (vol != soundShown) { soundShown = vol; sound.Child = BarIcons.Speaker(vol); }
             bluetooth.Opacity = Radios.On(Radios.Bt) ? 1 : 0.45;
             nowBar.Update();
             if (charging) Toggles.ResumeAutoSaver(); // plugged in: Energy Saver's own low-battery level back if it was switched off at low battery
@@ -602,7 +619,9 @@ namespace Glass
                 Equals(button.ToolTip, icon.Tip) && image.Width == 16; // (every icon fills its 16-unit slot now: small ones were drawn at half size at 200%)
             var clock = Expand(true, true);
             // WPF applies a clock's initial state on its first dispatcher tick, even with a paused clock.
-            var ready = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(25) };
+            // (Normal priority: at the default Background priority, start-up work starved it and the result came after the
+            // click check had already read it: "tray animation did not finish")
+            var ready = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(25) };
             int attempts = 0;
             ready.Tick += (s, e) =>
             {
@@ -792,6 +811,15 @@ namespace Glass
         {
             reserved = (int)Math.Round(BarHeight * Dpi);
             Native.ChangeWindowMessageFilterEx(Handle, 0x8000 + 78, 1, IntPtr.Zero); // Explorer's "free area changed" notice reaches admin Glass
+            // A copy that was force-closed (an install, a crash) leaves its strip registered for minutes, and the new bar
+            // sat below it with a gap above: that strip is taken off first
+            long old;
+            if (long.TryParse(Settings.Get("bar_hwnd", ""), out old) && old != 0 && old != Handle.ToInt64() && !Native.IsWindow(new IntPtr(old)))
+            {
+                var stale = new APPBARDATA { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(APPBARDATA)), hWnd = new IntPtr(old) };
+                TrayService.Aside(() => Native.SHAppBarMessage(1, ref stale)); // ABM_REMOVE
+            }
+            Settings.Set("bar_hwnd", Handle.ToInt64().ToString());
             var d = new APPBARDATA { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(APPBARDATA)), hWnd = Handle, uCallbackMessage = 0x8000 + 78 };
             TrayService.Aside(() => Native.SHAppBarMessage(0, ref d)); // ABM_NEW
             SetPos();
@@ -824,7 +852,7 @@ namespace Glass
             });
             RECT approved = d.rc.Width > 0 ? d.rc : area;
             requiredWorkTop = approved.Top + reserved;
-            PlaceBar(approved);
+            PlaceBar(area); // always at the very top (a leftover strip above it would push the approved spot down)
             TrayService.SetHost(approved); // apps asking where the taskbar is open their menus below the bar
             // Explorer sometimes registers the strip without updating the free screen area, or resets it later (seen
             // 12-03 after Glass hides the taskbar: maximized windows stayed under the bar). Any other app bar change

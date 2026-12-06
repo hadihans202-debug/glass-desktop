@@ -392,6 +392,7 @@ namespace Glass
             if (!Root.IsMeasureValid || !Root.IsArrangeValid) UpdateLayout();
             Point at = Root.TranslatePoint(new Point(0, 0), frame);
             glass.Place(frame.ActualWidth, frame.ActualHeight, new Rect(at.X + r.X, at.Y + r.Y, Math.Max(1, r.Width), Math.Max(1, r.Height)), radius, true);
+            sheen.Clip = new RectangleGeometry(r, radius, radius); // (the hover light stays on the glass: over the whole window it lit a box over the tray island)
         }
 
         void PlaceGlass()

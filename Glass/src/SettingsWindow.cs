@@ -130,6 +130,7 @@ namespace Glass
                 case "Menu Bar":
                     bool islands = Settings.On("islands", false);
                     Group(Row("Menu bar", null, Toggle("menubar")),
+                        Row("Music bars move with the sound", "Off: Glass stops listening to the sound and the bars stay still", Switch(Spectrum.Allowed, on => { Settings.Set("music_bars_sound", on ? "1" : "0"); Spectrum.Check(); })),
                         Row("Islands", "The bar splits into floating glass islands. Glass restarts to apply it.", Switch(islands, on => confirmIslands = true)));
                     if (confirmIslands)
                         Group(Row("Restart Glass now to turn islands " + (islands ? "off" : "on") + "?", "Open apps stay open; Glass is back in a few seconds",

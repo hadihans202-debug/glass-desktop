@@ -22,9 +22,9 @@ namespace Glass
 
         public static void Start() { Media.Changed += Check; }
 
-        static void Check()
+        public static void Check()
         {
-            if (!Media.Has) { Set(null); return; }
+            if (!Media.Has || !Settings.On("lyrics", true)) { Set(null); return; } // (switched off in Settings: none fetched or shown)
             Offset = TimeSpan.FromSeconds(Settings.Num(OffsetKey(), 0));
             string key = Media.Title + "|" + Media.Artist + "|" + (int)Media.Duration.TotalSeconds;
             List<Line> got;
@@ -43,7 +43,7 @@ namespace Glass
                     if (!sure) { asked = null; return; } // offline or timed out: asked again next time this song plays/changes
                     if (cache.Count > 200) cache.Clear();
                     cache[key] = lines;
-                    if (key == Media.Title + "|" + Media.Artist + "|" + (int)Media.Duration.TotalSeconds) Set(lines);
+                    if (key == Media.Title + "|" + Media.Artist + "|" + (int)Media.Duration.TotalSeconds && Settings.On("lyrics", true)) Set(lines); // (switched off meanwhile: not shown)
                 }));
             });
         }

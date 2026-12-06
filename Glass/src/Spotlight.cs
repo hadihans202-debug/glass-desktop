@@ -301,7 +301,7 @@ namespace Glass
             Hit answer = q.Length == 0 ? null : Actions.Answer(q) ?? Actions.OnlineAnswer(q, false) ?? Actions.UrlHit(q);
             List<Hit> apps = q.Length == 0 ? new List<Hit>() : Search.Apps(q, 5).Concat(Actions.Matches(q)).OrderByDescending(h => h.Score).ThenBy(h => h.Name.Length).Take(6).ToList();
             if (answer != null) apps.Insert(0, answer);
-            var web = q.Length == 0 ? new List<Hit>() : new List<Hit> { Actions.WebHit(q) };
+            var web = q.Length == 0 || !Settings.On("spotlight_web", true) ? new List<Hit>() : new List<Hit> { Actions.WebHit(q) };
             bool more = q.Length >= 2 && answer == null; // files or an online answer follow
             Show(results, more ? apps : apps.Concat(web).ToList()); // (the web row waits for them: a quick Enter on it sent a file name to Google)
             if (!more) return;

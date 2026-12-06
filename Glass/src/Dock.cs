@@ -2,6 +2,9 @@
 // the Apps grid, Control Center and Trash. Icons magnify under the mouse and bounce while an app opens, like macOS.
 // Doesn't reserve screen space: it slides away while a window covers its spot (a maximized one, say) and
 // slides back up when the mouse touches the bottom edge.
+// Settings dock_size (icon size, 36-72) and dock_position (bottom | left | right) are read when it starts or Reloads.
+// Layout works in "along" (the dock's length: every x in Dock) and "inward" (away from its screen edge, every lift)
+// coordinates; IconLayer.Box maps them onto the window.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -55,8 +58,12 @@ namespace Glass
 
     public class Dock
     {
-        public const double IconSize = 48, Slot = 58, Pad = 9, PillHeight = 66, Gap = 8, SepWidth = 15;
-        const double MaxScale = 1.55, Radius = 120, Headroom = 78;
+        // Sizes for 48 DIP icons times Unit (dock_size / 48). PillHeight is the pill's thickness on a side dock too.
+        public static double IconSize = 48, Slot = 58, Pad = 9, PillHeight = 66, SepWidth = 15, Unit = 1, Foot = 10, Headroom = 78;
+        public const double Gap = 8;
+        public static int Side; // the screen edge it sits on: 0 bottom, -1 left, 1 right
+        const double MaxScale = 1.55;
+        static double Radius = 120;
         IconLayer layer;
         readonly List<DockItem> items = new List<DockItem>();
         DispatcherTimer refreshDebounce;
@@ -79,9 +86,43 @@ namespace Glass
             else { hidden = true; layer.Visibility = Visibility.Hidden; }
         }
 
+        public static void ReadSettings()
+        {
+            string pos = Settings.Get("dock_position", "bottom");
+            Use(Settings.Num("dock_size", 48), pos == "left" ? -1 : pos == "right" ? 1 : 0);
+        }
+
+        static void Use(double icon, int side)
+        {
+            icon = Math.Max(36, Math.Min(72, icon));
+            double k = icon / 48;
+            IconSize = icon; Unit = k; Slot = 58 * k; Pad = 9 * k; PillHeight = 66 * k; SepWidth = 15 * k; Foot = 10 * k; Headroom = 78 * k; Radius = 120 * k;
+            Side = side;
+        }
+
+        // dock_size or dock_position changed: a new window at the new size and edge, the icons rebuilt in it
+        public void Reload()
+        {
+            ReadSettings();
+            Previews.CloseAll();
+            hoverTimer.Stop();
+            pressed = hoverItem = springItem = held = null;
+            dragging = dragHover = false;
+            IconLayer old = layer;
+            layer = new IconLayer(this);
+            layer.Show();
+            old.Close();
+            items.Clear(); // (their visuals belong to the old window: Refresh builds new ones)
+            hidden = false;
+            Refresh();
+            coverChecked = DateTime.MinValue;
+            if (Off) SetOn(false); else Watch();
+        }
+
         public void Start()
         {
             Magnify = Settings.On("magnify", true);
+            ReadSettings();
             layer = new IconLayer(this);
             layer.Show();
             refreshDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
@@ -352,9 +393,20 @@ namespace Glass
             }
             POINT p;
             Native.GetCursorPos(out p);
-            // The mouse at the very bottom edge under the dock, or still over it, keeps it up for a moment
-            bool wanted = p.Y >= spot.Bottom - 2 && p.X >= spot.Left && p.X <= spot.Right;
-            bool over = p.Y >= spot.Top && p.X >= spot.Left && p.X <= spot.Right;
+            // The mouse at the very screen edge under the dock, or still over it, keeps it up for a moment
+            bool wanted, over;
+            if (Side == 0)
+            {
+                wanted = p.Y >= spot.Bottom - 2 && p.X >= spot.Left && p.X <= spot.Right;
+                over = p.Y >= spot.Top && p.X >= spot.Left && p.X <= spot.Right;
+            }
+            else
+            {
+                bool along = p.Y >= spot.Top && p.Y <= spot.Bottom;
+                // (bounded on the far side too: a screen beside this one starts right past the edge)
+                wanted = along && (Side < 0 ? p.X >= spot.Left && p.X <= spot.Left + 1 : p.X >= spot.Right - 2 && p.X < spot.Right);
+                over = along && p.X >= spot.Left && p.X < spot.Right;
+            }
             DragHover(p, over && !full && !hidden, now);
             if (!full && (wanted || (over && !hidden) || hovering || Previews.IsOpen)) keepUntil = now.AddSeconds(0.8);
             bool hide = full || (covered && now > keepUntil);
@@ -382,7 +434,7 @@ namespace Glass
                 return;
             }
             if (!dragHover) { dragHover = true; watch.Interval = TimeSpan.FromMilliseconds(40); }
-            double x = layer.CanvasX(p.X);
+            double x = layer.CanvasAlong(p);
             MouseAt(x);
             DockItem it = At(x);
             if (it != springItem) { springItem = it; springSince = now; }
@@ -575,7 +627,7 @@ namespace Glass
             var baseCenters = new double[items.Count];
             for (int n = 0; n < items.Count; n++) { double w = Width(items[n], 1); baseCenters[n] = x0 + w / 2; x0 += w; }
             double baseTotal = x0;
-            double layerCenter = layer.ActualWidth / 2;
+            double layerCenter = layer.Length / 2;
             double mouseRel = mouseX - (layerCenter - baseTotal / 2);
 
             for (int n = 0; n < items.Count; n++)
@@ -593,13 +645,13 @@ namespace Glass
                 if (Math.Abs(target - it.Scale) > 0.002) moving = true; else it.Scale = target;
 
                 double lift = 0;
-                if (it.BounceUntil > now)
+                if (it.BounceUntil > now && !Theme.ReduceMotion)
                 {
                     double t = (now - (it.BounceUntil - TimeSpan.FromSeconds(8))).TotalSeconds;
-                    lift = Math.Abs(Math.Sin(t * Math.PI / 0.62)) * 20;
+                    lift = Math.Abs(Math.Sin(t * Math.PI / 0.62)) * 20 * Unit;
                     moving = true;
                 }
-                else if (it == held) { lift = it.Lift + (8 - it.Lift) * k; if (Math.Abs(8 - lift) > 0.3) moving = true; else lift = 8; }
+                else if (it == held) { double up = 8 * Unit; lift = it.Lift + (up - it.Lift) * k; if (Math.Abs(up - lift) > 0.3) moving = true; else lift = up; }
                 else if (it.Lift > 0.3) { lift = it.Lift * (1 - k); moving = true; } // (stopped mid-air: lands)
                 it.Lift = lift;
             }
@@ -714,7 +766,9 @@ namespace Glass
             if (rows[rows.Count - 1] == GlassMenu.Row.Line) rows.RemoveAt(rows.Count - 1); // (a jump list with nothing under it)
             Rect r = IconRect(it);
             double dpi = layer.Dpi;
-            GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - (Theme.IPhone ? 22 : 10)), true);
+            double off = Theme.IPhone ? 22 : 10;
+            if (Side == 0) GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - off), true);
+            else GlassMenu.Show(rows, new Point(Side < 0 ? r.Right / dpi + off : r.Left / dpi - off, (r.Top + r.Height / 2) / dpi), false, false, Side < 0 ? 1 : -1);
             if (Theme.IPhone) Hold(it);
         }
 
@@ -776,7 +830,72 @@ namespace Glass
             Settings.Set("dock_pins", string.Join("|", pins));
             Refresh();
         }
-        public double LayerCenterForShot() { return layer.ActualWidth / 2; }
+        public double LayerCenterForShot() { return layer.Length / 2; }
+
+        // --shot self-check, no window shown: at sizes 36/48/72 on each edge, the icons' slots don't overlap, an icon sits
+        // inside the pill, the magnified icon (bouncing) and its label stay inside the window, the window fits the screen,
+        // and enough icons fit; bottom at 48 must match the old fixed layout exactly
+        public static string LayoutCheck2()
+        {
+            double keepIcon = IconSize; int keepSide = Side;
+            var fails = new List<string>();
+            int fewest = int.MaxValue;
+            Rect screen = new Rect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight), work = SystemParameters.WorkArea;
+            try
+            {
+                foreach (int side in new[] { 0, -1, 1 })
+                    foreach (double size in new[] { 36.0, 48, 72 })
+                    {
+                        Use(size, side);
+                        string at = (side == 0 ? "bottom" : side < 0 ? "left" : "right") + " " + size + ": ";
+                        double thick = IconLayer.Thick(side);
+                        Rect win = IconLayer.Where(side, thick, screen, work);
+                        double length = side == 0 ? win.Width : win.Height;
+                        // 10 icons with a line after the 6th and the 8th, unmagnified, centred like Frame does
+                        var widths = new List<double>();
+                        for (int n = 0; n < 12; n++) widths.Add(n == 6 || n == 9 ? SepWidth : Slot);
+                        double a = length / 2 - widths.Sum() / 2, inset = IconLayer.Inset;
+                        Rect prev = Rect.Empty;
+                        foreach (double w in widths)
+                        {
+                            double face = w == Slot ? IconSize : 1;
+                            Rect r = IconLayer.Box(side, thick, a + w / 2 - face / 2, face, inset, IconSize + Foot);
+                            if (!prev.IsEmpty && prev.IntersectsWith(r)) fails.Add(at + "slots overlap");
+                            prev = r;
+                            a += w;
+                        }
+                        if (inset < Gap || inset + IconSize + Foot > Gap + PillHeight) fails.Add(at + "icon outside the pill");
+                        double far = inset + (IconSize + Foot) * MaxScale + 20 * Unit; // magnified and mid-bounce
+                        if (far > thick) fails.Add(at + "magnified icon leaves the window");
+                        if (side != 0 && Gap + PillHeight + 8 + LabelMax > thick) fails.Add(at + "label leaves the window");
+                        Rect pill = IconLayer.Box(side, thick, 0, length, Gap, PillHeight);
+                        if (pill.Left < 0 || pill.Top < 0 || pill.Right > win.Width + 0.01 || pill.Bottom > win.Height + 0.01) fails.Add(at + "pill outside the window");
+                        Rect bounds = side == 0 ? screen : new Rect(screen.Left, work.Top, screen.Width, work.Height);
+                        bounds.Inflate(0.01, 0.01);
+                        if (!bounds.Contains(win)) fails.Add(at + "window off the screen " + win);
+                        // icons that fit with the magnified bulge (about 0.55 x Radius of extra length)
+                        int fit = (int)((length - 2 * Pad - 2 * SepWidth - (MaxScale - 1) * Radius) / Slot);
+                        fewest = Math.Min(fewest, fit);
+                        if (fit < 8) fails.Add(at + "only " + fit + " icons fit");
+                        if (side == 0 && size == 48)
+                        {
+                            Rect icon = IconLayer.Box(0, thick, 0, IconSize, inset, IconSize + Foot);
+                            if (thick != 152 || Slot != 58 || PillHeight != 66 || Math.Abs(icon.Top - 84) > 1e-9 || Math.Abs(pill.Top - 78) > 1e-9) fails.Add(at + "differs from the old bottom layout");
+                        }
+                    }
+            }
+            finally { Use(keepIcon, keepSide); }
+            // minimize into a side dock (MinimizeFx): turned back it's the same rect, and the dock's edge counts as "down"
+            foreach (int side in new[] { -1, 1 })
+            {
+                var r = new Rect(10, 20, 30, 40);
+                Rect edge = new Rect(side < 0 ? 0 : 1900, 500, 10, 10), mid = new Rect(950, 500, 10, 10);
+                if (MinimizeFx.Back(MinimizeFx.Turn(r, side), side) != r || MinimizeFx.Turn(edge, side).Bottom <= MinimizeFx.Turn(mid, side).Bottom)
+                    fails.Add((side < 0 ? "left" : "right") + ": minimize flight turned wrong");
+            }
+            return (fails.Count == 0 ? "PASS" : "FAIL " + string.Join("; ", fails.Take(6)) + " |") + " dock layout check: 3 edges x sizes 36/48/72, at least " + fewest + " icons fit";
+        }
+        internal const double LabelMax = 202; // a side dock's label: 180 of text + padding and rim
     }
 
     // ---------------------------------------------------------------- the dock window: Liquid Glass pill + icons
@@ -786,20 +905,57 @@ namespace Glass
         readonly Dock dock;
         readonly Canvas canvas = new Canvas();
         readonly Border label = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(10, 4, 10, 5), Opacity = 0, IsHitTestVisible = false };
-        readonly TextBlock labelText = new TextBlock { FontFamily = Theme.Text, FontSize = 13, Foreground = Brushes.White }; // (its plate is dark in Light mode too)
+        readonly TextBlock labelText = new TextBlock { FontFamily = Theme.Text, FontSize = 13, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis }; // (its plate is dark in Light mode too)
         // Nearly invisible strip over the pill, so the mouse is tracked between icons too (alpha 1 isn't click-through)
-        readonly Rectangle band = new Rectangle { Fill = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), Height = Dock.PillHeight };
+        readonly Rectangle band = new Rectangle { Fill = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)) };
         readonly Image backdrop = new Image { Stretch = Stretch.Fill };
         readonly LiquidEffect glass = new LiquidEffect();
         readonly TranslateTransform slide = new TranslateTransform();
         IntPtr handle;
-        const double LayerHeight = Dock.PillHeight + 78;
+        readonly int side = Dock.Side; // (fixed for this window: Dock.Reload makes a new one)
+        readonly double thick;         // across the dock: pill, room to magnify, bounce and label, and the shadow gap
+        bool V { get { return side != 0; } }
+        const double LabelRoom = 170;  // a side dock's label sits beside the icon, inside this window
+
+        public static double Thick(int side) { return Dock.PillHeight + Dock.Headroom + Dock.Gap + (side != 0 ? LabelRoom : 0); }
+
+        // The window in DIPs: centred along its screen edge; a side dock along the work area (clear of the menu bar)
+        public static Rect Where(int side, double thick, Rect screen, Rect work)
+        {
+            if (side == 0) { double w = Math.Min(screen.Width, 1100 * Dock.Unit); return new Rect(screen.Left + (screen.Width - w) / 2, screen.Bottom - thick, w, thick); }
+            double h = Math.Min(work.Height, 1100 * Dock.Unit);
+            return new Rect(side < 0 ? screen.Left : screen.Right - thick, work.Top + (work.Height - h) / 2, thick, h);
+        }
+
+        // An icon's edge-side start, inward from the screen edge (its dot side; the icon itself is on the far side)
+        public static double Inset { get { return Dock.Gap + (Dock.PillHeight - Dock.IconSize - Dock.Foot) / 2 - 2 * Dock.Unit; } }
+
+        // along a..a+aw, inward u..u+uw -> a rect in the window (bottom: inward goes up from the window's bottom)
+        public static Rect Box(int side, double thick, double a, double aw, double u, double uw)
+        {
+            if (side == 0) return new Rect(a, thick - u - uw, aw, uw);
+            return new Rect(side < 0 ? u : thick - u - uw, a, uw, aw);
+        }
+        Rect Box(double a, double aw, double u, double uw) { return Box(side, thick, a, aw, u, uw); }
+
+        // The window's length along the dock
+        public double Length { get { return V ? ActualHeight : ActualWidth; } }
+
+        void Fit()
+        {
+            Rect r = Where(side, thick, new Rect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight), SystemParameters.WorkArea);
+            Left = r.Left; Top = r.Top; Width = r.Width; Height = r.Height;
+        }
 
         public IconLayer(Dock dock)
         {
             this.dock = dock;
+            thick = Thick(side);
+            if (V) labelText.MaxWidth = Dock.LabelMax - 22;
             WindowStyle = WindowStyle.None;
-            AllowsTransparency = true;
+            // Drawn see-through by the GPU (SeeThrough): as a WPF see-through window each magnification frame of this
+            // screen-wide strip was read back and copied by the CPU, the dock's stutter. Trimmed to its icons for clicks (Place).
+            AllowsTransparency = false;
             Background = Brushes.Transparent;
             ShowInTaskbar = false;
             Topmost = true;
@@ -807,15 +963,11 @@ namespace Glass
             ShowActivated = false;
             UseLayoutRounding = true;
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
-            Width = Math.Min(SystemParameters.PrimaryScreenWidth, 1100);
-            Height = LayerHeight + Dock.Gap; // the gap under the pill holds its shadow
-            Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
-            Top = SystemParameters.PrimaryScreenHeight - Height;
+            Fit(); // (the gap between the pill and the screen edge holds its shadow)
             label.Background = new SolidColorBrush(Color.FromArgb(200, 36, 34, 40));
             label.BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255));
             label.BorderThickness = new Thickness(1);
             label.Child = labelText;
-            Canvas.SetTop(band, LayerHeight - Dock.PillHeight);
             canvas.Children.Add(band);
             canvas.Children.Add(label);
             RenderOptions.SetBitmapScalingMode(backdrop, BitmapScalingMode.Linear);
@@ -826,17 +978,19 @@ namespace Glass
             root.RenderTransform = slide;
             Content = root;
             Loaded += (s, e) => { ApplyTint(); Refresh(); };
-            // Resolution / Win+P changes: back to the bottom centre of the (new) screen
-            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+            // Resolution / Win+P changes: back to the centre of its edge of the (new) screen
+            EventHandler moved = (s, e) => Dispatcher.BeginInvoke(new Action(() =>
             {
-                Width = Math.Min(SystemParameters.PrimaryScreenWidth, 1100);
-                Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
-                Top = SystemParameters.PrimaryScreenHeight - Height;
+                Fit();
                 if (IsVisible) Refresh(); // (a game changing resolution: nothing to redo behind it)
             }));
-            MouseMove += (s, e) => dock.MouseAt(e.GetPosition(canvas).X);
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += moved;
+            Closed += (s, e) => Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= moved; // (Reload closes this window: the static event kept it alive)
+            MouseMove += (s, e) => dock.MouseAt(Along(e.GetPosition(canvas)));
             MouseLeave += (s, e) => dock.MouseGone();
         }
+
+        public double Along(Point p) { return V ? p.Y : p.X; }
 
         protected override void OnSourceInitialized(EventArgs e)
         {
@@ -844,6 +998,7 @@ namespace Glass
             handle = new WindowInteropHelper(this).Handle;
             Native.ToolStyle(handle, true, false);
             Native.NoTransitions(handle);
+            SeeThrough.Compose(handle);
             // Files dragged from Explorer: Windows blocks drag-and-drop into admin windows, but lets the older file drop
             // through once these three messages are allowed
             Native.DragAcceptFiles(handle, true);
@@ -863,7 +1018,7 @@ namespace Glass
                 int n = Native.DragQueryFile(w, -1, null, 0);
                 for (int i = 0; i < n; i++) { var sb = new System.Text.StringBuilder(1024); Native.DragQueryFile(w, i, sb, sb.Capacity); files.Add(sb.ToString()); }
                 Native.DragFinish(w);
-                try { dock.DropFiles(at.X / Dpi, files); } catch (Exception ex) { Log.Write(ex); }
+                try { dock.DropFiles((V ? at.Y : at.X) / Dpi, files); } catch (Exception ex) { Log.Write(ex); }
                 return IntPtr.Zero;
             });
         }
@@ -876,12 +1031,12 @@ namespace Glass
             glass.SetValue(LiquidEffect.LightProperty, l);
         }
 
-        // A screen pixel x in this window's own units (where the icons are laid out)
-        public double CanvasX(int screenX)
+        // A screen pixel's place along the dock in this window's own units (where the icons are laid out)
+        public double CanvasAlong(POINT p)
         {
             RECT r;
             Native.GetWindowRect(handle, out r);
-            return (screenX - r.Left) / Dpi;
+            return (V ? p.Y - r.Top : p.X - r.Left) / Dpi;
         }
 
         static readonly Brush Badge = Gradient(Color.FromRgb(255, 69, 58), Color.FromRgb(225, 40, 32));
@@ -949,36 +1104,43 @@ namespace Glass
 
         public void RaiseTop() { Native.SetWindowPos(handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE); }
 
-        // The glass pill, w wide, centred along the bottom of the window
+        // The glass pill, w long, centred along the window's screen edge
         public void Pill(double w)
         {
-            glass.Place(ActualWidth, ActualHeight, new Rect((ActualWidth - w) / 2, LayerHeight - Dock.PillHeight, w, Dock.PillHeight), 24, true);
+            glass.Place(ActualWidth, ActualHeight, Box((Length - w) / 2, w, Dock.Gap, Dock.PillHeight), 24 * Dock.Unit, true);
         }
 
         public void Refresh()
         {
             RECT r;
             if (handle == IntPtr.Zero || !Native.GetWindowRect(handle, out r)) return;
-            var bs = Backdrop.Capture(handle, new Int32Rect(r.Left, r.Top, r.Width, r.Height), IsVisible, 5);
-            if (bs != null) backdrop.Source = bs;
+            var rect = new Int32Rect(r.Left, r.Top, r.Width, r.Height);
+            if (!IsVisible) { var bs = Backdrop.Capture(handle, rect, false, 5); if (bs != null) backdrop.Source = bs; return; }
+            Backdrop.CaptureLater(handle, rect, 5, Dispatcher, bs => { if (bs != null) backdrop.Source = bs; }); // (not on the UI thread: the slide hitched)
         }
 
-        // The dock's spot on screen in physical pixels: the strip at the bottom of this window holding the pill
+        // The dock's spot on screen in physical pixels: the strip along this window's screen edge holding the pill
         public RECT Spot()
         {
             RECT r;
             Native.GetWindowRect(handle, out r);
-            r.Top = r.Bottom - (int)Math.Round((Dock.PillHeight + Dock.Gap + 6) * Dpi);
+            int depth = (int)Math.Round((Dock.PillHeight + Dock.Gap + 6) * Dpi);
+            if (side == 0) r.Top = r.Bottom - depth;
+            else if (side < 0) r.Right = r.Left + depth;
+            else r.Left = r.Right - depth;
             return r;
         }
 
-        // Slides down out of sight, then hides (so nothing of it can catch a click); fullscreen = at once
+        DependencyProperty SlideAxis { get { return V ? TranslateTransform.XProperty : TranslateTransform.YProperty; } }
+        double Slid { get { return Math.Abs((double)slide.GetValue(SlideAxis)); } }
+
+        // Slides out over its screen edge, then hides (so nothing of it can catch a click); fullscreen = at once
         public void SlideOut(bool now)
         {
             HideLabel();
-            var anim = new DoubleAnimation(LayerHeight + Dock.Gap, TimeSpan.FromMilliseconds(now ? 1 : 220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
-            anim.Completed += (s, e) => { if (slide.Y > 1) Visibility = Visibility.Hidden; };
-            slide.BeginAnimation(TranslateTransform.YProperty, anim);
+            var anim = new DoubleAnimation(side < 0 ? -thick : thick, TimeSpan.FromMilliseconds(now ? 1 : 220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            anim.Completed += (s, e) => { if (Slid > 1) Visibility = Visibility.Hidden; };
+            slide.BeginAnimation(SlideAxis, anim);
         }
 
         public void SlideIn()
@@ -986,44 +1148,62 @@ namespace Glass
             Visibility = Visibility.Visible;
             RaiseTop();
             var anim = new DoubleAnimation(0, TimeSpan.FromMilliseconds(380)) { EasingFunction = new Spring() };
-            anim.Completed += (s, e) => { if (IsVisible && slide.Y == 0) Refresh(); };
-            slide.BeginAnimation(TranslateTransform.YProperty, anim);
+            anim.Completed += (s, e) => { if (IsVisible && Slid == 0) Refresh(); };
+            slide.BeginAnimation(SlideAxis, anim);
         }
 
         public void Build(DockItem it)
         {
-            var g = new Grid { Width = Dock.IconSize, Height = Dock.IconSize + 10, Background = Brushes.Transparent };
+            // The icon on the far side of its cell, the running dot on the screen-edge side
+            double k = Dock.Unit, across = Dock.IconSize + Dock.Foot;
+            var g = new Grid { Width = V ? across : Dock.IconSize, Height = V ? Dock.IconSize : across, Background = Brushes.Transparent };
             if (it.IsLine)
             {
-                g.Width = 1;
-                g.Children.Add(new Rectangle { Width = 1, Height = 38, Fill = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255)), VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 5, 0, 0) });
+                if (V) g.Height = 1; else g.Width = 1;
+                var line = new Rectangle { Fill = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255)) };
+                if (V) { line.Height = 1; line.Width = Dock.IconSize - Dock.Foot; } else { line.Width = 1; line.Height = Dock.IconSize - Dock.Foot; }
+                Far(line, 5 * k);
+                g.Children.Add(line);
                 it.Visual = g;
                 return;
             }
-            var img = new Image { Width = Dock.IconSize, Height = Dock.IconSize, VerticalAlignment = VerticalAlignment.Top };
+            var img = new Image { Width = Dock.IconSize, Height = Dock.IconSize };
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             img.Source = IconFor(it);
-            var dot = new Ellipse { Width = 4, Height = 4, Fill = Theme.Primary, VerticalAlignment = VerticalAlignment.Bottom, Opacity = 0 };
-            g.Children.Add(Squircle(img));
+            var dot = new Ellipse { Width = 4 * k, Height = 4 * k, Fill = Theme.Primary, Opacity = 0 };
+            if (side == 0) dot.VerticalAlignment = VerticalAlignment.Bottom; else dot.HorizontalAlignment = side < 0 ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            FrameworkElement face = Squircle(img);
+            Far(face, 0);
+            g.Children.Add(face);
             g.Children.Add(dot);
             if (it.Kind == DockKind.App)
             {
-                it.Badge = new Ellipse { Width = 13, Height = 13, Fill = Badge, Stroke = BadgeRim, StrokeThickness = 1, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3, -3, 0), Opacity = 0, IsHitTestVisible = false };
+                // the icon's top right corner (on a right dock the cell's right side is the dot's)
+                it.Badge = new Ellipse { Width = 13 * k, Height = 13 * k, Fill = Badge, Stroke = BadgeRim, StrokeThickness = 1, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3 * k, side > 0 ? Dock.Foot - 3 * k : -3 * k, 0), Opacity = 0, IsHitTestVisible = false };
                 g.Children.Add(it.Badge);
             }
-            g.RenderTransformOrigin = new Point(0.5, 1);
+            g.RenderTransformOrigin = side == 0 ? new Point(0.5, 1) : new Point(side < 0 ? 0 : 1, 0.5); // grows from the screen edge
             g.RenderTransform = new ScaleTransform(1, 1);
             g.MouseEnter += (s, e) => { if (!dock.Hover(it)) ShowLabel(it); };
             g.MouseLeftButtonUp += (s, e) => { g.ReleaseMouseCapture(); dock.Click(it); e.Handled = true; };
             g.MouseRightButtonUp += (s, e) => { HideLabel(); dock.Menu(it); e.Handled = true; };
             // Captured so a drag keeps following the mouse (and the drop arrives) even off the icon
-            g.MouseLeftButtonDown += (s, e) => { img.Opacity = 0.7; dock.Press(it, e.GetPosition(canvas).X); g.CaptureMouse(); };
+            g.MouseLeftButtonDown += (s, e) => { img.Opacity = 0.7; dock.Press(it, Along(e.GetPosition(canvas))); g.CaptureMouse(); };
             g.MouseLeave += (s, e) => { img.Opacity = 1; dock.Unhover(it); };
             g.LostMouseCapture += (s, e) => { img.Opacity = 1; g.Dispatcher.BeginInvoke(new Action(() => dock.Released(it)), DispatcherPriority.Input); };
             g.PreviewMouseLeftButtonUp += (s, e) => { img.Opacity = 1; };
             it.Visual = g;
             it.Icon = img;
             it.Dot = dot;
+        }
+
+        // e on its cell's far side (away from the screen edge), m in from it
+        void Far(FrameworkElement e, double m)
+        {
+            if (side == 0) { e.VerticalAlignment = VerticalAlignment.Top; e.Margin = new Thickness(0, m, 0, 0); return; }
+            e.VerticalAlignment = VerticalAlignment.Center;
+            e.HorizontalAlignment = side < 0 ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            e.Margin = side < 0 ? new Thickness(0, 0, m, 0) : new Thickness(m, 0, 0, 0);
         }
 
         public void Sync(List<DockItem> items)
@@ -1039,15 +1219,20 @@ namespace Glass
                 }
         }
 
+        List<DockItem> placed;
+        void Replace() { if (placed != null) Place(placed); } // (the label came or went: the clickable part follows it)
+
         public void Place(List<DockItem> items)
         {
-            double baseY = LayerHeight - Dock.PillHeight + (Dock.PillHeight - Dock.IconSize - 10) / 2 + 2;
+            placed = items;
+            double inset = Inset, across = Dock.IconSize + Dock.Foot;
             foreach (DockItem it in items)
             {
                 FrameworkElement v = it.Visual;
                 double w = it.IsLine ? 1 : Dock.IconSize;
-                Canvas.SetLeft(v, it.X - w / 2);
-                Canvas.SetTop(v, baseY - it.Lift);
+                Rect r = Box(it.X - w / 2, w, inset + it.Lift, across);
+                Canvas.SetLeft(v, r.Left);
+                Canvas.SetTop(v, r.Top);
                 var st = v.RenderTransform as ScaleTransform;
                 if (st != null) { st.ScaleX = st.ScaleY = it.Scale; }
             }
@@ -1055,11 +1240,28 @@ namespace Glass
             if (items.Count > 0)
             {
                 DockItem a = items[0], b = items[items.Count - 1];
-                double left = a.X - Dock.Slot * a.Scale / 2 - Dock.Pad, right = b.X + Dock.Slot * b.Scale / 2 + Dock.Pad;
-                Canvas.SetLeft(band, left);
-                band.Width = Math.Max(0, right - left);
+                double start = a.X - Dock.Slot * a.Scale / 2 - Dock.Pad, end = b.X + Dock.Slot * b.Scale / 2 + Dock.Pad;
+                Rect r = Box(start, Math.Max(0, end - start), Dock.Gap, Dock.PillHeight);
+                Canvas.SetLeft(band, r.Left);
+                Canvas.SetTop(band, r.Top);
+                band.Width = r.Width;
+                band.Height = r.Height;
+                // Clickable (and drawn): the pill with its shadow, every icon as far as it reaches (magnified, bouncing,
+                // dragged) and the name label; the rest of the strip lets clicks through to the windows behind
+                Rect hit = Rect.Inflate(r, 26, 26); // (26: the glass shadow, LiquidEffect)
+                foreach (DockItem it in items)
+                {
+                    double w = (it.IsLine ? 1 : Dock.IconSize) * it.Scale;
+                    Rect cell = Box(it.X - w / 2, w, inset + it.Lift, across * it.Scale);
+                    cell.Inflate(4 * Dock.Unit * it.Scale, 4 * Dock.Unit * it.Scale); // (the red badge sits a little past the cell)
+                    hit.Union(cell);
+                }
+                if (label.Tag is DockItem || label.Opacity > 0) hit.Union(new Rect(Canvas.GetLeft(label), Canvas.GetTop(label), label.DesiredSize.Width, label.DesiredSize.Height));
+                hit.Intersect(new Rect(0, 0, ActualWidth, ActualHeight));
+                SeeThrough.Clip(handle, hit, Dpi, ref clipped);
             }
         }
+        Int32Rect clipped;
 
         void ShowLabel(DockItem it)
         {
@@ -1069,21 +1271,32 @@ namespace Glass
             label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             PlaceLabel(it);
             GlassWindow.Fade(label, 1, 120);
+            Replace();
         }
 
+        // Past the (magnified, lifted) icon, toward the screen's centre: above it, or beside it on a side dock
         void PlaceLabel(DockItem it)
         {
-            double top = LayerHeight - Dock.PillHeight + 4 - Dock.IconSize * (it.Scale - 1) - it.Lift - label.DesiredSize.Height - 12;
-            Canvas.SetLeft(label, it.X - label.DesiredSize.Width / 2);
-            Canvas.SetTop(label, Math.Max(0, top));
+            Size s = label.DesiredSize;
+            double aw = V ? s.Height : s.Width, uw = V ? s.Width : s.Height;
+            double u = Dock.Gap + Dock.PillHeight + 8 + Dock.IconSize * (it.Scale - 1) + it.Lift;
+            Rect r = Box(it.X - aw / 2, aw, Math.Min(u, thick - uw), uw); // (kept inside the window)
+            Canvas.SetLeft(label, r.Left);
+            Canvas.SetTop(label, r.Top);
         }
 
-        public void HideLabel() { label.Tag = null; GlassWindow.Fade(label, 0, 120); }
+        public void HideLabel()
+        {
+            label.Tag = null;
+            var a = new DoubleAnimation(0, TimeSpan.FromMilliseconds(120)) { EasingFunction = new QuadraticEase() };
+            a.Completed += (s, e) => Replace();
+            label.BeginAnimation(OpacityProperty, a);
+        }
 
         public Rect ScreenRect(DockItem it)
         {
             if (it.Visual == null || !it.Visual.IsVisible) return Rect.Empty;
-            Point p = it.Visual.PointToScreen(new Point(0, 0));
+            Point p = it.Visual.PointToScreen(new Point(side < 0 ? Dock.Foot : 0, 0)); // the icon's corner in its cell (see Far)
             double dpi = Dpi;
             return new Rect(p.X, p.Y, Dock.IconSize * it.Scale * dpi, Dock.IconSize * it.Scale * dpi);
         }
@@ -1104,7 +1317,7 @@ namespace Glass
 
         static FrameworkElement Squircle(Image img)
         {
-            const double s = Dock.IconSize, r = 11;
+            double s = Dock.IconSize, r = 11 * Dock.Unit;
             var src = img.Source as BitmapSource;
             if (src != null && FillsSquare(src)) { img.Clip = new RectangleGeometry(new Rect(0, 0, s, s), r, r); return img; }
             img.Width = img.Height = s * 0.8;
@@ -1206,13 +1419,13 @@ namespace Glass
         public static event Action MenuClosed;
 
         // anchor is in WPF units; above = open upwards from the anchor; left = the menu starts at anchor.X
-        // (otherwise it's centred on it)
-        public static void Show(List<Row> rows, Point anchor, bool above, bool left = false)
+        // (otherwise it's centred on it); beside 1 / -1 = right / left of anchor.X, centred on anchor.Y (a side dock)
+        public static void Show(List<Row> rows, Point anchor, bool above, bool left = false, int beside = 0)
         {
             rows = rows.Where((r, i) => r != Row.Line || (i > 0 && rows[i - 1] != Row.Line)).ToList(); // (no doubled separators)
             while (rows.Count > 0 && rows[rows.Count - 1] == Row.Line) rows.RemoveAt(rows.Count - 1);
             if (current != null) current.Close();
-            current = new MenuWindow(rows, anchor, above, left);
+            current = new MenuWindow(rows, anchor, above, left) { Beside = beside };
             current.Closed += (s, e) => { current = null; if (MenuClosed != null) MenuClosed(); };
             current.Show();
             current.Activate();
@@ -1225,6 +1438,7 @@ namespace Glass
             MenuWindow sub;             // the open submenu, and the row it belongs to
             Border subRow, rested;      // rested: the row the mouse rests on (opens its submenu, or closes the open one, after 200 ms)
             readonly DispatcherTimer rest = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            internal int Beside;        // see Show (read when it's loaded)
 
             public MenuWindow(List<Row> rows, Point anchor, bool above, bool left) : this(rows, anchor, above, left, null, Rect.Empty) { }
 
@@ -1233,6 +1447,7 @@ namespace Glass
             {
                 this.parent = parent;
                 PassOutside = true;
+                GpuSeeThrough = true;
                 Topmost = true;
                 Milk = -0.15;
                 Radius = 14;
@@ -1260,13 +1475,22 @@ namespace Glass
                         DockPanel.SetDock(more, System.Windows.Controls.Dock.Right);
                         line.Children.Add(more);
                     }
+                    string text = r.Text;
+                    int tab = text.IndexOf('\t'); // "Copy\tCtrl+C": the shortcut, right-aligned and grey (macOS)
+                    if (tab >= 0)
+                    {
+                        var keys = new TextBlock { Text = text.Substring(tab + 1), FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Secondary, Margin = new Thickness(28, 0, 0, 0) };
+                        DockPanel.SetDock(keys, System.Windows.Controls.Dock.Right);
+                        line.Children.Add(keys);
+                        text = text.Substring(0, tab);
+                    }
                     if (icons) // (a column for them on every row, so the texts line up)
                     {
                         var img = new Image { Width = 16, Height = 16, Source = r.Icon, Margin = new Thickness(-3, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
                         RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                         line.Children.Add(img);
                     }
-                    line.Children.Add(new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 13.5, Foreground = Theme.Primary });
+                    line.Children.Add(new TextBlock { Text = text, FontFamily = Theme.Text, FontSize = 13.5, Foreground = Theme.Primary });
                     b.Child = line;
                     b.MouseEnter += (s, e) =>
                     {
@@ -1293,26 +1517,33 @@ namespace Glass
                 Deactivated += (s, e) => Dismiss();
                 KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
                 Closed += (s, e) => { rest.Stop(); if (sub != null) sub.Close(); };
-                Loaded += (s, e) =>
+                // Placed before it's first drawn (Width / Height are exact already), so its first glass is read right here
+                SourceInitialized += (s, e) =>
                 {
                     double sw = SystemParameters.PrimaryScreenWidth, x;
                     if (parent != null)
                     {
-                        double w = ActualWidth - 2 * Shadow, h = ActualHeight - 2 * Shadow;
+                        double w = Width - 2 * Shadow, h = Height - 2 * Shadow;
                         x = beside.Right + 8; // the glass just right of the main menu's (its rows sit 5 in)
                         if (x + w > sw - 4) x = beside.Left - 8 - w;
                         Left = Math.Max(4, x) - Shadow;
                         Top = Math.Min(beside.Top - 5, SystemParameters.PrimaryScreenHeight - 4 - h) - Shadow; // first row level with its row
                     }
+                    else if (Beside != 0)
+                    {
+                        double h = Height - 2 * Shadow;
+                        x = Beside > 0 ? anchor.X - Shadow : anchor.X - Width + Shadow;
+                        Left = Math.Max(4 - Shadow, Math.Min(sw - Width + Shadow - 4, x));
+                        Top = Math.Max(4, Math.Min(SystemParameters.PrimaryScreenHeight - 4 - h, anchor.Y - h / 2)) - Shadow;
+                    }
                     else
                     {
-                        x = left ? anchor.X - Shadow : anchor.X - ActualWidth / 2;
-                        Left = Math.Max(4 - Shadow, Math.Min(sw - ActualWidth + Shadow - 4, x));
-                        Top = above ? anchor.Y - ActualHeight + Shadow : anchor.Y - Shadow;
+                        x = left ? anchor.X - Shadow : anchor.X - Width / 2;
+                        Left = Math.Max(4 - Shadow, Math.Min(sw - Width + Shadow - 4, x));
+                        Top = above ? anchor.Y - Height + Shadow : anchor.Y - Shadow;
                     }
-                    Refresh(); // the glass read what was behind it before it moved here
-                    SpringIn(0.92);
                 };
+                Loaded += (s, e) => SpringIn(0.92);
             }
 
             // b's submenu beside it (closing any other); null closes the open one

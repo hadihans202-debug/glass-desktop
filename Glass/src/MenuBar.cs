@@ -13,6 +13,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using System.Windows.Media.Animation;
 
 namespace Glass
 {
@@ -36,7 +37,9 @@ namespace Glass
         readonly Image appIcon = new Image { Width = 16, Height = 16, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         readonly TextBlock clock = Label(""), date = Label(""); // the date opens the month, the time Notification Center
         readonly Border wifi = new Border { VerticalAlignment = VerticalAlignment.Center }, sound = new Border { VerticalAlignment = VerticalAlignment.Center }, bluetooth = new Border { VerticalAlignment = VerticalAlignment.Center, Child = BarIcons.Bluetooth() };
-        readonly TextBlock batteryText = Label("");
+        readonly TextBlock batteryText = Label(""), weatherText = Label("");
+        readonly StackPanel appMenus = new StackPanel { Orientation = Orientation.Horizontal }; // the front app's own menus (File, Edit...)
+        Border searchItem;
         readonly Dictionary<string, Border> items = new Dictionary<string, Border>(); // the bar spot each menu opens under
         // macOS battery: outlined rounded body, level fill, small nub; a bolt while charging
         readonly Border batteryFill = new Border { CornerRadius = new CornerRadius(1.6), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(1.5) };
@@ -99,6 +102,7 @@ namespace Glass
             right.Children.Add(Menu("bt", bluetooth)); // (Bluetooth beside Wi-Fi)
             right.Children.Add(Menu("wifi", wifi));
             right.Children.Add(Menu("cc", Switches()));
+            right.Children.Add(Menu("weather", weatherText));
             right.Children.Add(Menu("cal", date));
             right.Children.Add(Menu("nc", clock)); // the time opens Notification Center
             bar.Children.Add(right);
@@ -106,7 +110,7 @@ namespace Glass
             var logo = new Border { Width = 15, Height = 11, CornerRadius = new CornerRadius(3.5), Background = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center };
             var left = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 0, 0, 0) };
             left.Children.Add(Item(logo, () => LogoMenu.Open(), null));
-            left.Children.Add(Item(Glyph("\uE721"), () => App.Spotlight.Toggle(), "Search (Alt+Space)")); // (no need to press the Windows key)
+            left.Children.Add(searchItem = Item(Glyph("\uE721"), () => App.Spotlight.Toggle(), "Search (Alt+Space)")); // (no need to press the Windows key)
             RenderOptions.SetBitmapScalingMode(appIcon, BitmapScalingMode.HighQuality);
             var front = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent }; // the app in front: right-click for its options
             front.Children.Add(appIcon);
@@ -114,6 +118,7 @@ namespace Glass
             front.MouseRightButtonUp += (s, e) => { e.Handled = true; AppMenu(); };
             front.MouseLeftButtonUp += (s, e) => { e.Handled = true; AppMenu(); }; // (a click too, like the app menu on a Mac)
             left.Children.Add(front);
+            left.Children.Add(appMenus);
             Privacy.Dots.Margin = new Thickness(10, 0, 0, 0);
             left.Children.Add(Privacy.Dots); // mic / camera dots on the left, near the middle
             bar.Children.Add(left);
@@ -131,7 +136,8 @@ namespace Glass
                 // The Now Bar is its own island just left of the icons (centred, it ran into them when the tray was
                 // expanded); gone when there's nothing to show
                 nowBar.Islands = true; // (its pills are the islands: the window is cut to each, see Shape)
-                var middle = new Border { Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0), Child = nowBar.Capsule };
+                // (its pill centred on the islands' middle: 3 px down, the plates' slivers below it still inside the bar)
+                var middle = new Border { Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, (BarHeight - 24) / 2, 8, 0), Child = nowBar.Capsule };
                 middle.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = nowBar.Capsule });
                 DockPanel.SetDock(middle, System.Windows.Controls.Dock.Right);
                 bar.Children.Add(middleIsland = middle);
@@ -188,6 +194,10 @@ namespace Glass
                 BuildTray();
                 OnForeground(Native.GetForegroundWindow());
                 if (!App.ShotMode) Reserve(); else RefreshDisplay();
+                var weatherTick = new DispatcherTimer { Interval = TimeSpan.FromMinutes(30) };
+                weatherTick.Tick += (s2, e2) => RefreshWeather(true);
+                weatherTick.Start();
+                Options();
             };
         }
 
@@ -213,14 +223,22 @@ namespace Glass
                 return IntPtr.Zero;
             });
             Spectrum.WatchScreen(Handle); // the visualizer stops while the screen is off
-            if (islands) { LayoutUpdated += (s2, e2) => Shape(); IsVisibleChanged += (s2, e2) => { shaped = null; Shape(); }; } // islands follow their pills as they grow, shift and hide
+            if (islands)
+            {
+                // Smooth island edges: the window itself is see-through where nothing is drawn (DWM blends WPF's soft pill
+                // edges with the wallpaper, on the GPU; not a layered window, which went through the CPU). The region,
+                // a little bigger than each pill, then only decides where clicks land: its hard steps fall on clear pixels.
+                Background = Brushes.Transparent;
+                SeeThrough.Compose(Handle);
+                LayoutUpdated += (s2, e2) => Shape(); IsVisibleChanged += (s2, e2) => { shaped = null; Shape(); }; // islands follow their pills as they grow, shift and hide
+            }
             if (!App.ShotMode) WatchDrag();
         }
 
         // Islands: the window is cut to the shape of its pills (a window region), so the gaps aren't part of it at all:
         // the wallpaper shows and clicks go through, while the bar stays an ordinary GPU-drawn window. (A see-through
         // layered window did the same but was copied through the CPU on every frame: hovers, menus and the music bars
-        // lagged.) Region edges aren't smoothed, but at this screen's 200% scaling the corner steps are tiny.
+        // lagged.) The pills' edges are smoothed by DWM's see-through drawing (OnSourceInitialized).
         Border leftIsland, middleIsland, rightIsland, trayIsland;
         string shaped;
         [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
@@ -250,7 +268,8 @@ namespace Glass
             IntPtr all = Native.CreateRectRgn(0, 0, 0, 0);
             foreach (Int32Rect r in rects)
             {
-                IntPtr one = CreateRoundRectRgn(r.X, r.Y, r.X + r.Width + 1, r.Y + r.Height + 1, r.Height, r.Height);
+                const int o = 2; // (2 px outside the pill: its anti-aliased edge is inside the window, drawn see-through)
+                IntPtr one = CreateRoundRectRgn(r.X - o, r.Y - o, r.X + r.Width + 1 + o, r.Y + r.Height + 1 + o, r.Height + 2 * o, r.Height + 2 * o);
                 CombineRgn(all, all, one, 2); // RGN_OR
                 Native.DeleteObject(one);
             }
@@ -358,6 +377,7 @@ namespace Glass
                 case "cc": ControlCenter.Toggle(); break;
                 case "nc": Dropdown.Toggle(which, at, 380, Notify.Center); break;
                 case "cal": Dropdown.Toggle(which, at, 300, MonthMenu.Fill); break;
+                case "weather": RefreshWeather(true); break;
             }
         }
 
@@ -388,11 +408,139 @@ namespace Glass
         void UpdateClock()
         {
             DateTime now = DateTime.Now;
-            string t = CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H") ? now.ToString("HH:mm") : now.ToString("h:mm tt", CultureInfo.CurrentCulture);
+            bool secs = Settings.On("clock_seconds", false);
             date.Text = now.ToString("ddd d MMM", CultureInfo.CurrentCulture);
-            clock.Text = t;
-            tick.Interval = TimeSpan.FromSeconds(60 - now.Second + 0.2); // once a minute, on the minute
+            clock.Text = ClockText(now, secs, CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H"));
+            // once a minute on the minute; with seconds, on each second
+            tick.Interval = secs ? TimeSpan.FromMilliseconds(1000 - now.Millisecond + 20) : TimeSpan.FromSeconds(60 - now.Second + 0.2);
             tick.Start();
+        }
+
+        public static string ClockText(DateTime now, bool seconds, bool h24)
+        {
+            return now.ToString(h24 ? (seconds ? "HH:mm:ss" : "HH:mm") : (seconds ? "h:mm:ss tt" : "h:mm tt"), CultureInfo.CurrentCulture);
+        }
+
+        // ---------------------------------------------------------- the options in Glass Settings › Menu Bar
+
+        // Which icons show, the clock, battery %, weather, the app's menus and auto-hide: applied at once when switched
+        public void Options()
+        {
+            foreach (string k in new[] { "sound", "battery", "bt", "wifi", "cc" })
+            {
+                Border b;
+                if (items.TryGetValue(k, out b)) b.Visibility = Settings.On("bar_" + k, true) ? Visibility.Visible : Visibility.Collapsed;
+            }
+            items["cal"].Visibility = Settings.On("clock_date", true) ? Visibility.Visible : Visibility.Collapsed;
+            items["weather"].Visibility = Settings.On("bar_weather", false) && Settings.Get("weather_city", "").Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            searchItem.Visibility = Settings.On("bar_search", true) ? Visibility.Visible : Visibility.Collapsed;
+            batteryText.Visibility = Settings.On("battery_pct", true) ? Visibility.Visible : Visibility.Collapsed;
+            System.Windows.Documents.Typography.SetNumeralAlignment(clock, FontNumeralAlignment.Tabular); // (seconds: the digits don't jiggle the bar)
+            UpdateClock();
+            RefreshWeather(false);
+            ShowAppMenus(foregroundApp, foregroundApp == IntPtr.Zero ? null : AppExe(foregroundApp));
+            AutoHide(Settings.On("bar_autohide", false));
+            if (islands) Dispatcher.BeginInvoke(new Action(Shape), System.Windows.Threading.DispatcherPriority.Loaded); // (the islands' sizes changed)
+        }
+
+        static string AppExe(IntPtr h) { int pid; Native.GetWindowThreadProcessId(h, out pid); return Native.ProcessPath(pid); }
+
+        // Weather next to the date: the widget's last report if it's fresh, else read here every 30 minutes
+        bool weatherReading;
+        void RefreshWeather(bool force)
+        {
+            if (!Settings.On("bar_weather", false)) return;
+            if (Settings.Get("weather_city", "").Length == 0) { weatherText.Text = ""; return; }
+            if (!force && Weather.Last != null && (DateTime.UtcNow - Weather.LastAt).TotalMinutes < 30) { ShowWeather(); return; }
+            if (weatherReading) return;
+            weatherReading = true;
+            double lat = Settings.Num("weather_lat", 0), lon = Settings.Num("weather_lon", 0);
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Weather.Report r = null;
+                try { r = Weather.Fetch(lat, lon); } catch (Exception e) { Log.Write("bar weather: " + e.GetType().Name); }
+                Dispatcher.BeginInvoke(new Action(() => { weatherReading = false; if (r != null) Weather.Keep(r); ShowWeather(); }));
+            });
+        }
+
+        void ShowWeather() { weatherText.Text = Weather.Last == null ? "" : Weather.Symbol(Weather.Last.Code) + " " + Weather.Last.Temp + "\u00B0"; }
+
+        // The front app's own menus beside its name (AppMenus: real menus, ready-made ones, Window, Help)
+        int menusFor;
+        void ShowAppMenus(IntPtr h, string exe)
+        {
+            int ask = ++menusFor;
+            appMenus.Children.Clear();
+            if (!Settings.On("app_menus", true) || h == IntPtr.Zero || exe == null) return;
+            List<AppMenus.Menu> got = null;
+            try { got = AppMenus.For(h, exe, later => { if (ask == menusFor) FillAppMenus(later); }); }
+            catch (Exception e) { Log.Write(e); }
+            if (got != null) FillAppMenus(got);
+        }
+
+        void FillAppMenus(List<AppMenus.Menu> menus)
+        {
+            appMenus.Children.Clear();
+            foreach (AppMenus.Menu m in menus.Take(9))
+            {
+                AppMenus.Menu menu = m;
+                Border b = null;
+                b = Item(Label(menu.Title), () =>
+                {
+                    if (menu.Open != null) { menu.Open(); return; }
+                    List<GlassMenu.Row> rows = menu.Rows != null ? menu.Rows() : null;
+                    if (rows == null || rows.Count == 0) return;
+                    Point p = b.PointToScreen(new Point(0, b.ActualHeight));
+                    GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi), false, true);
+                }, null);
+                appMenus.Children.Add(b);
+            }
+            if (islands) Dispatcher.BeginInvoke(new Action(Shape), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        // Auto-hide (macOS): the bar slides up out of sight and back when the mouse touches the top edge. The screen
+        // strip is given back meanwhile, so maximized windows use it. Never comes down over a fullscreen app.
+        DispatcherTimer hideWatch;
+        bool barUp = true;
+        DateTime nearTop;
+        void AutoHide(bool on)
+        {
+            if (on)
+            {
+                Unreserve();
+                if (hideWatch == null) { hideWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) }; hideWatch.Tick += (s, e) => HideWatch(); }
+                nearTop = DateTime.UtcNow;
+                hideWatch.Start();
+            }
+            else
+            {
+                if (hideWatch != null) hideWatch.Stop();
+                Slide(true);
+                if (!Off && !App.ShotMode && IsLoaded && reserved == 0) Reserve();
+            }
+        }
+
+        void HideWatch()
+        {
+            var want = TimeSpan.FromMilliseconds(Spectrum.ScreenIsOn ? 100 : 1000);
+            if (hideWatch.Interval != want) hideWatch.Interval = want;
+            if (Off || !IsVisible || !Spectrum.ScreenIsOn) return;
+            POINT p; Native.GetCursorPos(out p);
+            DateTime now = DateTime.UtcNow;
+            bool busy = Dropdown.IsOpen || GlassMenu.IsOpen || nowBar.CardOpen || IsMouseOver;
+            if (p.Y <= 1 && !Native.FullscreenInFront()) { Slide(true); nearTop = now; }
+            else if (busy || (barUp && p.Y <= BarHeight * Dpi + 6)) nearTop = now;
+            else if (barUp && (now - nearTop).TotalSeconds > 0.6) Slide(false);
+        }
+
+        void Slide(bool up)
+        {
+            if (barUp == up) return;
+            barUp = up;
+            double to = up ? 0 : -BarHeight - 2;
+            var a = new DoubleAnimation(to, TimeSpan.FromMilliseconds(up ? 160 : 220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+            a.Completed += (s, e) => { if (barUp == up) { BeginAnimation(TopProperty, null); Top = to; } }; // (let go: other code can place it again)
+            BeginAnimation(TopProperty, a);
         }
 
         bool netReading;
@@ -461,13 +609,14 @@ namespace Glass
                 Native.GetWindowRect(h, out wr) && wr.Right - wr.Left > 100 && wr.Bottom - wr.Top > 60); // (0x80: WS_EX_TOOLWINDOW)
             if (!real)
             {
-                if (!Glass.Windows.List().Any(w => !Native.IsIconic(w.Handle))) { foregroundApp = IntPtr.Zero; SetApp("Desktop", null); }
+                if (!Glass.Windows.List().Any(w => !Native.IsIconic(w.Handle))) { foregroundApp = IntPtr.Zero; SetApp("Desktop", null); ShowAppMenus(IntPtr.Zero, null); }
                 return;
             }
             if (h != foregroundApp && !trayTesting && !fromTray) Expand(false); // (not for what a tray click just opened)
             foregroundApp = h;
             foregroundIconPixels = iconPixels;
-            if (desk) { SetApp("Desktop", null); return; }
+            if (desk) { SetApp("Desktop", null); ShowAppMenus(IntPtr.Zero, null); return; }
+            ShowAppMenus(h, exe);
             if (cls == "CabinetWClass") { SetApp("File Explorer", exe != null ? Glass.Icons.Get(exe, iconPixels) : null); return; }
             AppEntry a = Catalog.Find(exe, Native.WindowAumid(h) ?? Native.ProcessAumid(pid));
             string name = a != null ? a.Name : null;
@@ -834,12 +983,13 @@ namespace Glass
             double dpi = Dpi;
             Width = area.Width / dpi;
             Left = area.Left / dpi;
-            Top = area.Top / dpi;
+            Top = area.Top / dpi - (barUp ? 0 : BarHeight + 2); // (auto-hidden: stays out of sight)
         }
 
         // An app bar along the top: maximized windows start below it (macOS behaviour)
         void Reserve()
         {
+            if (hideWatch != null && hideWatch.IsEnabled) return; // auto-hide: the strip stays with the apps
             reserved = (int)Math.Round(BarHeight * Dpi);
             Native.ChangeWindowMessageFilterEx(Handle, 0x8000 + 78, 1, IntPtr.Zero); // Explorer's "free area changed" notice reaches admin Glass
             // A copy that was force-closed (an install, a crash) leaves its strip registered for minutes, and the new bar

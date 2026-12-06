@@ -25,7 +25,7 @@ namespace Glass
 
         public static void Start()
         {
-            Volume.Changed += () => Pop(Volume.Muted ? 0 : Volume.Notified, true);
+            Volume.Changed += () => { Pop(Volume.Muted ? 0 : Volume.Notified, true); Click(); };
             Volume.MicChanged += muted => Pop(0, false, muted);
             Volume.WatchMic();
             var micDevices = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
@@ -103,6 +103,28 @@ namespace Glass
         }
 
         public static void ShowForShot() { Pop(0.6, true); } // --shot
+
+        // Volume click sound (Settings > General): a soft click at the new level, like macOS. Not while muted or in a
+        // game, at most every 120 ms while a key is held
+        static System.Media.SoundPlayer click;
+        static DateTime clicked;
+        static void Click()
+        {
+            if (!Settings.On("volume_click", false) || Volume.Muted || Glass.Focus.GameHold() != null || (DateTime.UtcNow - clicked).TotalMilliseconds < 120) return;
+            clicked = DateTime.UtcNow;
+            try
+            {
+                if (click == null)
+                {
+                    string f = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Media\Windows Navigation Start.wav");
+                    if (!System.IO.File.Exists(f)) return;
+                    click = new System.Media.SoundPlayer(f);
+                    click.Load();
+                }
+                click.Play();
+            }
+            catch (Exception e) { Log.Write("volume click: " + e.GetType().Name); }
+        }
 
         static void Pop(double level, bool volume, bool? micMuted = null)
         {

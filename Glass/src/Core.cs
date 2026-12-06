@@ -206,6 +206,9 @@ namespace Glass
         // stretch at their ends. Off: everything as before.
         public static bool IPhone = Settings.On("iphone", false);
 
+        // Reduce motion (Settings > General): springs settle without overshoot and nothing swells; fades stay
+        public static bool ReduceMotion = Settings.On("reduce_motion", false);
+
         // Soft highlight while the mouse is over b (rest = its normal background)
         public static Border Hover(Border b, Brush rest)
         {
@@ -329,7 +332,7 @@ namespace Glass
     public class Spring : EasingFunctionBase
     {
         public Spring() { EasingMode = EasingMode.EaseIn; }
-        protected override double EaseInCore(double t) { return 1 - Math.Exp(-7 * t) * Math.Cos(7 * t); }
+        protected override double EaseInCore(double t) { return Theme.ReduceMotion ? 1 - Math.Pow(1 - t, 3) : 1 - Math.Exp(-7 * t) * Math.Cos(7 * t); }
         protected override Freezable CreateInstanceCore() { return new Spring(); }
     }
 
@@ -426,8 +429,10 @@ namespace Glass
 
         // The Glass slider (Control Center): 0 = clear (no tint at all), 0.5 = as designed, 1 = tinted (0.35 darker)
         public static double Tint = Settings.Num("glass_tint", 0.5);
+        public static bool Solid = Settings.On("solid_glass", false); // Reduce transparency (Settings > General): near-solid panels
         public static double Mix(double milk)
         {
+            if (Solid) return Theme.Light ? 0.9 : -0.88;
             if (Theme.Light) milk = Math.Abs(milk) + 0.42; // light appearance: milky white glass (dark text sits on it)
             return Tint <= 0.5 ? milk * Tint * 2 : milk + (Theme.Light ? 0.25 : -0.35) * (Tint - 0.5) * 2;
         }
@@ -440,7 +445,7 @@ namespace Glass
             glass.SetValue(LiquidEffect.LightProperty, l);
             if (softTint != null) // (re-coloured on every light/dark switch and slider move: picked once, the labels became unreadable)
             {
-                byte a = (byte)Math.Round(110 + 80 * Tint);
+                byte a = Solid ? (byte)245 : (byte)Math.Round(110 + 80 * Tint);
                 softTint.Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(a, 246, 246, 248) : Color.FromArgb(a, 16, 16, 20));
             }
         }
@@ -465,6 +470,7 @@ namespace Glass
             base.OnSourceInitialized(e);
             Handle = new WindowInteropHelper(this).Handle;
             Native.ToolStyle(Handle, NoActivate, ClickThrough);
+            if (GpuSeeThrough) SeeThrough.Compose(Handle);
             if (SoftwareDraw)
             {
                 // Drawn by the CPU: each big GPU-drawn window left 50-100 MB in the graphics driver's pool, which on the
@@ -489,6 +495,12 @@ namespace Glass
         }
 
         protected bool CustomShape; // the window moves its own glass shape (the Now Bar card's morph)
+
+        // Windows that animate (menus, the Now Bar card): drawn see-through by the GPU, not copied by the CPU every frame
+        // (SeeThrough). Set in the constructor. Clicks: the window is trimmed to its glass and shadow.
+        protected bool GpuSeeThrough { get { return !AllowsTransparency && !SoftwareDraw; } set { AllowsTransparency = !value; } }
+        Int32Rect clipped;
+        void ClipTo(Rect glass) { if (GpuSeeThrough) SeeThrough.Clip(Handle, Rect.Inflate(glass, Shadow, Shadow), Dpi, ref clipped); }
         protected bool SoftwareDraw; // full-screen, square, seldom-open windows only (Apps grid, Mission Control): see OnSourceInitialized
         Border softTint; // SoftwareDraw: the plain tint standing in for the glass shader
         protected bool CaptureOnce; // glass read once on opening and never again: no visible refresh
@@ -506,7 +518,9 @@ namespace Glass
             // (called from Loaded, the shadow margin isn't laid out yet: the glass landed 26 px up-left of a banner's text)
             if (!Root.IsMeasureValid || !Root.IsArrangeValid) UpdateLayout();
             Point at = Root.TranslatePoint(new Point(0, 0), frame);
-            glass.Place(frame.ActualWidth, frame.ActualHeight, new Rect(at.X + r.X, at.Y + r.Y, Math.Max(1, r.Width), Math.Max(1, r.Height)), radius, true);
+            var shape = new Rect(at.X + r.X, at.Y + r.Y, Math.Max(1, r.Width), Math.Max(1, r.Height));
+            glass.Place(frame.ActualWidth, frame.ActualHeight, shape, radius, true);
+            ClipTo(shape);
             sheen.Clip = new RectangleGeometry(r, radius, radius); // (the hover light stays on the glass: over the whole window it lit a box over the tray island)
         }
 
@@ -514,7 +528,9 @@ namespace Glass
         {
             if (CustomShape || ActualWidth <= 0 || Root.ActualWidth <= 0) return;
             Point at = Root.TranslatePoint(new Point(0, 0), frame);
-            glass.Place(frame.ActualWidth, frame.ActualHeight, new Rect(at, new Size(Root.ActualWidth, Root.ActualHeight)), RoundCorners ? Radius : 0, RoundCorners);
+            var shape = new Rect(at, new Size(Root.ActualWidth, Root.ActualHeight));
+            glass.Place(frame.ActualWidth, frame.ActualHeight, shape, RoundCorners ? Radius : 0, RoundCorners);
+            ClipTo(shape);
         }
 
         // No app window overlaps this one anywhere (widgets sit under every app, so even a corner of a window
@@ -551,12 +567,18 @@ namespace Glass
             if (Handle == IntPtr.Zero || !Native.GetWindowRect(Handle, out r)) return;
             double dpi = Dpi;
             int height = CaptureOnce && CaptureHeight > 0 ? Math.Max(r.Height, (int)Math.Ceiling(CaptureHeight * dpi)) : r.Height;
-            BitmapSource bs = Backdrop.Capture(Handle, new Int32Rect(r.Left, r.Top, r.Width, height), visible, Soften);
+            var rect = new Int32Rect(r.Left, r.Top, r.Width, height);
+            if (!visible) { UseBackdrop(Backdrop.Capture(Handle, rect, false, Soften), r, height, dpi); return; } // (before it shows: at once)
+            Backdrop.CaptureLater(Handle, rect, Soften, Dispatcher, bs => { if (IsLoaded) UseBackdrop(bs, r, height, dpi); });
+        }
+
+        void UseBackdrop(BitmapSource bs, RECT r, int height, double dpi)
+        {
             if (bs != null)
             {
                 var brush = new ImageBrush(bs) { Stretch = Stretch.Fill };
                 if (CaptureOnce) { brush.ViewportUnits = BrushMappingMode.Absolute; brush.Viewport = new Rect(0, 0, r.Width / dpi, height / dpi); brush.TileMode = TileMode.None; brush.AlignmentY = AlignmentY.Top; } // (pinned to the screen spot it came from, whatever the window's size)
-                RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (!AllowsTransparency) Background = brush; // a solid window fades in over the blurred screen, not black
+                RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (SoftwareDraw) Background = brush; // a solid window fades in over the blurred screen, not black
             }
             PlaceGlass();
         }
@@ -583,7 +605,7 @@ namespace Glass
         public void SpringOut(double to, Action done)
         {
             // (iPhone style: a small swell first, then it shrinks away)
-            var shrink = Theme.IPhone ? new DoubleAnimation(1, to - 0.04, TimeSpan.FromMilliseconds(210)) { EasingFunction = new BackEase { EasingMode = EasingMode.EaseIn, Amplitude = 0.35 } }
+            var shrink = Theme.IPhone && !Theme.ReduceMotion ? new DoubleAnimation(1, to - 0.04, TimeSpan.FromMilliseconds(210)) { EasingFunction = new BackEase { EasingMode = EasingMode.EaseIn, Amplitude = 0.35 } }
                                       : new DoubleAnimation(1, to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             var fade = new DoubleAnimation(frame.Opacity, 0, TimeSpan.FromMilliseconds(Theme.IPhone ? 190 : 140));
             fade.Completed += (s, e) => { if (done != null) done(); };
@@ -1080,6 +1102,14 @@ namespace Glass
         }
 
         public static void Clear() { if (sink != null) foreach (int id in actions.Keys) Native.UnregisterHotKey(sink.Handle, id); }
+
+        // Taken (on) or let go (off)
+        public static void Set(int id, bool on, int mods, int vk, Action a)
+        {
+            if (on) { if (!keys.ContainsKey(id)) Add(id, mods, vk, a); return; } // (held already: registering again fails and looked "taken")
+            if (sink != null && keys.ContainsKey(id)) Native.UnregisterHotKey(sink.Handle, id);
+            actions.Remove(id); keys.Remove(id); lost.Remove(id);
+        }
     }
 
     // ---------------------------------------------------------------- app
@@ -1143,9 +1173,7 @@ namespace Glass
             if (Settings.On("minimize_fx", true)) MinimizeFx.Start();
             else MinimizeFx.SetWindowFx(true); // WindowFX's own minimize/restore back, if a killed Glass left them off
             // (not over a game: a full-screen Glass window taking the foreground can knock it out of fullscreen)
-            Hotkeys.Add(1, 0x1, 0x20, () => { if (Glass.Focus.GameHold() == null) Spotlight.Toggle(); }); // Alt+Space
-            Hotkeys.Add(2, 0x1, 0x70, () => { if (Glass.Focus.GameHold() == null) Launchpad.Toggle(); }); // Alt+F1 (also NVIDIA's screenshot key)
-            Hotkeys.Add(3, 0x2, 0x26, () => { if (Glass.Focus.GameHold() == null) MissionControl.Toggle(); }); // Ctrl+Up (macOS's key; Alt+Up is Explorer's "up one folder")
+            Shortcuts();
             Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) Hotkeys.Pause(Glass.Focus.GameHold() != null); };
             var keysBack = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; // (a game can go fullscreen without the front window changing)
             keysBack.Tick += (s, e) => Hotkeys.Pause(Glass.Focus.GameHold() != null);
@@ -1237,6 +1265,7 @@ namespace Glass
         public static void Apply(string key, bool on)
         {
             Settings.Set(key, on ? "1" : "0");
+            if (key.StartsWith("live_") && NowBar.Current != null) NowBar.Current.Update(); // (a live activity type switched)
             try
             {
                 switch (key)
@@ -1244,6 +1273,16 @@ namespace Glass
                     case "magnify": Glass.Dock.Magnify = on; break;
                     case "highlights": GlassWindow.Highlights = on; break;
                     case "iphone": Theme.IPhone = on; break; // (next time each thing opens / changes)
+                    case "reduce_motion": Theme.ReduceMotion = on; break;
+                    case "lyrics": Lyrics.Check(); break;
+                    case "dim_widgets": if (Widgets != null) Widgets.Dim(Native.GetForegroundWindow()); break;
+                    case "solid_glass": GlassWindow.Solid = on; GlassWindow.SetTint(GlassWindow.Tint); break; // (re-tints every open glass window and the dock)
+                    case "key_spotlight": case "key_apps": case "key_mission": Shortcuts(); break;
+                    case "privacy_dots": Privacy.Check(); break;
+                    case "clock_seconds": case "clock_date": case "battery_pct": case "bar_weather": case "app_menus": case "bar_autohide":
+                    case "bar_sound": case "bar_battery": case "bar_bt": case "bar_wifi": case "bar_cc": case "bar_search":
+                        if (MenuBar.Current != null) MenuBar.Current.Options();
+                        break;
                     case "minimize_fx": if (on) MinimizeFx.Start(); else MinimizeFx.Stop(); break;
                     case "widgets":
                         if (on && Widgets == null) { Widgets = new Widgets(); Widgets.Start(); }
@@ -1268,6 +1307,14 @@ namespace Glass
         {
             bool hide = Dock != null && !Dock.Off && MenuBar.Current != null && !MenuBar.Current.Off && Settings.On("hide_taskbar", true);
             if (hide) Taskbar.Hide(); else Taskbar.Restore();
+        }
+
+        // Glass's shortcuts, each switchable in Settings > General (off: the key goes to the app, as without Glass)
+        public static void Shortcuts()
+        {
+            Hotkeys.Set(1, Settings.On("key_spotlight", true), 0x1, 0x20, () => { if (Glass.Focus.GameHold() == null) Spotlight.Toggle(); }); // Alt+Space
+            Hotkeys.Set(2, Settings.On("key_apps", true), 0x1, 0x70, () => { if (Glass.Focus.GameHold() == null) Launchpad.Toggle(); }); // Alt+F1 (also NVIDIA's screenshot key)
+            Hotkeys.Set(3, Settings.On("key_mission", true), 0x2, 0x26, () => { if (Glass.Focus.GameHold() == null) MissionControl.Toggle(); }); // Ctrl+Up (macOS's key)
         }
 
         public static void Quit() { Quit(false); }

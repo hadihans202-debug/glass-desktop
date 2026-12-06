@@ -118,9 +118,51 @@ float4 main(float2 uv : TEXCOORD) : COLOR
         }
     }
 
+    // GPU see-through windows. WPF's own see-through windows (AllowsTransparency) are read back from the GPU and copied
+    // by the CPU on every frame they change: the dock's magnification and the menus' spring were held back by that copy.
+    // Here the window is ordinary (drawn straight by the GPU) and DWM blends its clear pixels with what's behind. Clear
+    // pixels no longer let clicks through, so a window region trims the window to the part that should take clicks.
+    public static class SeeThrough
+    {
+        public static void Compose(IntPtr h)
+        {
+            HwndSource.FromHwnd(h).CompositionTarget.BackgroundColor = Colors.Transparent;
+            var m = new MARGINS { L = -1, R = -1, T = -1, B = -1 };
+            Native.DwmExtendFrameIntoClientArea(h, ref m);
+            int corner = 1; Native.DwmSetWindowAttribute(h, 33, ref corner, 4); // DWMWA_WINDOW_CORNER_PREFERENCE: not rounded
+            int none = unchecked((int)0xFFFFFFFE); Native.DwmSetWindowAttribute(h, 34, ref none, 4); // DWMWA_BORDER_COLOR: none
+        }
+
+        // Trims the window to r (WPF units, window coordinates); only when the pixels change (it can run every frame)
+        public static void Clip(IntPtr h, Rect r, double dpi, ref Int32Rect last)
+        {
+            if (h == IntPtr.Zero || r.IsEmpty) return;
+            var px = new Int32Rect((int)Math.Floor(r.X * dpi), (int)Math.Floor(r.Y * dpi), (int)Math.Ceiling(r.Width * dpi) + 1, (int)Math.Ceiling(r.Height * dpi) + 1);
+            if (px == last) return;
+            last = px;
+            IntPtr rgn = Native.CreateRectRgn(px.X, px.Y, px.X + px.Width, px.Y + px.Height);
+            if (Native.SetWindowRgn(h, rgn, true) == 0) Native.DeleteObject(rgn); // (Windows owns it once set)
+        }
+    }
+
     // What's on screen behind a window, without the window itself, softened by downscaling
     public static class Backdrop
     {
+        // The same read on a pool thread, handed back on the UI thread. On the UI thread the two DWM waits and the screen
+        // read held it 2-4 frames: every widget refresh (each 5 s) made the dock, the Now Bar and open menus hitch.
+        // One read per window at a time (called on the UI thread only): a second one overlapping would see the window
+        // after the first let it back into captures, i.e. the window inside its own glass. Skipped reads: done isn't called.
+        static readonly System.Collections.Generic.HashSet<IntPtr> reading = new System.Collections.Generic.HashSet<IntPtr>();
+        public static void CaptureLater(IntPtr h, Int32Rect rect, int soften, System.Windows.Threading.Dispatcher ui, Action<BitmapSource> done)
+        {
+            if (!reading.Add(h)) return;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                BitmapSource bs = null;
+                try { bs = Capture(h, rect, true, soften); }
+                finally { ui.BeginInvoke(new Action(() => { reading.Remove(h); if (bs != null) done(bs); })); }
+            });
+        }
         [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, int affinity);
         [DllImport("dwmapi.dll")] static extern int DwmFlush();
         [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);

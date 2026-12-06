@@ -168,6 +168,7 @@ namespace Glass
 
         static void Show(BitmapSource img, string file, byte[] png)
         {
+            if (!Settings.On("screenshot_thumb", true)) return; // (switched off in Settings > Desktop)
             if (current != null) current.Dismiss(); // the newest replaces the one before
             current = new ShotThumb(img, file, png);
             current.Closed += (s, e) => { if (current == s) current = null; }; // (its picture and PNG bytes stayed in RAM)

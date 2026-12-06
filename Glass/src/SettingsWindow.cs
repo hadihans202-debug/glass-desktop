@@ -23,7 +23,7 @@ namespace Glass
         static readonly string[][] Sections =
         {
             new[] { "General", "", "#8E8E93" }, new[] { "Menu Bar", "", "#0A84FF" }, new[] { "Dock", "", "#5E5CE6" },
-            new[] { "Widgets", "", "#30B0C7" }, new[] { "Notifications", "", "#FF3B30" }, new[] { "Focus", "", "#5856D6" },
+            new[] { "Widgets", "", "#30B0C7" }, new[] { "Desktop", "\uE7F4", "#64D2FF" }, new[] { "Notifications", "", "#FF3B30" }, new[] { "Focus", "", "#5856D6" },
             new[] { "Calendar", "", "#FF9500" }, new[] { "Battery & Power", "", "#34C759" }, new[] { "About", "", "#8E8E93" },
         };
         readonly StackPanel side = new StackPanel(), pane = new StackPanel { Margin = new Thickness(26, 16, 26, 20) };
@@ -123,19 +123,47 @@ namespace Glass
                     string[] looks = { "dark", "light", "auto" };
                     Group(Row("Appearance", "Auto: light from sunrise to sunset at your weather city", Chips(new[] { "Dark", "Light", "Auto" }, Array.IndexOf(looks, Appearance.Mode), i => Appearance.Set(looks[i]), 210)),
                         Row("Glass", "Clear to tinted, for every glass surface", TintSlider()),
+                        Row("Reduce transparency", "Solid panels instead of see-through glass; lighter on the GPU", Opt("solid_glass", false)),
                         Row("Glass highlights", "A soft light follows the mouse over glass", Toggle("highlights")),
-                        Row("iPhone style", "Smoother corners, buttons that press in, volume and alerts in the island, coloured cards, banners out of the island", Switch(Settings.On("iphone", false), on => App.Apply("iphone", on))));
+                        Row("iPhone style", "Smoother corners, buttons that press in, volume and alerts in the island, coloured cards, banners out of the island", Switch(Settings.On("iphone", false), on => App.Apply("iphone", on))),
+                        Row("Reduce motion", "No bounces or springs: things slide and fade", Opt("reduce_motion", false)));
                     Group(Row("Keyboard light", "G-Helper puts its own level back on plug / unplug and wake", Chips(new[] { "Off", "Low", "Med", "High" }, KeyboardLight.Level, KeyboardLight.Set, 230)));
+                    Header("Keyboard Shortcuts", "Off: the keys go to the app in front, as without Glass");
+                    Group(Row("Spotlight", "Alt+Space", Opt("key_spotlight", true)),
+                        Row("Apps", "Alt+F1 (also NVIDIA's screenshot key)", Opt("key_apps", true)),
+                        Row("Mission Control", "Ctrl+Up", Opt("key_mission", true)));
+                    Group(Row("Volume click", "A soft click when the volume changes", Opt("volume_click", false)),
+                        Row("Spotlight web results", "\"Search the web\" at the end of Spotlight's results", Opt("spotlight_web", true)));
                     break;
 
                 case "Menu Bar":
                     bool islands = Settings.On("islands", false);
                     Group(Row("Menu bar", null, Toggle("menubar")),
                         Row("Music bars move with the sound", "Off: Glass stops listening to the sound and the bars stay still", Switch(Spectrum.Allowed, on => { Settings.Set("music_bars_sound", on ? "1" : "0"); Spectrum.Check(); })),
-                        Row("Islands", "The bar splits into floating glass islands. Glass restarts to apply it.", Switch(islands, on => confirmIslands = true)));
+                        Row("Islands", "The bar splits into floating glass islands. Glass restarts to apply it.", Switch(islands, on => confirmIslands = true)),
+                        Row("Hide the menu bar automatically", "It slides away and comes back when the mouse touches the top edge", Opt("bar_autohide", false)),
+                        Row("App menus", "File, Edit, View... of the app in front, next to its name", Opt("app_menus", true)));
                     if (confirmIslands)
                         Group(Row("Restart Glass now to turn islands " + (islands ? "off" : "on") + "?", "Open apps stay open; Glass is back in a few seconds",
                             Buttons(Button("Cancel", () => confirmIslands = false), Button("Restart", () => { Settings.Set("islands", islands ? "0" : "1"); App.Restart(); }))));
+                    Header("Clock and Status", null);
+                    Group(Row("Show seconds", null, Opt("clock_seconds", false)),
+                        Row("Show the date", null, Opt("clock_date", true)),
+                        Row("Battery percentage", null, Opt("battery_pct", true)),
+                        Row("Weather", Settings.Get("weather_city", "").Length > 0 ? "Temperature next to the date" : "Set a weather city first (Widgets)", Opt("bar_weather", false)));
+                    Header("Shown in the Bar", null);
+                    Group(Row("Spotlight search", null, Opt("bar_search", true)),
+                        Row("Mic and camera dots", "Orange / green while an app uses the mic or camera", Opt("privacy_dots", true)),
+                        Row("Sound", null, Opt("bar_sound", true)),
+                        Row("Battery", null, Opt("bar_battery", true)),
+                        Row("Bluetooth", null, Opt("bar_bt", true)),
+                        Row("Wi-Fi", null, Opt("bar_wifi", true)),
+                        Row("Control Center", null, Opt("bar_cc", true)));
+                    Header("Live Activities", "What the Now Bar shows");
+                    Group(new[] { new[] { "music", "Music" }, new[] { "timer", "Timers and stopwatch" }, new[] { "call", "Calls" }, new[] { "download", "Downloads and copies" },
+                                  new[] { "charging", "Charging and low battery" }, new[] { "calendar", "Next meeting" }, new[] { "game", "Game sessions" },
+                                  new[] { "earbuds", "Earbuds and Bluetooth" }, new[] { "rain", "Rain coming" }, new[] { "scores", "Live scores" }, new[] { "vpn", "VPN and hotspot" } }
+                        .Select(k => Row(k[1], null, Opt("live_" + k[0], true))).Concat(new[] { Row("Lyrics", "Synced lyrics in the music card", Opt("lyrics", true)) }).ToArray());
                     Header("Menu Bar Icons", "Switched on: always shown in the bar, not under the › arrow");
                     var icons = TrayService.Shown.Where(t => !string.IsNullOrEmpty(t.Exe)).GroupBy(t => t.Exe, StringComparer.OrdinalIgnoreCase).OrderBy(g => System.IO.Path.GetFileNameWithoutExtension(g.Key))
                         .Select(g => { string exe = g.Key; bool on = MenuBar.TrayPins.Contains(System.IO.Path.GetFileName(exe)); return Row(AppName(exe), null, Switch(on, v => MenuBar.PinTray(exe, v))); }).ToArray();
@@ -147,6 +175,20 @@ namespace Glass
                         Row("Magnification", "Icons grow under the mouse", Toggle("magnify")),
                         Row("Minimize windows into the dock", null, Toggle("minimize_fx")),
                         Row("Hide Windows taskbar", "Only while the dock and the menu bar are both on", Toggle("hide_taskbar")));
+                    double[] sizes = { 40, 48, 58, 68 };
+                    string[] sides = { "bottom", "left", "right" };
+                    Group(Row("Size", null, Chips(new[] { "Small", "Medium", "Large", "Huge" }, Array.IndexOf(sizes, Settings.Num("dock_size", 48)), i => { Settings.Set("dock_size", sizes[i]); if (App.Dock != null) App.Dock.Reload(); }, 260)),
+                        Row("Position on screen", null, Chips(new[] { "Bottom", "Left", "Right" }, Array.IndexOf(sides, Settings.Get("dock_position", "bottom")), i => { Settings.Set("dock_position", sides[i]); if (App.Dock != null) App.Dock.Reload(); }, 230)));
+                    break;
+
+                case "Desktop":
+                    Header("Hot Corners", "Hold the mouse in a corner of the screen");
+                    Group(new[] { new[] { "tl", "Top left" }, new[] { "tr", "Top right" }, new[] { "bl", "Bottom left" }, new[] { "br", "Bottom right" } }
+                        .Select(c => Wide(c[1], null, Chips(ShowDesktop.ActNames, Array.IndexOf(ShowDesktop.Acts, ShowDesktop.Action(c[0])), i => Settings.Set("corner_" + c[0], ShowDesktop.Acts[i]), double.NaN))).ToArray());
+                    Group(Row("Click wallpaper to show the desktop", "Windows move aside, like macOS", Opt("wallpaper_click", true)),
+                        Row("Screenshot thumbnail", "A small preview bottom right after a screenshot", Opt("screenshot_thumb", true)),
+                        Row("Dim widgets", "Widgets fade while an app is in front", Opt("dim_widgets", false)),
+                        Row("Screen time", "Counts time per app for the Screen Time widget", Opt("screen_time", true)));
                     break;
 
                 case "Widgets":
@@ -159,6 +201,10 @@ namespace Glass
                 case "Notifications":
                     Group(Row("Do Not Disturb", "No banners; notifications wait in Notification Center", Switch(Notify.Dnd, on => Glass.Focus.Mode = on ? "dnd" : "")), // (through Focus, as Notification Center does: a Focus timer is cleared)
                         Row("Preview", "Shows a sample banner", Button("Show", Notify.Sample)));
+                    double[] secs = { 4, 6, 10 };
+                    string[] previews = { "always", "never" };
+                    Group(Row("Banners stay for", null, Chips(new[] { "4 s", "6 s", "10 s" }, Array.IndexOf(secs, Settings.Num("banner_secs", 6)), i => Settings.Set("banner_secs", secs[i]), 200)),
+                        Row("Show message text", "Off: only the app's name, the message waits in Notification Center", Chips(new[] { "Show", "Hide" }, Array.IndexOf(previews, Settings.Get("notify_preview", "always")), i => Settings.Set("notify_preview", previews[i]), 160)));
                     Group(Row("Which apps can notify you", "Set per app in Windows", Button("Windows Settings…", () => Catalog.Open("ms-settings:notifications"))));
                     break;
 
@@ -191,7 +237,12 @@ namespace Glass
                         Row("Build", File.GetLastWriteTime(self).ToString("f", System.Globalization.CultureInfo.CurrentCulture), null),
                         Row("Location", Settings.Dir, null),
                         Row("Error log", File.Exists(log) ? (new FileInfo(log).Length / 1024 + 1) + " KB" : "Nothing logged", File.Exists(log) ? Button("Open", () => Catalog.Open(log)) : null));
-                    Group(Row("Quit Glass", "Windows' own taskbar and banners come back", Button("Quit", App.Quit)));
+                    if (File.Exists(log)) Group(Row("Clear the error log", null, Button("Clear", () => { try { File.WriteAllText(log, ""); } catch (Exception ex) { Log.Write(ex); } })));
+                    Group(Row("Settings folder", "Glass's settings and logs", Button("Open", () => Catalog.Open(Settings.Dir))));
+                    if (Updater.Waiting) Group(Row("A new version is waiting", "It goes in by itself while you're away; now restarts Glass", Button("Install now", Updater.InstallNow)));
+                    Group(Row("Start Glass when you sign in", null, Switch(Settings.On("autostart", true), AutoStart)),
+                        Row("Restart Glass", "Open apps stay open; Glass is back in a few seconds", Button("Restart", App.Restart)),
+                        Row("Quit Glass", "Windows' own taskbar and banners come back", Button("Quit", App.Quit)));
                     break;
             }
         }
@@ -214,6 +265,22 @@ namespace Glass
         void Do(Action a) { try { a(); } catch (Exception e) { Log.Write(e); } Build(); }
 
         Border Toggle(string key) { return Switch(Settings.On(key, true), on => App.Apply(key, on)); }
+        Border Opt(string key, bool def) { return Switch(Settings.On(key, def), on => App.Apply(key, on)); } // (App.Apply saves it, then acts on the keys it knows)
+
+        // The "Glass Desktop" sign-in task, switched on or off (schtasks, in the background: it takes a moment)
+        static void AutoStart(bool on)
+        {
+            Settings.Set("autostart", on ? "1" : "0");
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    using (var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/Change /TN \"Glass Desktop\" /" + (on ? "ENABLE" : "DISABLE")) { CreateNoWindow = true, UseShellExecute = false }))
+                        if (!p.WaitForExit(10000) || p.ExitCode != 0) Log.Write("sign-in task: schtasks didn't finish");
+                }
+                catch (Exception e) { Log.Write(e); }
+            });
+        }
 
         // macOS switch: accent blue when on
         Border Switch(bool on, Action<bool> set)
@@ -315,7 +382,7 @@ namespace Glass
             var t = Dropdown.Text(title, 13, Theme.Primary, true);
             t.Margin = new Thickness(4, 6, 0, 0);
             pane.Children.Add(t);
-            Note(caption);
+            if (caption != null) Note(caption);
         }
 
         void Note(string text)

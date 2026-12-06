@@ -92,16 +92,16 @@ namespace Glass
             pill.Background = fill;
             pill.RenderTransform = pillScale;
             // The pancake: up to two narrower plates peek out under the pill when more is running than the two pills show.
-            // Each is cut to the 2 px sliver below the one above it: the pill is see-through, and whole plates showed
+            // Each is cut to the 1.5 px sliver below the one above it: the pill is see-through, and whole plates showed
             // through it as a muddy second shape.
             for (int i = 0; i < 2; i++)
             {
-                layers[i] = new Border { Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Background = layerFill, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(7 * (i + 1), 2 * (i + 1), 7 * (i + 1), 0), Opacity = 0,
-                    Clip = new RectangleGeometry(new Rect(0, PillH - 2, 10000, 2)) };
+                layers[i] = new Border { Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Background = layerFill, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(7 * (i + 1), 1.5 * (i + 1), 7 * (i + 1), 0), Opacity = 0,
+                    Clip = new RectangleGeometry(new Rect(0, PillH - 1.5, 10000, 1.5)) };
                 stack.Children.Insert(0, layers[i]);
             }
             stack.Children.Add(pill);
-            stack.Height = PillH + 4; // (two 2 px slivers: fits the 30 px bar)
+            stack.Height = PillH + 3; // (two 1.5 px slivers: fits the 30 px bar with the pill centred on the islands)
             miniFace.Children.Add(miniRing); miniFace.Children.Add(miniGlyph); miniFace.Children.Add(miniArt);
             mini.Child = miniFace;
             mini.Background = miniFill;
@@ -175,14 +175,23 @@ namespace Glass
         static readonly Color Green = Color.FromRgb(48, 209, 88), Amber = Color.FromRgb(255, 159, 10), Red = Color.FromRgb(255, 69, 58), Blue = Color.FromRgb(10, 132, 255);
 
         // The pills follow light / dark mode (each Update; a moment's colour wash runs on top and ends by itself)
+        // Each pill keeps a soft wash of its activity's colour (the cover, the call app, the timer's orange...), not
+        // plain black: it glides along when the activity or the song changes
+        Color fillTo, miniFillTo;
         void Restyle()
         {
             Color c = PillColor();
-            if (fill.Color == c && miniFill.Color == c) return;
-            fill.Color = c;
-            miniFill.Color = c;
+            Glide(fill, ref fillTo, Washed(c, frontTo));
+            Glide(miniFill, ref miniFillTo, Washed(c, miniTo));
             Color g = Theme.FillHover.Color; // (the plates: grey, so they read under a black island pill too)
             layerFill.Color = Islands ? g : Color.FromArgb((byte)(c.A * 0.8), c.R, c.G, c.B);
+        }
+
+        static Color Washed(Color pill, Color tint)
+        {
+            if (tint.A == 0) return pill;
+            double k = Theme.Light ? 0.14 : 0.24;
+            return Color.FromArgb(pill.A, (byte)(pill.R + (tint.R - pill.R) * k), (byte)(pill.G + (tint.G - pill.G) * k), (byte)(pill.B + (tint.B - pill.B) * k));
         }
 
         // Islands look (MenuBar): the pills ARE the bar's black islands, each cut to its own shape, like the iPhone's;
@@ -204,8 +213,23 @@ namespace Glass
 
         // ---------------------------------------------------------- which activities are on, and in what order
 
+        // Live activity types switched off in Settings > Menu Bar (live_<group>) never show
+        public static string LiveGroup(string kind)
+        {
+            switch (kind)
+            {
+                case "stopwatch": return "timer";
+                case "copy": return "download";
+                case "battery": return "charging";
+                case "bluetooth": return "earbuds";
+                case "hotspot": return "vpn";
+                default: return kind;
+            }
+        }
+
         bool Active(string kind)
         {
+            if (kind != "shelf" && !Settings.On("live_" + LiveGroup(kind), true)) return false;
             switch (kind)
             {
                 case "music": return Media.Has;
@@ -287,7 +311,8 @@ namespace Glass
         // A colour wash over the pill and a small bounce: done (green), needs you (amber), a goal (accent)
         void Moment(Color c)
         {
-            var back = new ColorAnimation(c, PillColor(), TimeSpan.FromMilliseconds(1800)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }, FillBehavior = FillBehavior.Stop }; // (afterwards the pill's own colour again)
+            var back = new ColorAnimation(c, fillTo, TimeSpan.FromMilliseconds(1800)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } }; // (afterwards the pill's own colour again)
+            back.Completed += (s, e) => { fill.BeginAnimation(SolidColorBrush.ColorProperty, null); fill.Color = fillTo; };
             fill.BeginAnimation(SolidColorBrush.ColorProperty, back);
             if (!pulsing) Bounce(pillScale, 1.07); // (the timer's breathing keeps the scale)
         }
@@ -511,6 +536,7 @@ namespace Glass
             icon.Text = glyph;
             icon.FontFamily = glyph.Length > 0 && glyph[0] < '' ? Symbols : Dropdown.Icons; // the icon fonts have no umbrella or ball
             Glide(frontTint, ref frontTo, TintColor(kind));
+            Restyle();
             // Music: the album art instead of an icon (when the app gives one)
             bool art = music && Media.Art != null;
             if (art && shownCover != Media.Art) { shownCover = Media.Art; cover.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; }
@@ -582,6 +608,7 @@ namespace Glass
             if (second != null)
             {
                 Glide(miniTint, ref miniTo, TintColor(second)); // (each time: the cover, the app or light / dark mode may have changed)
+                Restyle();
                 miniRing.Frac = MiniFrac(second);
             }
             int n = Math.Min(2, Math.Max(0, list.Count - 2));
@@ -607,6 +634,7 @@ namespace Glass
             miniGlyph.Text = g;
             miniGlyph.FontFamily = g.Length > 0 && g[0] < '' ? Symbols : Dropdown.Icons;
             Glide(miniTint, ref miniTo, TintColor(kind));
+            Restyle();
             miniRing.Frac = MiniFrac(kind);
         }
 
@@ -911,6 +939,7 @@ namespace Glass
         {
             this.bar = bar;
             Hovering = hover;
+            GpuSeeThrough = true; // (the morph out of the pill was copied by the CPU each frame: it stuttered)
             Topmost = true;
             CustomShape = true;
             CaptureOnce = true; // (it re-read its glass after opening and whenever its height changed: the card flickered)

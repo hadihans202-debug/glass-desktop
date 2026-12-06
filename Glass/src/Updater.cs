@@ -42,11 +42,16 @@ namespace Glass
 
         static readonly string Exe = Process.GetCurrentProcess().MainModule.FileName; // (read once: it lists every loaded module)
 
-        static void Check()
+        // A new build is queued (Settings > About offers to put it in now)
+        public static bool Waiting { get { return File.Exists(Path.Combine(Path.GetDirectoryName(Exe), "Glass.next.exe")); } }
+        public static void InstallNow() { Check(true); }
+
+        static void Check() { Check(false); }
+        static void Check(bool now)
         {
             string exe = Exe;
             string dir = Path.GetDirectoryName(exe), next = Path.Combine(dir, "Glass.next.exe"), prev = Path.Combine(dir, "Glass.previous.exe");
-            if (!File.Exists(next) || !Quiet(locked, Native.IdleSeconds(), false, App.Busy || Media.Playing) || Focus.GameInSession()) return;
+            if (!File.Exists(next) || (!now && !Quiet(locked, Native.IdleSeconds(), false, App.Busy || Media.Playing)) || Focus.GameInSession()) return;
             if (!Swap(exe, next, prev)) { Log.Write("update not applied (will try again): " + lastError); return; }
             try { Process.Start(exe, "--wait"); } // waits for this copy to close, then starts
             catch (Exception e) { Log.Write(e); Swap(exe, prev, next); return; } // couldn't start it: the running build back in place

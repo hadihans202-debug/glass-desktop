@@ -176,7 +176,7 @@ namespace Glass
             DateTime now = DateTime.UtcNow;
             double secs = (now - since).TotalSeconds, idle = Native.IdleSeconds();
             since = now;
-            if (locked || current == null) return;
+            if (locked || current == null || !Settings.On("screen_time", true)) return; // (switched off in Settings: not counted)
             if (idle > 300) secs = Math.Max(0, secs - (idle - 300));
             if (day != DateTime.Today.ToString("yyyy-MM-dd")) { today = new Dictionary<string, double>(); day = DateTime.Today.ToString("yyyy-MM-dd"); }
             double had;

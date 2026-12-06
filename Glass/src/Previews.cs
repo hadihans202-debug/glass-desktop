@@ -1,4 +1,4 @@
-// Hover previews above a dock icon, like Windows' taskbar: a glass strip with a live picture of each of the app's
+// Hover previews above a dock icon (beside it on a side dock), like Windows' taskbar: a glass strip with a live picture of each of the app's
 // windows (drawn by Windows itself: DWM thumbnails, nothing is copied), its title and an x on hover.
 // Click a picture to switch to that window. The strip is closed (not hidden) when the mouse leaves, so it can
 // never be left behind catching clicks.
@@ -66,13 +66,15 @@ namespace Glass
                 if (!Native.GetWindowRect(Handle, out r)) return;
                 int m = (int)(Shadow * Dpi);
                 bool inStrip = p.X >= r.Left + m && p.X <= r.Right - m && p.Y >= r.Top + m && p.Y <= r.Bottom - m;
-                bool inColumn = p.X >= icon.Left && p.X <= icon.Right && p.Y >= r.Bottom - m;
+                bool inColumn = Dock.Side == 0 ? p.X >= icon.Left && p.X <= icon.Right && p.Y >= r.Bottom - m
+                    : p.Y >= icon.Top && p.Y <= icon.Bottom && (Dock.Side < 0 ? p.X <= r.Left + m : p.X >= r.Right - m);
                 if (!inStrip && !inColumn) Close();
             };
             if (!App.ShotMode) watch.Start();
         }
 
-        // Exact size from the cards, centred over the icon, bottom just above it, kept on screen
+        // Exact size from the cards, centred over the icon, bottom just above it (a side dock: beside it, centred on it),
+        // kept on screen
         void Fit()
         {
             row.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
@@ -80,9 +82,18 @@ namespace Glass
             GlassWidth = s.Width;
             Root.Height = s.Height;
             Height = s.Height + 2 * Shadow;
-            double dpi = App.SystemDpi, cx = (icon.Left + icon.Width / 2) / dpi;
-            Left = Math.Max(6, Math.Min(SystemParameters.PrimaryScreenWidth - s.Width - 6, cx - s.Width / 2)) - Shadow;
-            Top = icon.Top / dpi - 10 - s.Height - Shadow;
+            double dpi = App.SystemDpi, cx = (icon.Left + icon.Width / 2) / dpi, sw = SystemParameters.PrimaryScreenWidth;
+            if (Dock.Side == 0)
+            {
+                Left = Math.Max(6, Math.Min(sw - s.Width - 6, cx - s.Width / 2)) - Shadow;
+                Top = icon.Top / dpi - 10 - s.Height - Shadow;
+            }
+            else
+            {
+                double x = Dock.Side < 0 ? icon.Right / dpi + 10 : icon.Left / dpi - 10 - s.Width, cy = (icon.Top + icon.Height / 2) / dpi;
+                Left = Math.Max(6, Math.Min(sw - s.Width - 6, x)) - Shadow;
+                Top = Math.Max(6, Math.Min(SystemParameters.PrimaryScreenHeight - s.Height - 6, cy - s.Height / 2)) - Shadow;
+            }
             LastCenter = new POINT { X = (int)((Left + Shadow + s.Width / 2) * dpi), Y = (int)((Top + Shadow + s.Height / 2) * dpi) };
         }
 

@@ -54,6 +54,7 @@ namespace Glass
         {
             this.width = width;
             this.fill = fill;
+            GpuSeeThrough = true; // (its spring and growing height were copied by the CPU each frame)
             Topmost = true;
             Milk = Look[1];
             Highlight = Look[2];

@@ -127,11 +127,27 @@ namespace Glass
             return new Rect(r.Left + work.Left, r.Top + work.Top, r.Width, r.Height);
         }
 
+        // A side dock turns the genie on its side: worked out as for a bottom dock in coordinates where the dock's
+        // edge is down (left dock: x,y -> y,-x; right dock: x,y -> y,x), then turned Back
+        internal static Rect Turn(Rect r, int side)
+        {
+            if (side == 0) return r;
+            return new Rect(r.Top, side > 0 ? r.Left : -r.Right, r.Height, r.Width);
+        }
+
+        internal static Rect Back(Rect r, int side)
+        {
+            if (side == 0) return r;
+            return new Rect(side > 0 ? r.Top : -r.Bottom, r.Left, r.Height, r.Width);
+        }
+
+        // The middle of the dock, for an app it doesn't show: an icon-sized spot just in from its screen edge
         static Rect DockCenter()
         {
-            double dpi = App.SystemDpi;
+            double dpi = App.SystemDpi, s = Dock.IconSize * dpi, inset = 60 * Dock.Unit * dpi;
             double w = SystemParameters.PrimaryScreenWidth * dpi, hgt = SystemParameters.PrimaryScreenHeight * dpi;
-            return new Rect(w / 2 - 24 * dpi, hgt - 60 * dpi, 48 * dpi, 48 * dpi);
+            if (Dock.Side == 0) return new Rect(w / 2 - s / 2, hgt - inset, s, s);
+            return new Rect(Dock.Side < 0 ? inset - s : w - inset, hgt / 2 - s / 2, s, s);
         }
 
         // One flight: a bare, click-through window just big enough for the path (no WPF content, so no
@@ -141,7 +157,8 @@ namespace Glass
             readonly HwndSource host;
             IntPtr thumb;
             readonly DateTime start = DateTime.UtcNow;
-            readonly Rect from, to, box;
+            readonly Rect from, to, box; // from/to turned so the dock's edge is down (see Turn); box on screen
+            readonly int side = Dock.Side;
             readonly bool restoring;
             Action done;
             bool ended;
@@ -149,7 +166,7 @@ namespace Glass
 
             public Flight(IntPtr source, Rect a, Rect b, bool restore, Action after)
             {
-                from = a; to = b; restoring = restore; done = after;
+                from = Turn(a, side); to = Turn(b, side); restoring = restore; done = after;
                 box = Rect.Union(a, b);
                 var p = new HwndSourceParameters("GlassFlight")
                 {
@@ -187,9 +204,10 @@ namespace Glass
                 double pw = restoring ? 1 - Math.Pow(1 - t, 2.2) : Math.Pow(t, 0.7);
                 double ph = restoring ? 1 - Math.Pow(1 - t, 1.6) : Math.Pow(t, 1.25);
                 double w = Lerp(from.Width, to.Width, pw), h = Lerp(from.Height, to.Height, ph);
-                double cx = Lerp(from.Left + from.Width / 2, to.Left + to.Width / 2, p) - box.Left;
-                double bottom = Lerp(from.Bottom, to.Bottom, restoring ? p : Math.Pow(t, 0.8)) - box.Top;
-                var r = new RECT { Left = (int)(cx - w / 2), Right = (int)(cx + w / 2), Top = (int)(bottom - h), Bottom = (int)bottom };
+                double cx = Lerp(from.Left + from.Width / 2, to.Left + to.Width / 2, p);
+                double bottom = Lerp(from.Bottom, to.Bottom, restoring ? p : Math.Pow(t, 0.8));
+                Rect s = Back(new Rect(cx - w / 2, bottom - h, w, h), side);
+                var r = new RECT { Left = (int)(s.Left - box.Left), Right = (int)(s.Right - box.Left), Top = (int)(s.Top - box.Top), Bottom = (int)(s.Bottom - box.Top) };
                 byte alpha = (byte)(restoring ? Lerp(150, 255, p) : Lerp(255, 110, p));
                 var props = new DWM_THUMBNAIL_PROPERTIES { dwFlags = 0x1 | 0x4 | 0x8 | 0x10, rcDestination = r, opacity = alpha, fVisible = true, fSourceClientAreaOnly = false };
                 Native.DwmUpdateThumbnailProperties(thumb, ref props);

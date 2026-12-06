@@ -35,8 +35,9 @@ namespace Glass
         }
 
         static bool again;
-        static void Check()
+        public static void Check()
         {
+            if (!Settings.On("privacy_dots", true)) { Dots.Visibility = Visibility.Collapsed; return; } // (switched off: no reads either)
             if (reading) { again = true; return; }
             reading = true;
             ThreadPool.QueueUserWorkItem(_ =>

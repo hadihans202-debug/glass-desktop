@@ -47,6 +47,7 @@ namespace Glass
 
         Stack(Rect icon)
         {
+            GpuSeeThrough = true; // (its fan-out was copied by the CPU each frame)
             Topmost = true;
             Milk = Dropdown.Look[1];
             Highlight = Dropdown.Look[2];
@@ -72,9 +73,18 @@ namespace Glass
             GlassWidth = sz.Width;
             Root.Height = sz.Height;
             Height = sz.Height + 2 * Shadow;
-            double dpi = App.SystemDpi, cx = (icon.Left + icon.Width / 2) / dpi;
-            Left = Math.Max(6, Math.Min(SystemParameters.PrimaryScreenWidth - sz.Width - 6, cx - sz.Width / 2)) - Shadow;
-            Top = icon.Top / dpi - 12 - sz.Height - Shadow;
+            double dpi = App.SystemDpi, cx = (icon.Left + icon.Width / 2) / dpi, sw = SystemParameters.PrimaryScreenWidth;
+            if (Dock.Side == 0)
+            {
+                Left = Math.Max(6, Math.Min(sw - sz.Width - 6, cx - sz.Width / 2)) - Shadow;
+                Top = icon.Top / dpi - 12 - sz.Height - Shadow;
+            }
+            else // (a side dock: beside the icon, as its window previews open)
+            {
+                double x = Dock.Side < 0 ? icon.Right / dpi + 12 : icon.Left / dpi - 12 - sz.Width, cy = (icon.Top + icon.Height / 2) / dpi;
+                Left = Math.Max(6, Math.Min(sw - sz.Width - 6, x)) - Shadow;
+                Top = Math.Max(6, Math.Min(SystemParameters.PrimaryScreenHeight - sz.Height - 6, cy - sz.Height / 2)) - Shadow;
+            }
             Deactivated += (s, e) => Dismiss();
             KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
             Closed += (s, e) => { if (current == this) current = null; closedAt = DateTime.UtcNow; };

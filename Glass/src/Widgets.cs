@@ -56,6 +56,25 @@ namespace Glass
 
         public static bool Enabled(Kind k) { return Settings.On("widget_" + k.Key, k.On); }
 
+        // Dim widgets (Settings): faded while an app is in front, full again on the desktop (macOS). Glass's own
+        // windows (Spotlight, a menu) leave them as they are.
+        bool dimmed;
+        public void Dim(IntPtr front)
+        {
+            bool dim = false;
+            if (Settings.On("dim_widgets", false))
+            {
+                int pid; Native.GetWindowThreadProcessId(front, out pid);
+                if (pid == Native.Pid) return;
+                string cls = Native.ClassOf(front);
+                dim = front != IntPtr.Zero && cls != "Progman" && cls != "WorkerW";
+            }
+            if (dim == dimmed) return;
+            dimmed = dim;
+            foreach (WidgetWindow w in All)
+                w.BeginAnimation(UIElement.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(dim ? 0.45 : 1, TimeSpan.FromMilliseconds(300)));
+        }
+
         public void Start()
         {
             foreach (Kind k in Kinds()) if (Enabled(k)) Create(k);
@@ -66,6 +85,7 @@ namespace Glass
                 if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
                 settle.Stop();
                 settle.Start();
+                Dim(h);
             };
             var t = new DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
             t.Tick += (s, e) =>
@@ -696,7 +716,7 @@ namespace Glass
                 {
                     // Offline (e.g. right after sign-in, before Wi-Fi): say so and try again in 2 minutes, not 30
                     tick.Interval = TimeSpan.FromMinutes(r != null ? 30 : 2);
-                    if (r != null) Show(city, r);
+                    if (r != null) { Weather.Keep(r); Show(city, r); }
                     else if (Body.Children.Count == 0) { Body.Children.Add(Header("Weather")); Body.Children.Add(Text(city + ": weather unavailable", 14, Theme.Primary, FontWeights.Normal)); }
                 }));
             });
@@ -861,6 +881,11 @@ namespace Glass
         }
 
         static Weather() { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } // TLS 1.2
+
+        // The last report (the widget's or the menu bar's), so the other one doesn't ask again
+        public static Report Last;
+        public static DateTime LastAt;
+        public static void Keep(Report r) { Last = r; LastAt = DateTime.UtcNow; }
 
         // US AQI bands, in words
         public static string AirWord(int aqi) { return aqi <= 50 ? "Good" : aqi <= 100 ? "Moderate" : aqi <= 150 ? "Unhealthy for some" : aqi <= 200 ? "Unhealthy" : aqi <= 300 ? "Very unhealthy" : "Hazardous"; }

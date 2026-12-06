@@ -15,6 +15,13 @@ namespace Glass
     {
         static DateTime inCornerSince = DateTime.MaxValue;
         static bool fired;
+        static string held; // the corner the mouse is in
+
+        // Hot corners (Settings > Desktop): each corner of the main screen does one thing after a short hold (macOS).
+        // Top right shows the desktop unless changed; the others are off.
+        public static readonly string[] Acts = { "off", "desktop", "mission", "apps", "nc", "lock", "screenoff" };
+        public static readonly string[] ActNames = { "Off", "Desktop", "Mission Control", "Apps", "Notifications", "Lock", "Screen off" };
+        public static string Action(string corner) { return Settings.Get("corner_" + corner, corner == "tr" ? "desktop" : "off"); }
 
         public static void Start()
         {
@@ -38,19 +45,51 @@ namespace Glass
             POINT p;
             if (!Native.GetCursorPos(out p)) return;
             var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-            bool there = p.X >= b.Right - 3 && p.X < b.Right && p.Y >= b.Top && p.Y <= b.Top + 2;
-            if (!there) { inCornerSince = DateTime.MaxValue; fired = false; return; }
-            if (inCornerSince == DateTime.MaxValue) inCornerSince = DateTime.UtcNow;
+            string c = CornerAt(p.X, p.Y, b.Left, b.Top, b.Right, b.Bottom);
+            string act = c == null ? "off" : Action(c);
+            if (act == "off") { inCornerSince = DateTime.MaxValue; fired = false; held = null; return; }
+            if (c != held) { held = c; inCornerSince = DateTime.UtcNow; fired = false; }
             // a short hold, so passing through on the way to the clock or a window's close button doesn't trigger it
             if (fired || (DateTime.UtcNow - inCornerSince).TotalMilliseconds < 250) return;
             fired = true;
             if (Glass.Focus.GameHold() != null || (Native.GetAsyncKeyState(0x01) & 0x8000) != 0) return; // (games, windowed ones too; dragging a window)
-            Toggle();
+            Run(act);
+        }
+
+        // "tl", "tr", "bl", "br", or null: within 3 px of a side and 2-3 px of the top / bottom
+        public static string CornerAt(int x, int y, int l, int t, int r, int bottom)
+        {
+            bool left = x >= l && x < l + 3, right = x >= r - 3 && x < r, top = y >= t && y <= t + 2, low = y >= bottom - 3 && y < bottom;
+            return top && left ? "tl" : top && right ? "tr" : low && left ? "bl" : low && right ? "br" : null;
+        }
+
+        static void Run(string act)
+        {
+            switch (act)
+            {
+                case "desktop": Toggle(); break;
+                case "mission": MissionControl.Toggle(); break;
+                case "apps": App.Launchpad.Toggle(); break;
+                case "nc": if (MenuBar.Current != null) MenuBar.Current.Open("nc"); break;
+                case "lock": Native.LockWorkStation(); break;
+                case "screenoff": if (MenuBar.Current != null) Native.PostMessage(MenuBar.Current.Handle, 0x112, new IntPtr(0xF170), new IntPtr(2)); break; // WM_SYSCOMMAND SC_MONITORPOWER off
+            }
+        }
+
+        // --shot: the corners, and the menu bar clock with seconds
+        public static string Check()
+        {
+            bool ok = CornerAt(0, 0, 0, 0, 1920, 1080) == "tl" && CornerAt(1919, 1, 0, 0, 1920, 1080) == "tr" && CornerAt(1, 1079, 0, 0, 1920, 1080) == "bl" &&
+                CornerAt(1918, 1078, 0, 0, 1920, 1080) == "br" && CornerAt(960, 0, 0, 0, 1920, 1080) == null && CornerAt(1919, 540, 0, 0, 1920, 1080) == null;
+            var t = new DateTime(2026, 12, 7, 14, 5, 9);
+            ok &= MenuBar.ClockText(t, true, true) == "14:05:09" && MenuBar.ClockText(t, false, true) == "14:05";
+            return (ok ? "PASS" : "FAIL") + " hot corners and clock text";
         }
 
         // The desktop came to the front with the left button down: on release, if it was a click on empty wallpaper
         static void Clicked(IntPtr h)
         {
+            if (!Settings.On("wallpaper_click", true)) return; // (Settings > Desktop)
             string cls = Native.ClassOf(h);
             if (cls != "Progman" && cls != "WorkerW") return;
             if ((Native.GetAsyncKeyState(0x01) & 0x8000) == 0 || (Native.GetAsyncKeyState(0x02) & 0x8000) != 0) return; // left click only

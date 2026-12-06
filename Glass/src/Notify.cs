@@ -688,7 +688,7 @@ namespace Glass
         }
 
         // a call or alarm stays up (a minute at most: a missed call's banner isn't left forever); the rest 6 s
-        void KeepUp() { life.Interval = TimeSpan.FromSeconds(info != null && info.Sticky ? 60 : 6); }
+        void KeepUp() { life.Interval = TimeSpan.FromSeconds(info != null && info.Sticky ? 60 : Settings.Num("banner_secs", 6)); } // (Settings > Notifications: 4, 6 or 10 s)
 
         void Dismiss()
         {
@@ -740,8 +740,9 @@ namespace Glass
             var text = new StackPanel();
             text.Children.Add(head);
             // Long titles and messages wrap (title up to 2 lines, message up to 3) instead of running off as one line
-            text.Children.Add(Lines(Dropdown.Text(x.Title, 13.5, Theme.Primary, true), 18, 2));
-            if (!string.IsNullOrEmpty(x.Body)) text.Children.Add(Lines(Dropdown.Text(x.Body, 13, Theme.Primary, false), 17.5, 3));
+            bool preview = Settings.Get("notify_preview", "always") != "never"; // (Settings > Notifications: off shows only the app)
+            text.Children.Add(Lines(Dropdown.Text(preview ? x.Title : "Notification", 13.5, Theme.Primary, true), 18, 2));
+            if (preview && !string.IsNullOrEmpty(x.Body)) text.Children.Add(Lines(Dropdown.Text(x.Body, 13, Theme.Primary, false), 17.5, 3));
             var runnable = toast == null ? null : toast.Buttons.FindAll(b => Toasts.CanRun(x.Aumid, b.Args, b.Activation));
             if (runnable != null && runnable.Count > 0)
             {

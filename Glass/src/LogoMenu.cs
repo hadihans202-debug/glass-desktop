@@ -27,7 +27,7 @@ namespace Glass
                 GlassMenu.Row.Line,
                 new GlassMenu.Row("Recent Items", RecentRows()),
                 GlassMenu.Row.Line,
-                R("Task Manager", () => Run("taskmgr.exe", "")),
+                R("Task Manager", () => Run("taskmgr.exe", "", false)),
                 R("Force Quit…", ForceQuit),
                 GlassMenu.Row.Line,
                 new GlassMenu.Row("Sleep, Restart, Shut Down", new List<GlassMenu.Row>
@@ -98,9 +98,10 @@ namespace Glass
                 finally { p.Dispose(); }
         }
 
-        static void Run(string file, string args)
+        // hidden: for shutdown.exe's console; an app started hidden (Task Manager) stays invisible
+        static void Run(string file, string args, bool hidden = true)
         {
-            try { Process.Start(new ProcessStartInfo(file, args) { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden }); }
+            try { Process.Start(new ProcessStartInfo(file, args) { UseShellExecute = true, WindowStyle = hidden ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal }); }
             catch (Exception e) { Log.Write(e); }
         }
     }

@@ -103,7 +103,7 @@ namespace Glass
             right.Children.Add(Menu("bt", bluetooth)); // (Bluetooth beside Wi-Fi)
             right.Children.Add(Menu("wifi", wifi));
             right.Children.Add(Menu("cc", Switches()));
-            right.Children.Add(Menu("friday", Glyph(""))); // FRIDAY, the assistant (a skeleton for now: Friday.cs)
+            right.Children.Add(Menu("friday", Friday.Logo(15, Theme.BarInk))); // FRIDAY, the assistant (a skeleton for now: Friday.cs)
             right.Children.Add(Menu("weather", weatherText));
             right.Children.Add(Menu("cal", date));
             right.Children.Add(Menu("nc", clock)); // the time opens Notification Center

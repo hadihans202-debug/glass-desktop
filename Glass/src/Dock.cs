@@ -225,7 +225,7 @@ namespace Glass
         public void Refresh()
         {
             if (Catalog.Apps.Count == 0 || dragging) return;
-            List<AppWindow> wins = Glass.Windows.List();
+            List<AppWindow> wins = KeepHidden(Glass.Windows.List());
             var wanted = new List<DockItem>();
             List<string> pins = Pins();
             foreach (string id in pins)
@@ -263,6 +263,72 @@ namespace Glass
             if (changed) layer.Sync(items);
             Badges();
             Kick();
+        }
+
+        // Apps that hide their window instead of minimizing (to the tray: G-Helper, Discord, Spotify, Steam, WhatsApp)
+        // stay in the dock with their dot, as on a Mac, while that window still exists and the app shows no other;
+        // clicking shows it again (Windows.Activate). Only windows that were up 4 s or more: not splash screens.
+        readonly HiddenApps hiddenApps = new HiddenApps();
+        List<AppWindow> KeepHidden(List<AppWindow> wins) { return hiddenApps.Keep(wins); }
+        public static string HiddenCheck() { return HiddenApps.Check(); }
+
+        class HiddenApps
+        {
+            readonly Dictionary<IntPtr, AppWindow> seenWin = new Dictionary<IntPtr, AppWindow>();
+            readonly Dictionary<IntPtr, DateTime> seenFrom = new Dictionary<IntPtr, DateTime>(), goneAt = new Dictionary<IntPtr, DateTime>();
+
+            public List<AppWindow> Keep(List<AppWindow> wins)
+            {
+                DateTime now = DateTime.UtcNow;
+                var up = new HashSet<IntPtr>(wins.Select(w => w.Handle));
+                foreach (AppWindow w in wins)
+                {
+                    seenWin[w.Handle] = w; goneAt.Remove(w.Handle);
+                    if (!seenFrom.ContainsKey(w.Handle)) seenFrom[w.Handle] = now;
+                }
+                var hidden = new List<AppWindow>();
+                foreach (IntPtr h in seenWin.Keys.ToList())
+                {
+                    if (up.Contains(h)) continue;
+                    // closed, back but left out (cloaked, another desktop), or up under 4 s (a splash screen): forgotten
+                    bool splash = !goneAt.ContainsKey(h) && (now - seenFrom[h]).TotalSeconds < 4;
+                    if (!Native.IsWindow(h) || Native.IsWindowVisible(h) || splash) { seenWin.Remove(h); seenFrom.Remove(h); goneAt.Remove(h); continue; }
+                    if (!goneAt.ContainsKey(h)) goneAt[h] = now; // (refreshes follow window events: it went just now)
+                    AppWindow o = seenWin[h];
+                    if (wins.Any(w => string.Equals(w.Exe, o.Exe, StringComparison.OrdinalIgnoreCase) && w.Aumid == o.Aumid)) continue; // the app shows another
+                    hidden.Add(new AppWindow { Handle = h, Exe = o.Exe, Aumid = o.Aumid, Title = o.Title, Pid = o.Pid, Minimized = true, Hidden = true });
+                }
+                wins.AddRange(hidden.OrderByDescending(w => goneAt[w.Handle])); // the one up last first
+                return wins;
+            }
+
+            // --shot self-check, with throwaway windows far off screen
+            public static string Check()
+            {
+                var k = new HiddenApps();
+                var bad = new List<string>();
+                Func<HwndSource> win = () => new HwndSource(new HwndSourceParameters("GlassHiddenCheck") { WindowStyle = unchecked((int)0x90000000), PositionX = -20000, PositionY = -20000, Width = 120, Height = 80 });
+                Func<HwndSource, string, AppWindow> aw = (s, exe) => new AppWindow { Handle = s.Handle, Exe = exe, Title = "t", Pid = 1 };
+                HwndSource a = win(), b = win(), splash = win();
+                try
+                {
+                    k.Keep(new List<AppWindow> { aw(a, "x.exe"), aw(b, "y.exe"), aw(splash, "z.exe") });
+                    k.seenFrom[a.Handle] = DateTime.UtcNow.AddSeconds(-10);
+                    Native.ShowWindow(a.Handle, 0); Native.ShowWindow(splash.Handle, 0);
+                    List<AppWindow> r = k.Keep(new List<AppWindow> { aw(b, "y.exe") });
+                    if (!r.Any(w => w.Handle == a.Handle && w.Hidden && w.Minimized && w.Pid == 1)) bad.Add("hidden app dropped");
+                    if (r.Any(w => w.Handle == splash.Handle)) bad.Add("splash kept");
+                    if (k.Keep(new List<AppWindow> { aw(b, "x.exe") }).Any(w => w.Hidden)) bad.Add("kept beside the app's other window");
+                    Native.ShowWindow(a.Handle, 5);
+                    if (k.Keep(new List<AppWindow>()).Any(w => w.Handle == a.Handle)) bad.Add("kept while visible but not listed");
+                    Native.ShowWindow(a.Handle, 0);
+                    k.goneAt[a.Handle] = DateTime.UtcNow; k.seenWin[a.Handle] = aw(a, "x.exe"); k.seenFrom[a.Handle] = DateTime.UtcNow.AddSeconds(-10);
+                    a.Dispose();
+                    if (k.Keep(new List<AppWindow>()).Any()) bad.Add("kept after closing");
+                }
+                finally { a.Dispose(); b.Dispose(); splash.Dispose(); }
+                return bad.Count == 0 ? "PASS dock keeps tray-hidden apps (not splashes, closed or shown-elsewhere windows)" : "FAIL dock hidden apps: " + string.Join(", ", bad);
+            }
         }
 
         // macOS-style red dot on apps with notifications still in the list (Windows' list, which Glass reads)
@@ -534,7 +600,7 @@ namespace Glass
             hoverItem = it;
             hoverTimer.Stop();
             Jump(it, 0); // read its jump list now, so a right-click finds it ready
-            bool has = it.Kind == DockKind.App && it.Wins.Count > 0 && pressed == null;
+            bool has = it.Kind == DockKind.App && it.Wins.Any(w => !w.Hidden) && pressed == null; // (a hidden window has no picture)
             if (Previews.IsOpen)
             {
                 if (has) { Previews.Show(it, IconRect(it)); return true; }
@@ -702,7 +768,7 @@ namespace Glass
                 return;
             }
             AppWindow top = it.Wins[0]; // EnumWindows lists front-most first
-            if (it.Wins.All(w => w.Minimized) && MinimizeFx.Enabled) { MinimizeFx.RestoreFromDock(top.Handle, IconRect(it)); return; }
+            if (it.Wins.All(w => w.Minimized) && !top.Hidden && MinimizeFx.Enabled) { MinimizeFx.RestoreFromDock(top.Handle, IconRect(it)); return; }
             Glass.Windows.Activate(top.Handle);
         }
 
@@ -760,6 +826,9 @@ namespace Glass
                 {
                     rows.Add(GlassMenu.Row.Line);
                     rows.Add(new GlassMenu.Row(it.Wins.Count > 1 ? "Close all windows" : "Close window", () => { foreach (AppWindow w in it.Wins) Glass.Windows.Close(w.Handle); }));
+                    // Not File Explorer (the shell itself) or a suspended Store app (its process isn't known)
+                    var owners = it.Wins.Where(w => w.Pid > 0 && w.Exe != null && !w.Exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)).Select(w => w.Pid).ToList();
+                    if (owners.Count > 0) rows.Add(new GlassMenu.Row("End Task", () => Glass.Windows.EndTask(owners)));
                 }
             }
             if (rows.Count == 0) return;

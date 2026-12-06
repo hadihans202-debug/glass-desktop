@@ -171,18 +171,16 @@ namespace Glass
                 var p = new HwndSourceParameters("GlassFlight")
                 {
                     WindowStyle = unchecked((int)0x80000000),                       // WS_POPUP (shown below without activating)
-                    ExtendedWindowStyle = 0x80 | 0x8000000 | 0x20 | 0x80000 | 0x8,   // tool, no-activate, transparent, layered, topmost
+                    ExtendedWindowStyle = 0x80 | 0x8000000 | 0x20 | 0x8,   // tool, no-activate, transparent, topmost
                     PositionX = (int)box.Left, PositionY = (int)box.Top, Width = (int)Math.Ceiling(box.Width), Height = (int)Math.Ceiling(box.Height),
                     UsesPerPixelOpacity = false
                 };
                 host = new HwndSource(p);
                 IntPtr h = host.Handle;
-                Native.SetLayeredWindowAttributes(h, 0, 0, 1);   // colour key black: the empty window is see-through
-                var m = new MARGINS { L = -1, R = -1, T = -1, B = -1 };
-                Native.DwmExtendFrameIntoClientArea(h, ref m);
+                // See-through like the dock (SeeThrough): the old layered window keyed on black showed as a black box over
+                // the whole path. (Not layered now, so clicks in its 330 ms aren't passed through: shortcut, fine for a flight)
+                SeeThrough.Compose(h);
                 Native.NoTransitions(h);
-                int corner = 1; Native.DwmSetWindowAttribute(h, 33, ref corner, 4);
-                int none = unchecked((int)0xFFFFFFFE); Native.DwmSetWindowAttribute(h, 34, ref none, 4);
                 if (Native.DwmRegisterThumbnail(h, source, out thumb) != 0) { End(); return; }
                 Step(0);
                 Native.ShowWindow(h, 4); // SW_SHOWNOACTIVATE

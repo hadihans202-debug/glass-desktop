@@ -3,6 +3,8 @@
 // picked, its panel says so. Switched off in Settings > Menu Bar.
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
 
 namespace Glass
 {
@@ -10,11 +12,26 @@ namespace Glass
     {
         public const string Name = "FRIDAY";
 
+        // FRIDAY's mark, "Halo": a ring left open at the top right, with her spark sitting in the gap. Shapes on a 24-unit
+        // square, not a font glyph, so it stays sharp at any size; ink follows the theme (the bar's ink in the menu bar)
+        public static FrameworkElement Logo(double size, Brush ink)
+        {
+            var ring = new PathFigure { StartPoint = new Point(19.52, 9.26) }; // 8 units round (12,12), from -20° the long way to -80°
+            ring.Segments.Add(new ArcSegment(new Point(13.39, 4.12), new Size(8, 8), 0, true, SweepDirection.Clockwise, true));
+            var pen = new Pen(Brushes.Black, 2.4) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+            var g = new GeometryGroup { FillRule = FillRule.Nonzero };
+            g.Children.Add(new PathGeometry(new[] { ring }).GetWidenedPathGeometry(pen, 0.01, ToleranceType.Absolute));
+            g.Children.Add(new EllipseGeometry(new Point(17.14, 5.87), 1.9, 1.9)); // the spark, at -50°
+            var square = new Canvas { Width = 24, Height = 24 };
+            square.Children.Add(new Path { Data = g, Fill = ink });
+            return new Viewbox { Width = size, Height = size, Child = square, VerticalAlignment = VerticalAlignment.Center };
+        }
+
         public static void Fill(Dropdown d)
         {
-            d.Add(Dropdown.Header(Name, null));
-            d.Add(Dropdown.Info("Your assistant isn't set up yet."));
-            d.Add(Dropdown.Info("Coming: a small model on this laptop that you can talk to, that searches the web, writes emails and messages, and remembers what you like."));
+            d.Add(Dropdown.Header(Name, Logo(16, Theme.Primary)));
+            d.Add(Dropdown.Info("FRIDAY is still in the workshop. No brain installed yet, so for now she just looks good."));
+            d.Add(Dropdown.Info("Soon: talk to her, let her search the web, write your emails and messages, and remember what you like (and what you don't)."));
             var ask = new TextBox { FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Secondary, Background = Theme.Fill, BorderBrush = Theme.Faint,
                                     Padding = new Thickness(8, 5, 8, 6), Margin = new Thickness(10, 8, 10, 6), IsEnabled = false, Text = "Ask " + Name + "…" };
             d.Add(ask);

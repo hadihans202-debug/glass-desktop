@@ -929,6 +929,8 @@ namespace Glass
         public IntPtr Handle;
         public string Exe, Aumid, Title;
         public bool Minimized;
+        public int Pid; // the app's process (a Store app's own, not its frame host's); 0: not known
+        public bool Hidden; // hidden by its app (to the tray) rather than minimized; only the dock keeps these (Dock.KeepHidden)
     }
 
     public static class Windows
@@ -967,7 +969,7 @@ namespace Glass
                     if (inner == 0) { if (Native.WindowAumid(h) == null) return true; exe = null; }
                     else { pid = inner; exe = Native.ProcessPath(pid); }
                 }
-                list.Add(new AppWindow { Handle = h, Exe = exe, Aumid = Native.WindowAumid(h) ?? Native.ProcessAumid(pid), Title = Native.Title(h), Minimized = Native.IsIconic(h) });
+                list.Add(new AppWindow { Handle = h, Exe = exe, Aumid = Native.WindowAumid(h) ?? Native.ProcessAumid(pid), Title = Native.Title(h), Minimized = Native.IsIconic(h), Pid = exe != null ? pid : 0 });
                 return true;
             }, IntPtr.Zero);
             return list;
@@ -980,6 +982,7 @@ namespace Glass
         // dialog (a Save box stayed behind its window), and taps Alt only when Windows refuses the front
         public static void Activate(IntPtr h)
         {
+            if (!Native.IsWindowVisible(h)) ShowWindowAsync(h, 5); // SW_SHOW: an app that hid itself to the tray
             if (Native.IsIconic(h)) ShowWindowAsync(h, Native.SW_RESTORE);
             IntPtr popup = GetLastActivePopup(h);
             IntPtr target = popup != IntPtr.Zero && Native.IsWindowVisible(popup) ? popup : h;
@@ -990,6 +993,24 @@ namespace Glass
         }
 
         public static void Close(IntPtr h) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); } // WM_CLOSE
+
+        // Like Task Manager's "End task" on an app: the processes owning its windows and their child processes, forced
+        // (taskkill /T: the tree, so Chrome's or Discord's helpers go too). Off the UI thread; Glass runs as admin.
+        public static void EndTask(IEnumerable<int> owners)
+        {
+            var pids = owners.Where(id => id > 0 && id != Native.Pid).Distinct().ToList();
+            if (pids.Count == 0) return;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo("taskkill.exe", "/F /T " + string.Join(" ", pids.Select(id => "/PID " + id)))
+                        { UseShellExecute = false, CreateNoWindow = true };
+                    using (var k = System.Diagnostics.Process.Start(psi)) k.WaitForExit(10000);
+                }
+                catch (Exception e) { Log.Write(e); }
+            });
+        }
     }
 
     // ---------------------------------------------------------------- window events (out of context, no injection)

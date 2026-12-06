@@ -142,7 +142,7 @@ namespace Glass
                         Row("Music bars move with the sound", "Off: Glass stops listening to the sound and the bars stay still", Switch(Spectrum.Allowed, on => { Settings.Set("music_bars_sound", on ? "1" : "0"); Spectrum.Check(); })),
                         Row("Islands", "The bar splits into floating glass islands. Glass restarts to apply it.", Switch(islands, on => confirmIslands = true)),
                         Row("Hide the menu bar automatically", "It slides away and comes back when the mouse touches the top edge", Opt("bar_autohide", false)),
-                        Row("App menus", "File, Edit, View... of the app in front, next to its name", Opt("app_menus", true)));
+                        Row("App menus", "File, Edit, View... of the app in front, listed when you click its name", Opt("app_menus", true)));
                     if (confirmIslands)
                         Group(Row("Restart Glass now to turn islands " + (islands ? "off" : "on") + "?", "Open apps stay open; Glass is back in a few seconds",
                             Buttons(Button("Cancel", () => confirmIslands = false), Button("Restart", () => { Settings.Set("islands", islands ? "0" : "1"); App.Restart(); }))));
@@ -158,7 +158,8 @@ namespace Glass
                         Row("Battery", null, Opt("bar_battery", true)),
                         Row("Bluetooth", null, Opt("bar_bt", true)),
                         Row("Wi-Fi", null, Opt("bar_wifi", true)),
-                        Row("Control Center", null, Opt("bar_cc", true)));
+                        Row("Control Center", null, Opt("bar_cc", true)),
+                        Row(Friday.Name, "Your assistant (not set up yet)", Opt("bar_friday", true)));
                     Header("Live Activities", "What the Now Bar shows");
                     Group(new[] { new[] { "music", "Music" }, new[] { "timer", "Timers and stopwatch" }, new[] { "call", "Calls" }, new[] { "download", "Downloads and copies" },
                                   new[] { "charging", "Charging and low battery" }, new[] { "calendar", "Next meeting" }, new[] { "game", "Game sessions" },
@@ -224,6 +225,9 @@ namespace Glass
                         Button(urls.Count == 0 ? "Connect…" : "Add…", Calendar.Ask)));
                     // shortcut: Calendar.Fetch is private, so a removed calendar's events go at its next 5-minute read; make Fetch public if that matters
                     if (urls.Count > 0) Group(urls.Select((u, i) => Row("Calendar " + (i + 1), Host(u), Button("Remove", () => Settings.Set("calendar_ics", string.Join(" ", Calendar.Urls.Where(x => x != u)))))).ToArray());
+                    Header("Add Events", "Click a day in the menu bar calendar to add an event; it goes into your Google Calendar (and your phone)");
+                    Group(Row("Google sign-in", GoogleCalendar.Ready ? "Connected" : gcalStatus ?? "Needs a free Google \"Desktop app\" key once (Google Cloud Console)",
+                        GoogleCalendar.Ready ? Button("Disconnect", () => { GoogleCalendar.Disconnect(); gcalStatus = null; Build(); }) : GoogleCalendar.HasKey ? Buttons(Button("New key…", () => { Settings.Set("gcal_client_id", ""); ConnectGoogle(); }), Button("Connect…", ConnectGoogle)) : Button("Connect…", ConnectGoogle)));
                     break;
 
                 case "Battery & Power":
@@ -265,6 +269,31 @@ namespace Glass
         void Do(Action a) { try { a(); } catch (Exception e) { Log.Write(e); } Build(); }
 
         Border Toggle(string key) { return Switch(Settings.On(key, true), on => App.Apply(key, on)); }
+        // Two prompts (the key's id, then its secret), then Google's sign-in in the browser
+        static string gcalStatus;
+        void ConnectGoogle()
+        {
+            if (GoogleCalendar.HasKey) { SignInGoogle(null, null); return; } // (signed out or expired: the saved key is used again)
+            new TextPrompt("Google key: Client ID", "Google Cloud Console > APIs & Services > Credentials > your \"Desktop app\" OAuth client. Paste its Client ID. Esc cancels.", id =>
+            {
+                id = id.Trim();
+                if (id.Length == 0) return;
+                new TextPrompt("Google key: Client secret", "Paste the same client's Client secret. Then sign in with Google in the browser that opens.", secret =>
+                {
+                    secret = secret.Trim();
+                    if (secret.Length > 0) SignInGoogle(id, secret);
+                }).Show();
+            }).Show();
+        }
+
+        void SignInGoogle(string id, string secret)
+        {
+            gcalStatus = "Waiting for the Google sign-in in your browser…";
+            if (IsLoaded) Build();
+            Action<string> done = err => { gcalStatus = err; if (IsLoaded) Build(); };
+            if (id == null) GoogleCalendar.Connect(done); else GoogleCalendar.Connect(id, secret, done);
+        }
+
         Border Opt(string key, bool def) { return Switch(Settings.On(key, def), on => App.Apply(key, on)); } // (App.Apply saves it, then acts on the keys it knows)
 
         // The "Glass Desktop" sign-in task, switched on or off (schtasks, in the background: it takes a moment)

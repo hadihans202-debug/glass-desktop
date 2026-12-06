@@ -37,11 +37,21 @@ namespace Glass
             Fetch();
         }
 
+        // Events added from Glass: Google's iCal link shows them only after a while, so they're kept here until it does
+        // (a day at most)
+        static readonly List<KeyValuePair<Event, DateTime>> added = new List<KeyValuePair<Event, DateTime>>(); // (and when)
+        public static void Added(Event e)
+        {
+            added.Add(new KeyValuePair<Event, DateTime>(e, DateTime.Now));
+            soon = soon.Concat(new[] { e }).OrderBy(x => x.Start).ToList();
+            if (Changed != null) Changed();
+        }
+
         static void Fetch()
         {
             List<string> urls = Urls;
             foreach (string gone in byLink.Keys.Where(k => !urls.Contains(k)).ToList()) byLink.Remove(gone);
-            if (urls.Count == 0) { soon = new List<Event>(); if (Changed != null) Changed(); return; }
+            if (urls.Count == 0) { soon = added.Select(a => a.Key).ToList(); if (Changed != null) Changed(); return; } // (no iCal link: what Glass added still shows)
             if (fetching) return;
             fetching = true;
             ThreadPool.QueueUserWorkItem(_ =>
@@ -83,7 +93,9 @@ namespace Glass
                     fetching = false;
                     foreach (var kv in got) if (Urls.Contains(kv.Key)) byLink[kv.Key] = kv.Value;
                     // (the same meeting on two calendars shows once)
-                    soon = byLink.Values.SelectMany(l => l).GroupBy(e => e.Uid + "@" + e.Start.Ticks).Select(g => g.First()).OrderBy(e => e.Start).ToList();
+                    soon = byLink.Values.SelectMany(l => l).GroupBy(e => e.Uid + "@" + e.Start.Ticks).Select(g => g.First()).ToList();
+                    added.RemoveAll(a => (DateTime.Now - a.Value).TotalHours > 24 || soon.Any(e => e.Title == a.Key.Title && e.Start == a.Key.Start));
+                    soon = soon.Concat(added.Select(a => a.Key)).OrderBy(e => e.Start).ToList();
                     if (NowBar.Current != null) NowBar.Current.Update();
                     if (Changed != null) Changed();
                 }));

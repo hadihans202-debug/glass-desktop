@@ -690,8 +690,31 @@ namespace Glass
     public class WeatherWidget : WidgetWindow
     {
         public override string Key { get { return "weather"; } }
-        protected override void OnClick() { if (Settings.Get("weather_city", "").Length > 0) Catalog.Open("msnweather:"); else Weather.AskCity(); } // no city yet: the click asks for one
-        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { Row("Open Weather", "msnweather:"), new GlassMenu.Row("Change City…", Weather.AskCity) }; }
+        // Clicks: the city's name switches to the second city (or asks for one), a day opens its details below, the
+        // rest opens Windows' Weather. No city yet: asks for one.
+        protected override void OnClick()
+        {
+            if (Settings.Get("weather_city", "").Length == 0) { Weather.AskCity(); return; }
+            for (var hit = InputHitTest(Mouse.GetPosition(this)) as DependencyObject; hit is Visual; hit = VisualTreeHelper.GetParent(hit))
+            {
+                var fe = hit as FrameworkElement;
+                if (fe == null || fe.Tag == null) continue;
+                if ("city".Equals(fe.Tag)) { if (Settings.Get("weather_city2", "").Length == 0) Weather.AskCity(1); else ShowCity(1 - slot); return; }
+                if (fe.Tag is int) { int i = (int)fe.Tag; openDay = openDay == i ? -1 : i; if (shown != null) Show(shownCity, shown); return; }
+            }
+            Catalog.Open("msnweather:");
+        }
+        protected override List<GlassMenu.Row> MenuRows()
+        {
+            var rows = new List<GlassMenu.Row> { Row("Open Weather", "msnweather:"), new GlassMenu.Row("Change City…", () => Weather.AskCity(0)) };
+            bool two = Settings.Get("weather_city2", "").Length > 0;
+            rows.Add(new GlassMenu.Row(two ? "Change Second City…" : "Add a Second City…", () => Weather.AskCity(1)));
+            if (two) rows.Add(new GlassMenu.Row("Remove Second City", () => { Settings.Set("weather_city2", ""); ShowCity(0); }));
+            return rows;
+        }
+        int slot, openDay = -1; // the city shown (0 or the second, 1); the day whose details are open
+        Weather.Report shown; string shownCity;
+        public void ShowCity(int s) { slot = s; openDay = -1; Refresh(); }
         public static WeatherWidget Current;
         readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMinutes(30) };
         bool rainTold; // the Now Bar announced the rain that's coming (once per spell)
@@ -706,9 +729,11 @@ namespace Glass
 
         public void Refresh()
         {
-            string city = Settings.Get("weather_city", "");
+            if (slot == 1 && Settings.Get("weather_city2", "").Length == 0) slot = 0; // (removed meanwhile)
+            string sfx = slot == 0 ? "" : "2", city = Settings.Get("weather_city" + sfx, "");
             if (city.Length == 0) { ShowSetup(); return; }
-            double lat = Settings.Num("weather_lat", 0), lon = Settings.Num("weather_lon", 0);
+            double lat = Settings.Num("weather_lat" + sfx, 0), lon = Settings.Num("weather_lon" + sfx, 0);
+            int asked = slot;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 Weather.Report r = Weather.Fetch(lat, lon);
@@ -716,7 +741,8 @@ namespace Glass
                 {
                     // Offline (e.g. right after sign-in, before Wi-Fi): say so and try again in 2 minutes, not 30
                     tick.Interval = TimeSpan.FromMinutes(r != null ? 30 : 2);
-                    if (r != null) { Weather.Keep(r); Show(city, r); }
+                    if (asked != slot) return; // (switched meanwhile)
+                    if (r != null) { if (slot == 0) Weather.Keep(r); shown = r; shownCity = city; Show(city, r); } // (the menu bar keeps the first city)
                     else if (Body.Children.Count == 0) { Body.Children.Add(Header("Weather")); Body.Children.Add(Text(city + ": weather unavailable", 14, Theme.Primary, FontWeights.Normal)); }
                 }));
             });
@@ -743,7 +769,15 @@ namespace Glass
             DockPanel.SetDock(big, System.Windows.Controls.Dock.Left);
             top.Children.Add(big);
             top.Children.Add(new WeatherIcon { Code = r.Code, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center });
-            Body.Children.Add(Text(city, 14, Theme.Primary, FontWeights.SemiBold));
+            var name = new StackPanel { Orientation = Orientation.Horizontal, Tag = "city", Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left };
+            name.Children.Add(Text(city, 14, Theme.Primary, FontWeights.SemiBold));
+            if (Settings.Get("weather_city2", "").Length > 0) // which of the two cities (click the name to switch)
+            {
+                var dots = Text(slot == 0 ? "\u25CF \u25CB" : "\u25CB \u25CF", 7, Theme.Secondary, FontWeights.Normal);
+                dots.Margin = new Thickness(8, 2, 0, 0);
+                name.Children.Add(dots);
+            }
+            Body.Children.Add(name);
             Body.Children.Add(top);
             Body.Children.Add(Text(Weather.Describe(r.Code) + "   H:" + r.High[0] + "°  L:" + r.Low[0] + "°", 12.5, Theme.Secondary, FontWeights.Normal));
             // The glass takes the sky's colour at the city's time of day; rain due within the hour gets a line (and the Now Bar says it once)
@@ -757,7 +791,7 @@ namespace Glass
                 line.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI Symbol");
                 line.Margin = new Thickness(0, 4, 0, 0);
                 Body.Children.Add(line);
-                if (!rainTold && NowBar.Current != null) NowBar.Current.Rain(Weather.RainLine(rain));
+                if (!rainTold && slot == 0 && NowBar.Current != null) NowBar.Current.Rain(Weather.RainLine(rain)); // (rain in the other city isn't news here)
                 rainTold = true;
                 tick.Interval = TimeSpan.FromMinutes(5); // (keeps the minutes current while it's coming)
             }
@@ -775,9 +809,39 @@ namespace Glass
                 ds.FontFamily = new FontFamily("Segoe UI Symbol");
                 var dt = Text(r.High[i] + "° " + r.Low[i] + "°", 11.5, Theme.Primary, FontWeights.Normal);
                 foreach (TextBlock tb in new[] { dn, ds, dt }) { tb.HorizontalAlignment = HorizontalAlignment.Center; col.Children.Add(tb); }
-                days.Children.Add(col);
+                days.Children.Add(new Border { Child = col, Tag = i, CornerRadius = new CornerRadius(8), Padding = new Thickness(0, 3, 0, 4), Background = i == openDay ? Theme.Fill : Brushes.Transparent });
             }
             Body.Children.Add(days);
+            if (openDay > 0 && openDay < r.High.Length) Body.Children.Add(DayDetails(r, openDay));
+        }
+
+        // A day's details under the forecast: its weather, rain chance, wind, sun, and the temperature through the day
+        FrameworkElement DayDetails(Weather.Report r, int i)
+        {
+            var box = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+            box.Children.Add(Text(DateTime.Today.AddDays(i).ToString("dddd", CultureInfo.CurrentCulture) + "  \u00B7  " + Weather.Describe(r.Codes[i]), 13, Theme.Primary, FontWeights.SemiBold));
+            string line = "H:" + r.High[i] + "\u00B0  L:" + r.Low[i] + "\u00B0";
+            if (r.RainChance != null && i < r.RainChance.Length) line += "   Rain " + r.RainChance[i] + "%";
+            if (r.Wind != null && i < r.Wind.Length) line += "   Wind " + r.Wind[i] + " km/h";
+            box.Children.Add(Text(line, 12, Theme.Secondary, FontWeights.Normal));
+            if (r.Rises != null && i < r.Rises.Length && r.Rises[i].Length > 0) box.Children.Add(Text("Sunrise " + r.Rises[i] + "   Sunset " + r.Sets[i], 12, Theme.Secondary, FontWeights.Normal));
+            if (r.Hours == null || r.Hours.Length == 0) return box;
+            var hours = new UniformGrid { Columns = 6, Margin = new Thickness(0, 8, 0, 0) };
+            DateTime day = r.Hours[0].Date.AddDays(i);
+            foreach (int h in new[] { 6, 9, 12, 15, 18, 21 })
+            {
+                int k = Array.IndexOf(r.Hours, day.AddHours(h));
+                if (k < 0 || k >= r.HourTemps.Length) continue;
+                var col = new StackPanel();
+                var hn = Text(day.AddHours(h).ToString("HH", CultureInfo.CurrentCulture), 11, Theme.Secondary, FontWeights.Normal);
+                var hs = Text(Weather.Symbol(r.HourCodes[k]), 14, Theme.Primary, FontWeights.Normal);
+                hs.FontFamily = new FontFamily("Segoe UI Symbol");
+                var ht = Text(r.HourTemps[k] + "\u00B0", 11.5, Theme.Primary, FontWeights.Normal);
+                foreach (TextBlock tb in new[] { hn, hs, ht }) { tb.HorizontalAlignment = HorizontalAlignment.Center; col.Children.Add(tb); }
+                hours.Children.Add(col);
+            }
+            box.Children.Add(hours);
+            return box;
         }
     }
 
@@ -878,6 +942,8 @@ namespace Glass
         {
             public int Temp, Code, Feels, Uv, Aqi = -1; public int[] High, Low, Codes; public string Sunrise, Sunset;
             public TimeSpan Offset; public double WetNow; public DateTime[] Slots; public double[] Rain; // the city's UTC offset; rain now and in 15-minute slots (mm)
+            public int[] RainChance, Wind; public string[] Rises, Sets; // per day (% / km/h); null if the service left them out
+            public DateTime[] Hours; public int[] HourTemps, HourCodes;  // hourly, the city's clock, from today 00:00
         }
 
         static Weather() { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } // TLS 1.2
@@ -907,8 +973,8 @@ namespace Glass
             try
             {
                 var d = Get("https://api.open-meteo.com/v1/forecast?latitude=" + Num(lat) + "&longitude=" + Num(lon) +
-                    "&current=temperature_2m,weather_code,apparent_temperature,uv_index,precipitation&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
-                    "&minutely_15=precipitation&forecast_minutely_15=8&timezone=auto&forecast_days=5");
+                    "&current=temperature_2m,weather_code,apparent_temperature,uv_index,precipitation&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,wind_speed_10m_max" +
+                    "&hourly=temperature_2m,weather_code&minutely_15=precipitation&forecast_minutely_15=8&timezone=auto&forecast_days=5");
                 var cur = (Dictionary<string, object>)d["current"];
                 var daily = (Dictionary<string, object>)d["daily"];
                 Func<string, int[]> arr = k => ((System.Collections.ArrayList)daily[k]).Cast<object>().Select(o => (int)Math.Round(Convert.ToDouble(o, CultureInfo.InvariantCulture))).ToArray();
@@ -930,6 +996,18 @@ namespace Glass
                     r.Rain = ((System.Collections.ArrayList)m["precipitation"]).Cast<object>().Select(o => Convert.ToDouble(o ?? 0, CultureInfo.InvariantCulture)).ToArray();
                 }
                 catch (Exception e) { Log.Write("weather rain: " + e.Message); r.Slots = null; }
+                // A day's details (clicking a day in the widget); the card still shows without them
+                try
+                {
+                    Func<string, string[]> clocks = k => ((System.Collections.ArrayList)daily[k]).Cast<object>().Select(o => { string iso = o as string; return iso != null && iso.Length >= 16 ? iso.Substring(11, 5) : ""; }).ToArray();
+                    r.Rises = clocks("sunrise"); r.Sets = clocks("sunset");
+                    r.RainChance = arr("precipitation_probability_max"); r.Wind = arr("wind_speed_10m_max");
+                    var h = (Dictionary<string, object>)d["hourly"];
+                    Func<string, int[]> hours = k => ((System.Collections.ArrayList)h[k]).Cast<object>().Select(o => (int)Math.Round(Convert.ToDouble(o ?? 0, CultureInfo.InvariantCulture))).ToArray();
+                    r.Hours = ((System.Collections.ArrayList)h["time"]).Cast<object>().Select(o => DateTime.ParseExact((string)o, "yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture)).ToArray();
+                    r.HourTemps = hours("temperature_2m"); r.HourCodes = hours("weather_code");
+                }
+                catch (Exception e) { Log.Write("weather days: " + e.Message); r.Hours = null; r.RainChance = null; }
                 // Air quality comes from Open-Meteo's sister service; the card still shows without it
                 try { r.Aqi = num(((Dictionary<string, object>)Get("https://air-quality-api.open-meteo.com/v1/air-quality?latitude=" + Num(lat) + "&longitude=" + Num(lon) + "&current=us_aqi")["current"])["us_aqi"]); }
                 catch { } // (often down for a while; the card just leaves it out, no need to fill the error log)
@@ -952,9 +1030,10 @@ namespace Glass
             catch (Exception e) { Log.Write("geocode: " + e.Message); return null; }
         }
 
-        public static void AskCity()
+        public static void AskCity() { AskCity(0); }
+        public static void AskCity(int slot) // 0: the city; 1: the second one (the widget switches between them)
         {
-            var w = new CityPrompt();
+            var w = new CityPrompt(slot);
             w.Show();
             Native.SetForegroundWindow(w.Handle);
             w.Activate();
@@ -1041,8 +1120,10 @@ namespace Glass
             readonly TextBox box = new TextBox();
             readonly TextBlock status;
 
-            public CityPrompt()
+            readonly string sfx;
+            public CityPrompt(int slot)
             {
+                sfx = slot == 0 ? "" : "2";
                 Topmost = true;
                 GlassWidth = 360;
                 SizeToContent = SizeToContent.Height;
@@ -1050,10 +1131,10 @@ namespace Glass
                 Soften = 8;
                 WindowStartupLocation = WindowStartupLocation.CenterScreen;
                 var col = new StackPanel { Margin = new Thickness(20, 16, 20, 18) };
-                col.Children.Add(new TextBlock { Text = "Weather city", FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, Margin = new Thickness(0, 0, 0, 10) });
+                col.Children.Add(new TextBlock { Text = sfx == "" ? "Weather city" : "Second weather city", FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, Margin = new Thickness(0, 0, 0, 10) });
                 box.FontFamily = Theme.Text; box.FontSize = 15; box.Foreground = Theme.Primary; box.CaretBrush = Theme.Primary;
                 box.Background = Theme.Fill; box.BorderBrush = Theme.Faint; box.Padding = new Thickness(8, 5, 8, 6);
-                box.Text = Settings.Get("weather_city", "");
+                box.Text = Settings.Get("weather_city" + sfx, "");
                 col.Children.Add(box);
                 status = new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 8, 0, 0), Text = "Type a city, then press Enter. Esc cancels." };
                 col.Children.Add(status);
@@ -1072,10 +1153,10 @@ namespace Glass
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
                             if (hit == null) { status.Text = "Couldn't find that city. Try another spelling."; return; }
-                            Settings.Set("weather_city", hit.Item1);
-                            Settings.Set("weather_lat", hit.Item2);
-                            Settings.Set("weather_lon", hit.Item3);
-                            if (WeatherWidget.Current != null) WeatherWidget.Current.Refresh();
+                            Settings.Set("weather_city" + sfx, hit.Item1);
+                            Settings.Set("weather_lat" + sfx, hit.Item2);
+                            Settings.Set("weather_lon" + sfx, hit.Item3);
+                            if (WeatherWidget.Current != null) WeatherWidget.Current.ShowCity(sfx == "" ? 0 : 1); // (shows the city just set)
                             Close();
                         }));
                     });

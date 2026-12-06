@@ -1048,7 +1048,9 @@ namespace Glass
         Rect Target()
         {
             content.Measure(new Size(W, double.PositiveInfinity));
-            double h = Math.Min(MaxH, content.DesiredSize.Height);
+            // (DesiredSize counts the margin the morph places the content with: once open, every card grew by that much
+            // empty glass at the bottom on its next refresh)
+            double h = Math.Min(MaxH, content.DesiredSize.Height - content.Margin.Top - content.Margin.Bottom);
             double x = Math.Max(0, Math.Min(rootW - W, from.Left + from.Width / 2 - W / 2));
             return new Rect(x, MenuBar.BarHeight + Gap - capTop, W, h); // just under the bar
         }

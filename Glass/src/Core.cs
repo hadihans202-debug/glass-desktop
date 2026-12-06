@@ -1280,7 +1280,7 @@ namespace Glass
                     case "key_spotlight": case "key_apps": case "key_mission": Shortcuts(); break;
                     case "privacy_dots": Privacy.Check(); break;
                     case "clock_seconds": case "clock_date": case "battery_pct": case "bar_weather": case "app_menus": case "bar_autohide":
-                    case "bar_sound": case "bar_battery": case "bar_bt": case "bar_wifi": case "bar_cc": case "bar_search":
+                    case "bar_sound": case "bar_battery": case "bar_bt": case "bar_wifi": case "bar_cc": case "bar_search": case "bar_friday":
                         if (MenuBar.Current != null) MenuBar.Current.Options();
                         break;
                     case "minimize_fx": if (on) MinimizeFx.Start(); else MinimizeFx.Stop(); break;

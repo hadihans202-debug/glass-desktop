@@ -38,7 +38,8 @@ namespace Glass
         readonly TextBlock clock = Label(""), date = Label(""); // the date opens the month, the time Notification Center
         readonly Border wifi = new Border { VerticalAlignment = VerticalAlignment.Center }, sound = new Border { VerticalAlignment = VerticalAlignment.Center }, bluetooth = new Border { VerticalAlignment = VerticalAlignment.Center, Child = BarIcons.Bluetooth() };
         readonly TextBlock batteryText = Label(""), weatherText = Label("");
-        readonly StackPanel appMenus = new StackPanel { Orientation = Orientation.Horizontal }; // the front app's own menus (File, Edit...)
+        StackPanel front; // the app's icon and name
+        List<AppMenus.Menu> appMenus = new List<AppMenus.Menu>(); // the front app's own menus (File, Edit...): listed under its name
         Border searchItem;
         readonly Dictionary<string, Border> items = new Dictionary<string, Border>(); // the bar spot each menu opens under
         // macOS battery: outlined rounded body, level fill, small nub; a bolt while charging
@@ -102,6 +103,7 @@ namespace Glass
             right.Children.Add(Menu("bt", bluetooth)); // (Bluetooth beside Wi-Fi)
             right.Children.Add(Menu("wifi", wifi));
             right.Children.Add(Menu("cc", Switches()));
+            right.Children.Add(Menu("friday", Glyph(""))); // FRIDAY, the assistant (a skeleton for now: Friday.cs)
             right.Children.Add(Menu("weather", weatherText));
             right.Children.Add(Menu("cal", date));
             right.Children.Add(Menu("nc", clock)); // the time opens Notification Center
@@ -112,13 +114,12 @@ namespace Glass
             left.Children.Add(Item(logo, () => LogoMenu.Open(), null));
             left.Children.Add(searchItem = Item(Glyph("\uE721"), () => App.Spotlight.Toggle(), "Search (Alt+Space)")); // (no need to press the Windows key)
             RenderOptions.SetBitmapScalingMode(appIcon, BitmapScalingMode.HighQuality);
-            var front = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent }; // the app in front: right-click for its options
+            front = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent }; // the app in front: right-click for its options
             front.Children.Add(appIcon);
             front.Children.Add(app);
             front.MouseRightButtonUp += (s, e) => { e.Handled = true; AppMenu(); };
             front.MouseLeftButtonUp += (s, e) => { e.Handled = true; AppMenu(); }; // (a click too, like the app menu on a Mac)
             left.Children.Add(front);
-            left.Children.Add(appMenus);
             Privacy.Dots.Margin = new Thickness(10, 0, 0, 0);
             left.Children.Add(Privacy.Dots); // mic / camera dots on the left, near the middle
             bar.Children.Add(left);
@@ -320,7 +321,8 @@ namespace Glass
             var wins = Glass.Windows.List().Where(w => string.Equals(w.Exe, exe, StringComparison.OrdinalIgnoreCase)).ToList();
             string version = null;
             try { var vi = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe); version = vi.ProductVersion ?? vi.FileVersion; } catch { }
-            var rows = new List<GlassMenu.Row>
+            var rows = AppMenuRows();
+            rows.AddRange(new List<GlassMenu.Row>
             {
                 new GlassMenu.Row("About " + name, new List<GlassMenu.Row>
                 {
@@ -337,10 +339,10 @@ namespace Glass
                 new GlassMenu.Row("Show in File Explorer", () => { try { System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + exe + "\""); } catch (Exception ex) { Log.Write(ex); } }), // (Explorer hands it to your own Explorer window)
                 GlassMenu.Row.Line,
                 new GlassMenu.Row(wins.Count > 1 ? "Quit " + name + " (" + wins.Count + " windows)" : "Quit " + name, () => { foreach (AppWindow w in wins) Glass.Windows.Close(w.Handle); }),
-            };
+            });
             if (!exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)) rows.Add(new GlassMenu.Row("Force Quit " + name, () => LogoMenu.Kill(exe))); // (killing Explorer takes the whole shell down)
-            POINT p; Native.GetCursorPos(out p);
-            GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi), false, true);
+            Point p = front.PointToScreen(new Point(0, front.ActualHeight)); // (dropped down from the name, like a menu)
+            GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi + 4), false, true);
         }
 
         static TextBlock Label(string s) { return new TextBlock { Text = s, FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center }; }
@@ -378,6 +380,7 @@ namespace Glass
                 case "nc": Dropdown.Toggle(which, at, 380, Notify.Center); break;
                 case "cal": Dropdown.Toggle(which, at, 300, MonthMenu.Fill); break;
                 case "weather": RefreshWeather(true); break;
+                case "friday": Dropdown.Toggle(which, at, 300, Friday.Fill); break;
             }
         }
 
@@ -426,7 +429,7 @@ namespace Glass
         // Which icons show, the clock, battery %, weather, the app's menus and auto-hide: applied at once when switched
         public void Options()
         {
-            foreach (string k in new[] { "sound", "battery", "bt", "wifi", "cc" })
+            foreach (string k in new[] { "sound", "battery", "bt", "wifi", "cc", "friday" })
             {
                 Border b;
                 if (items.TryGetValue(k, out b)) b.Visibility = Settings.On("bar_" + k, true) ? Visibility.Visible : Visibility.Collapsed;
@@ -470,7 +473,7 @@ namespace Glass
         void ShowAppMenus(IntPtr h, string exe)
         {
             int ask = ++menusFor;
-            appMenus.Children.Clear();
+            appMenus = new List<AppMenus.Menu>();
             if (!Settings.On("app_menus", true) || h == IntPtr.Zero || exe == null) return;
             List<AppMenus.Menu> got = null;
             try { got = AppMenus.For(h, exe, later => { if (ask == menusFor) FillAppMenus(later); }); }
@@ -478,24 +481,21 @@ namespace Glass
             if (got != null) FillAppMenus(got);
         }
 
-        void FillAppMenus(List<AppMenus.Menu> menus)
+        void FillAppMenus(List<AppMenus.Menu> menus) { appMenus = menus; }
+
+        // The app's menus as the first rows of its name's menu: File ›, Edit ›... (read now, so they're current)
+        List<GlassMenu.Row> AppMenuRows()
         {
-            appMenus.Children.Clear();
-            foreach (AppMenus.Menu m in menus.Take(9))
+            var rows = new List<GlassMenu.Row>();
+            foreach (AppMenus.Menu m in appMenus)
             {
-                AppMenus.Menu menu = m;
-                Border b = null;
-                b = Item(Label(menu.Title), () =>
-                {
-                    if (menu.Open != null) { menu.Open(); return; }
-                    List<GlassMenu.Row> rows = menu.Rows != null ? menu.Rows() : null;
-                    if (rows == null || rows.Count == 0) return;
-                    Point p = b.PointToScreen(new Point(0, b.ActualHeight));
-                    GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi), false, true);
-                }, null);
-                appMenus.Children.Add(b);
+                if (m.Open != null) { rows.Add(new GlassMenu.Row(m.Title, m.Open)); continue; } // (the app's own menu opens)
+                List<GlassMenu.Row> sub = null;
+                try { sub = m.Rows != null ? m.Rows() : null; } catch (Exception e) { Log.Write(e); }
+                if (sub != null && sub.Count > 0) rows.Add(new GlassMenu.Row(m.Title, sub));
             }
-            if (islands) Dispatcher.BeginInvoke(new Action(Shape), System.Windows.Threading.DispatcherPriority.Loaded);
+            if (rows.Count > 0) rows.Add(GlassMenu.Row.Line);
+            return rows;
         }
 
         // Auto-hide (macOS): the bar slides up out of sight and back when the mouse touches the top edge. The screen

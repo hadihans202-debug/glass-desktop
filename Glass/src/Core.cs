@@ -201,13 +201,97 @@ namespace Glass
 
         static Brush Freeze(Brush b) { b.Freeze(); return b; }
 
+        // iPhone style (Settings > General): squircle glass corners, press-down, springier close and resize, system
+        // alerts in the island, cards tinted with their activity's colour, banners out of the island, lists that
+        // stretch at their ends. Off: everything as before.
+        public static bool IPhone = Settings.On("iphone", false);
+
         // Soft highlight while the mouse is over b (rest = its normal background)
         public static Border Hover(Border b, Brush rest)
         {
             b.Background = rest;
             b.MouseEnter += (s, e) => b.Background = FillHover;
             b.MouseLeave += (s, e) => b.Background = rest;
+            Pressable(b);
             return b;
+        }
+
+        // iPhone style: a press sinks it a little, letting go springs it back
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<UIElement, ScaleTransform> presses = new System.Runtime.CompilerServices.ConditionalWeakTable<UIElement, ScaleTransform>();
+        public static void Pressable(UIElement b)
+        {
+            b.PreviewMouseLeftButtonDown += (s, e) =>
+            {
+                Press(b, true);
+                // let go anywhere: the window's own release (a swipe that captured the mouse kept the button pressed in)
+                var w = Window.GetWindow(b);
+                if (w == null || !IPhone) return;
+                MouseButtonEventHandler up = null;
+                up = (s2, e2) => { w.PreviewMouseLeftButtonUp -= up; Press(b, false); };
+                w.PreviewMouseLeftButtonUp += up;
+            };
+            b.MouseLeave += (s, e) => Press(b, false);
+            b.IsVisibleChanged += (s, e) => { if (!b.IsVisible) Press(b, false); };
+        }
+
+        static void Press(UIElement b, bool down)
+        {
+            ScaleTransform st;
+            if (!presses.TryGetValue(b, out st) || b.RenderTransform != st)
+            {
+                if (!down || !IPhone || (b.RenderTransform != null && b.RenderTransform != Transform.Identity)) return; // (never takes over a transform of its own)
+                st = new ScaleTransform(1, 1);
+                presses.Remove(b); presses.Add(b, st);
+                b.RenderTransformOrigin = new Point(0.5, 0.5);
+                b.RenderTransform = st;
+            }
+            if (down && !IPhone) return;
+            if (!down && st.ScaleX == 1 && !st.HasAnimatedProperties) return;
+            var a = down ? new DoubleAnimation(0.94, TimeSpan.FromMilliseconds(90)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } }
+                         : new DoubleAnimation(1, TimeSpan.FromMilliseconds(420)) { EasingFunction = new Spring() };
+            if (!down) a.Completed += (s, e) => // (settled: no animation left holding it, so a later leave costs nothing)
+            {
+                if (Math.Abs(st.ScaleX - 1) > 0.001) return; // (pressed again meanwhile)
+                st.BeginAnimation(ScaleTransform.ScaleXProperty, null); st.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                st.ScaleX = st.ScaleY = 1;
+            };
+            st.BeginAnimation(ScaleTransform.ScaleXProperty, a);
+            st.BeginAnimation(ScaleTransform.ScaleYProperty, a);
+        }
+
+        // iPhone style: a list scrolled past its end stretches a little and springs back
+        public static ScrollViewer Rubber(ScrollViewer sv)
+        {
+            double pull = 0;
+            TranslateTransform move = null;
+            var rest = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+            rest.Tick += (s, e) =>
+            {
+                rest.Stop();
+                pull = 0;
+                if (move != null) move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(480)) { EasingFunction = new Spring() });
+            };
+            sv.PreviewMouseWheel += (s, e) =>
+            {
+                if (!IPhone) return;
+                for (var d = e.OriginalSource as DependencyObject; d != null && d != sv; d = d is Visual ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d))
+                    if (d is PillSlider) return; // (a slider takes the wheel itself)
+                bool top = e.Delta > 0 && sv.VerticalOffset <= 0, bottom = e.Delta < 0 && sv.VerticalOffset >= sv.ScrollableHeight - 0.5;
+                if (!top && !bottom) return;
+                var c = sv.Content as FrameworkElement;
+                if (c == null) return;
+                if (move == null)
+                {
+                    if (c.RenderTransform != null && c.RenderTransform != Transform.Identity) return;
+                    move = new TranslateTransform();
+                    c.RenderTransform = move;
+                }
+                // harder the further it's pulled (a touchpad's small steps add up like a wheel's notch)
+                pull += Math.Sign(e.Delta) * Math.Min(1, Math.Abs(e.Delta) / 120.0) * 12 * (1 - Math.Min(1, Math.Abs(pull) / 32));
+                move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(pull, TimeSpan.FromMilliseconds(70)));
+                rest.Stop(); rest.Start();
+            };
+            return sv;
         }
     }
 
@@ -303,6 +387,7 @@ namespace Glass
                 sheenBrush.Center = c;
                 sheenBrush.GradientOrigin = c;
             };
+            Closed += (s, e) => StopTint();
             MouseEnter += (s, e) => { if (Highlights) Fade(sheen, 1, 220); };
             MouseLeave += (s, e) => Fade(sheen, 0, 380);
         }
@@ -467,8 +552,10 @@ namespace Glass
 
         public void SpringOut(double to, Action done)
         {
-            var shrink = new DoubleAnimation(1, to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
-            var fade = new DoubleAnimation(frame.Opacity, 0, TimeSpan.FromMilliseconds(140));
+            // (iPhone style: a small swell first, then it shrinks away)
+            var shrink = Theme.IPhone ? new DoubleAnimation(1, to - 0.04, TimeSpan.FromMilliseconds(210)) { EasingFunction = new BackEase { EasingMode = EasingMode.EaseIn, Amplitude = 0.35 } }
+                                      : new DoubleAnimation(1, to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            var fade = new DoubleAnimation(frame.Opacity, 0, TimeSpan.FromMilliseconds(Theme.IPhone ? 190 : 140));
             fade.Completed += (s, e) => { if (done != null) done(); };
             if (!SoftwareDraw) // (a full-screen zoom drawn by the CPU stutters: fade only)
             {
@@ -477,6 +564,55 @@ namespace Glass
             }
             frame.BeginAnimation(OpacityProperty, fade);
         }
+
+        // iPhone style: grows down out of the menu bar's island (top centre), and goes back up into it
+        public void DropIn()
+        {
+            openingUntil = DateTime.UtcNow.AddMilliseconds(480);
+            QueueBackdrop();
+            frame.RenderTransformOrigin = new Point(0.5, 0);
+            frame.Opacity = 0;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.35, 1, TimeSpan.FromMilliseconds(480)) { EasingFunction = new Spring() });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.15, 1, TimeSpan.FromMilliseconds(480)) { EasingFunction = new Spring() });
+            frame.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)));
+        }
+
+        public void LiftOut(Action done)
+        {
+            frame.RenderTransformOrigin = new Point(0.5, 0);
+            var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.4, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.2, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+            var fade = new DoubleAnimation(frame.Opacity, 0, TimeSpan.FromMilliseconds(200));
+            fade.Completed += (s, e) => { if (done != null) done(); };
+            frame.BeginAnimation(OpacityProperty, fade);
+        }
+
+        // iPhone style: the glass washed with a colour (the Now Bar card takes its activity's); a change glides
+        System.Windows.Media.Media3D.Point4D tintFrom, tintTo;
+        TimeSpan tintBegan; bool tintFresh, tinting;
+        protected void GlassTint(Color c, double strength)
+        {
+            var to = new System.Windows.Media.Media3D.Point4D(c.R / 255.0, c.G / 255.0, c.B / 255.0, strength);
+            if (to == tintTo) return;
+            tintFrom = (System.Windows.Media.Media3D.Point4D)glass.GetValue(LiquidEffect.TintProperty);
+            if (tintFrom.W <= 0) tintFrom = new System.Windows.Media.Media3D.Point4D(to.X, to.Y, to.Z, 0); // (from clear: only the strength fades in)
+            tintTo = to;
+            tintFresh = true;
+            if (!tinting) { tinting = true; CompositionTarget.Rendering += TintFrame; }
+        }
+
+        void TintFrame(object s, EventArgs e)
+        {
+            TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
+            if (tintFresh) { tintFresh = false; tintBegan = now; }
+            double t = Math.Min(1, (now - tintBegan).TotalMilliseconds / 450), p = 1 - Math.Pow(1 - t, 3);
+            Func<double, double, double> l = (a, b) => a + (b - a) * p;
+            glass.SetValue(LiquidEffect.TintProperty, new System.Windows.Media.Media3D.Point4D(l(tintFrom.X, tintTo.X), l(tintFrom.Y, tintTo.Y), l(tintFrom.Z, tintTo.Z), l(tintFrom.W, tintTo.W)));
+            if (t >= 1) StopTint();
+        }
+
+        void StopTint() { if (!tinting) return; tinting = false; CompositionTarget.Rendering -= TintFrame; }
 
         public static void Fade(UIElement e, double to, int ms)
         {
@@ -1077,6 +1213,7 @@ namespace Glass
                 {
                     case "magnify": Glass.Dock.Magnify = on; break;
                     case "highlights": GlassWindow.Highlights = on; break;
+                    case "iphone": Theme.IPhone = on; break; // (next time each thing opens / changes)
                     case "minimize_fx": if (on) MinimizeFx.Start(); else MinimizeFx.Stop(); break;
                     case "widgets":
                         if (on && Widgets == null) { Widgets = new Widgets(); Widgets.Start(); }

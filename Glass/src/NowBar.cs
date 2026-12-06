@@ -37,7 +37,7 @@ namespace Glass
         readonly Grid miniFace = new Grid();
         readonly Ring miniRing = new Ring { Width = PillH - 4, Height = PillH - 4 };
         readonly TextBlock miniGlyph = new TextBlock { FontFamily = Dropdown.Icons, FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-        readonly Border miniArt = new Border { Width = PillH - 6, Height = PillH - 6, CornerRadius = new CornerRadius((PillH - 6) / 2), Visibility = Visibility.Collapsed };
+        readonly Border miniArt = new Border { Width = PillH - 4, Height = PillH - 4, CornerRadius = new CornerRadius((PillH - 4) / 2), Visibility = Visibility.Collapsed };
         readonly StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, RenderTransform = new TranslateTransform() };
         readonly TextBlock icon = new TextBlock { FontFamily = Dropdown.Icons, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
         readonly TextBlock text = new TextBlock { FontFamily = Theme.Text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 1), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 230 };
@@ -46,6 +46,12 @@ namespace Glass
         readonly Border progress = new Border { Height = 2, CornerRadius = new CornerRadius(1), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 2) };
         readonly SolidColorBrush fill = new SolidColorBrush(), miniFill = new SolidColorBrush(), layerFill = new SolidColorBrush(); // own brushes: a moment can tint them
         readonly ScaleTransform pillScale = new ScaleTransform(1, 1), miniScale = new ScaleTransform(1, 1);
+        readonly TranslateTransform miniMove = new TranslateTransform(); // (iPhone style: the small pill pinches off the big one's side)
+        // iPhone style: volume, brightness and the mic show in the island itself (the pill grows into a level)
+        const double AlertW = 96;
+        readonly Grid alertTrack = new Grid { Width = AlertW, Height = 5, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+        readonly Border alertFill = new Border { CornerRadius = new CornerRadius(2.5), HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
+        string alertGlyph, alertText; double alertLevel; bool alertRed; DateTime alertUntil;
         readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) }, settle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         readonly DispatcherTimer hoverWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) }, gestureEnd = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
         const double PillH = 24;
@@ -75,7 +81,10 @@ namespace Glass
             Current = this;
             icon.Foreground = frontTint; text.Foreground = Theme.Primary; progress.Background = frontTint;
             icon.Margin = new Thickness(4, 0, 0, 0);
-            row.Children.Add(cover); row.Children.Add(icon); row.Children.Add(text); row.Children.Add(bars);
+            alertTrack.Children.Add(new Border { CornerRadius = new CornerRadius(2.5), Background = Theme.Faint });
+            alertTrack.Children.Add(alertFill);
+            alertFill.Background = frontTint;
+            row.Children.Add(cover); row.Children.Add(icon); row.Children.Add(alertTrack); row.Children.Add(text); row.Children.Add(bars);
             var g = new Grid();
             g.Children.Add(row);
             g.Children.Add(progress);
@@ -96,13 +105,17 @@ namespace Glass
             miniFace.Children.Add(miniRing); miniFace.Children.Add(miniGlyph); miniFace.Children.Add(miniArt);
             mini.Child = miniFace;
             mini.Background = miniFill;
-            mini.RenderTransform = miniScale;
+            var mt = new TransformGroup(); mt.Children.Add(miniScale); mt.Children.Add(miniMove);
+            mini.RenderTransform = mt;
+            Panel.SetZIndex(stack, 1); // (the small pill comes out from under the big one)
             miniGlyph.Foreground = miniTint; miniRing.Stroke = miniTint;
             var both = new StackPanel { Orientation = Orientation.Horizontal };
             both.Children.Add(stack); both.Children.Add(mini);
             Capsule.Child = both;
             Restyle();
-            pill.MouseLeftButtonUp += (s, e) => { Open(order.Count > 0 ? order[0] : null, false); e.Handled = true; };
+            pill.MouseLeftButtonUp += (s, e) => { PressPill(false); e.Handled = true; if (DateTime.UtcNow >= alertUntil) Open(order.Count > 0 ? order[0] : null, false); }; // (an alert has no card)
+            pill.MouseLeftButtonDown += (s, e) => PressPill(true);
+            pill.MouseLeave += (s, e) => PressPill(false);
             mini.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (order.Count > 1) Pick(order[1]); };
             Capsule.MouseWheel += (s, e) => { Wheel(e.Delta); e.Handled = true; };
             // Rest the mouse on a pill and its card opens (a click keeps it open); moving away closes it
@@ -113,7 +126,7 @@ namespace Glass
             hoverWait.Tick += (s, e) =>
             {
                 hoverWait.Stop();
-                if (card != null || dropHint || order.Count == 0) return;
+                if (card != null || dropHint || order.Count == 0 || DateTime.UtcNow < alertUntil) return;
                 if (hoverKind == "mini" && mini.IsMouseOver && order.Count > 1) Open(order[1], true);
                 else if (hoverKind == "front" && pill.IsMouseOver) Open(order[0], true);
             };
@@ -132,7 +145,7 @@ namespace Glass
                 if (Media.Playing && Media.Art != null && Media.Art != lastArt && order.Count > 0 && order[0] == "music")
                 {
                     Color[] ac = ArtColors.Get();
-                    if (ac != null) { Color f = Theme.FillHover.Color; Moment(Color.FromArgb(f.A, (byte)((ac[0].R + f.R) / 2), (byte)((ac[0].G + f.G) / 2), (byte)((ac[0].B + f.B) / 2))); }
+                    if (ac != null) { Color f = PillColor(); Moment(Color.FromArgb(f.A, (byte)((ac[0].R + f.R) / 2), (byte)((ac[0].G + f.G) / 2), (byte)((ac[0].B + f.B) / 2))); }
                 }
                 lastArt = Media.Art;
             };
@@ -164,11 +177,29 @@ namespace Glass
         // The pills follow light / dark mode (each Update; a moment's colour wash runs on top and ends by itself)
         void Restyle()
         {
-            Color c = Theme.FillHover.Color;
+            Color c = PillColor();
             if (fill.Color == c && miniFill.Color == c) return;
             fill.Color = c;
             miniFill.Color = c;
-            layerFill.Color = Color.FromArgb((byte)(c.A * 0.8), c.R, c.G, c.B);
+            Color g = Theme.FillHover.Color; // (the plates: grey, so they read under a black island pill too)
+            layerFill.Color = Islands ? g : Color.FromArgb((byte)(c.A * 0.8), c.R, c.G, c.B);
+        }
+
+        // Islands look (MenuBar): the pills ARE the bar's black islands, each cut to its own shape, like the iPhone's;
+        // on the plain bar they're grey on black
+        public bool Islands;
+        Color PillColor() { return Islands ? Theme.Bar.Color : Theme.FillHover.Color; }
+
+        // What the islands window is cut to: the pill, the small pill and the plates showing (the plates' full shapes:
+        // the pill covers all but their slivers)
+        public List<FrameworkElement> IslandParts()
+        {
+            var parts = new List<FrameworkElement>();
+            if (Capsule.Visibility != Visibility.Visible) return parts;
+            parts.Add(pill);
+            if (mini.Visibility == Visibility.Visible) parts.Add(mini);
+            for (int i = 0; i < Math.Max(0, shownLayers); i++) parts.Add(layers[i]);
+            return parts;
         }
 
         // ---------------------------------------------------------- which activities are on, and in what order
@@ -256,16 +287,54 @@ namespace Glass
         // A colour wash over the pill and a small bounce: done (green), needs you (amber), a goal (accent)
         void Moment(Color c)
         {
-            var back = new ColorAnimation(c, Theme.FillHover.Color, TimeSpan.FromMilliseconds(1800)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }, FillBehavior = FillBehavior.Stop }; // (afterwards the pill's own colour again)
+            var back = new ColorAnimation(c, PillColor(), TimeSpan.FromMilliseconds(1800)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }, FillBehavior = FillBehavior.Stop }; // (afterwards the pill's own colour again)
             fill.BeginAnimation(SolidColorBrush.ColorProperty, back);
             if (!pulsing) Bounce(pillScale, 1.07); // (the timer's breathing keeps the scale)
         }
 
-        static void Bounce(ScaleTransform s, double to)
+        void Bounce(ScaleTransform s, double to)
         {
             var a = new DoubleAnimation(to, 1, TimeSpan.FromMilliseconds(520)) { EasingFunction = new Spring() };
             s.BeginAnimation(ScaleTransform.ScaleXProperty, a);
             s.BeginAnimation(ScaleTransform.ScaleYProperty, a);
+            Moving(540);
+        }
+
+        // Islands look: the window is cut to the pills' shapes, so while they bounce or slide it's re-cut each frame
+        void Moving(int ms) { if (Islands && MenuBar.Current != null) MenuBar.Current.Reshape(ms); }
+
+        // iPhone style: the pill sinks a little under a press
+        bool pillDown;
+        void PressPill(bool down)
+        {
+            if (down == pillDown || pulsing || (down && !Theme.IPhone)) return;
+            pillDown = down;
+            if (down)
+            {
+                var a = new DoubleAnimation(0.94, TimeSpan.FromMilliseconds(90)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, a);
+                pillScale.BeginAnimation(ScaleTransform.ScaleYProperty, a);
+                Moving(120);
+            }
+            else Bounce(pillScale, pillScale.ScaleX);
+        }
+
+        // A banner dropping out of the island (iPhone style): the pill gives a small kick
+        public bool CardOpen { get { return card != null; } }
+        public void Nudge() { if (Capsule.Visibility == Visibility.Visible && !pulsing && !hiding) Bounce(pillScale, 1.06); }
+
+        // A system alert in the island (Hud.cs, iPhone style): glyph, label, level 0..1 (-1: none), red = the mic went
+        // off. False when the island isn't on screen (bar off or hidden, full screen, the card open): Hud shows its box.
+        public bool Alert(string glyph, string label, double level, bool red)
+        {
+            MenuBar mb = MenuBar.Current;
+            if (mb == null || mb.Off || !mb.IsVisible || card != null || dropHint || Glass.Focus.Fullscreen() || Native.FullscreenInFront()) return false; // (the second: Launchpad / Mission Control cover the bar)
+            bool fresh = DateTime.UtcNow >= alertUntil && Capsule.Visibility == Visibility.Visible && !hiding; // (a hidden island grows in instead)
+            alertGlyph = glyph; alertText = label; alertLevel = level; alertRed = red;
+            alertUntil = DateTime.UtcNow.AddSeconds(1.6);
+            Update();
+            if (fresh && !pulsing) Bounce(pillScale, 1.05);
+            return true;
         }
 
         // Trackpads send a stream of small scroll steps (and keep sending after the fingers lift): one swipe = one
@@ -341,8 +410,9 @@ namespace Glass
             if (veryLow && !wasLowBattery) { Event("battery"); Moment(Red); return; }
             wasLowBattery = veryLow;
             if (dropHint) { ShowFront("drop", "", "Drop to keep on the shelf", -1, false); ShowRest(new List<string>()); return; }
+            if (now < alertUntil) { ShowFront("alert", alertGlyph, alertText, -1, false); ShowRest(new List<string>()); return; }
             List<string> ranked = Ranked();
-            if (ranked.Count == 0) { Hide(); return; }
+            if (ranked.Count == 0) { order.Clear(); Hide(); return; }
             // The front: a moment (a few seconds), a timer in its last 10 s, your swipe, else the top of the rank
             bool timerEnding = Countdown.Running && !Countdown.Paused && Countdown.Left.TotalSeconds <= 10;
             string front = moment != null && now < momentUntil && since.ContainsKey(moment) ? moment
@@ -446,7 +516,14 @@ namespace Glass
             if (art && shownCover != Media.Art) { shownCover = Media.Art; cover.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; }
             cover.Visibility = art ? Visibility.Visible : Visibility.Collapsed;
             icon.Visibility = art ? Visibility.Collapsed : Visibility.Visible;
-            if (text.Text != label) GrowTo(() => text.Text = label);
+            Visibility track = kind == "alert" && alertLevel >= 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (track == Visibility.Visible)
+            {
+                double w = AlertW * Math.Max(0, Math.Min(1, alertLevel));
+                if (alertTrack.Visibility == Visibility.Visible) alertFill.BeginAnimation(FrameworkElement.WidthProperty, new DoubleAnimation(w, TimeSpan.FromMilliseconds(120)));
+                else { alertFill.BeginAnimation(FrameworkElement.WidthProperty, null); alertFill.Width = w; }
+            }
+            if (text.Text != label || alertTrack.Visibility != track) GrowTo(() => { text.Text = label; alertTrack.Visibility = track; });
             bars.Visibility = music ? Visibility.Visible : Visibility.Collapsed;
             bool line = frac >= 0.02 && !music; // (a line just begun was a stray dot)
             progress.Visibility = line ? Visibility.Visible : Visibility.Collapsed;
@@ -482,8 +559,10 @@ namespace Glass
                 if (second == null)
                 {
                     var away = new DoubleAnimation(0, TimeSpan.FromMilliseconds(180));
-                    away.Completed += (s, e) => { if (shownMini == null) mini.Visibility = Visibility.Collapsed; };
+                    away.Completed += (s, e) => { if (shownMini == null) { mini.Visibility = Visibility.Collapsed; miniMove.BeginAnimation(TranslateTransform.XProperty, null); miniMove.X = 0; } };
                     mini.BeginAnimation(UIElement.OpacityProperty, away);
+                    if (Theme.IPhone) miniMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-PillH, TimeSpan.FromMilliseconds(200)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } }); // (back into the big pill)
+                    Moving(220);
                     miniScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.6, TimeSpan.FromMilliseconds(180)));
                     miniScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.6, TimeSpan.FromMilliseconds(180)));
                 }
@@ -492,9 +571,12 @@ namespace Glass
                     FillMini(second);
                     mini.Visibility = Visibility.Visible;
                     mini.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(220)));
-                    var pop = new DoubleAnimation(was ? 0.8 : 0.4, 1, TimeSpan.FromMilliseconds(560)) { EasingFunction = new Spring() }; // (springs out of the pill's side)
+                    var pop = new DoubleAnimation(was ? 0.8 : Theme.IPhone ? 0.6 : 0.4, 1, TimeSpan.FromMilliseconds(560)) { EasingFunction = new Spring() }; // (springs out of the pill's side)
                     miniScale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
                     miniScale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+                    // iPhone style: it pinches off the big pill, sliding out from under its end
+                    if (Theme.IPhone && !was) miniMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-PillH, 0, TimeSpan.FromMilliseconds(620)) { EasingFunction = new Spring() });
+                    Moving(640);
                 }
             }
             if (second != null)
@@ -506,6 +588,7 @@ namespace Glass
             if (n != shownLayers)
             {
                 shownLayers = n;
+                Capsule.InvalidateArrange(); // (the islands window re-cuts to the plates)
                 for (int i = 0; i < 2; i++)
                 {
                     var a = new DoubleAnimation(i < n ? 1 - 0.3 * i : 0, TimeSpan.FromMilliseconds(300)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
@@ -540,11 +623,12 @@ namespace Glass
         // Each activity has its own colour on a neutral pill, like the iPhone's (icon, progress line, ring). Dynamic
         // where there's something to take it from: the song's cover, the call app (Discord blurple, WhatsApp green),
         // the game's icon. Light mode takes a deeper shade, so it reads on the pale pill.
-        static Color TintColor(string kind)
+        internal static Color TintColor(string kind)
         {
             Color ink = ((SolidColorBrush)Theme.Primary).Color;
             switch (kind)
             {
+                case "alert": return Current != null && Current.alertRed ? Fixed("battery") : ink;
                 case "music":
                     Color[] ac = ArtColors.Get();
                     if (ac != null) return ac[0];
@@ -654,7 +738,7 @@ namespace Glass
                 case "download": return Downloads.List.Count > 0 ? Downloads.List[0].Frac : -1;
                 case "copy": return Copies.Percent / 100.0;
                 case "timer": return 1 - Countdown.Left.TotalSeconds / Math.Max(1, Countdown.Total.TotalSeconds);
-                case "music": return Media.Duration.TotalSeconds > 0 ? Media.Position.TotalSeconds / Media.Duration.TotalSeconds : -1;
+                case "music": return Media.Art == null && Media.Duration.TotalSeconds > 0 ? Media.Position.TotalSeconds / Media.Duration.TotalSeconds : -1; // (the cover fills the small pill: no ring)
                 case "earbuds": return Earbuds.Level / 100.0;
                 case "charging": { var c = Charging(); return c == null ? -1 : Math.Min(1, c.Item1 / (double)c.Item2); }
             }
@@ -696,6 +780,7 @@ namespace Glass
             var shrink = new DoubleAnimation(0.9, TimeSpan.FromMilliseconds(220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
             pillScale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            Moving(240);
         }
 
         // Width changes glide instead of jumping (the bar's other icons slide along)
@@ -878,6 +963,7 @@ namespace Glass
             live.Tick += (s, e) =>
             {
                 refresh();
+                Wash(); // (a new song's cover, light / dark mode)
                 // The card's content grew or shrank (lyrics arrived, a file left the shelf): reshape to it
                 if (closing) return;
                 Rect t = Target();
@@ -961,11 +1047,26 @@ namespace Glass
                 default: body = ShelfCard(); break;
             }
             var wrap = new Border { Width = W, Padding = new Thickness(16, 14, 16, 14), Child = body };
+            kindShown = kind;
+            Wash();
             content.Children.Clear();
             content.Children.Add(wrap);
             live.Start();
             refresh();
             if (IsLoaded && !closing) { content.Opacity = 0; Rect t = Target(); Fit(t.Bottom); Begin(t, 24, 2); }
+        }
+
+        // iPhone style: the card's glass takes its activity's colour (the song's cover, the call app's, the game's...),
+        // deep enough under white text; grey colours leave the glass as it is
+        string kindShown;
+        void Wash()
+        {
+            if (kindShown == null) return;
+            if (!Theme.IPhone) { GlassTint(Colors.Black, 0); return; } // (switched off while open: back to plain glass)
+            Color c = NowBar.TintColor(kindShown);
+            bool grey = Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) < 40;
+            if (Theme.Light) GlassTint(c, grey ? 0 : 0.2);
+            else GlassTint(Color.FromRgb((byte)(c.R * 0.5), (byte)(c.G * 0.5), (byte)(c.B * 0.5)), grey ? 0 : 0.45);
         }
 
         // ---------------------------------------------------------- the morph: one spring for size, place and corners

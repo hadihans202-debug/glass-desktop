@@ -22,13 +22,23 @@ float4 Win : register(c0);    // window w,h, shape x,y (DIP)
 float4 Shape : register(c1);  // shape w,h, corner radius, rim width
 float4 Look : register(c2);   // refraction, blur, shadow size, shadow opacity
 float4 Light : register(c3);  // light dir x,y, highlight strength, milkiness
-float sdBox(float2 p, float2 b, float r) { float2 q = abs(p) - b + r; return length(max(q, 0)) + min(max(q.x, q.y), 0) - r; }
+float4 Tint : register(c4);   // colour wash rgb, strength (0: none)
+float4 Form : register(c5);   // x: 1 = squircle corners (iPhone style)
+// Rounded box. Squircle: the corner is a superellipse (power 4: the bend starts earlier and is smoother, Apple's
+// 'continuous' corner); it eases back to a circle as the corners meet, so pills stay round-ended
+float sdBox(float2 p, float2 b, float r)
+{
+    float2 q = abs(p) - b + r;
+    float2 m = max(q, 0.0001);
+    float k = Form.x > 0.5 ? lerp(4.0, 2.0, saturate((r / min(b.x, b.y) - 0.7) / 0.3)) : 2.0;
+    return pow(pow(m.x, k) + pow(m.y, k), 1.0 / k) + min(max(q.x, q.y), 0) - r;
+}
 float4 main(float2 uv : TEXCOORD) : COLOR
 {
     float2 px = uv * Win.xy;
     float2 hs = Shape.xy * 0.5;
     float2 p = px - (Win.zw + hs);
-    float r = min(Shape.z, min(hs.x, hs.y));
+    float r = min(Shape.z * (Form.x > 0.5 ? 1.25 : 1.0), min(hs.x, hs.y)); // (a squircle needs a longer corner to look as round)
     float d = sdBox(p, hs, r);
     if (d > 0.5)
     {
@@ -49,6 +59,7 @@ float4 main(float2 uv : TEXCOORD) : COLOR
     col += tex2D(input, suv + float2(bx, by)) * 0.1; col += tex2D(input, suv - float2(bx, by)) * 0.1;
     col += tex2D(input, suv + float2(bx, -by)) * 0.1; col += tex2D(input, suv + float2(-bx, by)) * 0.1;
     col.rgb = Light.w >= 0 ? lerp(col.rgb, float3(1, 1, 1), Light.w) : col.rgb * (1 + Light.w);
+    col.rgb = lerp(col.rgb, Tint.rgb, Tint.w);
     float band = smoothstep(-3.5, -0.6, d);
     float2 L = normalize(Light.xy);
     float lit = pow(saturate(dot(n, L)), 2) + 0.45 * pow(saturate(dot(n, -L)), 2);
@@ -86,7 +97,8 @@ float4 main(float2 uv : TEXCOORD) : COLOR
             return DependencyProperty.Register(name, typeof(Point4D), typeof(LiquidEffect), new UIPropertyMetadata(new Point4D(), PixelShaderConstantCallback(slot)));
         }
         public static readonly DependencyProperty InputProperty = RegisterPixelShaderSamplerProperty("Input", typeof(LiquidEffect), 0);
-        public static readonly DependencyProperty WinProperty = Reg("Win", 0), ShapeProperty = Reg("Shape", 1), LookProperty = Reg("Look", 2), LightProperty = Reg("Light", 3);
+        public static readonly DependencyProperty WinProperty = Reg("Win", 0), ShapeProperty = Reg("Shape", 1), LookProperty = Reg("Look", 2), LightProperty = Reg("Light", 3),
+            TintProperty = Reg("Tint", 4), FormProperty = Reg("Form", 5);
 
         public LiquidEffect()
         {
@@ -101,6 +113,7 @@ float4 main(float2 uv : TEXCOORD) : COLOR
         {
             SetValue(WinProperty, new Point4D(winW, winH, shape.X, shape.Y));
             SetValue(ShapeProperty, new Point4D(Math.Max(1, shape.Width), Math.Max(1, shape.Height), radius, Math.Min(26, Math.Min(shape.Width, shape.Height) / 2)));
+            SetValue(FormProperty, new Point4D(Theme.IPhone ? 1 : 0, 0, 0, 0));
             if (!shadow) { var l = (Point4D)GetValue(LookProperty); l.W = 0; SetValue(LookProperty, l); }
         }
     }

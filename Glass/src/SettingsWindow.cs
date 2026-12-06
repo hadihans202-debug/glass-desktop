@@ -69,7 +69,7 @@ namespace Glass
             bar.Children.Add(lights);
             bar.Children.Add(side);
             grid.Children.Add(new Border { Background = Theme.Fill, CornerRadius = new CornerRadius(Radius, 0, 0, Radius), Child = bar });
-            var scroll = new ScrollViewer { Content = pane, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly };
+            var scroll = Theme.Rubber(new ScrollViewer { Content = pane, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly });
             Grid.SetColumn(scroll, 1);
             grid.Children.Add(scroll);
             Root.Children.Add(grid);
@@ -123,7 +123,8 @@ namespace Glass
                     string[] looks = { "dark", "light", "auto" };
                     Group(Row("Appearance", "Auto: light from sunrise to sunset at your weather city", Chips(new[] { "Dark", "Light", "Auto" }, Array.IndexOf(looks, Appearance.Mode), i => Appearance.Set(looks[i]), 210)),
                         Row("Glass", "Clear to tinted, for every glass surface", TintSlider()),
-                        Row("Glass highlights", "A soft light follows the mouse over glass", Toggle("highlights")));
+                        Row("Glass highlights", "A soft light follows the mouse over glass", Toggle("highlights")),
+                        Row("iPhone style", "Smoother corners, buttons that press in, volume and alerts in the island, coloured cards, banners out of the island", Switch(Settings.On("iphone", false), on => App.Apply("iphone", on))));
                     Group(Row("Keyboard light", "G-Helper puts its own level back on plug / unplug and wake", Chips(new[] { "Off", "Low", "Med", "High" }, KeyboardLight.Level, KeyboardLight.Set, 230)));
                     break;
 

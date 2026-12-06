@@ -514,7 +514,7 @@ namespace Glass
         static readonly List<Banner> shown = new List<Banner>();
         const double Width0 = 356;
         readonly DispatcherTimer life = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
-        bool closing;
+        bool closing, centred; // centred: iPhone style, out of the island
 
         static Banner()
         {
@@ -543,6 +543,7 @@ namespace Glass
             shown.Add(b);
             b.Show();
             Restack();
+            if (b.centred && NowBar.Current != null) NowBar.Current.Nudge(); // (it drops out of the island)
         }
 
         static void Restack()
@@ -588,10 +589,12 @@ namespace Glass
             GlassWidth = Width0;
             Root.Children.Add(pile);
             Build();
-            Left = SystemParameters.PrimaryScreenWidth - 10 - Width0 - Shadow;
+            // iPhone style: under the island in the middle, growing down out of it; else the top right
+            centred = Theme.IPhone && (NowBar.Current == null || !NowBar.Current.CardOpen); // (not over the island's open card)
+            Left = centred ? (SystemParameters.PrimaryScreenWidth - Width0) / 2 - Shadow : SystemParameters.PrimaryScreenWidth - 10 - Width0 - Shadow;
             Top = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 8 - Shadow;
             life.Tick += (s, e) => { if (!IsMouseOver || Glass.Focus.GameHold() != null) Dismiss(); };
-            Loaded += (s, e) => { PlaceCard(); SpringIn(0.9); life.Start(); };
+            Loaded += (s, e) => { PlaceCard(); if (centred) DropIn(); else SpringIn(0.9); life.Start(); };
             Swipe();
         }
 
@@ -693,7 +696,8 @@ namespace Glass
             closing = true;
             life.Stop();
             shown.Remove(this);
-            SpringOut(0.95, () => { Close(); Restack(); });
+            if (centred) LiftOut(() => { Close(); Restack(); }); // (back up into the island)
+            else SpringOut(0.95, () => { Close(); Restack(); });
         }
 
         // The card inside a banner and in Notification Center

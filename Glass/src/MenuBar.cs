@@ -130,7 +130,8 @@ namespace Glass
                 nowBar.Capsule.Margin = new Thickness(0);
                 // The Now Bar is its own island just left of the icons (centred, it ran into them when the tray was
                 // expanded); gone when there's nothing to show
-                var middle = new Border { Background = Theme.Bar, CornerRadius = new CornerRadius(13), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0), Child = nowBar.Capsule };
+                nowBar.Islands = true; // (its pills are the islands: the window is cut to each, see Shape)
+                var middle = new Border { Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0), Child = nowBar.Capsule };
                 middle.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = nowBar.Capsule });
                 DockPanel.SetDock(middle, System.Windows.Controls.Dock.Right);
                 bar.Children.Add(middleIsland = middle);
@@ -230,11 +231,18 @@ namespace Glass
             if (Handle == IntPtr.Zero || leftIsland == null || !IsVisible) return;
             double dpi = Dpi;
             var rects = new List<Int32Rect>();
+            Action<FrameworkElement> add = e =>
+            {
+                // where it is drawn: the parent's transforms (the OLED shift) and its own (a pill's bounce, the small pill sliding
+                // out) both count; Reshape re-cuts every frame while they move
+                Rect r = e.TransformToVisual(this).TransformBounds(new Rect(0, 0, e.ActualWidth, e.ActualHeight));
+                rects.Add(new Int32Rect((int)Math.Round(r.X * dpi), (int)Math.Round(r.Y * dpi), (int)Math.Round(r.Width * dpi), (int)Math.Round(r.Height * dpi)));
+            };
             foreach (Border b in new[] { leftIsland, middleIsland, trayIsland, rightIsland })
             {
                 if (!b.IsVisible || b.ActualWidth <= 0 || (b == trayIsland && tray.Children.Count == 0)) continue; // (no tray icons yet: no blob)
-                Rect r = b.TransformToAncestor(this).TransformBounds(new Rect(0, 0, b.ActualWidth, b.ActualHeight)); // (includes the OLED shift)
-                rects.Add(new Int32Rect((int)Math.Round(r.X * dpi), (int)Math.Round(r.Y * dpi), (int)Math.Round(r.Width * dpi), (int)Math.Round(r.Height * dpi)));
+                if (b == middleIsland) { foreach (FrameworkElement e in nowBar.IslandParts()) if (e.ActualWidth > 0) add(e); continue; } // the Now Bar: each of its pills is an island of its own
+                add(b);
             }
             string key = string.Join(";", rects.Select(r => r.X + "," + r.Y + "," + r.Width + "," + r.Height));
             if (key == shaped) return; // (LayoutUpdated fires often; only a real change re-cuts the window)
@@ -247,6 +255,26 @@ namespace Glass
                 Native.DeleteObject(one);
             }
             Native.SetWindowRgn(Handle, all, true); // (Windows owns the region from here)
+        }
+
+        // Re-cut the islands every frame for a while (the Now Bar's pills bounce, slide and shrink by render transforms,
+        // which run no layout pass)
+        DateTime reshapeUntil; bool reshaping;
+        public void Reshape(int ms)
+        {
+            DateTime until = DateTime.UtcNow.AddMilliseconds(ms);
+            if (until > reshapeUntil) reshapeUntil = until;
+            if (reshaping) return;
+            reshaping = true;
+            CompositionTarget.Rendering += ReshapeFrame;
+        }
+
+        void ReshapeFrame(object s, EventArgs e)
+        {
+            Shape();
+            if (DateTime.UtcNow < reshapeUntil && IsVisible) return;
+            reshaping = false;
+            CompositionTarget.Rendering -= ReshapeFrame;
         }
 
         // One floating pill of the islands look

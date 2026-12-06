@@ -455,7 +455,7 @@ namespace Glass
         double pressX;
         bool dragging;
 
-        public void Press(DockItem it, double x) { pressed = it; pressX = x; dragging = false; hoverTimer.Stop(); Previews.CloseAll(); }
+        public void Press(DockItem it, double x) { pressed = it; pressX = x; dragging = false; hoverTimer.Stop(); Previews.CloseAll(); if (Theme.IPhone) Kick(); } // (iPhone style: it sinks under the press)
 
         // ---------------------------------------------------------- hover previews (Previews.cs)
 
@@ -574,6 +574,8 @@ namespace Glass
                     double d = Math.Abs(mouseRel - baseCenters[n]);
                     if (d < Radius) target = 1 + (MaxScale - 1) * Math.Pow(Math.Cos(d / Radius * Math.PI / 2), 2);
                 }
+                if (Theme.IPhone && it == held) target = 1.16; // (its menu is open: it lifts out, see Hold)
+                else if (Theme.IPhone && it == pressed && !dragging) target *= 0.9;
                 it.Scale += (target - it.Scale) * k;
                 if (Math.Abs(target - it.Scale) > 0.002) moving = true; else it.Scale = target;
 
@@ -584,6 +586,7 @@ namespace Glass
                     lift = Math.Abs(Math.Sin(t * Math.PI / 0.62)) * 20;
                     moving = true;
                 }
+                else if (it == held) { lift = it.Lift + (8 - it.Lift) * k; if (Math.Abs(8 - lift) > 0.3) moving = true; else lift = 8; }
                 else if (it.Lift > 0.3) { lift = it.Lift * (1 - k); moving = true; } // (stopped mid-air: lands)
                 it.Lift = lift;
             }
@@ -615,6 +618,7 @@ namespace Glass
         {
             if (dragging) { Drop(); return; }
             pressed = null;
+            Kick(); // (a pressed-in icon springs back)
             switch (it.Kind)
             {
                 case DockKind.Apps: App.Launchpad.Toggle(); return;
@@ -697,7 +701,34 @@ namespace Glass
             if (rows[rows.Count - 1] == GlassMenu.Row.Line) rows.RemoveAt(rows.Count - 1); // (a jump list with nothing under it)
             Rect r = IconRect(it);
             double dpi = layer.Dpi;
-            GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - 10), true);
+            GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - (Theme.IPhone ? 22 : 10)), true);
+            if (Theme.IPhone) Hold(it);
+        }
+
+        // iPhone style: while an icon's menu is open it lifts and grows, the other icons dim
+        DockItem held;
+        void Hold(DockItem it)
+        {
+            held = it;
+            foreach (DockItem i in items) if (!i.IsLine && i.Visual != null) i.Visual.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(i == it ? 1 : 0.35, TimeSpan.FromMilliseconds(200)));
+            Action back = null;
+            back = () =>
+            {
+                GlassMenu.MenuClosed -= back;
+                if (held != it) return; // (another icon's menu took over)
+                held = null;
+                foreach (DockItem i in items)
+                {
+                    if (i.Visual == null) continue;
+                    FrameworkElement v = i.Visual;
+                    var a = new DoubleAnimation(1, TimeSpan.FromMilliseconds(260));
+                    a.Completed += (s, e) => { if (held == null) { v.BeginAnimation(UIElement.OpacityProperty, null); v.Opacity = 1; } };
+                    v.BeginAnimation(UIElement.OpacityProperty, a);
+                }
+                Kick();
+            };
+            GlassMenu.MenuClosed += back;
+            Kick();
         }
 
         static string Short(string s) { return s.Length > 46 ? s.Substring(0, 45) + "…" : s; }

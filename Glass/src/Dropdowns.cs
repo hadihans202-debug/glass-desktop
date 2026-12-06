@@ -61,7 +61,7 @@ namespace Glass
             Soften = (int)Look[0];
             GlassWidth = width;
             // Long menus (Notification Center, many networks) scroll with the wheel or touchpad; the bar stays hidden like macOS
-            Root.Children.Add(new ScrollViewer { Content = Body, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly });
+            Root.Children.Add(Theme.Rubber(new ScrollViewer { Content = Body, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly }));
             double sw = SystemParameters.PrimaryScreenWidth, x = sw - 8 - width;
             if (anchor != null && PresentationSource.FromVisual(anchor) != null)
                 x = anchor.PointToScreen(new Point(0, 0)).X / (MenuBar.Current != null ? MenuBar.Current.Dpi : App.SystemDpi);
@@ -85,9 +85,22 @@ namespace Glass
         {
             Body.Measure(new Size(width, double.PositiveInfinity));
             double room = SystemParameters.PrimaryScreenHeight - (MenuBar.Current != null ? MenuBar.BarHeight : 0) - 24; // to just above the bottom edge
-            Root.Height = Math.Min(Body.DesiredSize.Height, room);
+            double h = Math.Min(Body.DesiredSize.Height, room), was = Root.ActualHeight;
+            int n = ++fits;
+            // iPhone style: an open menu springs to its new height (the window takes the bigger size first, the glass follows)
+            if (Theme.IPhone && IsVisible && !closing && was > 0 && Math.Abs(h - was) > 2)
+            {
+                Height = Math.Max(was, h) + Math.Abs(h - was) * 0.08 + 2 * Shadow; // (room for the spring's overshoot)
+                var a = new System.Windows.Media.Animation.DoubleAnimation(was, h, TimeSpan.FromMilliseconds(420)) { EasingFunction = new Spring() };
+                a.Completed += (s, e) => { if (n != fits) return; Root.BeginAnimation(HeightProperty, null); Root.Height = h; Height = h + 2 * Shadow; };
+                Root.BeginAnimation(HeightProperty, a);
+                return;
+            }
+            Root.BeginAnimation(HeightProperty, null);
+            Root.Height = h;
             Height = Root.Height + 2 * Shadow;
         }
+        int fits; // (a newer Fit wins over a spring still running)
 
         public void Dismiss()
         {

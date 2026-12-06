@@ -262,7 +262,7 @@ namespace Glass
             head.Children.Add(count);
             DockPanel.SetDock(head, System.Windows.Controls.Dock.Top);
             col.Children.Add(head);
-            col.Children.Add(new ScrollViewer { Content = grid, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly });
+            col.Children.Add(Theme.Rubber(new ScrollViewer { Content = grid, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly }));
             Root.Children.Add(col);
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { HideAnimated(); e.Handled = true; } };
             Deactivated += (s, e) => HideAnimated();

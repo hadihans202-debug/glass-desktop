@@ -108,6 +108,18 @@ namespace Glass
         {
             if (Glass.Focus.Gaming() || (!micMuted.HasValue && Dropdown.IsOpen)) return; // (fullscreen video still gets it; games don't)
             lastHudChange = DateTime.UtcNow; // Windows' own popup is hidden only when Glass's shows
+            // iPhone style: in the island while it's on screen (the box is still there for full-screen video, a hidden bar)
+            if (Theme.IPhone && NowBar.Current != null)
+            {
+                double l = Math.Max(0, Math.Min(1, level));
+                string g = micMuted.HasValue ? (micMuted.Value ? "\uEC54" : "\uE720") : volume ? (l < 0.01 ? "\uE74F" : "\uE767") : "\uE706"; // mic off / on, mute, speaker, sun
+                string label = micMuted.HasValue ? (micMuted.Value ? "Mic muted" : "Mic on") : (int)Math.Round(l * 100) + "%";
+                if (NowBar.Current.Alert(g, label, micMuted.HasValue ? -1 : l, micMuted == true))
+                {
+                    if (current != null && current.IsVisible && !current.hiding) current.Away(); // (the box from a moment ago goes)
+                    return;
+                }
+            }
             if (current == null) current = new Hud();
             current.Set(level, volume, micMuted);
         }
@@ -169,8 +181,10 @@ namespace Glass
             Root.Height = row.DesiredSize.Height;
             Height = Root.Height + 2 * Shadow;
             Top = (MenuBar.Current != null && !MenuBar.Current.Off ? MenuBar.BarHeight : 0) + 8 - Shadow;
-            life.Tick += (s, e) => { life.Stop(); hiding = true; SpringOut(0.96, () => { if (hiding) { Hide(); hiding = false; } }); }; // (not if it popped up again meanwhile)
+            life.Tick += (s, e) => Away();
         }
+
+        void Away() { life.Stop(); hiding = true; SpringOut(0.96, () => { if (hiding) { Hide(); hiding = false; } }); } // (not if it popped up again meanwhile)
 
         void SetContents(double level, bool volume, bool? micMuted)
         {

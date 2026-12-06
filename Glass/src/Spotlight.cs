@@ -390,7 +390,7 @@ namespace Glass
     {
         readonly TextBox box = new TextBox();
         readonly WrapPanel grid = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center };
-        readonly ScrollViewer scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Hidden };
+        readonly ScrollViewer scroll = Theme.Rubber(new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Hidden });
         readonly DispatcherTimer typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
         bool hiding;
         string builtFor; // the apps the grid shows (ids and names): rebuilt when any is added, removed, renamed or replaced

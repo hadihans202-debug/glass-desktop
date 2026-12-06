@@ -159,13 +159,15 @@ namespace Glass
         }
 
         // Plugged in after Energy Saver was switched off at low battery: Windows' own level is put back
+        // Not in a game (powercfg re-applies the power plan); off the UI thread; a failure is tried again 10 min later
         public static void ResumeAutoSaver()
         {
             string paused = Settings.Get("saver_paused", "");
-            if (paused == "" || !Plugged) return;
-            SetThreshold(paused);
-            Settings.Set("saver_paused", "");
+            if (paused == "" || !Plugged || Glass.Focus.GameHold() != null || DateTime.UtcNow - resumeTried < TimeSpan.FromMinutes(10)) return;
+            resumeTried = DateTime.UtcNow;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => { if (SetThreshold(paused)) { Settings.Set("saver_paused", ""); resumeTried = DateTime.MinValue; } });
         }
+        static DateTime resumeTried = DateTime.MinValue;
 
         static string Threshold()
         {
@@ -173,10 +175,10 @@ namespace Glass
             return m.Success ? Convert.ToInt32(m.Groups[1].Value, 16).ToString() : "20"; // 20% = Windows' default
         }
 
-        static void SetThreshold(string percent)
+        static bool SetThreshold(string percent)
         {
-            PowerCfg("/setdcvalueindex SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD " + percent);
-            PowerCfg("/setactive SCHEME_CURRENT");
+            return PowerCfg("/setdcvalueindex SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD " + percent) != null &&
+                PowerCfg("/setactive SCHEME_CURRENT") != null;
         }
 
         static string PowerCfg(string args)
@@ -185,8 +187,7 @@ namespace Glass
             {
                 var p = Process.Start(new ProcessStartInfo("powercfg.exe", args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
                 string o = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(5000);
-                return o;
+                return p.WaitForExit(5000) && p.ExitCode == 0 ? o : null; // null: it failed
             }
             catch (Exception e) { Log.Write(e); return null; }
         }

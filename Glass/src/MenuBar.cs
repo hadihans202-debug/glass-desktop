@@ -44,6 +44,7 @@ namespace Glass
         readonly StackPanel tray = new StackPanel { Orientation = Orientation.Horizontal };
         readonly DispatcherTimer tick = new DispatcherTimer(), status = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) }, trayLater = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
         readonly DispatcherTimer displayLater = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+        bool displayWaiting;
         readonly DispatcherTimer foregroundLater = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
         int reserved, requiredWorkTop;
         bool hooked, reservationRetried;
@@ -147,6 +148,11 @@ namespace Glass
             Events.Raised += (ev, h) =>
             {
                 if (ev == Native.EVENT_SYSTEM_FOREGROUND) OnForeground(Native.GetForegroundWindow());
+                else if (ev == Native.EVENT_OBJECT_SHOW && FromTrayClick(h)) BelowBar(h);
+                else if (ev == Native.EVENT_OBJECT_SHOW && Native.ClassOf(h) == "WinUIDesktopWin32WindowClass")
+                    Dispatcher.BeginInvoke(new Action(ReRaise), System.Windows.Threading.DispatcherPriority.Background);
+                // a window closing left nothing in front (an overlay's notification): the game gets the front back at once, not on the next timer tick
+                else if ((ev == Native.EVENT_OBJECT_HIDE || ev == Native.EVENT_OBJECT_DESTROY) && Native.GetForegroundWindow() == IntPtr.Zero) Glass.Focus.Fullscreen();
                 else if (ev == Native.EVENT_OBJECT_LOCATIONCHANGE && h == observedForeground && !foregroundLater.IsEnabled)
                     foregroundLater.Start();
             };
@@ -157,7 +163,8 @@ namespace Glass
             global::Windows.Networking.Connectivity.NetworkInformation.NetworkStatusChanged += s => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             Microsoft.Win32.SystemEvents.PowerModeChanged += (s, e) => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             // A GPU switch can send several display and DPI messages before the monitor settles.
-            displayLater.Tick += (s, e) => { displayLater.Stop(); RefreshDisplay(); };
+            // A game changing the resolution: the bar is redone once the game is left, not under it (the appbar re-registering blinked it)
+            displayLater.Tick += (s, e) => { displayLater.Stop(); if (Glass.Focus.Fullscreen()) displayWaiting = true; else RefreshDisplay(); };
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) => Dispatcher.BeginInvoke(new Action(QueueDisplayRefresh));
             Radios.Load();
             Loaded += (s, e) =>
@@ -389,8 +396,10 @@ namespace Glass
             bool full = Glass.Focus.Fullscreen();
             Visibility = full ? Visibility.Hidden : Visibility.Visible;
             if (full) return;
+            bool fromTray = FromTrayClick(h);
+            if (fromTray) BelowBar(h);
             // (not for a tray app's hidden window or a menu: the bar jumped above the right-click menu the app opened just after)
-            if (Native.IsWindowVisible(h) && Native.ClassOf(h) != "#32768")
+            if (Native.IsWindowVisible(h) && Native.ClassOf(h) != "#32768" && !fromTray)
                 Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             int pid;
             Native.GetWindowThreadProcessId(h, out pid);
@@ -410,7 +419,7 @@ namespace Glass
                 if (!Glass.Windows.List().Any(w => !Native.IsIconic(w.Handle))) { foregroundApp = IntPtr.Zero; SetApp("Desktop", null); }
                 return;
             }
-            if (h != foregroundApp && !trayTesting) Expand(false);
+            if (h != foregroundApp && !trayTesting && !fromTray) Expand(false); // (not for what a tray click just opened)
             foregroundApp = h;
             foregroundIconPixels = iconPixels;
             if (desk) { SetApp("Desktop", null); return; }
@@ -427,7 +436,10 @@ namespace Glass
         void Dim()
         {
             // A game can go fullscreen without the front window changing: re-check every second too
-            if (Glass.Focus.Fullscreen() != (Visibility != Visibility.Visible)) OnForeground(Native.GetForegroundWindow());
+            Events.FollowFront();
+            bool full = Glass.Focus.Fullscreen();
+            if (full != (Visibility != Visibility.Visible)) OnForeground(Native.GetForegroundWindow());
+            if (displayWaiting && !full) { displayWaiting = false; RefreshDisplay(); }
             POINT p;
             Native.GetCursorPos(out p);
             DateTime now = DateTime.UtcNow;
@@ -506,7 +518,7 @@ namespace Glass
             OpenMore = null;
             if (hidden.Count > 0)
             {
-                foreach (TrayIcon t in hidden) extra.Children.Add(TrayButton(t, () => Expand(false)));
+                foreach (TrayIcon t in hidden) extra.Children.Add(TrayButton(t));
                 arrow = BarIcons.Chevron();
                 arrow.RenderTransform = new RotateTransform(expanded ? -90 : 90, 8, 8);
                 tray.Children.Add(Item(arrow, () => Expand(!expanded), hidden.Count + " more"));
@@ -516,7 +528,7 @@ namespace Glass
             else expanded = false;
             extra.BeginAnimation(WidthProperty, null);
             extra.Width = expanded ? double.NaN : 0;
-            foreach (TrayIcon t in pinned) tray.Children.Add(TrayButton(t, null));
+            foreach (TrayIcon t in pinned) tray.Children.Add(TrayButton(t));
         }
 
         bool expanded, trayAnimating, trayTesting;
@@ -669,9 +681,9 @@ namespace Glass
             return set;
         }
 
-        // One tray icon: left/right click go to the app as if its taskbar icon was clicked; before runs first
-        // (a slid-out icon tucks the others back)
-        Border TrayButton(TrayIcon icon, Action before)
+        // One tray icon: left/right click go to the app as if its taskbar icon was clicked. The tray stays open: tucking it
+        // away on the first click moved the icon, so a double-click never landed and single-click popups lost their place.
+        Border TrayButton(TrayIcon icon)
         {
             var img = new Image { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, SnapsToDevicePixels = true };
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
@@ -680,12 +692,62 @@ namespace Glass
             var b = new Border { Padding = new Thickness(7, 0, 7, 0), Height = BarHeight - 6, Margin = islands ? new Thickness(0, 1, 0, 1) : new Thickness(0, 3, 0, 3), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Child = slot };
             RefreshTrayButton(b, icon);
             Theme.Hover(b, Brushes.Transparent);
+            // where this icon is on screen, for apps that ask (Shell_NotifyIconGetRect) to place their menu by it
+            b.MouseEnter += (s, e) =>
+            {
+                Point at = b.PointToScreen(new Point(0, 0));
+                TrayService.Place(icon, new RECT { Left = (int)at.X, Top = (int)at.Y, Right = (int)(at.X + b.ActualWidth * Dpi), Bottom = (int)(at.Y + b.ActualHeight * Dpi) });
+                POINT p; Native.GetCursorPos(out p);
+                TrayService.Hover(icon, p, true);
+            };
+            b.MouseLeave += (s, e) => { POINT p; Native.GetCursorPos(out p); TrayService.Hover(icon, p, false); };
             bool doubled = false;
-            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (doubled) { doubled = false; return; } if (before != null) before(); POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, false, p); };
-            b.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 2) { doubled = true; POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, false, p, true); } }; // (no extra click after the double-click)
-            // Right-click: the tray stays open (it tucked away under the menu), and the menu opens just under the bar, not over it
-            b.MouseRightButtonUp += (s, e) => { POINT p; Native.GetCursorPos(out p); RECT r; if (Native.GetWindowRect(Handle, out r)) p.Y = r.Bottom; TrayService.Click(icon, true, p); e.Handled = true; };
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (doubled) { doubled = false; return; } TrayClicked(icon); POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, false, p); };
+            b.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 2) { doubled = true; TrayClicked(icon); POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, false, p, true); } }; // (no extra click after the double-click)
+            // Right-click: the menu opens just under the bar, not over it
+            b.MouseRightButtonUp += (s, e) => { TrayClicked(icon); POINT p; Native.GetCursorPos(out p); RECT r; if (Native.GetWindowRect(Handle, out r)) p.Y = r.Bottom; TrayService.Click(icon, true, p); e.Handled = true; };
             return b;
+        }
+
+        // A WinUI 3 app (WhatsApp) opening a window knocks other apps' always-on-top windows down (microsoft-ui-xaml #9990):
+        // the bar goes back on top, as Seelen UI does. Never over a fullscreen game.
+        void ReRaise()
+        {
+            if (Off || !IsVisible || Glass.Focus.Fullscreen()) return;
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            TrayService.KeepOnTop();
+        }
+
+        // The app whose tray icon was just clicked: for 3 s its menu or popup goes below the bar and the bar isn't raised over it.
+        // Older apps place it at the mouse (inside the bar); Steam's comes from steamwebhelper.exe in Steam's folder.
+        int trayPid;
+        string trayDir;
+        DateTime trayClickedAt;
+        void TrayClicked(TrayIcon icon)
+        {
+            trayPid = icon.Pid;
+            trayClickedAt = DateTime.UtcNow;
+            string exe = Native.ProcessPath(icon.Pid); // (Explorer's icons: not every Windows window counts)
+            trayDir = exe == null || exe.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase) ? null : System.IO.Path.GetDirectoryName(exe) + "\\";
+        }
+
+        bool FromTrayClick(IntPtr h)
+        {
+            if (h == IntPtr.Zero || (DateTime.UtcNow - trayClickedAt).TotalSeconds > 3) return false;
+            int pid; Native.GetWindowThreadProcessId(h, out pid);
+            if (pid == trayPid) return true;
+            string exe = trayDir == null ? null : Native.ProcessPath(pid);
+            return exe != null && exe.StartsWith(trayDir, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // A menu or popup (no title bar, not screen-sized) overlapping the bar moves down to just under it
+        void BelowBar(IntPtr h)
+        {
+            RECT r, bar;
+            if (!Native.IsWindowVisible(h) || !Native.GetWindowRect(h, out r) || !Native.GetWindowRect(Handle, out bar)) return;
+            bool popup = (Native.GetWindowLong(h, Native.GWL_STYLE) & 0x00C00000) != 0x00C00000 && r.Bottom - r.Top < (bar.Right - bar.Left) / 2;
+            if (popup && r.Top < bar.Bottom && r.Bottom > bar.Top)
+                Native.SetWindowPos(h, IntPtr.Zero, r.Left, bar.Bottom, 0, 0, Native.SWP_NOSIZE | 0x4 | Native.SWP_NOACTIVATE); // 0x4: SWP_NOZORDER
         }
 
         void RefreshTrayButton(Border button, TrayIcon icon)
@@ -696,7 +758,7 @@ namespace Glass
             if (image.Source != icon.Image) image.Source = icon.Image;
             if (image.Width != width) image.Width = width;
             if (image.Height != height) image.Height = height;
-            string tip = string.IsNullOrEmpty(icon.Tip) ? null : icon.Tip;
+            string tip = string.IsNullOrEmpty(icon.Tip) || TrayService.DrawsOwnTip(icon) ? null : icon.Tip; // (its own hover card instead: two showed)
             if (!Equals(button.ToolTip, tip)) button.ToolTip = tip;
         }
 
@@ -735,9 +797,13 @@ namespace Glass
             SetPos();
             if (hooked) return;
             hooked = true;
+            // Explorer restarted: its app bar list starts empty, so the strip is registered again (maximized windows slid under the bar)
+            int taskbarCreated = Native.RegisterWindowMessage("TaskbarCreated");
+            Native.ChangeWindowMessageFilterEx(Handle, taskbarCreated, 1, IntPtr.Zero);
             HwndSource.FromHwnd(Handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
             {
                 if (msg == 0x8000 + 78 && w.ToInt32() == 1) SetPos(); // ABN_POSCHANGED
+                else if (msg == taskbarCreated) Dispatcher.BeginInvoke(new Action(Reserve));
                 return IntPtr.Zero;
             });
         }
@@ -759,6 +825,7 @@ namespace Glass
             RECT approved = d.rc.Width > 0 ? d.rc : area;
             requiredWorkTop = approved.Top + reserved;
             PlaceBar(approved);
+            TrayService.SetHost(approved); // apps asking where the taskbar is open their menus below the bar
             // Explorer sometimes registers the strip without updating the free screen area, or resets it later (seen
             // 12-03 after Glass hides the taskbar: maximized windows stayed under the bar). Any other app bar change
             // makes it recalculate, so every 3 s, if the area doesn't start below the bar, a 1 px invisible app bar

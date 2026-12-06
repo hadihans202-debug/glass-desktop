@@ -279,10 +279,10 @@ namespace Glass
 
         static string Prop(object o, Guid fmtid, int pid)
         {
-            var store = o as IPropertyStore;
+            var store = o as Native.IPropertyStore;
             if (store == null) return null;
-            var key = new PropKey { Fmtid = fmtid, Pid = pid };
-            PropVariant v;
+            var key = new Native.PropKey { Fmtid = fmtid, Pid = pid };
+            Native.PropVariant v;
             if (store.GetValue(ref key, out v) != 0) return null;
             try
             {
@@ -295,7 +295,7 @@ namespace Glass
                 }
                 return s;
             }
-            finally { PropVariantClear(ref v); }
+            finally { Native.PropVariantClear(ref v); }
         }
 
         const uint SIGDN_PARSING = 0x80028000; // SIGDN_DESKTOPABSOLUTEPARSING
@@ -328,7 +328,6 @@ namespace Glass
         [DllImport("ole32.dll")] static extern int OleLoadFromStream(IStream s, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object o);
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int SHLoadIndirectString(string src, StringBuilder buf, int size, IntPtr reserved);
         [DllImport("shell32.dll")] static extern int SHGetNameFromIDList(IntPtr pidl, uint sigdn, out IntPtr name);
-        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
 
         [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IShellLinkW
@@ -363,15 +362,5 @@ namespace Glass
             void GetCount(out uint n);
             [PreserveSig] int GetAt(uint i, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object o);
         }
-
-        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        interface IPropertyStore
-        {
-            [PreserveSig] int GetCount(out uint n);
-            [PreserveSig] int GetAt(uint i, out PropKey key);
-            [PreserveSig] int GetValue(ref PropKey key, out PropVariant v);
-        }
-        [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid Fmtid; public int Pid; }
-        [StructLayout(LayoutKind.Explicit, Size = 24)] struct PropVariant { [FieldOffset(0)] public short Vt; [FieldOffset(8)] public IntPtr Ptr; }
     }
 }

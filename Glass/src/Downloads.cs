@@ -241,7 +241,11 @@ namespace Glass
         static void Steam(DateTime now)
         {
             foreach (string dir in steamApps)
-                foreach (string acf in Directory.GetFiles(dir, "appmanifest_*.acf"))
+            {
+                string[] acfs;
+                try { acfs = Directory.GetFiles(dir, "appmanifest_*.acf"); }
+                catch (Exception) { continue; } // (a library on a drive that's unplugged or gone)
+                foreach (string acf in acfs)
                 {
                     DateTime t = File.GetLastWriteTimeUtc(acf), was;
                     if (acfStamp.TryGetValue(acf, out was) && was == t) continue; // only manifests Steam rewrote
@@ -266,6 +270,7 @@ namespace Glass
                         }
                     }
                 }
+            }
             // A manifest left "updating" when Steam closed would show forever: Steam's downloads need Steam running
             lock (items)
                 if (items.Values.Any(i => i.Key.StartsWith("steam:") && !i.Finished) && Process.GetProcessesByName("steam").Length == 0)

@@ -28,6 +28,7 @@ namespace Glass
         {
             string e = q.Replace("×", "*").Replace("x", "*").Replace("X", "*").Replace("÷", "/").Replace(",", "").Trim();
             if (!Regex.IsMatch(e, @"^[\d\s\.\+\-\*\/\(\)%]+$") || !Regex.IsMatch(e, @"\d\s*[\+\-\*\/%]\s*[\d\(]")) return null;
+            if (Regex.IsMatch(e, @"^\d+(-\d+){2,}$")) return null; // a date (2024-05-12) or a number with dashes, not a sum
             try
             {
                 object v = new System.Data.DataTable().Compute(e, null);
@@ -102,7 +103,7 @@ namespace Glass
         public static string Check()
         {
             bool ok = Calc("12*7+3") == 87.ToString("#,0", CultureInfo.CurrentCulture) && Calc("(1+2)/4") == 0.75.ToString(CultureInfo.CurrentCulture)
-                && Calc("chrome") == null && Calc("2024") == null
+                && Calc("chrome") == null && Calc("2024") == null && Calc("2024-05-12") == null && Calc("10-3") == 7.ToString(CultureInfo.CurrentCulture)
                 && Convert("5 km to mi") == 3.11.ToString(CultureInfo.CurrentCulture) + " mi" && Convert("212 f to c") == "100 °C"
                 && Convert("1 gb in mb") == 1024.ToString("#,0", CultureInfo.CurrentCulture) + " mb" && Convert("5 kg to km") == null;
             return (ok ? "PASS" : "FAIL") + " Spotlight math/units check";

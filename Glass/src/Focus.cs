@@ -92,7 +92,23 @@ namespace Glass
         }
 
         // Does this notification get a banner in the current mode?
-        public static bool Allows(Note x) { return Allows(Mode, x.App, Allowed); }
+        public static bool Allows(Note x) { return !WindowsQuiet() && Allows(Mode, x.App, Allowed); }
+
+        [System.Runtime.InteropServices.DllImport("ntdll.dll")] static extern int NtQueryWnfStateData(ref ulong name, IntPtr type, IntPtr scope, out uint stamp, byte[] buf, ref uint size);
+
+        // Windows' own Do Not Disturb (or a Focus rule like "while playing a game"): no banners, as Windows' own would
+        // show none (they still land in Notification Center). Windows' quiet-hours state; unreadable counts as off.
+        public static bool WindowsQuiet()
+        {
+            try
+            {
+                ulong name = 0x0D83063EA3BF1C75UL; // WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED: 0 off, else a quiet profile
+                uint stamp, size = 4;
+                var b = new byte[4];
+                return NtQueryWnfStateData(ref name, IntPtr.Zero, IntPtr.Zero, out stamp, b, ref size) == 0 && size >= 4 && BitConverter.ToInt32(b, 0) != 0;
+            }
+            catch { return false; }
+        }
 
         public static bool Allows(string mode, string app, Func<string, List<string>> list)
         {
@@ -134,13 +150,15 @@ namespace Glass
             int pid;
             IntPtr fg = Native.GetForegroundWindow();
             Native.GetWindowThreadProcessId(fg, out pid);
-            if (pid == own) return false; // (Glass's own Apps grid / Mission Control aren't a game)
+            if (pid == own) { Took(fg, "a Glass window", 0); return false; } // (Glass's own Apps grid / Mission Control aren't a game)
             if (Native.FullscreenInFront()) { lastFull = fg; return true; } // (cheap: checked every time, so F11 / Alt+Enter count at once)
             // An overlay over the game took the front (Discord's in-game notification, Steam / NVIDIA / Game Bar): the game is
             // still what you see. Read as "game left", the bar, dock and banners came up over it and knocked it out of fullscreen.
             int ex = Native.GetWindowLong(fg, Native.GWL_EXSTYLE);
             bool gameShown = lastFull != IntPtr.Zero && Native.IsWindow(lastFull) && Native.IsWindowVisible(lastFull) && !Native.IsIconic(lastFull);
-            if (OverlayStyle(ex) && gameShown) return true;
+            if (fg == IntPtr.Zero && gameShown) { GiveBack(); return true; }
+            gaveBackLogged = false;
+            if (OverlayStyle(ex) && gameShown) { Took(fg, Native.ClassOf(fg) + " " + Native.ProcessPath(pid), ex); return true; }
             if (!OverlayStyle(ex) && lastFull != IntPtr.Zero) // (a real app in front: the game was left)
             {
                 // logged so a window that pops over a game and isn't caught here can be named (class, exe, style: no titles)
@@ -155,6 +173,29 @@ namespace Glass
                 shellFor = fg;
             }
             return shellFull;
+        }
+
+        // Nothing in front while the game still shows: Discord's in-game notification took the front and went away without
+        // handing it back, so the game stood frozen with the cursor showing until clicked. Windows lets anyone set the
+        // front when nobody has it, so it goes back to the game (tried once a second; logged once each time).
+        // Names (once per window) what took the front while the game still showed: that took the game's keyboard and mouse
+        static IntPtr tookLogged;
+        static void Took(IntPtr fg, string what, int ex)
+        {
+            if (fg == tookLogged || lastFull == IntPtr.Zero || !Native.IsWindowVisible(lastFull) || Native.IsIconic(lastFull)) return;
+            tookLogged = fg;
+            Log.Write("took the front over the game: " + what + " ex=0x" + ex.ToString("X"));
+        }
+
+        static DateTime gaveBackAt;
+        static bool gaveBackLogged;
+        static void GiveBack()
+        {
+            if ((DateTime.UtcNow - gaveBackAt).TotalSeconds < 1) return;
+            gaveBackAt = DateTime.UtcNow;
+            bool ok = Native.SetForegroundWindow(lastFull);
+            if (!gaveBackLogged) Log.Write("nothing was in front over the game: gave it the front back" + (ok ? "" : " (Windows refused)"));
+            gaveBackLogged = true;
         }
 
         // The app in front is one of your games (its exe is in a Steam / Epic / Xbox library folder)
@@ -173,7 +214,8 @@ namespace Glass
             if (Native.SHQueryUserNotificationState(out state) == 0 && ShellFullscreen(state)) return true;
             if (GameInFront()) return true;
             // an overlay in front of a fullscreen game (Discord's in-game notification): still the game, so no Glass HUD over it
-            return OverlayStyle(Native.GetWindowLong(Native.GetForegroundWindow(), Native.GWL_EXSTYLE)) && Fullscreen();
+            IntPtr fg = Native.GetForegroundWindow(); // (or nothing in front of it at all)
+            return (fg == IntPtr.Zero || OverlayStyle(Native.GetWindowLong(fg, Native.GWL_EXSTYLE))) && Fullscreen();
         }
 
         public static string GameHold()

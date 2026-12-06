@@ -86,7 +86,9 @@ namespace Glass
             refreshDebounce.Tick += (s, e) => { refreshDebounce.Stop(); Refresh(); };
             Events.Raised += (ev, h) =>
             {
-                // Tooltips and menus showing/hiding don't matter; app windows moving, maximizing, opening or closing do
+                // Tooltips and menus showing/hiding don't matter; app windows moving, maximizing, opening or closing do.
+                // Nor do controls inside a window (WS_CHILD): each one showing or hiding re-read every window
+                if ((Native.GetWindowLong(h, Native.GWL_STYLE) & 0x40000000) != 0) return;
                 if ((ev == Native.EVENT_OBJECT_SHOW || ev == Native.EVENT_OBJECT_HIDE) && (Native.GetWindowLong(h, Native.GWL_EXSTYLE) & Native.WS_EX_TOOLWINDOW) != 0) return;
                 coverChecked = DateTime.MinValue; // check the dock's spot again
                 if (ev != Native.EVENT_OBJECT_LOCATIONCHANGE && !refreshDebounce.IsEnabled) refreshDebounce.Start();

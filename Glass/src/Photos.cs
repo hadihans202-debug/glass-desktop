@@ -58,7 +58,10 @@ namespace Glass
         [DllImport("winsqlite3.dll")] static extern int sqlite3_close(IntPtr db);
         static byte[] Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
 
-        static string Source(uint id)
+        static string Source(uint id) { string xml = Payload(id); return xml == null ? null : PhotoIn(xml); }
+
+        // The toast's XML (Toasts.cs reads its click target and buttons from it); null when it can't be read
+        public static string Payload(uint id)
         {
             string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Windows\Notifications\wpndatabase.db");
             IntPtr db, st = IntPtr.Zero;
@@ -72,7 +75,7 @@ namespace Glass
                 if (n <= 0) return null;
                 var b = new byte[n];
                 Marshal.Copy(sqlite3_column_blob(st, 0), b, 0, n);
-                return PhotoIn(Encoding.UTF8.GetString(b));
+                return Encoding.UTF8.GetString(b);
             }
             finally { if (st != IntPtr.Zero) sqlite3_finalize(st); sqlite3_close(db); }
         }

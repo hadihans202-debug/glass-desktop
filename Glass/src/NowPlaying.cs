@@ -39,7 +39,7 @@ namespace Glass
             col.Children.Add(title);
             col.Children.Add(artist);
             var row = new DockPanel { Margin = new Thickness(-6, 4, 0, 0) };
-            var bars = new Bars(12, 15) { Width = 58, Height = 22, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+            var bars = new Bars(12, 15) { OnDesktop = true, Width = 58, Height = 22, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
             DockPanel.SetDock(bars, System.Windows.Controls.Dock.Right);
             row.Children.Add(bars);
             var controls = new StackPanel { Orientation = Orientation.Horizontal };

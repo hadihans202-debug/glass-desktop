@@ -46,7 +46,7 @@ namespace Glass
         {
             string exe = Exe;
             string dir = Path.GetDirectoryName(exe), next = Path.Combine(dir, "Glass.next.exe"), prev = Path.Combine(dir, "Glass.previous.exe");
-            if (!File.Exists(next) || !Quiet(locked, Native.IdleSeconds(), false, App.Busy) || Focus.GameInSession()) return;
+            if (!File.Exists(next) || !Quiet(locked, Native.IdleSeconds(), false, App.Busy || Media.Playing) || Focus.GameInSession()) return;
             if (!Swap(exe, next, prev)) { Log.Write("update not applied (will try again): " + lastError); return; }
             try { Process.Start(exe, "--wait"); } // waits for this copy to close, then starts
             catch (Exception e) { Log.Write(e); Swap(exe, prev, next); return; } // couldn't start it: the running build back in place

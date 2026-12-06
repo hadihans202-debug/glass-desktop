@@ -52,6 +52,15 @@ namespace Glass
             Tell();
         }
 
+        // More time on the running timer, paused or not
+        public static void Add(TimeSpan t)
+        {
+            if (!Running) return;
+            if (Paused) left += t; else end += t;
+            Total += t;
+            Tell();
+        }
+
         public static void Pause(bool pause)
         {
             if (!Running || pause == Paused) return;

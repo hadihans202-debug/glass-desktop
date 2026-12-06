@@ -33,6 +33,7 @@ namespace Glass
             if (!Enabled) return;
             Enabled = false;
             SetWindowsAnimation(true);
+            SetWindowFx(true);
         }
 
         // Windows' "Animate windows when minimizing and maximizing"
@@ -56,7 +57,8 @@ namespace Glass
             Native.SystemParametersInfo(0x49, ai.cbSize, ref ai, on ? 3 : 2); // SPI_SETANIMATION, (save +) broadcast
         }
 
-        // WindowFX's own minimize/restore effects would play on top of ours (applies after WindowFX restarts)
+        // WindowFX's own minimize/restore effects would play on top of ours (applies after WindowFX restarts).
+        // Their own values are kept and put back; on: nothing to put back if Glass never turned them off
         public static void SetWindowFx(bool on)
         {
             try
@@ -64,8 +66,19 @@ namespace Glass
                 using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Stardock\WindowFX4\WFX.ini\GLOBAL", true))
                 {
                     if (k == null) return;
-                    k.SetValue("CustomMinimizeAnim", on ? "1" : "0");
-                    k.SetValue("CustomRestoreAnim", on ? "1" : "0");
+                    string kept = Settings.Get("orig_wfx", "");
+                    if (on)
+                    {
+                        if (kept == "") return;
+                        string[] v = kept.Split(',');
+                        k.SetValue("CustomMinimizeAnim", v[0]);
+                        k.SetValue("CustomRestoreAnim", v.Length > 1 ? v[1] : v[0]);
+                        Settings.Set("orig_wfx", "");
+                        return;
+                    }
+                    if (kept == "") Settings.Set("orig_wfx", (k.GetValue("CustomMinimizeAnim") ?? "1") + "," + (k.GetValue("CustomRestoreAnim") ?? "1"));
+                    k.SetValue("CustomMinimizeAnim", "0");
+                    k.SetValue("CustomRestoreAnim", "0");
                 }
             }
             catch (Exception e) { Log.Write(e); }

@@ -29,6 +29,7 @@ namespace Glass
         static Dictionary<string, string> values;
         static readonly object gate = new object(); // read from background threads too (games scan, crash handler)
         static bool unread; // the file exists but couldn't be read: never write over it (that would wipe every setting)
+        static readonly Dictionary<string, string> changed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // set this session: written over what's on disk (an edit made there meanwhile is kept)
 
         static Dictionary<string, string> ReadSettings(string path, Dictionary<string, string> pending)
         {
@@ -79,8 +80,13 @@ namespace Glass
             {
                 if (values == null) Reload(3);
                 else if (unread) Reload(1);
+                string old;
+                if (!unread && values.TryGetValue(key, out old) && old == value) return; // (unchanged: no write)
                 values[key] = value;
-                if (!unread) Save(values);
+                changed[key] = value;
+                if (unread) return;
+                try { values = ReadSettings(FilePath, changed); } catch (Exception) { } // (file busy: what Glass knows)
+                Save(values);
             }
         }
 
@@ -92,9 +98,13 @@ namespace Glass
                 if (values == null) Reload(3);
                 else if (unread) Reload(1);
                 if (unread) return false;
-                var next = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);
-                next[key] = value;
+                var pending = new Dictionary<string, string>(changed, StringComparer.OrdinalIgnoreCase);
+                pending[key] = value;
+                Dictionary<string, string> next;
+                try { next = ReadSettings(FilePath, pending); }
+                catch (Exception) { next = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase); next[key] = value; }
                 if (!Save(next)) return false;
+                changed[key] = value;
                 values = next;
                 return true;
             }
@@ -719,7 +729,7 @@ namespace Glass
         {
             if (counts == null) Load();
             counts[id] = Of(id) + 1;
-            Settings.Set("usage", string.Join("|", counts.OrderByDescending(k => k.Value).Take(60).Select(k => k.Key.Replace("|", "") + "*" + k.Value)));
+            Settings.Set("usage", string.Join("|", counts.OrderByDescending(k => k.Value).Take(300).Select(k => k.Key.Replace("|", "") + "*" + k.Value)));
         }
     }
 
@@ -741,8 +751,10 @@ namespace Glass
             int self = Process.GetCurrentProcess().Id;
             Native.EnumWindows((h, l) =>
             {
-                if (!Native.IsWindowVisible(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
+                if (!Native.IsWindowVisible(h)) return true;
                 int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                // owned windows (dialogs) are left out, as by Windows' taskbar, unless they ask for a button (WS_EX_APPWINDOW)
+                if (Native.GetWindow(h, 4) != IntPtr.Zero && (ex & Native.WS_EX_APPWINDOW) == 0) return true; // GW_OWNER
                 if ((ex & Native.WS_EX_TOOLWINDOW) != 0 && (ex & Native.WS_EX_APPWINDOW) == 0) return true;
                 if (Native.Cloaked(h) || Native.GetWindowTextLength(h) == 0) return true;
                 string cls = Native.ClassOf(h);
@@ -761,9 +773,10 @@ namespace Glass
                         if (p2 != pid) { inner = p2; return false; }
                         return true;
                     }, IntPtr.Zero);
-                    if (inner == 0) return true;
-                    pid = inner;
-                    exe = Native.ProcessPath(pid);
+                    // Minimized, a Store app is suspended and its CoreWindow leaves the frame: kept by the frame's own app ID
+                    // (it dropped out of the dock while minimized)
+                    if (inner == 0) { if (Native.WindowAumid(h) == null) return true; exe = null; }
+                    else { pid = inner; exe = Native.ProcessPath(pid); }
                 }
                 list.Add(new AppWindow { Handle = h, Exe = exe, Aumid = Native.WindowAumid(h) ?? Native.ProcessAumid(pid), Title = Native.Title(h), Minimized = Native.IsIconic(h) });
                 return true;
@@ -771,13 +784,20 @@ namespace Glass
             return list;
         }
 
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
+        [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr h);
+
+        // Like Windows' taskbar: never waits on the app (restoring a hung app froze Glass), brings up the app's open
+        // dialog (a Save box stayed behind its window), and taps Alt only when Windows refuses the front
         public static void Activate(IntPtr h)
         {
-            if (Native.IsIconic(h)) Native.ShowWindow(h, Native.SW_RESTORE);
-            // Alt tap lets us take the foreground from whatever app has it
+            if (Native.IsIconic(h)) ShowWindowAsync(h, Native.SW_RESTORE);
+            IntPtr popup = GetLastActivePopup(h);
+            IntPtr target = popup != IntPtr.Zero && Native.IsWindowVisible(popup) ? popup : h;
+            if (Native.SetForegroundWindow(target)) return;
             Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
             Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(h);
+            Native.SetForegroundWindow(target);
         }
 
         public static void Close(IntPtr h) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); } // WM_CLOSE
@@ -797,7 +817,27 @@ namespace Glass
             Hook(Native.EVENT_SYSTEM_MINIMIZESTART, Native.EVENT_SYSTEM_MINIMIZEEND);
             Hook(Native.EVENT_OBJECT_DESTROY, Native.EVENT_OBJECT_HIDE);
             Hook(Native.EVENT_OBJECT_CLOAKED, Native.EVENT_OBJECT_UNCLOAKED);
-            Hook(Native.EVENT_OBJECT_LOCATIONCHANGE, Native.EVENT_OBJECT_LOCATIONCHANGE); // maximize/resize: the dock hides at once
+            // Window moves (maximize/resize: the dock hides at once) from the app in front only, and none while a game is:
+            // hooked for every app, Windows woke Glass for every window and mouse move, the game's included
+            Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) FollowFront(); };
+            FollowFront();
+        }
+
+        static IntPtr moveHook;
+        static int movePid = -1;
+        static WinEventProc moveProc;
+
+        // (also every second from the menu bar: a game can go fullscreen without the front window changing)
+        public static void FollowFront()
+        {
+            int pid; Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
+            if (pid != 0 && Glass.Focus.Gaming()) pid = 0; // 0: no hook
+            if (pid == movePid) return;
+            movePid = pid;
+            if (moveHook != IntPtr.Zero) { Native.UnhookWinEvent(moveHook); moveHook = IntPtr.Zero; }
+            if (pid == 0) return;
+            if (moveProc == null) moveProc = (hook, ev, h, obj, child, thread, time) => { if (obj == 0 && child == 0 && h != IntPtr.Zero && Raised != null) Raised(ev, h); };
+            moveHook = Native.SetWinEventHook(Native.EVENT_OBJECT_LOCATIONCHANGE, Native.EVENT_OBJECT_LOCATIONCHANGE, IntPtr.Zero, moveProc, pid, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
         }
 
         static void Hook(int min, int max)
@@ -811,7 +851,12 @@ namespace Glass
             hooks.Add(Native.SetWinEventHook(min, max, IntPtr.Zero, p, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS));
         }
 
-        public static void Stop() { foreach (IntPtr h in hooks) Native.UnhookWinEvent(h); hooks.Clear(); }
+        public static void Stop()
+        {
+            foreach (IntPtr h in hooks) Native.UnhookWinEvent(h);
+            hooks.Clear();
+            if (moveHook != IntPtr.Zero) { Native.UnhookWinEvent(moveHook); moveHook = IntPtr.Zero; movePid = -1; }
+        }
     }
 
     // ---------------------------------------------------------------- hotkeys
@@ -862,7 +907,9 @@ namespace Glass
             }
             actions[id] = a;
             keys[id] = new[] { mods, vk };
-            return paused || Native.RegisterHotKey(sink.Handle, id, mods | 0x4000, vk); // MOD_NOREPEAT
+            if (paused) return true;
+            Take(id); // (taken by another app at start: tried again with the others, every 2 s)
+            return !lost.Contains(id);
         }
 
         public static void Clear() { if (sink != null) foreach (int id in actions.Keys) Native.UnregisterHotKey(sink.Handle, id); }
@@ -890,6 +937,7 @@ namespace Glass
         {
             if (args.Length >= 2 && args[0] == "--drag") { DragOut.Run(args[1]); return; } // the drag helper (DragOut.cs), running as you
             if (args.Length >= 2 && args[0] == "--trash") { DragOut.Recycle(args[1]); return; } // the Trash helper, running as you
+            if (args.Length >= 3 && args[0] == "--toast") { Toasts.Run(args[1], args[2], args.Length > 3 ? args[3] : null); return; } // a notification's click or button, run as you (Toasts.cs)
             if (args.Length >= 2 && args[0] == "--do") { DesktopMenu.Send(args[1]); return; } // desktop right-click (Nilesoft): hand the verb to the running Glass
             bool fresh;
             single = new Mutex(true, args.Length >= 2 && args[0] == "--shot" ? "Local\\GlassShot" : "Local\\GlassDesktop", out fresh); // shots can run next to the live copy
@@ -926,7 +974,7 @@ namespace Glass
             if (MenuBar.Current != null) Notify.Start(); // macOS-style banners and Notification Center
             else Notify.Stop(); // (no Glass banners: Windows' own back on, even ones a killed Glass left off)
             if (Settings.On("minimize_fx", true)) MinimizeFx.Start();
-            else MinimizeFx.SetWindowFx(true); // WindowFX does minimize/restore again
+            else MinimizeFx.SetWindowFx(true); // WindowFX's own minimize/restore back, if a killed Glass left them off
             // (not over a game: a full-screen Glass window taking the foreground can knock it out of fullscreen)
             Hotkeys.Add(1, 0x1, 0x20, () => { if (Glass.Focus.GameHold() == null) Spotlight.Toggle(); }); // Alt+Space
             Hotkeys.Add(2, 0x1, 0x70, () => { if (Glass.Focus.GameHold() == null) Launchpad.Toggle(); }); // Alt+F1 (also NVIDIA's screenshot key)
@@ -956,9 +1004,12 @@ namespace Glass
 
             // Keep memory low between uses: Windows takes back unused pages after things settle
             var trim = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
+            int skipped = 0;
             trim.Tick += (s, e) =>
             {
-                if (Busy) return;
+                if (Busy || Glass.Focus.Gaming()) return; // (a full collection mid-game can hitch it)
+                if (Native.IdleSeconds() < 60 && ++skipped < 4) return; // (nor while you type or scroll: up to 8 min later)
+                skipped = 0;
                 // Icon reads leave big temporary buffers (256 KB each); compact them away before trimming
                 System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
                 GC.Collect();
@@ -1025,7 +1076,7 @@ namespace Glass
                 {
                     case "magnify": Glass.Dock.Magnify = on; break;
                     case "highlights": GlassWindow.Highlights = on; break;
-                    case "minimize_fx": if (on) MinimizeFx.Start(); else { MinimizeFx.Stop(); MinimizeFx.SetWindowFx(true); } break;
+                    case "minimize_fx": if (on) MinimizeFx.Start(); else MinimizeFx.Stop(); break;
                     case "widgets":
                         if (on && Widgets == null) { Widgets = new Widgets(); Widgets.Start(); }
                         else if (Widgets != null) Widgets.ShowAll(on);

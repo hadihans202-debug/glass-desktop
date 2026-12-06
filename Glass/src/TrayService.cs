@@ -23,6 +23,7 @@ namespace Glass
         public BitmapSource Image;
         public string Tip = "";
         public bool Hidden;
+        public bool ShowTip = true; // NIF_SHOWTIP: the standard tooltip (version 4 apps without it draw their own card on hover)
         public int Pid;
         public string Exe; // full path of the app that owns it
         public string Key { get { return Guid != Guid.Empty ? Guid.ToString() : Hwnd.ToInt64() + ":" + Id; } }
@@ -42,6 +43,13 @@ namespace Glass
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct WNDCLASSEX { public int cbSize, style; public WndProc lpfnWndProc; public int cbClsExtra, cbWndExtra; public IntPtr hInstance, hIcon, hCursor, hbrBackground; public string lpszMenuName, lpszClassName; public IntPtr hIconSm; }
         [StructLayout(LayoutKind.Sequential)] struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
+        // An app's SHAppBarMessage (WM_COPYDATA 0) and Shell_NotifyIconGetRect (WM_COPYDATA 3), as Explorer receives them
+        [StructLayout(LayoutKind.Sequential)] struct APPBARDATAV2 { public int cbSize; public uint hWnd, uCallbackMessage, uEdge; public RECT rc; public long lParam; }
+        [StructLayout(LayoutKind.Sequential)] struct APPBARMSGDATAV3 { public APPBARDATAV2 abd; public int dwMessage, pad1; public long hSharedMemory; public int dwSourceProcessId, pad2; }
+        [StructLayout(LayoutKind.Sequential)] struct WINNOTIFYICONIDENTIFIER { public int dwMagic, dwMessage, cbSize, pad; public uint hWnd, uID; public Guid guidItem; }
+        [DllImport("shlwapi.dll")] static extern IntPtr SHLockShared(IntPtr h, uint pid);
+        [DllImport("shlwapi.dll")] static extern bool SHUnlockShared(IntPtr p);
+        [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public int message; public IntPtr wParam, lParam; public int time; public POINT pt; }
 
         // What Shell_NotifyIcon sends (same layout from 32- and 64-bit apps: handles travel as 32-bit values)
@@ -131,8 +139,22 @@ namespace Glass
         }
 
         // Ours must be the first "Shell_TrayWnd" in Z-order (that's the one apps find)
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr h, string name, IntPtr v);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetProp(IntPtr h, string name);
+
+        // Apps' ITaskbarList calls (progress bars, badges, MarkFullscreenWindow: how browsers and players say they're
+        // fullscreen) look up "TaskbandHWND" on the first Shell_TrayWnd, which is ours: point it at Explorer's (as ManagedShell)
+        static void LendTaskband()
+        {
+            IntPtr ex = Explorer();
+            if (window == IntPtr.Zero || ex == IntPtr.Zero) return;
+            IntPtr band = GetProp(ex, "TaskbandHWND");
+            if (band != IntPtr.Zero && GetProp(window, "TaskbandHWND") != band) SetProp(window, "TaskbandHWND", band);
+        }
+
         public static void KeepOnTop()
         {
+            LendTaskband();
             if (window != IntPtr.Zero) Native.SetWindowPos(window, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         }
 
@@ -165,11 +187,18 @@ namespace Glass
                 {
                     var cds = (COPYDATASTRUCT)Marshal.PtrToStructure(l, typeof(COPYDATASTRUCT));
                     if (cds.dwData.ToInt64() == 1 && cds.cbData >= 24) Read(cds.lpData, cds.cbData); // 1 = Shell_NotifyIcon
+                    IntPtr mine;
+                    if (Answer(cds, out mine)) return mine;
                     IntPtr r;
                     IntPtr explorer = Explorer();
                     if (explorer != IntPtr.Zero && SendMessageTimeout(explorer, msg, w, l, 0x2, 3000, out r) != IntPtr.Zero) return r; // SMTO_ABORTIFHUNG
                     return new IntPtr(1);
                 }
+                // Sized to the bar now: if anything shows it, it would swallow the menu bar's clicks (Cairo #287)
+                if (msg == 0x47 && (Native.GetWindowLong(h, Native.GWL_STYLE) & 0x10000000) != 0) // WM_WINDOWPOSCHANGED, WS_VISIBLE
+                    Native.SetWindowLong(h, Native.GWL_STYLE, Native.GetWindowLong(h, Native.GWL_STYLE) & ~0x10000000);
+                // WM_USER+372 is posted: sent, it put Explorer into a crash loop after a restart (RetroBar #942, ManagedShell #113)
+                if (msg == 0x400 + 372) { IntPtr ex = Explorer(); if (ex != IntPtr.Zero) Native.PostMessage(ex, msg, w, l); return IntPtr.Zero; }
                 // Anything else meant for the taskbar (commands, app bar notices) goes to Explorer as it is
                 if (msg == 0x111 || (msg >= 0x400 && msg < 0xC000))
                 {
@@ -180,6 +209,93 @@ namespace Glass
             }
             catch (Exception e) { Log.Write(e); }
             return DefWindowProc(h, msg, w, l);
+        }
+
+        // Where apps are told the taskbar and their icons are: the menu bar at the top (physical px). Explorer's answer
+        // described its hidden taskbar at the bottom, so menus that place themselves by it (Steam's) opened under the bar.
+        // Ours is also sized to the bar (still never shown): apps that just read the "Shell_TrayWnd" rect learn it too.
+        static RECT host;
+        static readonly Dictionary<long, RECT> placed = new Dictionary<long, RECT>(); // icon -> its spot on the bar (locked)
+        static long IconKey(uint hwnd, uint id) { return ((long)hwnd << 32) | id; }
+
+        public static void SetHost(RECT bar)
+        {
+            host = bar;
+            if (window != IntPtr.Zero) Native.SetWindowPos(window, Native.HWND_TOPMOST, bar.Left, bar.Top, bar.Width, bar.Height, Native.SWP_NOACTIVATE);
+        }
+
+        public static void Place(TrayIcon t, RECT r) { lock (placed) placed[IconKey((uint)t.Hwnd.ToInt64(), t.Id)] = r; }
+
+        // (on the tray thread) questions answered here, as ManagedShell does; false: it goes to Explorer as before
+        static bool Answer(COPYDATASTRUCT cds, out IntPtr result)
+        {
+            result = IntPtr.Zero;
+            long kind = cds.dwData.ToInt64();
+            if (kind == 0 && host.Width > 0 && cds.cbData == Marshal.SizeOf(typeof(APPBARMSGDATAV3)))
+            {
+                var amd = (APPBARMSGDATAV3)Marshal.PtrToStructure(cds.lpData, typeof(APPBARMSGDATAV3));
+                switch (amd.dwMessage)
+                {
+                    case 5: // ABM_GETTASKBARPOS: the menu bar at the top
+                        IntPtr p = SHLockShared(new IntPtr(amd.hSharedMemory), (uint)amd.dwSourceProcessId);
+                        if (p == IntPtr.Zero) return false;
+                        try
+                        {
+                            var abd = (APPBARDATAV2)Marshal.PtrToStructure(p, typeof(APPBARDATAV2));
+                            abd.rc = host;
+                            abd.uEdge = 1; // ABE_TOP
+                            Marshal.StructureToPtr(abd, p, false);
+                        }
+                        finally { SHUnlockShared(p); }
+                        result = new IntPtr(1);
+                        return true;
+                    case 4: // ABM_GETSTATE: "always on top", not Explorer's auto-hide (browsers left a gap at the edge when maximized)
+                        if (amd.abd.hWnd == (uint)Explorer().ToInt64()) return false; // asked about Explorer's own bar: its real state
+                        result = new IntPtr(2);
+                        return true;
+                    case 7: case 11: // ABM_GETAUTOHIDEBAR(EX): there is none
+                        return true;
+                    case 6: case 9: // ABM_ACTIVATE / ABM_WINDOWPOSCHANGED: passed on, they raised Explorer's hidden taskbar
+                        result = new IntPtr(1);
+                        return true;
+                }
+                return false;
+            }
+            if (kind == 3 && cds.cbData >= Marshal.SizeOf(typeof(WINNOTIFYICONIDENTIFIER)))
+            {
+                var id = (WINNOTIFYICONIDENTIFIER)Marshal.PtrToStructure(cds.lpData, typeof(WINNOTIFYICONIDENTIFIER));
+                RECT r;
+                bool known;
+                lock (placed) known = placed.TryGetValue(IconKey(id.hWnd, id.uID), out r);
+                if (!known) return false;
+                // 1: its top-left corner, 2: its size (as Explorer answers)
+                if (id.dwMessage == 1) { result = new IntPtr((r.Top << 16) | (r.Left & 0xFFFF)); return true; }
+                if (id.dwMessage == 2) { result = new IntPtr((r.Height << 16) | (r.Width & 0xFFFF)); return true; }
+            }
+            return false;
+        }
+
+        // Self-check: the layouts match what Windows sends (64 / 40 bytes) and a placed icon's corner and size come back packed
+        public static string AnswerCheck()
+        {
+            var t = new TrayIcon { Hwnd = new IntPtr(0x1234), Id = 7 };
+            Place(t, new RECT { Left = 2500, Top = 0, Right = 2546, Bottom = 54 });
+            var id = new WINNOTIFYICONIDENTIFIER { dwMagic = 0x34753423, dwMessage = 1, cbSize = Marshal.SizeOf(typeof(WINNOTIFYICONIDENTIFIER)), hWnd = 0x1234, uID = 7 };
+            IntPtr mem = Marshal.AllocHGlobal(id.cbSize);
+            try
+            {
+                Marshal.StructureToPtr(id, mem, false);
+                var cds = new COPYDATASTRUCT { dwData = new IntPtr(3), cbData = id.cbSize, lpData = mem };
+                IntPtr r1, r2;
+                Answer(cds, out r1);
+                id.dwMessage = 2; Marshal.StructureToPtr(id, mem, false);
+                Answer(cds, out r2);
+                long corner = r1.ToInt64(), size = r2.ToInt64();
+                bool ok = Marshal.SizeOf(typeof(APPBARMSGDATAV3)) == 64 && id.cbSize == 40 && corner == 2500 && size == ((54L << 16) | 46);
+                bool tips = DrawsOwnTip(new TrayIcon { Version = 4, ShowTip = false }) && !DrawsOwnTip(new TrayIcon { Version = 4 }) && !DrawsOwnTip(new TrayIcon { Version = 3, ShowTip = false });
+                return (ok && tips ? "PASS" : "FAIL") + " tray answers: taskbar position and icon rect layouts, icon corner and size, own hover cards";
+            }
+            finally { Marshal.FreeHGlobal(mem); lock (placed) placed.Remove(IconKey(0x1234, 7)); }
         }
 
         // NIM_ADD 0, NIM_MODIFY 1, NIM_DELETE 2, NIM_SETVERSION 4
@@ -298,6 +414,7 @@ namespace Glass
                 if ((flags & 0x1) != 0) t.Callback = cb; // NIF_MESSAGE
                 if (img != null) t.Image = img;
                 if (tip != null) t.Tip = tip;
+                if ((flags & 0x80) != 0) t.ShowTip = true; else if (message == 0) t.ShowTip = false; // (a modify may leave the flag out)
                 if (hidden.HasValue) t.Hidden = hidden.Value;
             }
             // Icons whose app has gone (crashed without removing them)
@@ -333,26 +450,52 @@ namespace Glass
         public static bool Click(TrayIcon t, bool right, POINT at, bool twice = false)
         {
             if (t.Callback < 0x400 || !Native.IsWindow(t.Hwnd)) return false;
+            if (hoverWait != null) hoverWait.Stop(); // (its hover tip doesn't pop up over the menu it opens)
             Native.AllowSetForegroundWindow(t.Pid); // lets the app bring up its window or menu
             int down = right ? 0x204 : twice ? 0x203 : 0x201, up = right ? 0x205 : 0x202;
-            if (t.Version >= 4)
-            {
-                IntPtr wp = new IntPtr((at.Y << 16) | (at.X & 0xFFFF));
-                Post(t, wp, down, t.Id);
-                Post(t, wp, up, t.Id);
-                Post(t, wp, right ? 0x7B : 0x400, t.Id); // WM_CONTEXTMENU / NIN_SELECT
-            }
-            else
-            {
-                Native.PostMessage(t.Hwnd, (int)t.Callback, new IntPtr(t.Id), new IntPtr(down));
-                Native.PostMessage(t.Hwnd, (int)t.Callback, new IntPtr(t.Id), new IntPtr(up));
-            }
+            Send(t, at, down);
+            Send(t, at, up);
+            // NIN_SELECT / WM_CONTEXTMENU follow for version 3 too (Explorer does; apps waiting for them needed a double
+            // click or ignored right click), but not after a double-click: an app opening on NIN_SELECT shut again
+            if (t.Version >= 3 && !twice) Send(t, at, right ? 0x7B : 0x400);
             return true;
         }
 
-        static void Post(TrayIcon t, IntPtr wp, int msg, uint id)
+        // Hovering an icon, as Explorer does: an app drawing its own hover card (version 4 without the standard tooltip) is
+        // told to open / close it (NIN_POPUPOPEN / NIN_POPUPCLOSE); the rest get a mouse move (some refresh their tooltip then)
+        public static void Hover(TrayIcon t, POINT at, bool enter)
         {
-            Native.PostMessage(t.Hwnd, (int)t.Callback, wp, new IntPtr(((int)id << 16) | (msg & 0xFFFF)));
+            if (t.Callback < 0x400 || !Native.IsWindow(t.Hwnd)) return;
+            if (!DrawsOwnTip(t)) { if (enter) Send(t, at, 0x200); return; }
+            // As Explorer: the app's own tip opens once the mouse rests on it (the hover time), and closes only if it opened
+            if (enter)
+            {
+                hovered = t; hoverAt = at;
+                if (hoverWait == null)
+                {
+                    hoverWait = new System.Windows.Threading.DispatcherTimer();
+                    hoverWait.Tick += (s, e) => { hoverWait.Stop(); if (hovered != null && Native.IsWindow(hovered.Hwnd)) { tipOpen = hovered; Send(tipOpen, hoverAt, 0x406); } };
+                }
+                hoverWait.Interval = SystemParameters.MouseHoverTime;
+                hoverWait.Stop(); hoverWait.Start();
+                return;
+            }
+            if (hovered == t) { hovered = null; hoverWait.Stop(); }
+            if (tipOpen == t) { tipOpen = null; Send(t, at, 0x407); }
+        }
+
+        static System.Windows.Threading.DispatcherTimer hoverWait;
+        static TrayIcon hovered, tipOpen; // the icon under the mouse; the one whose tip was opened (NIN_POPUPOPEN)
+        static POINT hoverAt;
+
+        public static bool DrawsOwnTip(TrayIcon t) { return t.Version >= 4 && !t.ShowTip; }
+
+        // Version 4: the point in wParam, message and icon id in lParam; older: the id in wParam, the message in lParam.
+        // SendNotifyMessage like Explorer: handled ahead of the app's queued input, without waiting on it.
+        static void Send(TrayIcon t, POINT at, int msg)
+        {
+            if (t.Version >= 4) SendNotifyMessage(t.Hwnd, (int)t.Callback, new IntPtr((at.Y << 16) | (at.X & 0xFFFF)), new IntPtr(((int)t.Id << 16) | (msg & 0xFFFF)));
+            else SendNotifyMessage(t.Hwnd, (int)t.Callback, new IntPtr(t.Id), new IntPtr(msg));
         }
     }
 
@@ -362,13 +505,25 @@ namespace Glass
     {
         static bool on;
         static System.Windows.Threading.DispatcherTimer timer;
+        static IntPtr lastFront; // the last window in front that isn't the taskbar
 
         public static void Hide()
         {
             on = true;
+            AutoHide(true);
             Apply();
             if (timer != null) { timer.Start(); return; } // switched back on: the watcher below is already there
-            Events.Raised += (ev, h) => { if (on && ev == Native.EVENT_OBJECT_SHOW && IsTaskbar(h)) Native.ShowWindow(h, 0); };
+            Events.Raised += (ev, h) =>
+            {
+                if (!on) return;
+                if (ev == Native.EVENT_SYSTEM_FOREGROUND)
+                {
+                    IntPtr f = Native.GetForegroundWindow();
+                    if (f != IntPtr.Zero && !IsTaskbar(f)) lastFront = f;
+                    else if (f != IntPtr.Zero && !Native.IsWindowVisible(f)) GiveFront("the hidden taskbar took the front");
+                }
+                else if (ev == Native.EVENT_OBJECT_SHOW && IsTaskbar(h)) HideBar(h);
+            };
             timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             timer.Tick += (s, e) => Apply();
             timer.Start();
@@ -379,13 +534,66 @@ namespace Glass
             if (!on) return;
             on = false;
             if (timer != null) timer.Stop();
+            AutoHide(false);
             foreach (IntPtr h in Bars()) Native.ShowWindow(h, 8); // SW_SHOWNA
         }
 
         static void Apply()
         {
             if (!on) return;
-            foreach (IntPtr h in Bars()) if (Native.IsWindowVisible(h)) Native.ShowWindow(h, 0); // SW_HIDE
+            foreach (IntPtr h in Bars()) if (Native.IsWindowVisible(h)) HideBar(h);
+        }
+
+        // Explorer shows the taskbar again, and can give it the front, when an app flashes for attention (a Discord or
+        // WhatsApp message). Hidden while it had the front, nothing was left in front: a game stood frozen with the cursor
+        // showing until clicked. The front goes straight back to where it was (allowed: nobody has it then).
+        // Like Seelen UI: the front moves off the taskbar first (Explorer keeps a focused taskbar up), then it's hidden.
+        // Like ManagedShell: sunk to the bottom and hidden without activating anything (SW_HIDE activates another window).
+        static void HideBar(IntPtr h)
+        {
+            if (Native.GetForegroundWindow() == h) GiveFront("the taskbar had the front");
+            // 0x80: SWP_HIDEWINDOW; 0x4000: SWP_ASYNCWINDOWPOS, Glass never waits on a busy Explorer (Seelen UI hides with ShowWindowAsync)
+            Native.SetWindowPos(h, Native.HWND_BOTTOM, 0, 0, 0, 0, 0x4000 | 0x80 | Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            if (Native.GetForegroundWindow() == IntPtr.Zero) GiveFront("nothing was in front after hiding the taskbar");
+        }
+
+        // Back to the window that had the front (the game). Always allowed once nobody has it (after the hide); while the
+        // taskbar has it Windows may refuse, and then the hide that follows leaves nobody and the second try works.
+        // (No AttachThreadInput to Explorer's thread: Seelen UI #2046, it hung forever on this Windows build.) Logged.
+        static void GiveFront(string why)
+        {
+            if (lastFront == IntPtr.Zero || !Native.IsWindowVisible(lastFront) || Native.IsIconic(lastFront)) return;
+            bool ok = Native.SetForegroundWindow(lastFront);
+            Log.Write(why + ": gave it back" + (ok ? "" : " (Windows refused)"));
+        }
+
+        // Explorer's taskbar on auto-hide while Glass runs (as Seelen UI and ManagedShell do): Explorer has less reason to
+        // bring it up and give it the front when an app flashes. Set only if it was off (setting it again makes Explorer
+        // show the bar); remembered in Glass's settings, so after a crash the next quit still puts it back.
+        static void AutoHide(bool hide)
+        {
+            try
+            {
+                IntPtr bar = TrayService.Explorer();
+                if (bar == IntPtr.Zero) return;
+                var d = new APPBARDATA { cbSize = Marshal.SizeOf(typeof(APPBARDATA)), hWnd = bar };
+                if (hide)
+                {
+                    int state = 0;
+                    TrayService.Aside(() => state = Native.SHAppBarMessage(4, ref d)); // ABM_GETSTATE
+                    if ((state & 1) != 0) return; // already auto-hide (yours, or ours from before a crash)
+                    Settings.Set("taskbar_autohide_ours", "1");
+                    d.lParam = new IntPtr(1); // ABS_AUTOHIDE
+                }
+                else
+                {
+                    if (Settings.Get("taskbar_autohide_ours", "") != "1") return; // it was yours: left as it is
+                    Settings.Set("taskbar_autohide_ours", "");
+                    d.lParam = new IntPtr(2); // ABS_ALWAYSONTOP: as it was
+                }
+                TrayService.Aside(() => Native.SHAppBarMessage(10, ref d)); // ABM_SETSTATE
+            }
+            catch (Exception e) { Log.Write(e); }
         }
 
         static bool IsTaskbar(IntPtr h)

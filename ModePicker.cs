@@ -91,6 +91,34 @@ static class Native
         return GetLastInputInfo(ref li) ? (int)(((uint)Environment.TickCount - li.Time) / 1000) : 0;
     }
 
+    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int pad, out PadState state);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PadState { public uint Packet; public ushort Buttons; public byte LeftTrigger, RightTrigger; public short LX, LY, RX, RY; }
+
+    static readonly uint[] padPackets = new uint[4];
+    static bool noPads;
+
+    // True if a game controller was used since the last call (Windows' idle time ignores controllers)
+    public static bool PadUsed()
+    {
+        if (noPads) return false;
+        bool used = false;
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                PadState s;
+                if (XInputGetState(i, out s) != 0) continue; // not connected
+                if (s.Packet != padPackets[i]) used = true;
+                padPackets[i] = s.Packet;
+            }
+        }
+        catch (DllNotFoundException) { noPads = true; }
+        catch (EntryPointNotFoundException) { noPads = true; }
+        return used;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct PowerThrottling { public uint Version, ControlMask, StateMask; }
 
@@ -499,6 +527,13 @@ static class GHelper
         }
     }
 
+    // A mode plus a GPU mode; in Ultimate (gpu_mode 2) only the mode, as Standard/Eco from there asks to restart
+    public static void ModeAndGpu(int mode, byte gpu)
+    {
+        if (ConfigInt("gpu_mode", -1) == 2) Hotkeys(ModeKey(mode));
+        else Hotkeys(ModeKey(mode), gpu);
+    }
+
     // Sets the primary display to 60 Hz at its current resolution, if it supports it
     public static void Set60Hz()
     {
@@ -630,7 +665,8 @@ class Hog
     public string Name, Label, Path;
     public double Cpu;     // % of the whole CPU
     public double Bytes;   // private memory, all its processes together
-    public bool Closable;  // a normal app in your session, not part of Windows
+    public bool Closable;  // a normal windowed app in your session, not part of Windows
+    public bool Background; // a normal app in your session with no window (OBS recording, Discord in the tray)
 }
 
 // Finds the app using the most CPU between two snapshots
@@ -691,7 +727,8 @@ static class Hogs
         {
             try
             {
-                if (p.SessionId != 0 && !Protected.Contains(name)) hog.Closable = true;
+                // Only apps with a window: tray apps (OBS recording, Discord) can't ask to save, so closing would kill them
+                if (p.SessionId != 0 && !Protected.Contains(name)) { if (p.MainWindowHandle != IntPtr.Zero) hog.Closable = true; else hog.Background = true; }
                 if (hog.Path == null)
                 {
                     ProcessModule main = p.MainModule;
@@ -735,16 +772,14 @@ static class Hogs
         return hogs;
     }
 
-    // Asks windowed apps to close (they can still ask to save); background-only apps are ended
+    // Asks the app's windows to close (it can still ask to save); never ends it
     public static void Close(string name)
     {
-        Process[] ps = Process.GetProcessesByName(name);
-        bool windowed = false;
-        foreach (Process p in ps)
-            try { if (p.MainWindowHandle != IntPtr.Zero) { windowed = true; p.CloseMainWindow(); } } catch { }
-        if (!windowed)
-            foreach (Process p in ps) try { p.Kill(); } catch { }
-        foreach (Process p in ps) p.Dispose();
+        foreach (Process p in Process.GetProcessesByName(name))
+        {
+            try { if (p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow(); } catch { }
+            p.Dispose();
+        }
     }
 }
 
@@ -1654,24 +1689,41 @@ static class Tweaks
         catch { return 60; }
     }
 
+    static int lockOff = -1; // the value powercfg is writing in the background, so the switch shows it right away
+    // One powercfg write at a time, each with the switch's latest position: two quick clicks can't land out of order
+    static readonly object powerGate = new object();
+
     // OLED care: the lock screen is a still image, so it turns off a minute after you lock (never while you're using it)
     public static bool ScreenOffAfterLock
     {
-        get { int s = LockScreenSeconds(); return s > 0 && s <= 120; }
+        get { if (lockOff >= 0) return lockOff == 1; int s = LockScreenSeconds(); return s > 0 && s <= 120; }
         set
         {
-            // Off = the lock screen stays on as long as the normal screen timeout (plugged in / battery)
-            string ac = "60", dc = "60";
-            if (!value)
+            lockOff = value ? 1 : 0;
+            Bg.Run(() =>
             {
-                string q = Powercfg("/q SCHEME_CURRENT SUB_VIDEO VIDEOIDLE");
-                Match a = Regex.Match(q, "AC Power Setting Index:\\s*0x([0-9a-fA-F]+)"), d = Regex.Match(q, "DC Power Setting Index:\\s*0x([0-9a-fA-F]+)");
-                ac = a.Success ? Convert.ToInt64(a.Groups[1].Value, 16).ToString() : "600";
-                dc = d.Success ? Convert.ToInt64(d.Groups[1].Value, 16).ToString() : "300";
-            }
-            Powercfg("/setacvalueindex SCHEME_CURRENT SUB_VIDEO VIDEOCONLOCK " + ac);
-            Powercfg("/setdcvalueindex SCHEME_CURRENT SUB_VIDEO VIDEOCONLOCK " + dc);
-            Powercfg("/setactive SCHEME_CURRENT");
+                lock (powerGate)
+                {
+                    int want = lockOff;
+                    if (want < 0) return; // (an earlier run already wrote the latest)
+                    try
+                    {
+                        // Off = the lock screen stays on as long as the normal screen timeout (plugged in / battery)
+                        string ac = "60", dc = "60";
+                        if (want == 0)
+                        {
+                            string q = Powercfg("/q SCHEME_CURRENT SUB_VIDEO VIDEOIDLE");
+                            Match a = Regex.Match(q, "AC Power Setting Index:\\s*0x([0-9a-fA-F]+)"), d = Regex.Match(q, "DC Power Setting Index:\\s*0x([0-9a-fA-F]+)");
+                            ac = a.Success ? Convert.ToInt64(a.Groups[1].Value, 16).ToString() : "600";
+                            dc = d.Success ? Convert.ToInt64(d.Groups[1].Value, 16).ToString() : "300";
+                        }
+                        Powercfg("/setacvalueindex SCHEME_CURRENT SUB_VIDEO VIDEOCONLOCK " + ac);
+                        Powercfg("/setdcvalueindex SCHEME_CURRENT SUB_VIDEO VIDEOCONLOCK " + dc);
+                        Powercfg("/setactive SCHEME_CURRENT");
+                    }
+                    finally { Interlocked.CompareExchange(ref lockOff, -1, want); } // (clicked again meanwhile: that run writes it)
+                }
+            });
         }
     }
 
@@ -1693,28 +1745,52 @@ static class Tweaks
     // tab and the "Optimized" popup don't wait for it on the UI thread)
     static int hibernate = -1;
     static DateTime hibernateAt;
+    static bool hibernateReading;
+    static int hibernateWant = -1; // switched, not yet written
+
+    static void ReadHibernate()
+    {
+        lock (powerGate)
+        {
+            Match m = Regex.Match(Powercfg("/q SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE"), "DC Power Setting Index:\\s*0x([0-9a-fA-F]+)");
+            long v = m.Success ? Convert.ToInt64(m.Groups[1].Value, 16) : 0;
+            if (hibernateWant >= 0) return; // (a newer switch is about to be written: keep showing it)
+            hibernate = v > 0 && v < 0x7FFFFFFF ? 1 : 0;
+            hibernateAt = DateTime.UtcNow;
+        }
+    }
 
     public static bool HibernateAfterSleep
     {
         get
         {
-            if (hibernate >= 0 && DateTime.UtcNow - hibernateAt < TimeSpan.FromMinutes(5)) return hibernate == 1;
-            Match m = Regex.Match(Powercfg("/q SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE"), "DC Power Setting Index:\\s*0x([0-9a-fA-F]+)");
-            long v = m.Success ? Convert.ToInt64(m.Groups[1].Value, 16) : 0;
-            hibernate = v > 0 && v < 0x7FFFFFFF ? 1 : 0;
-            hibernateAt = DateTime.UtcNow;
+            if (hibernate < 0) ReadHibernate(); // only if asked before Warm's read finished
+            else if (DateTime.UtcNow - hibernateAt >= TimeSpan.FromMinutes(5) && !hibernateReading)
+            {
+                // Stale: answer with the kept value now, fresh one next time
+                hibernateReading = true;
+                Bg.Run(() => { try { ReadHibernate(); } finally { hibernateReading = false; } });
+            }
             return hibernate == 1;
         }
         set
         {
-            Powercfg("/setdcvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE " + (value ? 10800 : 0));
-            Powercfg("/setactive SCHEME_CURRENT");
-            hibernate = value ? 1 : 0;
+            hibernate = hibernateWant = value ? 1 : 0;
             hibernateAt = DateTime.UtcNow;
+            Bg.Run(() =>
+            {
+                lock (powerGate)
+                {
+                    int want = Interlocked.Exchange(ref hibernateWant, -1);
+                    if (want < 0) return; // (an earlier run already wrote the latest)
+                    Powercfg("/setdcvalueindex SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE " + (want == 1 ? 10800 : 0));
+                    Powercfg("/setactive SCHEME_CURRENT");
+                }
+            });
         }
     }
 
-    public static void Warm() { Bg.Run(() => { bool unused = HibernateAfterSleep; }); }
+    public static void Warm() { Bg.Run(ReadHibernate); }
 }
 
 // Windows' own accent colour follows the mode (Start, switches, highlights); window title bars stay plain.
@@ -2367,7 +2443,7 @@ static class Snippets
             Msg msg;
             while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { }
             UnhookWindowsHookEx(hook);
-        }) { IsBackground = true, Name = "Snippets" };
+        }) { IsBackground = true, Name = "Snippets", Priority = ThreadPriority.Highest }; // Windows drops a hook that answers too slowly when a game fills the CPU
         thread.Start();
     }
 
@@ -2630,13 +2706,6 @@ static class Ui
     {
         TextRenderer.DrawText(g, text, font, box, color,
             TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | extra);
-    }
-
-    // Up to as many lines as fit in the box
-    public static void DrawWrapped(Graphics g, string text, Font font, Color color, Rectangle box)
-    {
-        // (EndEllipsis would cut it to one line; TextBoxControl drops a last line that doesn't fully fit)
-        TextRenderer.DrawText(g, text, font, box, color, TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
     }
 
     // Value/label pairs ("48°C / CPU") in a row of cells; spark = recent CPU temperatures next to the first label.
@@ -4042,14 +4111,13 @@ static class ModePicker
         }
     }
 
-    static PickerForm deferred; // a non-urgent popup waiting for you to leave a fullscreen game
+    static readonly List<PickerForm> deferred = new List<PickerForm>(); // non-urgent popups waiting for you to leave a fullscreen game
 
     // Non-urgent popups wait until no game or video is fullscreen (checked every 30 s)
     static void Defer(PickerForm f)
     {
         if (!Native.FullscreenApp() && !Busy()) { Show(f); return; }
-        if (deferred != null) deferred.Dispose();
-        deferred = f;
+        deferred.Add(f);
     }
 
     static PickerForm Info(string overline, string heading, params Choice[] choices)
@@ -4062,7 +4130,7 @@ static class ModePicker
     static Choice UsbC()
     {
         return new Choice("", "Low-power charging", "Silent" + Dot + "Eco GPU" + Dot + "60 Hz" + Dot + "fits a 45 W USB-C charger", false,
-            () => { GHelper.Hotkeys(GHelper.ModeKey(2), GHelper.GpuEco); GHelper.Set60Hz(); });
+            () => { GHelper.ModeAndGpu(2, GHelper.GpuEco); GHelper.Set60Hz(); });
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -4117,16 +4185,16 @@ static class ModePicker
                 list.Add(new Choice("\uE821", "Work", "Cool and quiet" + Dot + "apps, browsing and calls", active == work,
                     () => GHelper.Hotkeys(GHelper.ModeKey(work))));
             list.Add(new Choice("\uE7FC", "Gaming", "Balanced at full power" + Dot + "RTX 4070 ready", active == 0,
-                () => GHelper.Hotkeys(GHelper.ModeKey(0), GHelper.GpuStandard)));
+                () => GHelper.ModeAndGpu(0, GHelper.GpuStandard)));
         }
         else
         {
             double mwh = Native.Battery().RemainingCapacity;
             // Eco too: after "Gaming on battery" the RTX 4070 would otherwise stay on and drain the battery
             var silent = new Choice("\uE708", "Silent", "Quiet fans" + Dot + "RTX off" + Dot + "browsing, video", active == 2,
-                () => GHelper.Hotkeys(GHelper.ModeKey(2), GHelper.GpuEco));
+                () => GHelper.ModeAndGpu(2, GHelper.GpuEco));
             var gaming = new Choice("\uE7FC", "Gaming on battery", "Balanced + RTX 4070 on" + Dot + "drains fast", active == 0,
-                () => GHelper.Hotkeys(GHelper.ModeKey(0), GHelper.GpuStandard));
+                () => GHelper.ModeAndGpu(0, GHelper.GpuStandard));
             silent.Estimate = BatteryStats.TimeLeft(mwh, 2, SilentWatts);
             gaming.Estimate = BatteryStats.TimeLeft(mwh, 0, GamingWatts);
             list.Add(silent);
@@ -4159,12 +4227,12 @@ static class ModePicker
         if (GHelper.ModeKey(maxBattery) != 0)
         {
             var max = new Choice("", "Max Battery", "Stretch what's left" + Dot + "fans off", active == maxBattery,
-                () => GHelper.Hotkeys(GHelper.ModeKey(maxBattery), GHelper.GpuEco));
+                () => GHelper.ModeAndGpu(maxBattery, GHelper.GpuEco));
             max.Estimate = BatteryStats.TimeLeft(remainingMwh, maxBattery, MaxBatteryWatts);
             choices.Add(max);
         }
         var silent = new Choice("", "Silent", "Quiet and efficient" + Dot + "smooth browsing", active == 2,
-            () => GHelper.Hotkeys(GHelper.ModeKey(2), GHelper.GpuEco));
+            () => GHelper.ModeAndGpu(2, GHelper.GpuEco));
         silent.Estimate = BatteryStats.TimeLeft(remainingMwh, 2, SilentWatts);
         choices.Add(silent);
         return new PickerForm("BATTERY LOW" + Dot + percent + "%", "Time to save power", choices.ToArray(), null, Ui.Amber, null);
@@ -4184,6 +4252,8 @@ static class ModePicker
             choices.Add(new Choice("", "Close " + hog.Label, "Using " + Math.Round(hog.Cpu) + "% of the CPU" + Dot + "you can save first", false,
                 () => Hogs.Close(name)));
         }
+        else if (hog != null && hog.Background)
+            choices.Add(new Choice("", hog.Label, "Background app at " + Math.Round(hog.Cpu) + "% CPU" + Dot + "close it from its tray icon", false, () => { }));
         else if (hog != null)
             choices.Add(new Choice("", hog.Label, "Windows task at " + Math.Round(hog.Cpu) + "% CPU" + Dot + "usually stops soon", false, () => { }));
         else
@@ -4742,12 +4812,15 @@ static class ModePicker
     static Dimmer dimmer;
     static int silentChecks;
     static System.Windows.Forms.Timer dimWatch;
+    static DateTime padAt; // last time a game controller was used
 
-    // Every 30 s: fullscreen, no mouse/keyboard for 10 minutes, and silent on 3 checks in a row (so a quiet movie scene doesn't count)
+    // Every 30 s: fullscreen, no mouse/keyboard/controller for 10 minutes, and silent on 3 checks in a row (so a quiet movie scene doesn't count)
     static void CheckDim()
     {
         if (dimmer != null) return;
-        bool paused = Feature.On("dim") && Native.IdleSeconds() >= 600 && Native.FullscreenApp() && !Audio.Playing();
+        if (Feature.On("dim") && Native.PadUsed()) padAt = DateTime.UtcNow;
+        bool paused = Feature.On("dim") && Native.IdleSeconds() >= 600 && DateTime.UtcNow - padAt >= TimeSpan.FromMinutes(10)
+            && Native.FullscreenApp() && !Audio.Playing();
         silentChecks = paused ? silentChecks + 1 : 0;
         if (silentChecks < 3) return;
         silentChecks = 0;
@@ -4760,7 +4833,7 @@ static class ModePicker
         {
             ticks++;
             // Back to normal the moment you're back: any input, leaving fullscreen, or sound (checked every 3 s)
-            if (Native.IdleSeconds() < 2 || !Native.FullscreenApp() || (ticks % 3 == 0 && Audio.Playing())) Undim();
+            if (Native.IdleSeconds() < 2 || Native.PadUsed() || !Native.FullscreenApp() || (ticks % 3 == 0 && Audio.Playing())) Undim();
         };
         dimWatch.Start();
     }
@@ -5289,13 +5362,13 @@ static class ModePicker
         else if (b.AcOnLine == 0)
         {
             if (Power.CalibStep == 2) return; // running it down on purpose
-            if (!warned20 && oldPct > 20 && pct <= 20) { warned20 = true; Show(LowBattery(pct, b.RemainingCapacity)); }
+            if (!warned20 && oldPct > 20 && pct <= 20) { warned20 = true; Defer(LowBattery(pct, b.RemainingCapacity)); }
             else if (!warned10 && oldPct > 10 && pct <= 10) { warned10 = true; Show(LowBattery(pct, b.RemainingCapacity)); }
         }
         else if (!warnedWeak && pct < oldPct && draining)
         {
             warnedWeak = true;
-            Show(WeakCharger(pct));
+            Defer(WeakCharger(pct));
         }
         RefreshTray();
     }
@@ -5320,11 +5393,11 @@ static class ModePicker
             else if (!Native.FullscreenApp()) Show(DownloadsDone());
         }
         if (!Busy()) CalibAdvance(false);
-        if (deferred != null && !Busy() && !Native.FullscreenApp())
+        if (deferred.Count > 0 && !Busy() && !Native.FullscreenApp())
         {
-            PickerForm f = deferred;
-            deferred = null;
-            Show(f);
+            var waiting = deferred.ToArray();
+            deferred.Clear();
+            foreach (PickerForm f in waiting) Show(f);
         }
         CheckHeat(lastTemp);
         CheckMemory();
@@ -5633,7 +5706,7 @@ static class ModePicker
             {
                 EventWaitHandle gamingAsk = GamingEvent(@"Local\ModePickerGaming");
                 ThreadPool.RegisterWaitForSingleObject(gamingAsk, (o, timedOut) =>
-                    sync.BeginInvoke(new Action(() => GHelper.Hotkeys(GHelper.ModeKey(0), GHelper.GpuStandard))), null, -1, false);
+                    sync.BeginInvoke(new Action(() => GHelper.ModeAndGpu(0, GHelper.GpuStandard))), null, -1, false);
             }
             catch (Exception e) { Log.Write(e); }
             var settle = new System.Windows.Forms.Timer { Interval = 800 };

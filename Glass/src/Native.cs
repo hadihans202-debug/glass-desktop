@@ -328,7 +328,7 @@ namespace Glass
 
         // A window's own AppUserModelID: how the taskbar groups windows (Chrome sets "Chrome", for example)
         [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        interface IPropertyStore
+        internal interface IPropertyStore // (also used by JumpLists.cs and Toasts.cs)
         {
             [PreserveSig] int GetCount(out uint n);
             [PreserveSig] int GetAt(uint i, out PropKey key);
@@ -336,11 +336,11 @@ namespace Glass
             [PreserveSig] int SetValue(ref PropKey key, ref PropVariant v);
             [PreserveSig] int Commit();
         }
-        [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid Fmtid; public int Pid; }
+        [StructLayout(LayoutKind.Sequential)] internal struct PropKey { public Guid Fmtid; public int Pid; }
         // PROPVARIANT is 24 bytes on x64; at 16 every read came back empty (window AppUserModelIDs were never seen)
-        [StructLayout(LayoutKind.Explicit, Size = 24)] struct PropVariant { [FieldOffset(0)] public short Vt; [FieldOffset(8)] public IntPtr Ptr; [FieldOffset(8)] public long Long; }
+        [StructLayout(LayoutKind.Explicit, Size = 24)] internal struct PropVariant { [FieldOffset(0)] public short Vt; [FieldOffset(8)] public IntPtr Ptr; [FieldOffset(8)] public long Long; }
         [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr h, ref Guid iid, out IPropertyStore store);
-        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
+        [DllImport("ole32.dll")] internal static extern int PropVariantClear(ref PropVariant v);
 
         public static string WindowAumid(IntPtr h) { return WindowProp(h, 5); }
 

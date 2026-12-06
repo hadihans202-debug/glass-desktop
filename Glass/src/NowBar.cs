@@ -482,7 +482,8 @@ namespace Glass
             var names = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var title = Dropdown.Text("", 15, Theme.Primary, true);
             var artist = Dropdown.Text("", 12.5, Theme.Secondary, false);
-            names.Children.Add(title); names.Children.Add(artist);
+            var player = new Border { Margin = new Thickness(-6, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Left }; // the app playing it (a click opens it)
+            names.Children.Add(title); names.Children.Add(artist); names.Children.Add(player);
             top.Children.Add(names);
             col.Children.Add(top);
             // Scrub bar: drag or click to jump in the song
@@ -515,9 +516,10 @@ namespace Glass
             // Lyrics, Apple Music style (LyricReel, below)
             var reel = new LyricReel { Margin = new Thickness(0, 10, 0, 0) };
             col.Children.Add(reel);
-            string shownArt = null;
+            string shownArt = null, shownApp = "";
             refresh = () =>
             {
+                if (Media.App != shownApp) { shownApp = Media.App; AppEntry a = SourceApp(Media.App, null); player.Child = a == null ? null : AppChip(a, a.Name, null); }
                 title.Text = Media.Title ?? "";
                 artist.Text = Media.Artist ?? "";
                 if (Media.Art != null && shownArt != Media.Title) { shownArt = Media.Title; art.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; }
@@ -543,7 +545,7 @@ namespace Glass
             var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-6, 8, 0, 0) };
             var pause = Pill("", () => Countdown.Pause(!Countdown.Paused));
             row.Children.Add(pause);
-            row.Children.Add(Pill("+1 min", () => Countdown.Start(Countdown.Left + TimeSpan.FromMinutes(1))));
+            row.Children.Add(Pill("+1 min", () => Countdown.Add(TimeSpan.FromMinutes(1))));
             row.Children.Add(Pill("Stop", () => { Countdown.Cancel(); Collapse(); }));
             col.Children.Add(row);
             refresh = () =>
@@ -721,14 +723,18 @@ namespace Glass
                 var p = Progress();
                 p.Item1.Margin = new Thickness(0, 6, 0, 0);
                 item.Children.Add(p.Item1);
+                var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-6, 6, 0, 0) };
                 if (d.Finished && d.Path != null)
                 {
                     string path = d.Path;
-                    var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-6, 6, 0, 0) };
                     buttons.Children.Add(Pill("Open", () => { Collapse(); Catalog.Open(path); }));
                     buttons.Children.Add(Pill("Show in Folder", () => { Collapse(); Search.Reveal(new Hit { File = path }); }));
-                    item.Children.Add(buttons);
                 }
+                // the app doing the download (Steam and the Store open on their downloads page)
+                AppEntry from = SourceApp(null, d.Source == "Epic Games" ? "Epic Games Launcher" : d.Source == "FDM" ? "Free Download Manager" : d.Source);
+                if (from != null) buttons.Children.Add(AppChip(from, "Open " + from.Name,
+                    d.Source == "Steam" ? "steam://open/downloads" : d.Source == "Microsoft Store" ? "ms-windows-store://downloadsandupdates" : null));
+                if (buttons.Children.Count > 0) item.Children.Add(buttons);
                 rows[d.Key + d.Finished] = x =>
                 {
                     line.Text = Downloads.Describe(x);
@@ -763,6 +769,26 @@ namespace Glass
             return b;
         }
 
+        // The app behind an activity, as its Start entry: by AUMID or exe name (a media session), else by its name
+        static AppEntry SourceApp(string id, string name)
+        {
+            AppEntry a = id == null ? null : Catalog.Find(null, id) ??
+                Catalog.Apps.FirstOrDefault(x => x.Exe != null && string.Equals(System.IO.Path.GetFileName(x.Exe), id, StringComparison.OrdinalIgnoreCase));
+            return a ?? (name == null ? null : Catalog.Apps.FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        // "[icon] Spotify": the app doing this; a click opens it (or target, a page inside it)
+        Border AppChip(AppEntry a, string label, string target)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            row.Children.Add(new Image { Width = 16, Height = 16, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0),
+                Source = Glass.Icons.Get(a.Parsing, (int)Math.Ceiling(16 * Glass.App.SystemDpi)) });
+            row.Children.Add(Dropdown.Text(label, 12.5, Theme.Primary, true));
+            var b = Theme.Hover(new Border { Padding = new Thickness(10, 5, 12, 6), Margin = new Thickness(6, 0, 0, 0), CornerRadius = new CornerRadius(13), Child = row, Cursor = Cursors.Hand }, Theme.Fill);
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; Collapse(); if (target != null) Catalog.Open(target); else Catalog.Launch(a); };
+            return b;
+        }
+
         static Tuple<FrameworkElement, Action<double>> Progress()
         {
             var g = new Grid { Height = 6, Margin = new Thickness(0, 10, 0, 0) };
@@ -793,7 +819,10 @@ namespace Glass
     {
         readonly int n;
         readonly double[] shown; // what each bar shows now: eases toward the sound every frame, so motion is fluid
-        bool on;
+        bool on, waiting; // waiting: music plays but a game is in front (or the widget is covered): checked every 3 s
+        readonly TimeSpan every;
+        int ticks;
+        public bool OnDesktop; // a desktop widget: also rests while windows cover it
 
         // fps: how often the bars redraw. Bars inside a see-through glass window (widget, card) cost far more per frame
         // than in the plain menu bar (Windows copies the whole window through the CPU each time), so those use fewer
@@ -801,8 +830,8 @@ namespace Glass
         {
             n = count;
             shown = new double[count];
-            frames.Interval = TimeSpan.FromMilliseconds(1000.0 / fps);
-            frames.Tick += (s, e) => { if (Step()) InvalidateVisual(); };
+            frames.Interval = every = TimeSpan.FromMilliseconds(1000.0 / fps);
+            frames.Tick += (s, e) => { if (waiting || ++ticks % (fps * 3) == 0) Watch(); if (Step()) InvalidateVisual(); };
             IsVisibleChanged += (s, e) => Watch();
             Loaded += (s, e) => { Media.Changed -= Watch; Media.Changed += Watch; Watch(); };
             Unloaded += (s, e) => { Media.Changed -= Watch; frames.Stop(); if (on) { on = false; Spectrum.Use(false); } };
@@ -810,13 +839,24 @@ namespace Glass
 
         readonly DispatcherTimer frames = new DispatcherTimer();
 
-        // Runs (and asks for sound data) only while showing and music plays; afterwards the bars settle flat, then stop
+        // Runs (and asks for sound data) only while showing, music plays and no game is in front; afterwards the bars settle
+        // flat, then stop
         void Watch()
         {
             if (ArtColors.Get() != usedColors) InvalidateVisual(); // a new song's colours, even while the bars rest
-            bool want = IsVisible && Media.Playing;
+            bool playing = IsVisible && Media.Playing;
+            bool want = playing && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront() && !Covered();
             if (want != on) { on = want; Spectrum.Use(on); }
+            waiting = playing && !want;
+            if (want) frames.Interval = every;
             if (IsVisible) frames.Start();
+        }
+
+        bool Covered()
+        {
+            var w = OnDesktop && !Widgets.OnTop ? Window.GetWindow(this) as GlassWindow : null;
+            RECT r;
+            return w != null && Native.GetWindowRect(w.Handle, out r) && Dock.Covered(r);
         }
 
         // Each bar = the average of its group of bands (a few bars still show bass, mids and highs), eased toward it.
@@ -833,7 +873,7 @@ namespace Glass
                 if (Math.Abs(next - shown[i]) > 0.004) moved = true;
                 shown[i] = next;
             }
-            if (!moved && !on) frames.Stop();
+            if (!moved && !on) { if (waiting) frames.Interval = TimeSpan.FromSeconds(3); else frames.Stop(); }
             return moved;
         }
 

@@ -392,7 +392,8 @@ namespace Glass
         readonly WrapPanel grid = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center };
         readonly ScrollViewer scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Hidden };
         readonly DispatcherTimer typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
-        bool hiding, built;
+        bool hiding;
+        string builtFor; // the apps the grid shows (ids and names): rebuilt when any is added, removed, renamed or replaced
         const double TileW = 132, TileH = 128;
 
         public Launchpad()
@@ -452,7 +453,7 @@ namespace Glass
             if (IsVisible && !hiding) { HideAnimated(); return; }
             hiding = false;
             Catalog.Freshen();
-            if (!built || grid.Children.Count != Shown().Count) Build();
+            if (AppsKey() != builtFor) Build();
             box.Text = "";
             Filter("");
             scroll.ScrollToTop();
@@ -472,9 +473,11 @@ namespace Glass
             SpringOut(1.04, () => { Hide(); hiding = false; Native.TrimMemory(); });
         }
 
+        static string AppsKey() { return string.Join("\n", Shown().Select(a => a.Id + "\t" + a.Name)); }
+
         void Build()
         {
-            built = true;
+            builtFor = AppsKey();
             grid.Children.Clear();
             foreach (AppEntry a in Shown())
             {

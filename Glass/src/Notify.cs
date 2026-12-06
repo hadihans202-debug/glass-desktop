@@ -38,6 +38,7 @@ namespace Glass
 
         public static void Start()
         {
+            Toasts.Index();
             try
             {
                 listener = UserNotificationListener.Current;
@@ -56,8 +57,11 @@ namespace Glass
                     // and read the full list (pulled from Windows piece by piece, costly) only when it changed. (A file
                     // watcher heard nothing most of the time: Windows writes the file through a memory map.)
                     long last = -2;
+                    int ticks = 0;
                     probe = new System.Threading.Timer(_ =>
                     {
+                        // a fullscreen game or video in front: every ~2 s (no banner shows over it anyway)
+                        if (++ticks % 7 != 0 && Native.FullscreenInFront()) return;
                         long k = Photos.Latest();
                         if (k < 0 || k == last) return;
                         bool first = last == -2, newer = k / 100000 > last / 100000;
@@ -234,7 +238,8 @@ namespace Glass
         }
 
         // Opens the app the notification came from
-        public static void Open(Note x) { if (!string.IsNullOrEmpty(x.Aumid)) Catalog.Open("shell:AppsFolder\\" + x.Aumid); }
+        // Opens what the notification points at (the chat, the page), as Windows' own list does; else the app (Toasts.cs)
+        public static void Open(Note x) { Toasts.Open(x); }
 
         // Windows' own banners per app (Settings > Notifications > an app > Show notification banners). Glass
         // remembers which ones it turned off and only turns those back on.
@@ -276,7 +281,11 @@ namespace Glass
         }
 
         // Turns one app's Windows banners off; false if it was already off (then it's the user's choice, not ours)
-        static bool SystemToast(string aumid) { return aumid != null && aumid.StartsWith("Windows.SystemToast.", StringComparison.OrdinalIgnoreCase); }
+        static bool SystemToast(string aumid)
+        {
+            return aumid != null && (aumid.StartsWith("Windows.SystemToast.", StringComparison.OrdinalIgnoreCase) ||
+                aumid.StartsWith("Microsoft.WindowsAlarms_", StringComparison.OrdinalIgnoreCase)); // (Clock: alarms and timers, whose Snooze only Windows can press)
+        }
 
         static bool BannerOff(RegistryKey root, string app)
         {
@@ -555,6 +564,7 @@ namespace Glass
         readonly string from; // the app (stacks are per app)
         int count = 1;
         Note latest;
+        ToastInfo info; // the latest one's click target and buttons (null: unreadable)
         readonly StackPanel pile = new StackPanel(); // the card, then the thin layers of a stack peeking out below it
         static readonly Brush Layer = Freeze(new SolidColorBrush(Color.FromArgb(215, 78, 78, 88))), LayerRim = Freeze(new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)));
         static readonly Brush LayerLight = Freeze(new SolidColorBrush(Color.FromArgb(215, 222, 222, 228))), LayerRimLight = Freeze(new SolidColorBrush(Color.FromArgb(40, 0, 0, 0))); // (the dark layers looked like a shadow under light cards)
@@ -564,6 +574,8 @@ namespace Glass
         {
             from = x.Aumid ?? x.App;
             latest = x;
+            info = Toasts.Read(x.Id);
+            KeepUp();
             CustomShape = true; // the glass covers the card only; the stack's layers below are plain see-through plates
             NoActivate = true;
             ShowActivated = false;
@@ -640,7 +652,8 @@ namespace Glass
         {
             Note x = latest;
             pile.Children.Clear();
-            Border card = Card(x, () => { Notify.Open(x); Dismiss(); }, Dismiss, count);
+            ToastInfo read = info;
+            Border card = Card(x, () => { Toasts.Open(x, read); Dismiss(); }, Dismiss, count, read);
             pile.Children.Add(card);
             card.Measure(new Size(Width0, double.PositiveInfinity));
             cardHeight = card.DesiredSize.Height;
@@ -662,12 +675,17 @@ namespace Glass
         void Add(Note x)
         {
             latest = x;
+            info = Toasts.Read(x.Id);
+            KeepUp();
             count++;
             Build();
             Dispatcher.BeginInvoke(new Action(PlaceCard), System.Windows.Threading.DispatcherPriority.Loaded);
             life.Stop(); life.Start();
             Restack();
         }
+
+        // a call or alarm stays up (a minute at most: a missed call's banner isn't left forever); the rest 6 s
+        void KeepUp() { life.Interval = TimeSpan.FromSeconds(info != null && info.Sticky ? 60 : 6); }
 
         void Dismiss()
         {
@@ -682,7 +700,10 @@ namespace Glass
         public static Border Card(Note x, Action open, Action close) { return Card(x, open, close, 1); }
 
         // count > 1: a stack (several from this app in a row): "3 new" next to the app name
-        public static Border Card(Note x, Action open, Action close, int count)
+        public static Border Card(Note x, Action open, Action close, int count) { return Card(x, open, close, count, null); }
+
+        // toast: its buttons (Answer / Decline, Mark as read…) go under the message; each does what Windows' own would
+        public static Border Card(Note x, Action open, Action close, int count, ToastInfo toast)
         {
             var app = new Image { Width = 34, Height = 34 };
             RenderOptions.SetBitmapScalingMode(app, BitmapScalingMode.HighQuality);
@@ -717,6 +738,27 @@ namespace Glass
             // Long titles and messages wrap (title up to 2 lines, message up to 3) instead of running off as one line
             text.Children.Add(Lines(Dropdown.Text(x.Title, 13.5, Theme.Primary, true), 18, 2));
             if (!string.IsNullOrEmpty(x.Body)) text.Children.Add(Lines(Dropdown.Text(x.Body, 13, Theme.Primary, false), 17.5, 3));
+            var runnable = toast == null ? null : toast.Buttons.FindAll(b => Toasts.CanRun(x.Aumid, b.Args, b.Activation));
+            if (runnable != null && runnable.Count > 0)
+            {
+                var buttons = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1, Margin = new Thickness(0, 8, 0, 0) };
+                foreach (ToastButton tb in runnable)
+                {
+                    ToastButton b = tb;
+                    var label = Dropdown.Text(b.Text, 12.5, Theme.Primary, true);
+                    label.HorizontalAlignment = HorizontalAlignment.Center;
+                    label.TextTrimming = TextTrimming.CharacterEllipsis;
+                    var button = Theme.Hover(new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(8, 5, 8, 6), Margin = new Thickness(0, 0, 6, 0), Child = label, Cursor = Cursors.Hand }, Theme.Fill);
+                    button.MouseLeftButtonUp += (s, e) =>
+                    {
+                        e.Handled = true; // (not a click on the card)
+                        if (!Toasts.Activate(x.Aumid, b.Args, b.Activation)) Notify.Open(x);
+                        close();
+                    };
+                    buttons.Children.Add(button);
+                }
+                text.Children.Add(buttons);
+            }
             var dp = new DockPanel();
             dp.Children.Add(icon);
             dp.Children.Add(text);

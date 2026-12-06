@@ -755,6 +755,7 @@ namespace Glass
                 var a = new DoubleAnimation(1, 1.05, TimeSpan.FromMilliseconds(500)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
                 pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, a);
                 pillScale.BeginAnimation(ScaleTransform.ScaleYProperty, a);
+                Moving(10600); // (its last 10 s: cut only once a second, the island jumped between sizes)
             }
             else Bounce(pillScale, pillScale.ScaleX);
         }
@@ -953,7 +954,7 @@ namespace Glass
                     {
                         if (closing) return;
                         int pid; Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
-                        if (pid == System.Diagnostics.Process.GetCurrentProcess().Id) Activate(); else Collapse();
+                        if (pid == Native.Pid) Activate(); else Collapse();
                     }), DispatcherPriority.Input);
                 };
                 GlassMenu.MenuClosed += back;

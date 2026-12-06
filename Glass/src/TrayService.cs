@@ -36,7 +36,7 @@ namespace Glass
         static IntPtr window;
         static WndProc proc; // kept alive: Windows calls it
         static Thread thread;
-        static readonly int Self = System.Diagnostics.Process.GetCurrentProcess().Id;
+        static readonly int Self = Native.Pid;
 
         delegate IntPtr WndProc(IntPtr h, int msg, IntPtr w, IntPtr l);
 
@@ -601,7 +601,7 @@ namespace Glass
             string c = Native.ClassOf(h);
             if (c != "Shell_TrayWnd" && c != "Shell_SecondaryTrayWnd") return false;
             int pid; Native.GetWindowThreadProcessId(h, out pid);
-            return pid != System.Diagnostics.Process.GetCurrentProcess().Id;
+            return pid != Native.Pid;
         }
 
         static List<IntPtr> Bars()

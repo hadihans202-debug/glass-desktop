@@ -60,8 +60,8 @@ namespace Glass
                     int ticks = 0;
                     probe = new System.Threading.Timer(_ =>
                     {
-                        // a fullscreen game or video in front: every ~2 s (no banner shows over it anyway)
-                        if (++ticks % 7 != 0 && Native.FullscreenInFront()) return;
+                        // a fullscreen game or video in front, or the screen off: every ~2 s (no banner shows anyway)
+                        if (++ticks % 7 != 0 && (!Spectrum.ScreenIsOn || Native.FullscreenInFront())) return;
                         long k = Photos.Latest();
                         if (k < 0 || k == last) return;
                         bool first = last == -2, newer = k / 100000 > last / 100000;

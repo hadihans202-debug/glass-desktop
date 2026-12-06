@@ -259,6 +259,36 @@ namespace Glass
             st.BeginAnimation(ScaleTransform.ScaleYProperty, a);
         }
 
+        // --shot: press-down and the rubber band act only in iPhone style, and never take over an element's own transform
+        public static string FeelCheck()
+        {
+            bool was = IPhone;
+            try
+            {
+                Func<UIElement, bool> press = e => { e.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) { RoutedEvent = UIElement.PreviewMouseLeftButtonDownEvent }); return true; };
+                Func<bool, Transform> wheel = on =>
+                {
+                    IPhone = on;
+                    var list = new StackPanel();
+                    Rubber(new ScrollViewer { Content = list }).RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, 120) { RoutedEvent = UIElement.PreviewMouseWheelEvent });
+                    return list.RenderTransform;
+                };
+                IPhone = false;
+                var plain = Hover(new Border(), Brushes.Transparent);
+                press(plain);
+                bool ok = plain.RenderTransform == Transform.Identity;
+                IPhone = true;
+                press(plain);
+                ok &= plain.RenderTransform is ScaleTransform;
+                var own = Hover(new Border { RenderTransform = new RotateTransform(5) }, Brushes.Transparent);
+                press(own);
+                ok &= own.RenderTransform is RotateTransform;
+                ok &= wheel(true) is TranslateTransform && wheel(false) == Transform.Identity;
+                return (ok ? "PASS" : "FAIL") + " iPhone style feel: press-down and rubber band only when on, never over an element's own transform";
+            }
+            finally { IPhone = was; }
+        }
+
         // iPhone style: a list scrolled past its end stretches a little and springs back
         public static ScrollViewer Rubber(ScrollViewer sv)
         {
@@ -885,7 +915,7 @@ namespace Glass
         public static List<AppWindow> List()
         {
             var list = new List<AppWindow>();
-            int self = Process.GetCurrentProcess().Id;
+            int self = Native.Pid;
             Native.EnumWindows((h, l) =>
             {
                 if (!Native.IsWindowVisible(h)) return true;
@@ -1256,6 +1286,7 @@ namespace Glass
             try
             {
                 if (!forUpdate) Settings.Set("quit", "1"); // quit on purpose: ModePicker leaves it closed
+                ScreenTime.Flush();
                 MinimizeFx.Stop();
                 Taskbar.Restore();
                 Notify.Stop(); // Windows shows its own banners again

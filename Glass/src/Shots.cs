@@ -138,7 +138,7 @@ namespace Glass
                 new { Name = "inside the clock widget", X = (int)(80 * dpi), Y = (int)((80 + bar) * dpi), Ours = true },
                 new { Name = "where the window previews were (closed)", X = previewed ? Previews.LastCenter.X : b.Width / 2, Y = previewed ? Previews.LastCenter.Y : b.Height / 2, Ours = false },
             };
-            int me = System.Diagnostics.Process.GetCurrentProcess().Id;
+            int me = Native.Pid;
             var lines = new System.Collections.Generic.List<string>();
             bool pass = true;
             foreach (var pt in points)
@@ -164,7 +164,7 @@ namespace Glass
             lines.Add((tray ? "PASS" : "FAIL") + " tray reader: a fake 'add icon' message was read correctly");
             string pin = App.Dock.PinCheck();
             lines.Add(pin);
-            foreach (string check in new[] { Dock.OwnsCheck(), MissionControl.LayoutCheck(), Actions.Check(), RemindersWidget.ParseCheck(), Updater.SelfCheck(), Updater.SwapCheck(), Photos.Check(), Calendar.Check(), TrayService.TrimCheck(), TrayService.AnswerCheck(), Toasts.Check(), Copies.Check(), LapWatch.Check(), Scores.Check(), JumpLists.Check(), Energy.Check(), Focus.TimerCheck(), Notify.GroupCheck(), Downloads.Check(), DesktopStacksWidget.Check(), Screenshot.Check(), Watchdog.SelfCheck(), Actions.PlusCheck(), Photos.ProbeCheck(), ArtColors.Check(), Weather.Check(), Appearance.Check(), Lyrics.SelfCheck(), Spectrum.SelfCheck(), Charge.Check(), Countdown.Check(), Focus.Check(), Native.FullscreenCheck(), MenuBar.TrayLayoutCheck(), trayAnimation, Hud.MicCheck(), Notify.ReplayCheck(), Settings.RecoveryCheck(), Charge.GamingSnapshotCheck(), Widgets.StackingCheck(), Privacy.CheckUsage() })
+            foreach (string check in new[] { Dock.OwnsCheck(), MissionControl.LayoutCheck(), Actions.Check(), RemindersWidget.ParseCheck(), Updater.SelfCheck(), Updater.SwapCheck(), Photos.Check(), Calendar.Check(), TrayService.TrimCheck(), TrayService.AnswerCheck(), Toasts.Check(), Copies.Check(), LapWatch.Check(), Scores.Check(), JumpLists.Check(), Energy.Check(), Focus.TimerCheck(), Notify.GroupCheck(), Downloads.Check(), DesktopStacksWidget.Check(), Screenshot.Check(), Watchdog.SelfCheck(), Actions.PlusCheck(), Photos.ProbeCheck(), ArtColors.Check(), Weather.Check(), Appearance.Check(), Lyrics.SelfCheck(), Spectrum.SelfCheck(), Charge.Check(), Countdown.Check(), Focus.Check(), Native.FullscreenCheck(), MenuBar.TrayLayoutCheck(), trayAnimation, Hud.MicCheck(), Notify.ReplayCheck(), Settings.RecoveryCheck(), Charge.GamingSnapshotCheck(), Widgets.StackingCheck(), Privacy.CheckUsage(), Theme.FeelCheck() })
             {
                 lines.Add(check);
                 if (check.StartsWith("FAIL")) pass = false;

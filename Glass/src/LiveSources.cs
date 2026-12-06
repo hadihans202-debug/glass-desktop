@@ -145,58 +145,7 @@ namespace Glass
         // Unlike Recording(): the privacy registry doesn't update on this Windows build, and that skips muted mics.
         internal static List<int> LiveCapturePids()
         {
-            var pids = new List<int>();
-            var en = NewEnumerator();
-            IMMDeviceCollection all = null;
-            try
-            {
-                en.EnumAudioEndpoints(1, 1, out all); // capture, DEVICE_STATE_ACTIVE
-                int n;
-                all.GetCount(out n);
-                for (int i = 0; i < n; i++)
-                {
-                    IMMDevice d = null; IAudioSessionManager2 mgr = null; IAudioSessionEnumerator list = null;
-                    try
-                    {
-                        all.Item(i, out d);
-                        Guid iid = typeof(IAudioSessionManager2).GUID;
-                        object o;
-                        d.Activate(ref iid, 1, IntPtr.Zero, out o);
-                        mgr = (IAudioSessionManager2)o;
-                        mgr.GetSessionEnumerator(out list);
-                        int m;
-                        list.GetCount(out m);
-                        for (int k = 0; k < m; k++)
-                        {
-                            object s = null;
-                            try
-                            {
-                                list.GetSession(k, out s);
-                                var c = (IAudioSessionControl2)s;
-                                int state, pid;
-                                c.GetState(out state);
-                                if (state != 1) continue; // AudioSessionStateActive: recording now
-                                c.GetProcessId(out pid);
-                                if (pid > 0 && !pids.Contains(pid)) pids.Add(pid);
-                            }
-                            finally { if (s != null) Marshal.ReleaseComObject(s); }
-                        }
-                    }
-                    catch (Exception e) { Log.Write("call mic sessions: " + e.Message); }
-                    finally
-                    {
-                        if (list != null) Marshal.ReleaseComObject(list);
-                        if (mgr != null) Marshal.ReleaseComObject(mgr);
-                        if (d != null) Marshal.ReleaseComObject(d);
-                    }
-                }
-            }
-            finally
-            {
-                if (all != null) Marshal.ReleaseComObject(all);
-                Marshal.ReleaseComObject(en);
-            }
-            return pids;
+            return Capture().Where(c => c.Key > 0).Select(c => c.Key).Distinct().ToList();
         }
 
         // The default communications mic (eCapture / eCommunications): the one call apps record from

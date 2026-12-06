@@ -366,7 +366,7 @@ namespace Glass
         public static string Exe { get { return Active ? exe : null; } } // the game's file (its icon gives the pill its colour)
         static DateTime modeAt;
         static bool reading;
-        static readonly int own = System.Diagnostics.Process.GetCurrentProcess().Id;
+        static readonly int own = Native.Pid;
 
         public static void Start()
         {

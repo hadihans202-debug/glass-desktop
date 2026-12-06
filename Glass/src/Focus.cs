@@ -144,7 +144,7 @@ namespace Glass
         static DateTime shellAt;
         static bool shellFull;
         static IntPtr shellFor, lastFull;
-        static readonly int own = System.Diagnostics.Process.GetCurrentProcess().Id;
+        static readonly int own = Native.Pid;
         public static bool Fullscreen()
         {
             int pid;

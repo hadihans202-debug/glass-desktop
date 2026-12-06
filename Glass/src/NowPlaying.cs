@@ -82,7 +82,21 @@ namespace Glass
             Body.Margin = new Thickness(14, 12, 14, 12);
             Media.Changed += Update;
             Lyrics.Changed += Sing;
-            sing.Tick += (s, e) => { if (IsVisible) Sing(); };
+            // Covered, full screen or the screen off: checked every 3 s instead of drawing 5 times a second (the look-around
+            // walks the windows, so it isn't done every tick)
+            int n = 0; bool seen = false;
+            sing.Tick += (s, e) =>
+            {
+                if (!IsVisible) return;
+                if (!seen || ++n % 15 == 0)
+                {
+                    RECT r;
+                    seen = Spectrum.ScreenIsOn && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront() && Native.GetWindowRect(Handle, out r) && (Widgets.OnTop || !Dock.Covered(r));
+                    var want = TimeSpan.FromMilliseconds(seen ? 200 : 3000);
+                    if (sing.Interval != want) sing.Interval = want;
+                }
+                if (seen) Sing();
+            };
             Update();
         }
 

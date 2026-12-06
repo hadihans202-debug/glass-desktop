@@ -19,7 +19,14 @@ namespace Glass
         public static void Start()
         {
             var corner = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
-            corner.Tick += (s, e) => Corner();
+            corner.Tick += (s, e) =>
+            {
+                // screen off, or a fullscreen app in front (the corner does nothing over one anyway): once a second
+                bool idle = !Spectrum.ScreenIsOn || Native.FullscreenInFront();
+                var want = TimeSpan.FromMilliseconds(idle ? 1000 : 80);
+                if (corner.Interval != want) corner.Interval = want;
+                if (!idle) Corner();
+            };
             corner.Start();
             Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) Clicked(h); };
         }

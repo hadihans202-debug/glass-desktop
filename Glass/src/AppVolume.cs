@@ -109,64 +109,78 @@ namespace Glass
         // Windows' privacy registry doesn't update on this Windows build
         public static List<string> Recording()
         {
-            var names = new List<string>();
-            var en = NewEnumerator();
-            IMMDeviceCollection all = null;
-            try
+            return Capture().Where(c => !c.Value).Select(c => { string path = Native.ProcessPath(c.Key); return path != null ? NameOf(path) : "An app"; }).Distinct().ToList();
+        }
+
+        // Who is recording right now: (pid, on a muted mic). The privacy dot and the call pill both ask every 2 s (each on a
+        // worker thread): one read of the sessions serves both
+        static List<KeyValuePair<int, bool>> capture;
+        static DateTime captureAt;
+        static readonly object captureLock = new object();
+        internal static List<KeyValuePair<int, bool>> Capture()
+        {
+            lock (captureLock)
             {
-                en.EnumAudioEndpoints(1, 1, out all); // capture, DEVICE_STATE_ACTIVE
-                int n;
-                all.GetCount(out n);
-                for (int i = 0; i < n; i++)
+                if (capture != null && (DateTime.UtcNow - captureAt).TotalSeconds < 1.5) return capture;
+                var found = new List<KeyValuePair<int, bool>>();
+                var en = NewEnumerator();
+                IMMDeviceCollection all = null;
+                try
                 {
-                    IMMDevice d = null; IAudioSessionManager2 mgr = null; IAudioSessionEnumerator list = null;
-                    try
+                    en.EnumAudioEndpoints(1, 1, out all); // capture, DEVICE_STATE_ACTIVE
+                    int n;
+                    all.GetCount(out n);
+                    for (int i = 0; i < n; i++)
                     {
-                        all.Item(i, out d);
-                        var ev = EndpointVolume(d);
-                        bool silent = false;
-                        if (ev != null) { try { ev.GetMute(out silent); } finally { Marshal.ReleaseComObject(ev); } }
-                        if (silent) continue; // (a muted mic records silence: no dot for it)
-                        Guid iid = typeof(IAudioSessionManager2).GUID;
-                        object o;
-                        d.Activate(ref iid, 1, IntPtr.Zero, out o);
-                        mgr = (IAudioSessionManager2)o;
-                        mgr.GetSessionEnumerator(out list);
-                        int m;
-                        list.GetCount(out m);
-                        for (int k = 0; k < m; k++)
+                        IMMDevice d = null; IAudioSessionManager2 mgr = null; IAudioSessionEnumerator list = null;
+                        try
                         {
-                            object s = null;
-                            try
+                            all.Item(i, out d);
+                            var ev = EndpointVolume(d);
+                            bool silent = false;
+                            if (ev != null) { try { ev.GetMute(out silent); } finally { Marshal.ReleaseComObject(ev); } }
+                            Guid iid = typeof(IAudioSessionManager2).GUID;
+                            object o;
+                            d.Activate(ref iid, 1, IntPtr.Zero, out o);
+                            mgr = (IAudioSessionManager2)o;
+                            mgr.GetSessionEnumerator(out list);
+                            int m;
+                            list.GetCount(out m);
+                            for (int k = 0; k < m; k++)
                             {
-                                list.GetSession(k, out s);
-                                var c = (IAudioSessionControl2)s;
-                                int state, pid;
-                                c.GetState(out state);
-                                if (state != 1) continue; // AudioSessionStateActive: recording now
-                                c.GetProcessId(out pid);
-                                string path = Native.ProcessPath(pid);
-                                names.Add(path != null ? NameOf(path) : "An app");
+                                object s = null;
+                                try
+                                {
+                                    list.GetSession(k, out s);
+                                    var c = (IAudioSessionControl2)s;
+                                    int state, pid;
+                                    c.GetState(out state);
+                                    if (state != 1) continue; // AudioSessionStateActive: recording now
+                                    c.GetProcessId(out pid);
+                                    found.Add(new KeyValuePair<int, bool>(pid, silent));
+                                }
+                                finally { if (s != null) Marshal.ReleaseComObject(s); }
                             }
-                            finally { if (s != null) Marshal.ReleaseComObject(s); }
+                        }
+                        catch (Exception e) { Log.Write("mic sessions: " + e.Message); }
+                        finally
+                        {
+                            if (list != null) Marshal.ReleaseComObject(list);
+                            if (mgr != null) Marshal.ReleaseComObject(mgr);
+                            if (d != null) Marshal.ReleaseComObject(d);
                         }
                     }
-                    catch (Exception e) { Log.Write("mic sessions: " + e.Message); }
-                    finally
-                    {
-                        if (list != null) Marshal.ReleaseComObject(list);
-                        if (mgr != null) Marshal.ReleaseComObject(mgr);
-                        if (d != null) Marshal.ReleaseComObject(d);
-                    }
                 }
+                catch (Exception e) { Log.Write("mic sessions: " + e.Message); }
+                finally
+                {
+                    if (all != null) Marshal.ReleaseComObject(all);
+                    Marshal.ReleaseComObject(en);
+                }
+                capture = found;
+                captureAt = DateTime.UtcNow;
+                return found;
             }
-            catch (Exception e) { Log.Write("mic sessions: " + e.Message); }
-            finally
-            {
-                if (all != null) Marshal.ReleaseComObject(all);
-                Marshal.ReleaseComObject(en);
-            }
-            return names.Distinct().ToList();
         }
 
         public static void ReleaseApps()
@@ -175,11 +189,21 @@ namespace Glass
             held.Clear();
         }
 
-        // "Google Chrome" from the exe's description, else the file name
+        // "Google Chrome" from the exe's description, else the file name (read once per exe: the dot asks every 2 s)
+        static readonly Dictionary<string, string> names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         static string NameOf(string path)
         {
-            try { string s = FileVersionInfo.GetVersionInfo(path).FileDescription; if (!string.IsNullOrWhiteSpace(s)) return s.Trim(); } catch { }
-            return System.IO.Path.GetFileNameWithoutExtension(path);
+            lock (names)
+            {
+                string got;
+                if (names.TryGetValue(path, out got)) return got;
+                got = null;
+                try { string s = FileVersionInfo.GetVersionInfo(path).FileDescription; if (!string.IsNullOrWhiteSpace(s)) got = s.Trim(); } catch { }
+                if (got == null) got = System.IO.Path.GetFileNameWithoutExtension(path);
+                if (names.Count > 100) names.Clear();
+                names[path] = got;
+                return got;
+            }
         }
     }
 }

@@ -46,7 +46,8 @@ namespace Glass
 
         static bool GamingConfig(string snapshot)
         {
-            return ConfigNumber(snapshot, "performance_mode") == 0 && ConfigNumber(snapshot, "gpu_mode") == 1;
+            int gpu = ConfigNumber(snapshot, "gpu_mode");
+            return ConfigNumber(snapshot, "performance_mode") == 0 && (gpu == 1 || gpu == 2); // Standard, or Ultimate (ModePicker leaves Ultimate as it is)
         }
 
         public static bool GamingReady()
@@ -57,7 +58,7 @@ namespace Glass
 
         public static string GamingSnapshotCheck()
         {
-            bool ok = GamingConfig("{\"performance_mode\":0,\"gpu_mode\":1}") &&
+            bool ok = GamingConfig("{\"performance_mode\":0,\"gpu_mode\":1}") && GamingConfig("{\"performance_mode\":0,\"gpu_mode\":2}") &&
                 !GamingConfig("{\"performance_mode\":0,\"gpu_mode\":0}") &&
                 !GamingConfig("{\"performance_mode\":2,\"gpu_mode\":1}") &&
                 !GamingConfig("{\"performance_mode\":0}");

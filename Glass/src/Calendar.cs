@@ -214,7 +214,7 @@ namespace Glass
                         if (Wall(one, out xw, out xz, out xad)) skip.Add(ToUtc(xw, xz).Ticks);
                     }
                 DateTime endWall = TimeZoneInfo.ConvertTimeFromUtc(toUtc, zone).AddDays(1);
-                foreach (DateTime occ in Repeat(wall, rule, endWall, zone))
+                foreach (DateTime occ in Repeat(wall, rule, endWall, zone, TimeZoneInfo.ConvertTimeFromUtc(fromUtc, zone) - len - TimeSpan.FromDays(1)))
                 {
                     DateTime u = ToUtc(occ, zone);
                     if (skip.Contains(u.Ticks) || moved.Contains(uid + "@" + u.Ticks)) continue;
@@ -230,13 +230,21 @@ namespace Glass
             list.Add(new Event { Uid = e0.Uid, Title = e0.Title, Location = e0.Location, Link = e0.Link, Start = startUtc.ToLocalTime(), End = (startUtc + len).ToLocalTime() });
         }
 
-        // Start times (wall clock, in the event's own time zone) of a repeating event, from its first up to 'end'
-        public static IEnumerable<DateTime> Repeat(DateTime start, string rule, DateTime end, TimeZoneInfo zone)
+        // Start times (wall clock, in the event's own time zone) of a repeating event, from its first (or, without a COUNT
+        // to keep, from 'from') up to 'end'
+        public static IEnumerable<DateTime> Repeat(DateTime start, string rule, DateTime end, TimeZoneInfo zone, DateTime? from = null)
         {
             var r = new Dictionary<string, string>();
             foreach (string part in rule.Split(';')) { int i = part.IndexOf('='); if (i > 0) r[part.Substring(0, i).ToUpperInvariant()] = part.Substring(i + 1).ToUpperInvariant(); }
             string freq, s;
             if (!r.TryGetValue("FREQ", out freq)) yield break;
+            // Parts this walk doesn't read (BYSETPOS "last weekday", BYWEEKNO, a yearly "2nd Sunday of March"): the first one
+            // only, never a wrong date every day (Outlook's yearly BYMONTH/BYMONTHDAY naming the start day is fine)
+            string inv = start.Month.ToString(CultureInfo.InvariantCulture), day = start.Day.ToString(CultureInfo.InvariantCulture);
+            bool plain = r.Keys.All(k => k == "FREQ" || k == "INTERVAL" || k == "COUNT" || k == "UNTIL" || k == "WKST" || k == "BYDAY" || k == "BYMONTHDAY" || k == "BYMONTH")
+                && (!r.ContainsKey("BYMONTH") || (freq == "YEARLY" && r["BYMONTH"] == inv))
+                && (freq != "YEARLY" || (!r.ContainsKey("BYDAY") && (!r.ContainsKey("BYMONTHDAY") || r["BYMONTHDAY"] == day)));
+            if (!plain) { if (start <= end) yield return start; yield break; }
             int interval = 1, count = int.MaxValue, n;
             if (r.TryGetValue("INTERVAL", out s) && int.TryParse(s, out n) && n > 0) interval = n;
             if (r.TryGetValue("COUNT", out s) && int.TryParse(s, out n)) count = n;
@@ -263,7 +271,9 @@ namespace Glass
             if (r.TryGetValue("WKST", out s)) { int k = Array.IndexOf(new[] { "SU", "MO", "TU", "WE", "TH", "FR", "SA" }, s); if (k >= 0) wkst = k; }
             DateTime week0 = start.Date.AddDays(-(((int)start.DayOfWeek - wkst + 7) % 7));
             int done = 0;
-            for (DateTime d = start.Date; d <= end.Date; d = d.AddDays(1))
+            DateTime first = start.Date; // (a daily since 2019: walked from the shown days, not every day since)
+            if (count == int.MaxValue && from != null && from.Value.Date > first) first = from.Value.Date;
+            for (DateTime d = first; d <= end.Date; d = d.AddDays(1))
             {
                 int dim = DateTime.DaysInMonth(d.Year, d.Month);
                 bool hit;
@@ -396,6 +406,12 @@ namespace Glass
             string got = string.Join(", ", l.Select(e => e.Start.ToString("dd HH:mm") + " " + e.Title));
             string want = at(1, 6, 0) + " Stand up, " + at(8, 7, 0) + " Stand up (moved), " + at(9, 6, 0) + " One-off, " + at(10, 6, 0) + " Stand up";
             bool ok = got == want && l[0].Link == "https://meet.google.com/abc-defg-hij" && l[2].Link == "https://us02web.zoom.us/j/123?pwd=x" && l[0].End - l[0].Start == TimeSpan.FromMinutes(30);
+            // a rule part it can't read: only the first; a daily since 2020 starts at the window; Outlook's yearly still repeats
+            TimeZoneInfo z = TimeZoneInfo.Utc;
+            ok &= Repeat(new DateTime(2026, 12, 1, 9, 0, 0), "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", new DateTime(2027, 3, 1), z).Count() == 1;
+            List<DateTime> daily = Repeat(new DateTime(2020, 1, 1, 9, 0, 0), "FREQ=DAILY;INTERVAL=2", new DateTime(2026, 12, 10), z, new DateTime(2026, 12, 1)).ToList();
+            ok &= daily.Count == 5 && daily[0] == new DateTime(2026, 12, 1, 9, 0, 0); // (2020-01-01 + every 2nd day: Dec 1, 3, 5, 7, 9)
+            ok &= Repeat(new DateTime(2020, 12, 7, 9, 0, 0), "FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=7", new DateTime(2026, 12, 31), z, new DateTime(2026, 12, 1)).SequenceEqual(new[] { new DateTime(2026, 12, 7, 9, 0, 0) });
             return (ok ? "PASS" : "FAIL [" + got + "]") + " calendar check";
         }
     }

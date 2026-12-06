@@ -153,13 +153,17 @@ namespace Glass
         static Dictionary<string, string> shortcuts; // Start-menu shortcuts: notification ID -> toast handler
         static DateTime indexed;
         static int indexing;
+        static readonly Dictionary<string, string> registered = new Dictionary<string, string>(); // aumid -> Registered(), "" = none
 
         // The app's toast handler without holding up Glass: registry and Store manifest straight away (milliseconds), the
         // Start-menu shortcuts from an index built in the background (~1.5 s; again on a miss after 10 min, for apps
         // installed since). "" = none; null = not known yet (the index is still being built)
         public static string Handler(string aumid)
         {
-            string clsid = Registered(aumid);
+            string clsid;
+            lock (registered)
+                if (!registered.TryGetValue(aumid, out clsid)) registered[aumid] = clsid = Registered(aumid) ?? "";
+            if (clsid == "") clsid = null;
             if (clsid != null || aumid.IndexOf('!') > 0) return clsid ?? "";
             Dictionary<string, string> index = shortcuts;
             if (index != null && index.TryGetValue(aumid, out clsid)) return clsid;
@@ -171,6 +175,7 @@ namespace Glass
         public static void Index()
         {
             if (System.Threading.Interlocked.Exchange(ref indexing, 1) != 0) return;
+            lock (registered) registered.Clear(); // (apps installed since: read again)
             var t = new System.Threading.Thread(() => { shortcuts = ScanShortcuts(); indexed = DateTime.UtcNow; indexing = 0; }) { IsBackground = true, Priority = System.Threading.ThreadPriority.BelowNormal };
             t.SetApartmentState(System.Threading.ApartmentState.STA); // (shell property stores, as on Glass' own thread)
             t.Start();

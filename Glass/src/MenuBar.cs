@@ -160,7 +160,7 @@ namespace Glass
             Radios.Changed += UpdateStatus;
             // The icons change the moment something does: volume (Windows calls back), network, plug/unplug; the 5 s
             // status check covers the rest (Wi-Fi signal, battery level)
-            Volume.Changed += () => sound.Child = BarIcons.Speaker(Volume.Level); // (only the speaker: the full status refresh ran ~100x/s while a volume key was held)
+            Volume.Changed += () => sound.Child = BarIcons.Speaker(Volume.Notified); // (only the speaker: the full status refresh ran ~100x/s while a volume key was held)
             global::Windows.Networking.Connectivity.NetworkInformation.NetworkStatusChanged += s => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             Microsoft.Win32.SystemEvents.PowerModeChanged += (s, e) => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             // A GPU switch can send several display and DPI messages before the monitor settles.
@@ -449,7 +449,7 @@ namespace Glass
             int pid;
             Native.GetWindowThreadProcessId(h, out pid);
             int iconPixels = (int)Math.Ceiling(16 * Dpi);
-            if (pid == 0 || pid == System.Diagnostics.Process.GetCurrentProcess().Id ||
+            if (pid == 0 || pid == Native.Pid ||
                 (h == foregroundApp && iconPixels == foregroundIconPixels)) return;
             string cls = Native.ClassOf(h), exe = Native.ProcessPath(pid);
             // A hidden helper window or tool popup taking the front (ASUS Monitor Control on the desktop) isn't an app:
@@ -509,8 +509,11 @@ namespace Glass
             var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
             t.Tick += (s, e) =>
             {
+                bool idle = !IsVisible || !Spectrum.ScreenIsOn; // (hidden under a game, or the screen off: once a second)
+                var want = TimeSpan.FromMilliseconds(idle ? 1000 : 100);
+                if (t.Interval != want) t.Interval = want;
                 POINT p; Native.GetCursorPos(out p);
-                bool over = IsVisible && Native.WindowFromPoint(p) == Handle && !IsMouseOver && (Native.GetAsyncKeyState(1) & 0x8000) != 0 && !Native.MovingWindow();
+                bool over = !idle && Native.WindowFromPoint(p) == Handle && !IsMouseOver && (Native.GetAsyncKeyState(1) & 0x8000) != 0 && !Native.MovingWindow();
                 nowBar.DragOver(over);
             };
             t.Start();

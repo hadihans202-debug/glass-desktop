@@ -330,6 +330,7 @@ namespace Glass
             shown = DateTime.Today;
             if (month.Year < 2) month = new DateTime(shown.Year, shown.Month, 1);
             Body.Children.Clear();
+            if (glow != null) glow.BeginAnimation(OpacityProperty, null); // (the old month's halo: its endless pulse kept running, and kept the old grid alive)
             glow = null;
             var head = new DockPanel { Margin = new Thickness(2, 0, 0, 6) };
             var next = Arrow("\uE76C", 1);
@@ -475,12 +476,26 @@ namespace Glass
 
         public BatteriesWidget()
         {
-            tick.Tick += (s, e) => Build();
+            tick.Tick += (s, e) => { if (IsVisible) Read(); };
             tick.Start();
-            Build();
+            Build(new List<KeyValuePair<string, int>>());
+            Read();
         }
 
-        void Build()
+        // The Bluetooth read walks the devices (tens of ms): in the background, then drawn
+        bool reading;
+        void Read()
+        {
+            if (reading) return;
+            reading = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                List<KeyValuePair<string, int>> levels = Bluetooth.Levels();
+                Dispatcher.BeginInvoke(new Action(() => { reading = false; Build(levels); }));
+            });
+        }
+
+        void Build(List<KeyValuePair<string, int>> levels)
         {
             Body.Children.Clear();
             Body.Children.Add(Header("Batteries"));
@@ -488,7 +503,7 @@ namespace Glass
             int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
             bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
             Row("", "This laptop", pct, plugged);
-            foreach (KeyValuePair<string, int> d in Bluetooth.Levels())
+            foreach (KeyValuePair<string, int> d in levels)
             {
                 string glyph = d.Key == "Controller" ? "" : "";
                 Row(glyph, d.Key, d.Value, false);

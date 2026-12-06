@@ -62,18 +62,24 @@ namespace Glass
         void Due()
         {
             bool changed = false;
-            if (Glass.Focus.Held() != null) { Build(); return; } // playing / sharing: the reminder shows once you're out of it
+            if (Glass.Focus.Held() != null) { Relabel(); return; } // playing / sharing: the reminder shows once you're out of it
             foreach (Reminder r in list.Where(r => !r.Told && r.Due != DateTime.MinValue && r.Due <= DateTime.Now))
             {
                 r.Told = changed = true;
                 if (!Notify.Dnd) Banner.Pop(new Note { App = "Reminders", Title = r.Text, Body = "Reminder · " + r.Due.ToString("t", CultureInfo.CurrentCulture), When = DateTime.Now });
             }
             if (changed) Save();
-            Build(); // "in 5 min" style labels and overdue colours move on
+            Relabel(); // labels ("Today", "Tomorrow") and overdue colours move on
         }
+
+        // What the rows say; the widget is rebuilt only when that changes
+        string shown;
+        string Shown() { return string.Join("|", list.Select(r => r.Text + "~" + r.Told + "~" + (r.Due == DateTime.MinValue ? "" : When(r.Due) + (r.Due <= DateTime.Now)))); }
+        void Relabel() { if (Shown() != shown) Build(); }
 
         void Build()
         {
+            shown = Shown();
             Body.Children.Clear();
             Body.Children.Add(Header("Reminders"));
             foreach (Reminder r in list.OrderBy(r => r.Due == DateTime.MinValue ? DateTime.MaxValue : r.Due).Take(8)) Body.Children.Add(Row(r));

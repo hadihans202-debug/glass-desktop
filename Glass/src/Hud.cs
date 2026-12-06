@@ -25,7 +25,7 @@ namespace Glass
 
         public static void Start()
         {
-            Volume.Changed += () => Pop(Volume.Muted ? 0 : Volume.Level, true);
+            Volume.Changed += () => Pop(Volume.Muted ? 0 : Volume.Notified, true);
             Volume.MicChanged += muted => Pop(0, false, muted);
             Volume.WatchMic();
             var micDevices = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };

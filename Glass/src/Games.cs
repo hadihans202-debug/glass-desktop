@@ -66,9 +66,10 @@ namespace Glass
             {
                 string apps = Path.Combine(lib, "steamapps");
                 if (!Directory.Exists(apps)) continue;
-                foreach (string acf in Directory.GetFiles(apps, "appmanifest_*.acf"))
+                foreach (string acf in FilesOrNone(apps, "appmanifest_*.acf"))
                 {
-                    string text = File.ReadAllText(acf);
+                    string text = ReadOrNull(acf);
+                    if (text == null) continue;
                     string id = Field(text, "appid"), name = Field(text, "name"), flags = Field(text, "StateFlags"), dir = Field(text, "installdir");
                     int f;
                     if (id == null || name == null || NotGames.Contains(id) || !int.TryParse(flags, out f) || (f & 4) == 0) continue; // 4 = installed
@@ -87,7 +88,27 @@ namespace Glass
         }
 
         // The tall library picture from Steam's own cache (newer Steam keeps it in a hashed subfolder)
+        // One file that can't be read (Steam rewrites its manifests at sign-in, just when Glass scans) skips that game,
+        // not every game after it: the list is what keeps popups away from windowed games
+        static string ReadOrNull(string path)
+        {
+            try { return File.ReadAllText(path); }
+            catch (Exception e) { Log.Write("game scan: " + e.GetType().Name); return null; }
+        }
+
+        static string[] FilesOrNone(string dir, string pattern)
+        {
+            try { return Directory.GetFiles(dir, pattern); }
+            catch (Exception e) { Log.Write("game scan: " + e.GetType().Name); return new string[0]; }
+        }
+
         static string SteamCover(string root, string id)
+        {
+            try { return FindSteamCover(root, id); }
+            catch (Exception e) { Log.Write("game cover: " + e.GetType().Name); return null; } // (a cover folder that can't be listed: no cover)
+        }
+
+        static string FindSteamCover(string root, string id)
         {
             string dir = Path.Combine(root, @"appcache\librarycache", id);
             foreach (string name in new[] { "library_600x900.jpg", "library_capsule.jpg" })
@@ -158,9 +179,9 @@ namespace Glass
                 if (!Directory.Exists(root)) continue;
                 foreach (string game in Directory.GetDirectories(root))
                 {
-                    string config = Path.Combine(game, @"Content\MicrosoftGame.config");
-                    if (!File.Exists(config)) continue;
-                    Match id = Regex.Match(File.ReadAllText(config), "<Identity[^>]*Name=\"([^\"]+)\"");
+                    string config = Path.Combine(game, @"Content\MicrosoftGame.config"), text = File.Exists(config) ? ReadOrNull(config) : null;
+                    if (text == null) continue;
+                    Match id = Regex.Match(text, "<Identity[^>]*Name=\"([^\"]+)\"");
                     if (!id.Success) continue;
                     AppEntry a = Catalog.Apps.FirstOrDefault(x => x.Aumid != null && x.Aumid.StartsWith(id.Groups[1].Value + "_", StringComparison.OrdinalIgnoreCase));
                     if (a != null) yield return new Game { Key = "xbox:" + a.Id, Name = a.Name, Icon = a.Parsing, Launch = "shell:AppsFolder\\" + a.Id, Folder = game };

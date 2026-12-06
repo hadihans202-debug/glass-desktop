@@ -118,7 +118,7 @@ namespace Glass
                 IntPtr owner = GetClipboardOwner();
                 int pid = 0;
                 if (owner != IntPtr.Zero) Native.GetWindowThreadProcessId(owner, out pid);
-                if (pid == System.Diagnostics.Process.GetCurrentProcess().Id) return; // Glass's own copy
+                if (pid == Native.Pid) return; // Glass's own copy
                 if (!FromTool(ExeOf(owner), ExeOf(Native.GetForegroundWindow())) || !System.Windows.Clipboard.ContainsImage()) return;
                 byte[] png = ClipboardPng();
                 if (png != null) Show(Decode(new MemoryStream(png)), null, png);

@@ -196,12 +196,14 @@ namespace Glass
         {
             readonly Action<bool> changed;
             public Notice(Action<bool> changed) { this.changed = changed; }
+            public double Level = -1; // as of the last notice
 
             public int OnNotify(IntPtr data)
             {
                 if (data == IntPtr.Zero) return 0;
                 bool muted = Marshal.ReadInt32(data, 16) != 0; // AUDIO_VOLUME_NOTIFICATION_DATA.bMuted
-                App.Wpf.Dispatcher.BeginInvoke(new Action(() => changed(muted)));
+                float level = BitConverter.ToSingle(BitConverter.GetBytes(Marshal.ReadInt32(data, 20)), 0); // .fMasterVolume
+                App.Wpf.Dispatcher.BeginInvoke(new Action(() => { Level = level; changed(muted); }));
                 return 0;
             }
         }
@@ -209,6 +211,7 @@ namespace Glass
         public static event Action Changed;
         public static event Action<bool> MicChanged;
         public static bool Muted; // as of the last output notice
+        public static double Notified { get { return notice.Level >= 0 ? notice.Level : Level; } } // the level, as of the last output notice
         static IAudioEndpointVolume watched, micWatched;
         static readonly Notice notice = new Notice(muted => { Muted = muted; if (Changed != null) Changed(); });
         static Notice micNotice;

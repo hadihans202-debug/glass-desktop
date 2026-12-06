@@ -450,8 +450,9 @@ static class GHelper
             DateTime written = File.GetLastWriteTimeUtc(ConfigPath);
             if (config == null || written != configWritten)
             {
-                config = File.ReadAllText(ConfigPath);
-                configWritten = written;
+                // read while G-Helper was writing it: cut off. Not kept (the charge limit fell back to 80 %); read again next time
+                string text = File.ReadAllText(ConfigPath);
+                if (text.TrimEnd().EndsWith("}") && text.Contains("performance_mode")) { config = text; configWritten = written; }
             }
         }
         catch { }
@@ -1830,6 +1831,7 @@ static class WindowsAccent
     public static void Follow(Color c)
     {
         if (!Enabled || !Feature.On("winaccent") || c.ToArgb() == applied) return;
+        if (Native.FullscreenApp()) return; // (not mid-game: the change is broadcast to every window; the next pulse after it applies)
         applied = c.ToArgb();
         Bg.Run(() =>
         {
@@ -4485,6 +4487,7 @@ static class ModePicker
         {
             try { if (!target.HasExited) target.Kill(); } // (closed by itself meanwhile: nothing to do)
             catch (Exception e) { Log.Write(e); }
+            target.Dispose();
         };
         if (WindowTools.Frozen(h))
         {
@@ -4494,7 +4497,7 @@ static class ModePicker
         else
             Show(Info("FORCE CLOSE", label + " is responding",
                 new Choice("", "Force close anyway", "Anything unsaved in it is lost", false, kill),
-                new Choice("", "Leave it open", "Nothing changes", false, () => { })));
+                new Choice("", "Leave it open", "Nothing changes", false, () => target.Dispose())));
     }
 
     // ---- Search the selected text (Ctrl+Alt+S) ----
@@ -4579,12 +4582,12 @@ static class ModePicker
             {
                 Thread.Sleep(2000);
                 ssid = WifiName();
-                online = ssid != null && Online();
+                online = (ssid != null || wifiNeedsLocation) && Online(); // (name hidden: connected all the same)
             }
             Bg.Post(() =>
             {
                 fixingWifi = false;
-                PickerForm result = online ? Info("WI-FI FIX", "Back online", Ok("Connected to " + ssid))
+                PickerForm result = online ? Info("WI-FI FIX", "Back online", Ok(ssid != null ? "Connected to " + ssid : "Connected"))
                     : Info("WI-FI FIX", "Still no internet", Ok(ssid != null ? "Wi-Fi is connected" + Dot + "the router or provider may be down"
                                                                               : "Not connected" + Dot + "pick a network in Windows' Wi-Fi menu"));
                 result.Group = "wifi"; // replaces "Resetting Wi-Fi…"
@@ -4768,7 +4771,7 @@ static class ModePicker
 
     static ToggleSpec[] SystemSwitches()
     {
-        return new[] {
+        ToggleSpec[] all = new[] {
             new ToggleSpec("Game Bar recording off", "You have NVIDIA clips · saves a few FPS", () => Tweaks.GameBarRecordingOff, v => Tweaks.GameBarRecordingOff = v),
             new ToggleSpec("Windowed game boost", "Lower latency in borderless games", () => Tweaks.WindowedGames, v => Tweaks.WindowedGames = v),
             new ToggleSpec("Mouse acceleration off", "Steadier aim with a mouse", () => Tweaks.MouseAccelOff, v => Tweaks.MouseAccelOff = v),
@@ -4782,6 +4785,15 @@ static class ModePicker
             new ToggleSpec("Glass background", "Frosted panel and popups", () => Feature.On("glass"), v => { Feature.Set("glass", v); Ui.Glass = v; }),
             new ToggleSpec("Windows accent follows mode", "Start and highlights · off puts your old colour back", () => Feature.On("winaccent"),
                 v => { Feature.Set("winaccent", v); if (v) WindowsAccent.Follow(Ui.Accent); else WindowsAccent.Restore(); }) };
+        // Glass hides the taskbar itself while it runs: the switch would fight it (and count as "still off" after Optimize)
+        return GlassRunning() ? Array.FindAll(all, t => t.Title != "Auto-hide taskbar") : all;
+    }
+
+    static bool GlassRunning()
+    {
+        Process[] p = Process.GetProcessesByName("Glass");
+        foreach (Process x in p) x.Dispose();
+        return p.Length > 0;
     }
 
     // ---- Quick notes ----
@@ -5132,10 +5144,17 @@ static class ModePicker
         return (";" + (State.Get("home_wifi") ?? "") + ";").IndexOf(";" + ssid + ";", StringComparison.Ordinal) >= 0;
     }
 
+    // Newer Windows hides the network name from netsh until location access is allowed: then it's null and wifiNeedsLocation
+    static volatile bool wifiNeedsLocation;
     static string WifiName()
     {
-        Match m = Regex.Match(Bg.Tool("netsh.exe", "wlan show interfaces", 5000) ?? "", "^\\s*SSID\\s*:\\s*(.+?)\\s*$", RegexOptions.Multiline);
-        return m.Success ? m.Groups[1].Value : null;
+        string o = Bg.Tool("netsh.exe", "wlan show interfaces", 5000) ?? "";
+        Match m = Regex.Match(o, "^\\s*SSID\\s*:\\s*(.+?)\\s*$", RegexOptions.Multiline);
+        if (m.Success) { wifiNeedsLocation = false; return m.Groups[1].Value; }
+        bool blocked = o.IndexOf("location", StringComparison.OrdinalIgnoreCase) >= 0;
+        if (blocked && !wifiNeedsLocation) Log.Write("wifi: the network name needs location access");
+        wifiNeedsLocation = blocked;
+        return null;
     }
 
     // Screen back on after 10+ minutes, on battery, through the speakers: mute first, then check where we are
@@ -5155,7 +5174,7 @@ static class ModePicker
             Bg.Post(() =>
             {
                 if (ssid != null && IsHome(ssid)) { Audio.Muted = false; return; }
-                if (ssid == null && triesLeft > 0) { After(2000, () => WaitForWifi(triesLeft - 1)); return; }
+                if (ssid == null && triesLeft > 0 && !wifiNeedsLocation) { After(2000, () => WaitForWifi(triesLeft - 1)); return; }
                 Show(QuietWakePopup(ssid));
             });
         });
@@ -5164,6 +5183,8 @@ static class ModePicker
     static PickerForm QuietWakePopup(string ssid)
     {
         var choices = new List<Choice> { new Choice("", "Unmute", "Sound back on", false, () => Audio.Muted = false) };
+        if (ssid == null && wifiNeedsLocation)
+            choices.Add(new Choice("", "Allow location", "Windows shows the Wi-Fi name only then, so home can be known", false, () => Bg.Open("ms-settings:privacy-location")));
         if (ssid != null)
             choices.Add(new Choice("", "This is home", "Never mute on " + ssid, false, () =>
             {
@@ -5171,7 +5192,7 @@ static class ModePicker
                 State.Set("home_wifi", string.IsNullOrEmpty(list) ? ssid : list + ";" + ssid);
                 Audio.Muted = false;
             }));
-        return Info("QUIET WAKE" + Dot + (ssid != null ? ssid.ToUpperInvariant() : "NO WI-FI"), "Speakers muted", choices.ToArray());
+        return Info("QUIET WAKE" + Dot + (ssid != null ? ssid.ToUpperInvariant() : wifiNeedsLocation ? "WI-FI NAME HIDDEN" : "NO WI-FI"), "Speakers muted", choices.ToArray());
     }
 
     // ---- Full charge for a trip ----
@@ -5426,9 +5447,7 @@ static class ModePicker
     // crashed (so it couldn't), this brings the taskbar back within 30 s.
     static void TaskbarRescue()
     {
-        Process[] glass = Process.GetProcessesByName("Glass");
-        foreach (Process p in glass) p.Dispose();
-        if (glass.Length > 0) return;
+        if (GlassRunning()) return;
         IntPtr bar = Native.FindWindow("Shell_TrayWnd", null);
         if (bar != IntPtr.Zero && !IsWindowVisible(bar)) ShowWindow(bar, 8); // SW_SHOWNA
         GlassRescue();

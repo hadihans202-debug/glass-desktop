@@ -108,12 +108,17 @@ namespace Glass
                 foreach (DockItem i in items) if (i.Attention && i.Wins.Any(w => w.Handle == h)) { i.Attention = false; i.BounceUntil = DateTime.MinValue; }
             };
             var trashTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
-            trashTimer.Tick += (s, e) => CheckTrash();
+            trashTimer.Tick += (s, e) => { if (!hidden && Spectrum.ScreenIsOn) CheckTrash(); }; // (nobody sees it under a game)
             trashTimer.Start();
             // Show/hide: the mouse is checked 5 times a second (cheap); the windows over the dock once a second
             // or right after something changed
             watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
-            watch.Tick += (s, e) => Watch();
+            watch.Tick += (s, e) =>
+            {
+                // the screen off: once a second, nothing to watch
+                if (Spectrum.ScreenIsOn) { if (watch.Interval.TotalMilliseconds >= 1000) watch.Interval = TimeSpan.FromMilliseconds(200); Watch(); }
+                else if (watch.Interval.TotalMilliseconds < 1000) watch.Interval = TimeSpan.FromSeconds(1);
+            };
             if (!App.ShotMode) watch.Start();
             hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             hoverTimer.Tick += (s, e) =>
@@ -415,7 +420,7 @@ namespace Glass
         public static bool Covered(RECT spot)
         {
             bool hit = false;
-            int self = System.Diagnostics.Process.GetCurrentProcess().Id;
+            int self = Native.Pid;
             Native.EnumWindows((h, l) =>
             {
                 if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
@@ -454,6 +459,14 @@ namespace Glass
         DockItem pressed;
         double pressX;
         bool dragging;
+
+        // The icon lost the mouse without the release reaching it (a window took the front mid-press or mid-drag): finish
+        // as if let go (a stuck drag stopped every dock refresh until the next click). Runs after a normal release's Click.
+        public void Released(DockItem it)
+        {
+            if (dragging) Drop();
+            else if (pressed == it) { pressed = null; Kick(); }
+        }
 
         public void Press(DockItem it, double x) { pressed = it; pressX = x; dragging = false; hoverTimer.Stop(); Previews.CloseAll(); if (Theme.IPhone) Kick(); } // (iPhone style: it sinks under the press)
 
@@ -1006,6 +1019,7 @@ namespace Glass
             // Captured so a drag keeps following the mouse (and the drop arrives) even off the icon
             g.MouseLeftButtonDown += (s, e) => { img.Opacity = 0.7; dock.Press(it, e.GetPosition(canvas).X); g.CaptureMouse(); };
             g.MouseLeave += (s, e) => { img.Opacity = 1; dock.Unhover(it); };
+            g.LostMouseCapture += (s, e) => { img.Opacity = 1; g.Dispatcher.BeginInvoke(new Action(() => dock.Released(it)), DispatcherPriority.Input); };
             g.PreviewMouseLeftButtonUp += (s, e) => { img.Opacity = 1; };
             it.Visual = g;
             it.Icon = img;

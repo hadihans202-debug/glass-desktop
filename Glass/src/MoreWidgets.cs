@@ -158,12 +158,15 @@ namespace Glass
             Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) Switch(NameOf(h)); };
             Microsoft.Win32.SystemEvents.SessionSwitch += (s, e) =>
             {
-                if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock) { Count(); locked = true; }
+                if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock) { Count(); locked = true; Save(); }
                 else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) { locked = false; since = DateTime.UtcNow; }
             };
+            // Counted every minute, saved every 10 (each save rewrites the settings file and waits for the disk, on the UI thread)
             var t = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            t.Tick += (s, e) => { Count(); Save(); };
+            int minutes = 0;
+            t.Tick += (s, e) => { Count(); if (++minutes % 10 == 0) Save(); };
             t.Start();
+            Microsoft.Win32.SystemEvents.SessionEnding += (s, e) => Flush();
             Switch(NameOf(Native.GetForegroundWindow()));
         }
 
@@ -196,7 +199,7 @@ namespace Glass
         {
             int pid;
             Native.GetWindowThreadProcessId(h, out pid);
-            if (pid == System.Diagnostics.Process.GetCurrentProcess().Id) return null; // Glass itself: keep counting the app under it
+            if (pid == Native.Pid) return null; // Glass itself: keep counting the app under it
             string cls = Native.ClassOf(h), exe = Native.ProcessPath(pid);
             if (cls == "Progman" || cls == "WorkerW" || cls == "LockScreenInputOcclusionFrame") return "Desktop";
             AppEntry a = Catalog.Find(exe, Native.WindowAumid(h) ?? Native.ProcessAumid(pid));
@@ -217,6 +220,9 @@ namespace Glass
                 if (i > 0 && double.TryParse(p.Substring(i + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) today[p.Substring(0, i)] = v;
             }
         }
+
+        // Quit, sign out: the minutes since the last save
+        public static void Flush() { if (today == null) return; Count(); Save(); }
 
         static void Save()
         {

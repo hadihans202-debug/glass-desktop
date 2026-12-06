@@ -268,6 +268,7 @@ namespace Glass
                 {
                     if (micNotice != listener || muted == micMuted) return;
                     micMuted = muted;
+                    capture = null; // (the kept session read has the old mute: the dot re-checks at once)
                     if (MicChanged != null) MicChanged(muted);
                 });
                 Marshal.ThrowExceptionForHR(replacement.RegisterControlChangeNotify(listener));

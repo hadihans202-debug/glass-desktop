@@ -21,8 +21,8 @@ namespace Glass
             var corner = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
             corner.Tick += (s, e) =>
             {
-                // screen off, or a fullscreen app in front (the corner does nothing over one anyway): once a second
-                bool idle = !Spectrum.ScreenIsOn || Native.FullscreenInFront();
+                // screen off: once a second (over a fullscreen app Corner() is already cheap and does nothing)
+                bool idle = !Spectrum.ScreenIsOn;
                 var want = TimeSpan.FromMilliseconds(idle ? 1000 : 80);
                 if (corner.Interval != want) corner.Interval = want;
                 if (!idle) Corner();

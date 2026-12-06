@@ -47,7 +47,10 @@ namespace Glass
                 listener.Start();
                 try
                 {
-                    Catalog.Open(ConsentUrl(clientId, redirect, Challenge(verifier), state));
+                    // The browser gets a short local link that forwards to Google: explorer.exe cuts a long argument at
+                    // about 260 characters, which dropped the state and PKCE parts of the consent URL
+                    string consent = ConsentUrl(clientId, redirect, Challenge(verifier), state);
+                    Catalog.Open(redirect + "start");
                     DateTime until = DateTime.UtcNow.AddMinutes(3);
                     while (true)
                     {
@@ -55,6 +58,7 @@ namespace Glass
                         int left = (int)(until - DateTime.UtcNow).TotalMilliseconds;
                         if (left <= 0 || !ar.AsyncWaitHandle.WaitOne(left)) throw new Oops("Google sign-in timed out: try again");
                         var ctx = listener.EndGetContext(ar);
+                        if (ctx.Request.Url.AbsolutePath == "/start") { ctx.Response.Redirect(consent); ctx.Response.Close(); continue; }
                         var q = ctx.Request.QueryString;
                         string code = q["code"], error = q["error"];
                         if (code == null && error == null) { ctx.Response.StatusCode = 404; ctx.Response.Close(); continue; } // (favicon and such)

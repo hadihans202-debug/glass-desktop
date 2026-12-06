@@ -768,6 +768,9 @@ namespace Glass
                 return;
             }
             AppWindow top = it.Wins[0]; // EnumWindows lists front-most first
+            // The app in front: a click puts its window away (as Windows' taskbar does); it flies into the icon
+            IntPtr front = Native.GetForegroundWindow();
+            if (!top.Minimized && !top.Hidden && it.Wins.Any(w => w.Handle == front)) { Glass.Windows.Minimize(front); return; }
             if (it.Wins.All(w => w.Minimized) && !top.Hidden && MinimizeFx.Enabled) { MinimizeFx.RestoreFromDock(top.Handle, IconRect(it)); return; }
             Glass.Windows.Activate(top.Handle);
         }

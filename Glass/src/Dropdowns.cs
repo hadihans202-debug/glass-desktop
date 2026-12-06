@@ -306,9 +306,13 @@ namespace Glass
         static readonly Dictionary<string, TextBlock> toolLabels = new Dictionary<string, TextBlock>();
         const string Confirm = "Click again to confirm", Working = "Working…";
 
+        static Dropdown toolsOpenIn; // folded each time the menu opens; a click on the row unfolds them in this menu
+
         static void Tools(Dropdown d)
         {
-            d.Add(Dropdown.Section("Network Tools"));
+            bool open = toolsOpenIn == d;
+            d.Add(Dropdown.Row(null, "Network Tools", open ? "⌄" : "›", false, () => { toolsOpenIn = open ? null : d; d.Rebuild(); }));
+            if (!open) return;
             Tool(d, "", "Flush DNS", "", false, NetTools.FlushDns);
             Tool(d, "", "Renew IP", "drops Wi-Fi a few seconds", true, NetTools.RenewIp);
             Tool(d, "", "Reset Winsock…", "needs a restart", true, NetTools.ResetWinsock);

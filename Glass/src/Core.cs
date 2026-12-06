@@ -993,6 +993,67 @@ namespace Glass
         }
 
         public static void Close(IntPtr h) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); } // WM_CLOSE
+        public static void Minimize(IntPtr h) { ShowWindowAsync(h, 6); } // SW_MINIMIZE, never waiting on the app
+
+        // Like macOS: a window dragged up under the menu bar is put back just below it (its title bar was out of reach).
+        // On the end of a move or resize only (Windows' own move loop), so games and apps that place themselves are left alone.
+        // Windows says "start"/"end" for both; a size change between them was a resize: there the top stops at the bar and
+        // the bottom stays where it was let go (moving the whole window down pushed its bottom past where you left it).
+        static IntPtr sizing;
+        static int sizingW, sizingH;
+        public static void MoveSizeStart(IntPtr h)
+        {
+            RECT r;
+            sizing = Native.GetWindowRect(h, out r) ? h : IntPtr.Zero;
+            sizingW = r.Width; sizingH = r.Height;
+        }
+
+        public static void OutFromUnderBar(IntPtr h)
+        {
+            IntPtr started = sizing; sizing = IntPtr.Zero;
+            if (MenuBar.Current == null || !Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.IsZoomed(h)) return;
+            RECT work = Native.WorkArea(Native.MonitorFromWindow(h, 2)), frame, wr;
+            if (Native.DwmGetWindowAttribute(h, 9, out frame, Marshal.SizeOf(typeof(RECT))) != 0 || !Native.GetWindowRect(h, out wr)) return;
+            if (frame.Top >= work.Top || frame.Bottom <= work.Top) return; // (below the bar already; or a work area with no bar on top)
+            int dy = work.Top - frame.Top;
+            bool resized = started == h && (wr.Width != sizingW || wr.Height != sizingH);
+            if (resized) Native.SetWindowPos(h, IntPtr.Zero, wr.Left, wr.Top + dy, wr.Width, wr.Height - dy, 0x4 | Native.SWP_NOACTIVATE | 0x4000); // NOZORDER, ASYNCWINDOWPOS
+            else Native.SetWindowPos(h, IntPtr.Zero, wr.Left, wr.Top + dy, 0, 0, Native.SWP_NOSIZE | 0x4 | Native.SWP_NOACTIVATE | 0x4000);
+        }
+
+        // --shot check: a real window left under the bar comes back below it, for a move (same size) and for a resize
+        // (stretched up: the bottom edge stays). Uses the same frame/work-area coordinates as the real thing.
+        public static string UnderBarCheck()
+        {
+            if (MenuBar.Current == null) return "SKIP under the bar: no menu bar";
+            var p = new System.Windows.Interop.HwndSourceParameters("GlassUnderBarCheck")
+            {
+                WindowStyle = 0x00CF0000 | 0x10000000,        // WS_OVERLAPPEDWINDOW, visible
+                ExtendedWindowStyle = 0x80 | 0x8000000,      // tool window (not in the dock), no-activate
+                PositionX = 200, PositionY = 0, Width = 300, Height = 200
+            };
+            using (var src = new System.Windows.Interop.HwndSource(p))
+            {
+                IntPtr h = src.Handle;
+                RECT work = Native.WorkArea(Native.MonitorFromWindow(h, 2)), frame, wr;
+                if (work.Top <= 0) return "SKIP under the bar: the bar holds no room at the top";
+                int flags = 0x4 | Native.SWP_NOACTIVATE;
+                // a move: the same size, top left 20 px under the bar
+                Native.SetWindowPos(h, IntPtr.Zero, 200, work.Top - 20, 300, 200, flags);
+                MoveSizeStart(h);
+                OutFromUnderBar(h);
+                Native.DwmGetWindowAttribute(h, 9, out frame, Marshal.SizeOf(typeof(RECT))); Native.GetWindowRect(h, out wr);
+                bool moved = frame.Top == work.Top && wr.Height == 200;
+                // a resize: 300x200 at the start, then its top stretched 40 px up under the bar
+                Native.SetWindowPos(h, IntPtr.Zero, 200, work.Top + 20, 300, 200, flags);
+                MoveSizeStart(h);
+                Native.SetWindowPos(h, IntPtr.Zero, 200, work.Top - 20, 300, 240, flags);
+                OutFromUnderBar(h);
+                Native.DwmGetWindowAttribute(h, 9, out frame, Marshal.SizeOf(typeof(RECT))); Native.GetWindowRect(h, out wr);
+                bool resized = frame.Top == work.Top && wr.Bottom == work.Top + 220;
+                return (moved && resized ? "PASS" : "FAIL") + " windows come out from under the menu bar (move " + moved + ", resize keeps the bottom " + resized + ")";
+            }
+        }
 
         // Like Task Manager's "End task" on an app: the processes owning its windows and their child processes, forced
         // (taskkill /T: the tree, so Chrome's or Discord's helpers go too). Off the UI thread; Glass runs as admin.
@@ -1027,6 +1088,8 @@ namespace Glass
             Hook(Native.EVENT_SYSTEM_MINIMIZESTART, Native.EVENT_SYSTEM_MINIMIZEEND);
             Hook(Native.EVENT_OBJECT_DESTROY, Native.EVENT_OBJECT_HIDE);
             Hook(Native.EVENT_OBJECT_CLOAKED, Native.EVENT_OBJECT_UNCLOAKED);
+            Hook(0x0A, 0x0B); // EVENT_SYSTEM_MOVESIZESTART/END: once per drag, not per mouse move
+            Raised += (ev, h) => { if (ev == 0x0A) Windows.MoveSizeStart(h); else if (ev == 0x0B) Windows.OutFromUnderBar(h); };
             // Window moves (maximize/resize: the dock hides at once) from the app in front only, and none while a game is:
             // hooked for every app, Windows woke Glass for every window and mouse move, the game's included
             Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) FollowFront(); };

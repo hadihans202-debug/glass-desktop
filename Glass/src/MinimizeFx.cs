@@ -2,7 +2,7 @@
 // itself) shrinks and flies into its dock icon; clicking the icon flies it back out before it restores.
 // No hooks into other apps: Windows tells us about minimizes through WinEvent notifications.
 // While this is on, Windows' own minimize/maximize animation is turned off (it's put back when turned off).
-// The animation window exists only while something is flying, so it costs no memory the rest of the time.
+// The animation window has no drawing surface (see Host), so it costs no memory, flying or not.
 using System;
 using System.Windows;
 using System.Windows.Interop;
@@ -150,13 +150,43 @@ namespace Glass
             return new Rect(Dock.Side < 0 ? inset - s : w - inset, hgt / 2 - s / 2, s, s);
         }
 
-        // One flight: a bare, click-through window just big enough for the path (no WPF content, so no
-        // drawing surface), with Windows drawing the window's live thumbnail into it. Destroyed when done.
+        // The window flights are drawn in: a plain one with no drawing surface at all (WS_EX_NOREDIRECTIONBITMAP), so it
+        // is see-through by nature and costs no memory; Windows draws only the thumbnail into it. Made once and kept
+        // hidden: a new WPF window per flight took a few frames to come up, and the minimized window was gone meanwhile
+        // (the desktop flashed, then the window popped back to fly). Earlier a layered black-keyed one showed as a black box.
+        // (Not click-through: clicks in a flight's 330 ms land on it. shortcut: fine for a flight; pass them on if missed)
+        delegate IntPtr WndProc(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct WNDCLASSEX { public int cbSize, style; public WndProc lpfnWndProc; public int cbClsExtra, cbWndExtra; public IntPtr hInstance, hIcon, hCursor, hbrBackground; public string lpszMenuName, lpszClassName; public IntPtr hIconSm; }
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern ushort RegisterClassEx(ref WNDCLASSEX c);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern IntPtr CreateWindowEx(int ex, string cls, string name, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+        static WndProc hostProc; // (kept: Windows calls it)
+        static IntPtr host;
+        static IntPtr Host()
+        {
+            if (host != IntPtr.Zero && Native.IsWindow(host)) return host;
+            if (hostProc == null)
+            {
+                hostProc = DefWindowProc;
+                var wc = new WNDCLASSEX { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(WNDCLASSEX)), lpfnWndProc = hostProc, hInstance = GetModuleHandle(null), lpszClassName = "GlassFlight" };
+                if (RegisterClassEx(ref wc) == 0) Log.Write("minimize: flight class not registered " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            }
+            // tool, no-activate, topmost, no redirection bitmap; WS_POPUP
+            host = CreateWindowEx(0x80 | 0x8000000 | 0x8 | 0x200000, "GlassFlight", "", unchecked((int)0x80000000), 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+            if (host == IntPtr.Zero) return IntPtr.Zero;
+            Native.NoTransitions(host);
+            int corner = 1; Native.DwmSetWindowAttribute(host, 33, ref corner, 4);                  // not rounded
+            int none = unchecked((int)0xFFFFFFFE); Native.DwmSetWindowAttribute(host, 34, ref none, 4); // no border
+            return host;
+        }
+
         class Flight
         {
-            readonly HwndSource host;
             IntPtr thumb;
             readonly DateTime start = DateTime.UtcNow;
+            DateTime holdUntil = DateTime.MaxValue;
             readonly Rect from, to, box; // from/to turned so the dock's edge is down (see Turn); box on screen
             readonly int side = Dock.Side;
             readonly bool restoring;
@@ -168,31 +198,27 @@ namespace Glass
             {
                 from = Turn(a, side); to = Turn(b, side); restoring = restore; done = after;
                 box = Rect.Union(a, b);
-                var p = new HwndSourceParameters("GlassFlight")
-                {
-                    WindowStyle = unchecked((int)0x80000000),                       // WS_POPUP (shown below without activating)
-                    ExtendedWindowStyle = 0x80 | 0x8000000 | 0x20 | 0x8,   // tool, no-activate, transparent, topmost
-                    PositionX = (int)box.Left, PositionY = (int)box.Top, Width = (int)Math.Ceiling(box.Width), Height = (int)Math.Ceiling(box.Height),
-                    UsesPerPixelOpacity = false
-                };
-                host = new HwndSource(p);
-                IntPtr h = host.Handle;
-                // See-through like the dock (SeeThrough): the old layered window keyed on black showed as a black box over
-                // the whole path. (Not layered now, so clicks in its 330 ms aren't passed through: shortcut, fine for a flight)
-                SeeThrough.Compose(h);
-                Native.NoTransitions(h);
-                if (Native.DwmRegisterThumbnail(h, source, out thumb) != 0) { End(); return; }
+                IntPtr h = Host();
+                if (h == IntPtr.Zero || Native.DwmRegisterThumbnail(h, source, out thumb) != 0) { End(); return; }
                 Step(0);
-                Native.ShowWindow(h, 4); // SW_SHOWNOACTIVATE
+                Native.SetWindowPos(h, Native.HWND_TOPMOST, (int)box.Left, (int)box.Top, (int)Math.Ceiling(box.Width), (int)Math.Ceiling(box.Height), Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
                 CompositionTarget.Rendering += Frame;
             }
 
+            // Restoring: the picture lands exactly on the window, the window is restored under it, and the picture stays
+            // a moment while the window draws (ending at once, or restoring earlier, showed a gap or a double image)
             void Frame(object s, EventArgs e)
             {
                 double t = Math.Min(1, (DateTime.UtcNow - start).TotalMilliseconds / Ms);
-                Step(t);
-                if (t >= 1) End();
-                else if (restoring && t >= 0.82 && done != null) { Action a = done; done = null; a(); }
+                if (t < 1) { Step(t); return; }
+                if (holdUntil == DateTime.MaxValue)
+                {
+                    Step(1);
+                    if (!restoring || done == null) { End(); return; }
+                    Action a = done; done = null; a();
+                    holdUntil = DateTime.UtcNow.AddMilliseconds(70);
+                }
+                else if (DateTime.UtcNow >= holdUntil) End();
             }
 
             // Genie-ish: the window narrows faster than it lowers and its bottom edge rushes to the icon
@@ -217,7 +243,7 @@ namespace Glass
                 ended = true;
                 CompositionTarget.Rendering -= Frame;
                 if (thumb != IntPtr.Zero) { Native.DwmUnregisterThumbnail(thumb); thumb = IntPtr.Zero; }
-                host.Dispose();
+                if (host != IntPtr.Zero) Native.ShowWindow(host, 0); // hidden till the next flight
                 if (done != null) { Action a = done; done = null; a(); }
                 if (flight == this) flight = null;
             }

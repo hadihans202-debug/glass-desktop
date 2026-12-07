@@ -158,8 +158,11 @@ namespace Glass
             bool gameShown = lastFull != IntPtr.Zero && Native.IsWindow(lastFull) && Native.IsWindowVisible(lastFull) && !Native.IsIconic(lastFull);
             if (fg == IntPtr.Zero && gameShown) { GiveBack(); return true; }
             gaveBackLogged = false;
-            if (OverlayStyle(ex) && gameShown) { Took(fg, Native.ClassOf(fg) + " " + Native.ProcessPath(pid), ex); return true; }
-            if (!OverlayStyle(ex) && lastFull != IntPtr.Zero) // (a real app in front: the game was left)
+            // The fullscreen window itself, windowed again, is never an overlay over itself: Electron apps (Claude, Discord) are
+            // layered, so after leaving fullscreen they read as one and the bar and dock stayed away until another app came up
+            bool overlay = OverlayStyle(ex) && fg != lastFull;
+            if (overlay && gameShown) { Took(fg, Native.ClassOf(fg) + " " + Native.ProcessPath(pid), ex); return true; }
+            if (!overlay && lastFull != IntPtr.Zero) // (a real app in front, or the game windowed again: the game was left)
             {
                 // logged so a window that pops over a game and isn't caught here can be named (class, exe, style: no titles)
                 if (gameShown) Log.Write("left fullscreen for " + Native.ClassOf(fg) + " " + Native.ProcessPath(pid) + " ex=0x" + ex.ToString("X"));

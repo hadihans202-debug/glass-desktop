@@ -1,4 +1,4 @@
-// Freeze guard: a background thread pings the UI thread every 2 s. If it hasn't answered for 20 s, Glass writes why
+﻿// Freeze guard: a background thread pings the UI thread every 2 s. If it hasn't answered for 20 s, Glass writes why
 // to glass-errors.log, gives Windows its taskbar and banners back (without the hung UI thread), starts a fresh copy
 // ("--restart --hung": it waits for this one's mutex) and ends this one. A sleep/resume shows up as a long gap in
 // the watchdog's own loop and is never taken for a freeze.
@@ -55,15 +55,31 @@ namespace Glass
                 double gap = Seconds(now - last);
                 last = now;
                 if (gap >= ResumeGap) { Interlocked.Exchange(ref answered, now); continue; } // just resumed: count again from here
-                if (ShouldRestart(Seconds(Interlocked.Read(ref answered)), Seconds(now), gap)) { Hung(now); return; }
+                if (ShouldRestart(Seconds(Interlocked.Read(ref answered)), Seconds(now), gap)) { Hung(now, ui.Thread); return; }
                 if (Interlocked.CompareExchange(ref pending, 1, 0) == 0) ui.BeginInvoke(DispatcherPriority.Send, answer);
             }
         }
 
-        static void Hung(long now)
+        // Where the hung UI thread is (method names only): suspended for a moment on a helper thread, given up after 3 s
+        static string UiStack(Thread ui)
+        {
+            string s = null;
+            var t = new Thread(() =>
+            {
+#pragma warning disable 618 // (Suspend / StackTrace(Thread): obsolete, still the only way to read another thread's stack in .NET 4)
+                try { ui.Suspend(); try { s = new StackTrace(ui, false).ToString(); } finally { ui.Resume(); } }
+                catch (Exception e) { s = "(no stack: " + e.Message + ")"; }
+#pragma warning restore 618
+            }) { IsBackground = true };
+            t.Start();
+            return t.Join(3000) ? s : "(no stack: timed out)";
+        }
+
+        static void Hung(long now, Thread ui)
         {
             if (stopped) return;
             double silent = Seconds(now - Interlocked.Read(ref answered));
+            Log.Write("freeze guard: the UI thread was in:\r\n" + UiStack(ui));
             string exe = null;
             try { exe = Process.GetCurrentProcess().MainModule.FileName; } catch { }
             if (AfterHang && (DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMinutes < 5)

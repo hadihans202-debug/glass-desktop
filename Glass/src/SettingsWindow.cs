@@ -15,8 +15,13 @@ using System.Windows.Shapes;
 
 namespace Glass
 {
-    public class SettingsWindow : GlassWindow
+    public partial class SettingsWindow : GlassWindow
     {
+        // Sections built in from a part kept out of this repo (where it exists): added to the sidebar, filled below
+        partial void MoreSections(System.Collections.Generic.List<string[]> list);
+        partial void FillMore(string section);
+        partial void MoreRows(string section, StackPanel side); // rows under a section's own row in the sidebar
+        partial void MoreTitle(ref string title);
         static SettingsWindow current;
         static string last = "General";
         // name, glyph, tile colour (white glyphs on coloured tiles read on dark and light glass alike)
@@ -67,9 +72,15 @@ namespace Glass
             lights.MouseLeftButtonDown += (s, e) => { if (e.Source == lights) DragMove(); };
             DockPanel.SetDock(lights, System.Windows.Controls.Dock.Top);
             bar.Children.Add(lights);
-            bar.Children.Add(side);
+            bar.Children.Add(Theme.Rubber(new ScrollViewer { Content = side, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly })); // (scrolls when it's taller than the window)
             grid.Children.Add(new Border { Background = Theme.Fill, CornerRadius = new CornerRadius(Radius, 0, 0, Radius), Child = bar });
             var scroll = Theme.Rubber(new ScrollViewer { Content = pane, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly });
+            // The wheel scrolls the page, even over a slider or a text box (a slider took it: scrolling past one changed it)
+            scroll.PreviewMouseWheel += (s, e) =>
+            {
+                for (var d = e.OriginalSource as DependencyObject; d != null && d != scroll; d = d is Visual ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d))
+                    if (d is PillSlider || d is TextBox) { scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta * 0.4); e.Handled = true; return; }
+            };
             Grid.SetColumn(scroll, 1);
             grid.Children.Add(scroll);
             Root.Children.Add(grid);
@@ -90,9 +101,13 @@ namespace Glass
         void Build()
         {
             side.Children.Clear();
-            foreach (string[] s in Sections) side.Children.Add(SideRow(s));
+            var all = Sections.ToList();
+            MoreSections(all);
+            foreach (string[] s in all) { side.Children.Add(SideRow(s)); MoreRows(s[0], side); }
             pane.Children.Clear();
-            var title = Dropdown.Text(last, 20, Theme.Primary, true);
+            string heading = last;
+            MoreTitle(ref heading);
+            var title = Dropdown.Text(heading, 20, Theme.Primary, true);
             title.FontFamily = Theme.Display;
             title.Margin = new Thickness(2, 6, 0, 16);
             title.Background = Brushes.Transparent;
@@ -248,6 +263,8 @@ namespace Glass
                         Row("Restart Glass", "Open apps stay open; Glass is back in a few seconds", Button("Restart", App.Restart)),
                         Row("Quit Glass", "Windows' own taskbar and banners come back", Button("Quit", App.Quit)));
                     break;
+
+                default: FillMore(last); break;
             }
         }
 

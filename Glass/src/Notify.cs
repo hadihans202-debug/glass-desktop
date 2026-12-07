@@ -108,41 +108,60 @@ namespace Glass
             global::Windows.Foundation.IAsyncOperation<IReadOnlyList<UserNotification>> op;
             try { op = listener.GetNotificationsAsync(NotificationKinds.Toast); }
             catch (Exception e) { Log.Write(e); failed(); return; } // (e.g. notification access was taken away)
-            WinRt.Then(op, list =>
+            // The reads run on a pool thread: a notification's content (n.Notification) can hang inside Windows for 20 s+,
+            // which froze the UI thread and set off the freeze guard (stack caught 2026-12-07). Only notifications not
+            // seen before are read in full (each read is a slow call into Windows; reading them all made banners late).
+            // shortcut: a read that never returns keeps its pool thread; Poll gives up on it after 10 s and reads again.
+            Dictionary<uint, Note> seen = known;
+            op.Completed = (info, status) => System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                if (request != pollSerial) return;
-                polling = false;
-                if (again) { again = false; App.Wpf.Dispatcher.BeginInvoke(new Action(() => Poll(false))); }
-                // Only notifications not seen before are read in full (each read is a slow call into Windows; with a
-                // long list, reading them all every time made new banners late)
                 var notes = new List<Note>();
                 var still = new Dictionary<uint, Note>();
-                foreach (UserNotification n in list)
+                try
                 {
-                    Note x;
-                    if (!known.TryGetValue(n.Id, out x) || x.When != n.CreationTime.LocalDateTime) x = Read(n);
-                    if (x == null) continue;
-                    notes.Add(x);
-                    still[n.Id] = x;
+                    if (status != global::Windows.Foundation.AsyncStatus.Completed) throw new OperationCanceledException(status.ToString());
+                    foreach (UserNotification n in info.GetResults())
+                    {
+                        Note x;
+                        if (!seen.TryGetValue(n.Id, out x) || x.When != n.CreationTime.LocalDateTime) x = Read(n);
+                        if (x == null) continue;
+                        notes.Add(x);
+                        still[n.Id] = x;
+                    }
                 }
-                known = still;
-                notes = notes.OrderByDescending(x => x.When).ToList();
-                var fresh = history.Fresh(notes, DateTime.UtcNow);
-                if (!Current.SequenceEqual(notes))
+                catch (Exception e)
                 {
-                    Current = notes;
-                    Tell();
-                }
-                if (fresh.Count == 0)
-                {
-                    if (retries > 0 && retry != null) { retries--; retry.Start(); } // saved but not listed yet: look again shortly
+                    if (!(e is OperationCanceledException)) Log.Write(e);
+                    App.Wpf.Dispatcher.BeginInvoke(new Action(() => { try { failed(); } catch (Exception ex) { Log.Write(ex); } }));
                     return;
                 }
-                retries = 0;
-                WindowsBanners(false, fresh.Select(x => x.Aumid).Where(id => !string.IsNullOrEmpty(id)).Distinct(StringComparer.OrdinalIgnoreCase));
-                if (Focus.Held() == null)
-                    foreach (Note x in fresh.Where(x => Focus.Allows(x) && !SystemToast(x.Aumid)).Take(3).Reverse()) Banner.Pop(x); // Focus / Do Not Disturb decide; Windows shows its own prompts
-            }, failed);
+                App.Wpf.Dispatcher.BeginInvoke(new Action(() => { try { Got(request, notes, still); } catch (Exception e) { Log.Write(e); } }));
+            });
+        }
+
+        // Back on the UI thread with the poll's notes (newest first after sorting)
+        static void Got(int request, List<Note> notes, Dictionary<uint, Note> still)
+        {
+            if (request != pollSerial) return;
+            polling = false;
+            if (again) { again = false; App.Wpf.Dispatcher.BeginInvoke(new Action(() => Poll(false))); }
+            known = still;
+            notes = notes.OrderByDescending(x => x.When).ToList();
+            var fresh = history.Fresh(notes, DateTime.UtcNow);
+            if (!Current.SequenceEqual(notes))
+            {
+                Current = notes;
+                Tell();
+            }
+            if (fresh.Count == 0)
+            {
+                if (retries > 0 && retry != null) { retries--; retry.Start(); } // saved but not listed yet: look again shortly
+                return;
+            }
+            retries = 0;
+            WindowsBanners(false, fresh.Select(x => x.Aumid).Where(id => !string.IsNullOrEmpty(id)).Distinct(StringComparer.OrdinalIgnoreCase));
+            if (Focus.Held() == null)
+                foreach (Note x in fresh.Where(x => Focus.Allows(x) && !SystemToast(x.Aumid)).Take(3).Reverse()) Banner.Pop(x); // Focus / Do Not Disturb decide; Windows shows its own prompts
         }
 
         sealed class History
@@ -727,10 +746,10 @@ namespace Glass
             DockPanel.SetDock(icon, System.Windows.Controls.Dock.Left);
             var head = new DockPanel();
             var time = Dropdown.Text(Ago(x.When), 11.5, Theme.Secondary, false);
-            // Reply and other buttons inside a notification can only be pressed in Windows' own list (Windows has no
-            // way for another app to press them), so on hover this opens that list with the notification and its buttons
-            var actions = Theme.Hover(new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(7, 1, 7, 2), Child = Dropdown.Text("Reply / actions", 11, Theme.Primary, false), Visibility = Visibility.Collapsed, Cursor = Cursors.Hand }, Theme.Fill);
-            actions.MouseLeftButtonUp += (s, e) => { Dropdown.CloseAll(); MenuBar.Keys(0x5B, 0x4E); e.Handled = true; }; // Win+N
+            // A reply box can't be typed into from here yet, so on hover this opens the app at this notification (its
+            // conversation). It used to open Windows' own list with Win+N, which often showed nothing
+            var actions = Theme.Hover(new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(7, 1, 7, 2), Child = Dropdown.Text("Reply in app", 11, Theme.Primary, false), Visibility = Visibility.Collapsed, Cursor = Cursors.Hand }, Theme.Fill);
+            actions.MouseLeftButtonUp += (s, e) => { e.Handled = true; Dropdown.CloseAll(); Toasts.Open(x); };
             var right = new Grid();
             right.Children.Add(time);
             right.Children.Add(actions);
@@ -744,9 +763,30 @@ namespace Glass
             text.Children.Add(Lines(Dropdown.Text(preview ? x.Title : "Notification", 13.5, Theme.Primary, true), 18, 2));
             if (preview && !string.IsNullOrEmpty(x.Body)) text.Children.Add(Lines(Dropdown.Text(x.Body, 13, Theme.Primary, false), 17.5, 3));
             var runnable = toast == null ? null : toast.Buttons.FindAll(b => Toasts.CanRun(x.Aumid, b.Args, b.Activation));
-            if (runnable != null && runnable.Count > 0)
+            ToastButton send = toast != null && toast.Reply != null && Toasts.CanRun(x.Aumid, toast.Reply.Args, toast.Reply.Activation) ? toast.Reply : null;
+            if (send != null || (runnable != null && runnable.Count > 0))
             {
                 var buttons = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1, Margin = new Thickness(0, 8, 0, 0) };
+                if (send != null) // Reply: a box to type in, then the text goes to the app as if typed in Windows' own notification
+                {
+                    var label = Dropdown.Text("Reply", 12.5, Theme.Primary, true);
+                    label.HorizontalAlignment = HorizontalAlignment.Center;
+                    var button = Theme.Hover(new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(8, 5, 8, 6), Margin = new Thickness(0, 0, 6, 0), Child = label, Cursor = Cursors.Hand }, Theme.Fill);
+                    button.MouseLeftButtonUp += (s, e) =>
+                    {
+                        e.Handled = true;
+                        close();
+                        string to = preview ? x.Title : x.App;
+                        new TextPrompt("Reply to " + to, "Enter sends it with " + x.App + "  ·  Esc cancels", t =>
+                        {
+                            if (Toasts.Reply(x.Aumid, send, t.Trim())) return;
+                            try { Clipboard.SetText(t.Trim()); } catch { } // (couldn't send: the chat opens with the reply ready to paste)
+                            Notify.Open(x);
+                        }).Show();
+                    };
+                    buttons.Children.Add(button);
+                }
+                if (runnable == null) runnable = new List<ToastButton>();
                 foreach (ToastButton tb in runnable)
                 {
                     ToastButton b = tb;

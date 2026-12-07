@@ -156,6 +156,11 @@ namespace Glass
                 }));
             if (where != null) rows.Add(Row("Open file location", () => { close(); Search.Reveal(new Hit { File = where }); }));
             if (h.File != null) rows.Add(Row("Copy as path", () => Clipboard.SetText("\"" + h.File + "\"")));
+            string target = a != null ? a.Parsing : h.File;
+            if (target != null) rows.Add(Row("Create Desktop shortcut", () => DesktopShortcut(target, a != null ? a.Name : Path.GetFileNameWithoutExtension(h.File))));
+            if (where != null) rows.Add(Row("Properties", () => { close(); Properties(where); }));
+            if (a != null && a.Aumid != null && a.Aumid.Contains("!")) // a Store app's own page: reset, repair, background permissions
+                rows.Add(Row("App settings", () => { close(); Catalog.Open("ms-settings:appsfeatures-app?" + a.Aumid.Split('!')[0]); }));
             if (a != null)
             {
                 rows.Add(GlassMenu.Row.Line);
@@ -166,7 +171,88 @@ namespace Glass
             return rows;
         }
 
-        static void RunAsAdmin(AppEntry a)
+        // The Dock's basics, like the taskbar's menu for a pinned app (only for apps in Start)
+        public static void DockRows(List<GlassMenu.Row> rows, AppEntry a)
+        {
+            if (a.Aumid == null) rows.Add(Row("Run as administrator", () => RunAsAdmin(a)));
+            rows.Add(Row("Create Desktop shortcut", () => DesktopShortcut(a.Parsing, a.Name)));
+            if (a.Exe != null) rows.Add(Row("Open file location", () => Search.Reveal(new Hit { File = a.Exe })));
+        }
+
+        // Spotlight and Apps hide when they lose the focus, but their own right-click menu takes it: hide only once the
+        // menu is gone and something else is in front (back to the search when the menu was just closed)
+        public static void OnDeactivated(Window w, Action hide, Func<bool> hiding)
+        {
+            if (!GlassMenu.IsOpen) { hide(); return; }
+            Action back = null;
+            back = () =>
+            {
+                GlassMenu.MenuClosed -= back;
+                w.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (!w.IsVisible || w.IsActive || hiding()) return; // (hiding: a row opened something; it keeps the focus)
+                    if (GlassMenu.IsOpen) { OnDeactivated(w, hide, hiding); return; } // (a follow-up menu: Run as administrator…)
+                    int pid;
+                    Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
+                    if (pid == Native.Pid) w.Activate(); else hide();
+                }));
+            };
+            GlassMenu.MenuClosed += back;
+        }
+
+        // A shortcut on the Desktop, made the way Start makes one (to the app's entry, so Store apps and an app's own
+        // arguments work too). target: "shell:AppsFolder\<id>" or a file path. An existing one of that name is kept.
+        public static void DesktopShortcut(string target, string name) { Shortcut(target, name, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)); }
+        public static string Shortcut(string target, string name, string folder)
+        {
+            IntPtr pidl = IntPtr.Zero;
+            object link = null;
+            try
+            {
+                string file = Path.Combine(folder, string.Concat(name.Split(Path.GetInvalidFileNameChars())).Trim() + ".lnk");
+                if (File.Exists(file)) return file;
+                uint attrs;
+                if (SHParseDisplayName(target, IntPtr.Zero, out pidl, 0, out attrs) != 0 || pidl == IntPtr.Zero) { Log.Write("desktop shortcut: no such item"); return null; }
+                link = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046")));
+                ((IShellLinkIds)link).SetIDList(pidl);
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(file, true);
+                return file;
+            }
+            catch (Exception e) { Log.Write(e); return null; }
+            finally
+            {
+                if (pidl != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeCoTaskMem(pidl);
+                if (link != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(link);
+            }
+        }
+
+        // Windows' Properties window for a file or program
+        static void Properties(string path)
+        {
+            object shell = null;
+            try
+            {
+                shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                dynamic item = ((dynamic)shell).NameSpace(Path.GetDirectoryName(path)).ParseName(Path.GetFileName(path));
+                if (item != null) item.InvokeVerb("properties");
+            }
+            catch (Exception e) { Log.Write(e); }
+            finally { if (shell != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(shell); }
+        }
+
+        [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int SHParseDisplayName(string name, IntPtr bindCtx, out IntPtr pidl, uint want, out uint attrs);
+
+        [System.Runtime.InteropServices.ComImport, System.Runtime.InteropServices.Guid("000214F9-0000-0000-C000-000000000046"),
+         System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkIds // IShellLinkW, only up to the slot used
+        {
+            void GetPath(IntPtr file, int cch, IntPtr fd, int flags);
+            void GetIDList(out IntPtr pidl);
+            void SetIDList(IntPtr pidl);
+        }
+
+        public static void RunAsAdmin(AppEntry a)
         {
             object shell = null;
             try
@@ -229,7 +315,7 @@ namespace Glass
             box.TextChanged += (s, e) => { browsing = false; hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden; typing.Stop(); typing.Start(); };
             typing.Tick += (s, e) => { typing.Stop(); Run(box.Text); };
             PreviewKeyDown += OnKey;
-            Deactivated += (s, e) => HideAnimated();
+            Deactivated += (s, e) => AppMenu.OnDeactivated(this, HideAnimated, () => hiding);
         }
 
         public void Toggle()
@@ -445,7 +531,7 @@ namespace Glass
                     e.Handled = true;
                 }
             };
-            Deactivated += (s, e) => HideAnimated();
+            Deactivated += (s, e) => AppMenu.OnDeactivated(this, HideAnimated, () => hiding);
         }
 
         public void Toggle()

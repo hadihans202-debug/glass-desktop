@@ -74,6 +74,10 @@ namespace Glass
         NowCard card;
         public static NowBar Current;
 
+        // Pills of their own beside the Now Bar (the assistant's), placed by the menu bar next to the capsule; in the islands
+        // look each visible one is an island too. Shown whether or not the capsule has anything.
+        public readonly StackPanel Side = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+
         static readonly string[] Kinds = { "call", "music", "scores", "timer", "stopwatch", "game", "calendar", "charging", "battery", "earbuds", "bluetooth", "rain", "shelf", "download", "copy", "vpn", "hotspot" };
 
         public NowBar()
@@ -204,6 +208,7 @@ namespace Glass
         public List<FrameworkElement> IslandParts()
         {
             var parts = new List<FrameworkElement>();
+            if (Side.Visibility == Visibility.Visible) foreach (FrameworkElement e in Side.Children) if (e.Visibility == Visibility.Visible) parts.Add(e);
             if (Capsule.Visibility != Visibility.Visible) return parts;
             parts.Add(pill);
             if (mini.Visibility == Visibility.Visible) parts.Add(mini);
@@ -863,6 +868,15 @@ namespace Glass
             return new Rect(p.X / dpi, p.Y / dpi, e.ActualWidth, e.ActualHeight);
         }
 
+        // The mouse is on this element (screen pixels both: a file drop tells WPF nothing about where the mouse is)
+        static bool Under(FrameworkElement e)
+        {
+            POINT m; Native.GetCursorPos(out m);
+            Point p = e.PointToScreen(new Point(0, 0));
+            double dpi = MenuBar.Current.Dpi;
+            return m.X >= p.X - 4 && m.X <= p.X + (e.ActualWidth + 4) * dpi && m.Y >= p.Y - 4 && m.Y <= p.Y + (e.ActualHeight + 4) * dpi;
+        }
+
         // The mouse is over the pills (the card stays open while it's there)
         public bool MouseOverPills() { return Capsule.IsMouseOver; }
 
@@ -870,9 +884,13 @@ namespace Glass
 
         // ---------------------------------------------------------- shelf: files dropped on the menu bar
 
+        // A side pill takes files dropped right on it (true: taken); everything else goes on the shelf
+        public Func<List<string>, bool> SideDrop;
+
         public void Drop(List<string> files)
         {
             dropHint = false;
+            if (SideDrop != null && Side.IsVisible && Under(Side) && SideDrop(files)) { Update(); return; }
             foreach (string f in files) { if (!Shelf.Contains(f, StringComparer.OrdinalIgnoreCase)) Shelf.Add(f); shelvedAt[f] = DateTime.UtcNow; }
             Event("shelf");
         }

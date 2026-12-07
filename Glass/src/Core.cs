@@ -90,6 +90,20 @@ namespace Glass
             }
         }
 
+        // Forgets every setting whose name starts with prefix (back to the defaults)
+        public static void Clear(string prefix)
+        {
+            lock (gate)
+            {
+                if (values == null) Reload(3);
+                else if (unread) Reload(1);
+                if (unread) return;
+                try { values = ReadSettings(FilePath, changed); } catch (Exception) { }
+                foreach (string k in values.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList()) { values.Remove(k); changed.Remove(k); }
+                Save(values);
+            }
+        }
+
         // The banner registry changes must not start until their recovery list is on disk.
         public static bool TrySetPersisted(string key, string value)
         {
@@ -440,14 +454,82 @@ namespace Glass
         void ApplyLight()
         {
             var l = (System.Windows.Media.Media3D.Point4D)glass.GetValue(LiquidEffect.LightProperty);
-            l.W = Mix(Milk);
+            l.W = Readable(Mix(Milk), behind, Theme.Light);
             l.Z = Highlight;
             glass.SetValue(LiquidEffect.LightProperty, l);
             if (softTint != null) // (re-coloured on every light/dark switch and slider move: picked once, the labels became unreadable)
             {
-                byte a = Solid ? (byte)245 : (byte)Math.Round(110 + 80 * Tint);
-                softTint.Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(a, 246, 246, 248) : Color.FromArgb(a, 16, 16, 20));
+                double a = Solid ? 245 : 110 + 80 * Tint;
+                if (!Solid && Tint > 0 && behind >= 0) // (the same rule for the plain tint: over a white page it thickens)
+                    a = Math.Max(a, 255 * (Theme.Light ? (0.8 - behind) / Math.Max(0.965 - behind, 0.01) : (behind - 0.3) / Math.Max(behind - 0.063, 0.01)));
+                byte b = (byte)Math.Round(Math.Min(245, a));
+                softTint.Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(b, 246, 246, 248) : Color.FromArgb(b, 16, 16, 20));
             }
+        }
+
+        // What's behind the glass (0 black .. 1 white: its bright parts, see Brightness); -1 until the first read
+        double behind = -1;
+
+        // The glass's milk (the shader: <0 multiplies what's behind by 1 + milk, >0 blends it toward white), pushed just far
+        // enough that the text stays readable over what's behind: white text needs the glass at most ~0.3 bright (dark
+        // appearance), dark text at least ~0.8 (light). Over dark wallpaper nothing changes; over a white page the glass
+        // darkens (or whitens) as much as it must. Clear glass (the slider at 0) is left as the user set it.
+        public static double Readable(double milk, double behind, bool light)
+        {
+            if (Solid || Tint <= 0 || behind < 0) return milk;
+            if (light) return Math.Max(milk, Math.Min(0.92, (0.8 - behind) / Math.Max(1 - behind, 0.01)));
+            return Math.Min(milk, Math.Max(-0.92, 0.3 / Math.Max(behind, 0.01) - 1));
+        }
+
+        // How bright the picture is where it's bright: the 80th percentile of its brightness (a white page with some text is
+        // white; a mean would call it grey and leave white text on it hard to read).
+        // Samples a grid (at most 48 rows x ~64 columns, one row copied at a time): a full copy of a big capture on every
+        // backdrop read churned hundreds of MB and froze the UI thread after the readable-glass install
+        public static double Brightness(BitmapSource bs)
+        {
+            int w = bs.PixelWidth, h = bs.PixelHeight;
+            if (w <= 0 || h <= 0) return -1;
+            int rows = Math.Min(h, 48), step = Math.Max(1, w / 64);
+            var line = new int[w];
+            var bins = new int[32];
+            int n = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                bs.CopyPixels(new Int32Rect(0, (int)((r + 0.5) * h / rows), w, 1), line, w * 4, 0); // (Backdrop.Capture: Bgr32)
+                for (int x = step / 2; x < w; x += step)
+                {
+                    int c = line[x];
+                    int y = (((c >> 16) & 255) * 54 + ((c >> 8) & 255) * 183 + (c & 255) * 19) >> 8; // Rec. 709 luma, 0-255
+                    bins[y >> 3]++; n++;
+                }
+            }
+            int want = (int)(n * 0.8), seen = 0;
+            for (int b = 0; b < 32; b++) { seen += bins[b]; if (seen > want) return (b * 8 + 4) / 255.0; }
+            return 1;
+        }
+
+        // --shot self-check: white text over a white page with a few dark lines gets dark enough glass; dark wallpaper is
+        // left alone; dark text in the light look gets milky enough glass over black; clear glass stays clear
+        public static string ReadableCheck()
+        {
+            Func<int, int, BitmapSource> page = (bg, lines) =>
+            {
+                var px = new int[60 * 40];
+                for (int i = 0; i < px.Length; i++) { int v = (i / 60) % 10 < lines ? 30 : bg; px[i] = (v << 16) | (v << 8) | v; }
+                var b = BitmapSource.Create(60, 40, 96, 96, PixelFormats.Bgr32, null, px, 60 * 4); b.Freeze(); return b;
+            };
+            double t = Tint; bool solid = Solid;
+            Tint = 1; Solid = false;
+            try
+            {
+                double white = Brightness(page(250, 2)), dark = Brightness(page(40, 0));
+                double onWhite = Readable(-0.47, white, false), onDark = Readable(-0.47, dark, false), lightOnBlack = Readable(0.7, 0.02, true);
+                bool ok = white > 0.9 && dark < 0.2 && white * (1 + onWhite) <= 0.31 && onDark == -0.47 && lightOnBlack >= 0.79;
+                Tint = 0;
+                ok &= Readable(-0.05, white, false) == -0.05;
+                return (ok ? "PASS" : "FAIL") + " readable glass: white page " + white.ToString("0.00") + " -> milk " + onWhite.ToString("0.00") + ", dark wallpaper unchanged, light look over black " + lightOnBlack.ToString("0.00");
+            }
+            finally { Tint = t; Solid = solid; }
         }
 
         static DispatcherTimer saveTint;
@@ -579,6 +661,9 @@ namespace Glass
                 var brush = new ImageBrush(bs) { Stretch = Stretch.Fill };
                 if (CaptureOnce) { brush.ViewportUnits = BrushMappingMode.Absolute; brush.Viewport = new Rect(0, 0, r.Width / dpi, height / dpi); brush.TileMode = TileMode.None; brush.AlignmentY = AlignmentY.Top; } // (pinned to the screen spot it came from, whatever the window's size)
                 RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (SoftwareDraw) Background = brush; // a solid window fades in over the blurred screen, not black
+                double was = behind;
+                if (!Solid && Tint > 0) try { behind = Brightness(bs); } catch (Exception e) { Log.Write(e); } // (only read when the glass can adapt)
+                if (Math.Abs(behind - was) > 0.03) ApplyLight(); // (darker or lighter glass for what's behind now; same as before: no redraw)
             }
             PlaceGlass();
         }
@@ -1218,7 +1303,7 @@ namespace Glass
         {
             if (args.Length >= 2 && args[0] == "--drag") { DragOut.Run(args[1]); return; } // the drag helper (DragOut.cs), running as you
             if (args.Length >= 2 && args[0] == "--trash") { DragOut.Recycle(args[1]); return; } // the Trash helper, running as you
-            if (args.Length >= 3 && args[0] == "--toast") { Toasts.Run(args[1], args[2], args.Length > 3 ? args[3] : null); return; } // a notification's click or button, run as you (Toasts.cs)
+            if (args.Length >= 3 && args[0] == "--toast") { Toasts.Run(args[1], args[2], args.Length > 3 ? args[3] : null, args.Length > 4 ? args[4] : null); return; } // a notification's click or button, run as you (Toasts.cs)
             if (args.Length >= 2 && args[0] == "--do") { DesktopMenu.Send(args[1]); return; } // desktop right-click (Nilesoft): hand the verb to the running Glass
             bool fresh;
             single = new Mutex(true, args.Length >= 2 && args[0] == "--shot" ? "Local\\GlassShot" : "Local\\GlassDesktop", out fresh); // shots can run next to the live copy
@@ -1265,6 +1350,7 @@ namespace Glass
             // Games in Spotlight, and Focus knows game folders from the start (also after a freeze-guard restart mid-game)
             new Thread(() => GameLib.Scan()) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
             Appearance.Start(); // dark / light / auto (Glass and Windows' theme)
+            Wpf.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(Friday.Apply)); // (her wake word listens from the start, not from the first click)
             Media.Start(); // what's playing, for the Now Bar, widget and Control Center
             Lyrics.Start();
             Privacy.Start(); // orange / green dots while the mic / camera is in use
@@ -1361,7 +1447,8 @@ namespace Glass
                     case "lyrics": Lyrics.Check(); break;
                     case "dim_widgets": if (Widgets != null) Widgets.Dim(Native.GetForegroundWindow()); break;
                     case "solid_glass": GlassWindow.Solid = on; GlassWindow.SetTint(GlassWindow.Tint); break; // (re-tints every open glass window and the dock)
-                    case "key_spotlight": case "key_apps": case "key_mission": Shortcuts(); break;
+                    case "key_spotlight": case "key_apps": case "key_mission": case "key_friday": Shortcuts(); break;
+                    case "friday_on": Shortcuts(); if (MenuBar.Current != null) MenuBar.Current.Options(); Friday.Apply(); break;
                     case "privacy_dots": Privacy.Check(); break;
                     case "clock_seconds": case "clock_date": case "battery_pct": case "bar_weather": case "app_menus": case "bar_autohide":
                     case "bar_sound": case "bar_battery": case "bar_bt": case "bar_wifi": case "bar_cc": case "bar_search": case "bar_friday":
@@ -1399,6 +1486,7 @@ namespace Glass
             Hotkeys.Set(1, Settings.On("key_spotlight", true), 0x1, 0x20, () => { if (Glass.Focus.GameHold() == null) Spotlight.Toggle(); }); // Alt+Space
             Hotkeys.Set(2, Settings.On("key_apps", true), 0x1, 0x70, () => { if (Glass.Focus.GameHold() == null) Launchpad.Toggle(); }); // Alt+F1 (also NVIDIA's screenshot key)
             Hotkeys.Set(3, Settings.On("key_mission", true), 0x2, 0x26, () => { if (Glass.Focus.GameHold() == null) MissionControl.Toggle(); }); // Ctrl+Up (macOS's key)
+            Hotkeys.Set(4, Settings.On("key_friday", true) && Friday.On, 0, 0x7C, () => { if (Glass.Focus.GameHold() == null) Friday.Summon(); }); // F13: what G-Helper's M4 key sends (set there: M4 > Custom > 7C)
         }
 
         public static void Quit() { Quit(false); }

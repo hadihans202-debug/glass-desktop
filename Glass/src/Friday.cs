@@ -8,9 +8,21 @@ using System.Windows.Shapes;
 
 namespace Glass
 {
-    public static class Friday
+    public static partial class Friday
     {
         public const string Name = "FRIDAY";
+
+        // The menu bar icon or the hotkey calls FRIDAY. Her island is built in where it exists (a part kept out of this
+        // repo); without it, the menu bar icon opens the panel below
+        public static bool Summon() { if (!On) return true; bool done = false; Island(ref done); return done; }
+        static partial void Island(ref bool done);
+
+        // Settings > FRIDAY > "FRIDAY" (friday_on): off = no menu bar icon, no M4 key, and nothing of hers running
+        public static bool On { get { return Settings.On("friday_on", true); } }
+
+        // Glass started, or FRIDAY switched on or off: her part (where it exists) starts or stops what follows the settings
+        public static void Apply() { Applied(); }
+        static partial void Applied();
 
         // FRIDAY's mark, "Halo": a ring left open at the top right, with her spark sitting in the gap. Shapes on a 24-unit
         // square, not a font glyph, so it stays sharp at any size; ink follows the theme (the bar's ink in the menu bar)

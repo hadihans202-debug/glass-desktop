@@ -89,12 +89,32 @@ namespace Glass
         public static void ReadSettings()
         {
             string pos = Settings.Get("dock_position", "bottom");
-            Use(Settings.Num("dock_size", 48), pos == "left" ? -1 : pos == "right" ? 1 : 0);
+            Use(SetSize(), pos == "left" ? -1 : pos == "right" ? 1 : 0);
+        }
+
+        static double SetSize() { return Math.Max(36, Math.Min(72, Settings.Num("dock_size", 48))); }
+
+        // Many apps open: the icon size that still fits the screen (as on a Mac the dock shrinks, and grows back to the
+        // set size as they close). The length scales with the size, apart from 40 at the ends.
+        public static double FitSize(int icons, int lines, double room, bool magnify)
+        {
+            double set = SetSize(), k = set / 48;
+            double need = (icons * 58 + lines * 15 + 2 * 9 + (magnify ? (MaxScale - 1) * 120 : 0)) * k + 40;
+            // (in steps of 4: every app opened or closed would otherwise build a new dock window)
+            return need <= room ? set : Math.Max(24, Math.Floor(set * (room - 40) / (need - 40) / 4) * 4);
+        }
+
+        // Self-check (--shot and the build checks): few icons keep the set size; many shrink in steps and still fit
+        public static string FitCheck()
+        {
+            double set = SetSize(), few = FitSize(10, 3, 1700, true), many = FitSize(40, 3, 1700, true), lots = FitSize(400, 3, 1700, true);
+            double k = many / 48, length = (40 * 58 + 3 * 15 + 18 + (MaxScale - 1) * 120) * k + 40;
+            bool ok = few == set && many < set && many % 4 == 0 && length <= 1700 && lots == 24;
+            return (ok ? "PASS" : "FAIL") + " dock fits many apps (" + set + " -> " + many + " for 40 icons, " + lots + " at most)";
         }
 
         static void Use(double icon, int side)
         {
-            icon = Math.Max(36, Math.Min(72, icon));
             double k = icon / 48;
             IconSize = icon; Unit = k; Slot = 58 * k; Pad = 9 * k; PillHeight = 66 * k; SepWidth = 15 * k; Foot = 10 * k; Headroom = 78 * k; Radius = 120 * k;
             Side = side;
@@ -104,6 +124,11 @@ namespace Glass
         public void Reload()
         {
             ReadSettings();
+            Rebuild();
+        }
+
+        void Rebuild()
+        {
             Previews.CloseAll();
             hoverTimer.Stop();
             pressed = hoverItem = springItem = held = null;
@@ -254,6 +279,9 @@ namespace Glass
             // A launched app showed up: stop bouncing
             foreach (DockItem i in wanted) if (i.Wins.Count > 0 && !i.Attention) i.BounceUntil = DateTime.MinValue;
 
+            int lines = wanted.Count(i => i.IsLine);
+            double fit = FitSize(wanted.Count - lines, lines, Side == 0 ? SystemParameters.PrimaryScreenWidth : SystemParameters.WorkArea.Height, Magnify);
+            if (fit != IconSize) { Use(fit, Side); Rebuild(); return; } // (a new window at the new size; its Refresh lands here again and goes on)
             bool changed = wanted.Count != items.Count || wanted.Where((w, n) => items[n] != w).Any();
             items.Clear();
             items.AddRange(wanted);
@@ -819,12 +847,15 @@ namespace Glass
                         if (it.App.Id == it.App.Exe) Catalog.Open(it.App.Exe); else Catalog.Launch(it.App);
                     }));
                 if (listed)
+                {
                     rows.Add(new GlassMenu.Row(it.Pinned ? "Remove from Dock" : "Keep in Dock", () =>
                     {
                         it.Pinned = !it.Pinned;
                         SavePins();
                         Refresh();
                     }));
+                    AppMenu.DockRows(rows, it.App);
+                }
                 if (it.Wins.Count > 0)
                 {
                     rows.Add(GlassMenu.Row.Line);

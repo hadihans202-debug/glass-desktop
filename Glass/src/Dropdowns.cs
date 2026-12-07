@@ -659,7 +659,8 @@ namespace Glass
         static FrameworkElement AppRow(Volume.AppAudio a)
         {
             ImageSource img = a.Path != null ? Icons.Get(a.Path, 48) : null; // (drawn at 22 units = 44 px here)
-            FrameworkElement icon = img != null ? new Image { Source = img, Width = 22, Height = 22 } : (FrameworkElement)Dropdown.Glyph("", 16, Theme.Primary);
+            FrameworkElement icon = a.Name == Friday.Name ? Friday.Logo(20, Theme.Primary)
+                : img != null ? new Image { Source = img, Width = 22, Height = 22 } : (FrameworkElement)Dropdown.Glyph("", 16, Theme.Primary);
             icon.Width = 22;
             icon.VerticalAlignment = VerticalAlignment.Bottom; // level with the slider, under the name
             icon.Margin = new Thickness(0, 0, 10, 0);

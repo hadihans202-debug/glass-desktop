@@ -20,3 +20,6 @@ ModePicker.before-*.cs
 
 # Screenshot-test output
 shots*/
+
+# Private parts built into Glass on this PC only (FRIDAY): never committed
+Glass/src/*.private.cs

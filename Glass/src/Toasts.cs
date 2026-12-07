@@ -17,12 +17,13 @@ using Microsoft.Win32;
 
 namespace Glass
 {
-    public class ToastButton { public string Text, Args, Activation; }
+    public class ToastButton { public string Text, Args, Activation, InputId, Hint; } // InputId/Hint: a reply box's Send button
 
     public class ToastInfo
     {
         public string Launch = "", Activation = "", Scenario = "";
         public readonly List<ToastButton> Buttons = new List<ToastButton>();
+        public ToastButton Reply; // the reply box's Send button (with its box's id and placeholder), or null
         // calls, alarms and reminders stay up until you act (Windows keeps them up too)
         public bool Sticky { get { return Scenario == "incomingCall" || Scenario == "alarm" || Scenario == "reminder"; } }
     }
@@ -38,6 +39,7 @@ namespace Glass
         }
 
         static readonly Regex Toast = new Regex(@"<toast\b([^>]*)>", RegexOptions.IgnoreCase), Action = new Regex(@"<action\b([^>]*?)/?>", RegexOptions.IgnoreCase),
+            Input = new Regex(@"<input\b([^>]*?)/?>", RegexOptions.IgnoreCase),
             Attr = new Regex(@"([\w:-]+)\s*=\s*(?:""([^""]*)""|'([^']*)')");
 
         static Dictionary<string, string> Attrs(string s)
@@ -62,9 +64,17 @@ namespace Glass
             {
                 var b = Attrs(m.Groups[1].Value);
                 string act = Get(b, "activationType");
-                // Left out: Windows' own snooze/dismiss (only Windows can do them), the Send button of a reply box (Glass
-                // has no box to type in), and right-click-menu entries
-                if (act.Equals("system", StringComparison.OrdinalIgnoreCase) || Get(b, "hint-inputId") != "" || Get(b, "placement") == "contextMenu") continue;
+                // A reply box's Send button: the banner's Reply asks for the text (the first text box only)
+                string box = Get(b, "hint-inputId");
+                if (box != "" && info.Reply == null && !act.Equals("system", StringComparison.OrdinalIgnoreCase))
+                    foreach (Match i in Input.Matches(xml))
+                    {
+                        var input = Attrs(i.Groups[1].Value);
+                        if (Get(input, "id") == box && Get(input, "type").Equals("text", StringComparison.OrdinalIgnoreCase))
+                            info.Reply = new ToastButton { Text = Get(b, "content"), Args = Get(b, "arguments"), Activation = act, InputId = box, Hint = Get(input, "placeHolderContent") };
+                    }
+                // Left out: Windows' own snooze/dismiss (only Windows can do them), the Send button (above), right-click-menu entries
+                if (act.Equals("system", StringComparison.OrdinalIgnoreCase) || box != "" || Get(b, "placement") == "contextMenu") continue;
                 string text = Get(b, "content");
                 if (text == "" || info.Buttons.Count == 3) continue;
                 info.Buttons.Add(new ToastButton { Text = text, Args = Get(b, "arguments"), Activation = act });
@@ -114,8 +124,20 @@ namespace Glass
             string clsid = Handler(aumid);
             if (clsid == "") return false; // the app has no toast handler: the caller opens the app straight away
             string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
-            Native.RunAsUser(self, "--toast " + B64(aumid) + " " + B64(args) + (clsid == null ? "" : " " + clsid)); // (with the handler, the copy needn't look for it)
-            return true;
+            // (with the handler, the copy needn't look for it); false: it couldn't start, so the caller opens the app instead
+            return Native.RunAsUser(self, "--toast " + B64(aumid) + " " + B64(args) + (clsid == null ? "" : " " + clsid));
+        }
+
+        // Sends a typed reply the way Windows does: the app's toast handler gets the Send button's arguments and the text
+        // under the box's id. false: the app has no handler Glass can call (the caller opens the chat instead)
+        public static bool Reply(string aumid, ToastButton send, string text)
+        {
+            if (send == null || string.IsNullOrEmpty(aumid) || string.IsNullOrEmpty(send.Args) || send.Activation.Equals("protocol", StringComparison.OrdinalIgnoreCase)) return false;
+            string clsid = Handler(aumid);
+            if (clsid == "") return false;
+            Native.AllowSetForegroundWindow(-1);
+            string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            return Native.RunAsUser(self, "--toast " + B64(aumid) + " " + B64(send.Args) + " " + (clsid ?? "-") + " " + B64(send.InputId + "\n" + text));
         }
 
         static string B64(string s) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(s)); }
@@ -129,8 +151,10 @@ namespace Glass
             void Activate([MarshalAs(UnmanagedType.LPWStr)] string aumid, [MarshalAs(UnmanagedType.LPWStr)] string args, IntPtr data, int count);
         }
 
-        public static void Run(string aumid64, string args64, string clsid)
+        // input64: a reply ("box id\ntext"), or null
+        public static void Run(string aumid64, string args64, string clsid, string input64)
         {
+            if (clsid == "-") clsid = null;
             var guard = new System.Threading.Thread(() => { System.Threading.Thread.Sleep(15000); Environment.Exit(0); }) { IsBackground = true };
             guard.Start();
             string aumid, args;
@@ -141,8 +165,26 @@ namespace Glass
                 if (clsid != null)
                 {
                     var handler = (INotificationActivationCallback)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid(clsid)));
-                    handler.Activate(aumid, args, IntPtr.Zero, 0);
-                    Marshal.ReleaseComObject(handler);
+                    IntPtr data = IntPtr.Zero, key = IntPtr.Zero, value = IntPtr.Zero;
+                    try
+                    {
+                        if (input64 != null) // NOTIFICATION_USER_INPUT_DATA[1] { Key, Value }
+                        {
+                            string input = Un64(input64);
+                            int nl = input.IndexOf('\n');
+                            key = Marshal.StringToCoTaskMemUni(input.Substring(0, nl));
+                            value = Marshal.StringToCoTaskMemUni(input.Substring(nl + 1));
+                            data = Marshal.AllocCoTaskMem(2 * IntPtr.Size);
+                            Marshal.WriteIntPtr(data, 0, key);
+                            Marshal.WriteIntPtr(data, IntPtr.Size, value);
+                        }
+                        handler.Activate(aumid, args, data, data == IntPtr.Zero ? 0 : 1);
+                    }
+                    finally
+                    {
+                        Marshal.ReleaseComObject(handler);
+                        foreach (IntPtr p in new[] { data, key, value }) if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
+                    }
                     return;
                 }
             }
@@ -305,6 +347,7 @@ namespace Glass
                 "<action content=\"Send\" arguments=\"x\" hint-inputId=\"r\"/><action content=\"\" arguments=\"snooze\" activationType=\"system\"/>" +
                 "<action content='Decline' arguments='call=1&amp;a=no'/></actions></toast>");
             bool parsed = t.Launch == "slack://channel?id=1&team=2" && t.Activation == "protocol" && t.Sticky && t.Buttons.Count == 2 &&
+                t.Reply != null && t.Reply.Args == "x" && t.Reply.InputId == "r" &&
                 t.Buttons[0].Text == "Answer" && t.Buttons[0].Args == "call=1&a=yes" && t.Buttons[1].Text == "Decline" && t.Buttons[1].Activation == "";
             bool links = SafeLink("slack://x") && SafeLink("https://a.b/c") && !SafeLink(@"C:\x.exe") && !SafeLink("file:///c:/x") && !SafeLink("shell:startup") && !SafeLink("a\"b:c") && !SafeLink("");
             bool manifest = ManifestClsid("<Application Id=\"Other\"><x ToastActivatorCLSID=\"11111111-1111-1111-1111-111111111111\"/></Application><Application Id=\"App\" x=\"1\"><e ToastActivatorCLSID=\"bebd6a5e-1b14-4a57-a195-c772d28b6d15\"/></Application>", "App") == "bebd6a5e-1b14-4a57-a195-c772d28b6d15";

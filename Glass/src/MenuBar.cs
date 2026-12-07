@@ -89,6 +89,7 @@ namespace Glass
             var right = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 8, 0) };
             DockPanel.SetDock(right, System.Windows.Controls.Dock.Right);
             right.Children.Add(nowBar.Capsule);
+            right.Children.Add(nowBar.Side);
             right.Children.Add(tray);
             right.Children.Add(Menu("sound", sound));
             var batt = new StackPanel { Orientation = Orientation.Horizontal };
@@ -127,6 +128,7 @@ namespace Glass
             {
                 bar.Children.Clear();
                 right.Children.Remove(nowBar.Capsule);
+                right.Children.Remove(nowBar.Side);
                 bar.Children.Add(rightIsland = Island(right, System.Windows.Controls.Dock.Right));
                 right.Children.Remove(tray);
                 trayIsland = Island(tray, System.Windows.Controls.Dock.Right);
@@ -138,8 +140,14 @@ namespace Glass
                 // expanded); gone when there's nothing to show
                 nowBar.Islands = true; // (its pills are the islands: the window is cut to each, see Shape)
                 // (its pill centred on the islands' middle: 3 px down, the plates' slivers below it still inside the bar)
-                var middle = new Border { Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, (BarHeight - 24) / 2, 8, 0), Child = nowBar.Capsule };
-                middle.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = nowBar.Capsule });
+                var both = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
+                both.Children.Add(nowBar.Capsule); both.Children.Add(nowBar.Side); // (the side pills: on their own when the capsule is empty)
+                nowBar.Side.VerticalAlignment = VerticalAlignment.Top;
+                var middle = new Border { Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, (BarHeight - 24) / 2, 8, 0), Child = both };
+                EventHandler showing = (s, e) => middle.Visibility = nowBar.Capsule.Visibility == Visibility.Visible || nowBar.Side.Visibility == Visibility.Visible ? Visibility.Visible : Visibility.Collapsed;
+                var vis = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(VisibilityProperty, typeof(UIElement));
+                vis.AddValueChanged(nowBar.Capsule, showing); vis.AddValueChanged(nowBar.Side, showing);
+                showing(null, null);
                 DockPanel.SetDock(middle, System.Windows.Controls.Dock.Right);
                 bar.Children.Add(middleIsland = middle);
                 bar.Children.Add(leftIsland = Island(left, System.Windows.Controls.Dock.Left));
@@ -380,7 +388,7 @@ namespace Glass
                 case "nc": Dropdown.Toggle(which, at, 380, Notify.Center); break;
                 case "cal": Dropdown.Toggle(which, at, 300, MonthMenu.Fill); break;
                 case "weather": RefreshWeather(true); break;
-                case "friday": Dropdown.Toggle(which, at, 300, Friday.Fill); break;
+                case "friday": if (!Friday.Summon()) Dropdown.Toggle(which, at, 300, Friday.Fill); break;
             }
         }
 
@@ -432,7 +440,7 @@ namespace Glass
             foreach (string k in new[] { "sound", "battery", "bt", "wifi", "cc", "friday" })
             {
                 Border b;
-                if (items.TryGetValue(k, out b)) b.Visibility = Settings.On("bar_" + k, true) ? Visibility.Visible : Visibility.Collapsed;
+                if (items.TryGetValue(k, out b)) b.Visibility = Settings.On("bar_" + k, true) && (k != "friday" || Friday.On) ? Visibility.Visible : Visibility.Collapsed;
             }
             items["cal"].Visibility = Settings.On("clock_date", true) ? Visibility.Visible : Visibility.Collapsed;
             items["weather"].Visibility = Settings.On("bar_weather", false) && Settings.Get("weather_city", "").Length > 0 ? Visibility.Visible : Visibility.Collapsed;

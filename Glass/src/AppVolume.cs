@@ -54,6 +54,9 @@ namespace Glass
         static readonly List<object> held = new List<object>(); // sessions behind the last Apps() list
 
         // Programs with a live sound session on the current output, by name, System sounds last. Frees the previous list.
+        // A better name for a process Glass runs itself (FRIDAY's voice helper is a Python program); null: its own name
+        public static Func<int, string> Label;
+
         public static List<AppAudio> Apps()
         {
             ReleaseApps();
@@ -86,7 +89,9 @@ namespace Glass
                         string path = system ? null : Native.ProcessPath(pid);
                         if (!system && path == null) continue; // its program has quit
                         AppAudio a;
-                        if (!apps.TryGetValue(path ?? "", out a)) apps[path ?? ""] = a = new AppAudio { Name = system ? "System sounds" : NameOf(path), Path = path };
+                        string label = system || Label == null ? null : Label(pid);
+                        string key = label != null ? "*" + label : path ?? ""; // (not lumped in with other programs of the same exe)
+                        if (!apps.TryGetValue(key, out a)) apps[key] = a = new AppAudio { Name = label ?? (system ? "System sounds" : NameOf(path)), Path = path };
                         a.Parts.Add((ISimpleAudioVolume)s);
                         keep = true;
                     }

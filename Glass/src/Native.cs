@@ -172,7 +172,10 @@ namespace Glass
 
         // Runs file with args as the signed-in user, not as admin: Explorer's desktop runs it for us (the documented way
         // for an elevated app to start a normal one; "explorer.exe <file>" can't pass arguments)
-        public static void RunAsUser(string file, string args)
+        // Starts a program as the signed-in user, not as admin (Glass is admin): through Explorer's desktop window, or when
+        // Windows doesn't hand that over (on this PC it never did: "Object reference not set", and banner buttons, jump
+        // list tasks and Quick Look did nothing) as a child of Explorer. false: neither worked.
+        public static bool RunAsUser(string file, string args)
         {
             try
             {
@@ -185,9 +188,64 @@ namespace Glass
                 dynamic view = browser.QueryActiveShellView().GetItemObject(0, ref dispatch); // SVGIO_BACKGROUND
                 dynamic shell = view.Application;
                 shell.ShellExecute(file, args, System.IO.Path.GetDirectoryName(file) ?? "", "open", 1);
+                return true;
             }
-            catch (Exception e) { Log.Write(e); }
+            catch (Exception e) { Log.Write("run as user (desktop window): " + e.Message); }
+            return RunUnderExplorer(file, args);
         }
+
+        // Started with Explorer as its parent process, so it gets Explorer's (normal user) rights: Windows' documented way
+        // to start something not as admin, and needs no special privilege
+        static bool RunUnderExplorer(string file, string args)
+        {
+            int pid;
+            GetWindowThreadProcessId(GetShellWindow(), out pid);
+            if (pid == 0) { Log.Write("run as user: no Explorer shell window"); return false; }
+            IntPtr parent = OpenProcess(0x0080, false, pid), list = IntPtr.Zero, value = IntPtr.Zero; // PROCESS_CREATE_PROCESS
+            if (parent == IntPtr.Zero) { Log.Write("run as user: can't open Explorer " + Marshal.GetLastWin32Error()); return false; }
+            try
+            {
+                IntPtr size = IntPtr.Zero;
+                InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+                list = Marshal.AllocHGlobal(size);
+                value = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.WriteIntPtr(value, parent);
+                if (!InitializeProcThreadAttributeList(list, 1, 0, ref size) ||
+                    !UpdateProcThreadAttribute(list, 0, (IntPtr)0x00020000, value, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) // PROC_THREAD_ATTRIBUTE_PARENT_PROCESS
+                { Log.Write("run as user: attribute " + Marshal.GetLastWin32Error()); return false; }
+                var si = new STARTUPINFOEX();
+                si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+                si.lpAttributeList = list;
+                PROCESS_INFORMATION pi;
+                var cmd = new StringBuilder(Quote(file) + (string.IsNullOrEmpty(args) ? "" : " " + args));
+                if (!CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x00080000, IntPtr.Zero, System.IO.Path.GetDirectoryName(file), ref si, out pi)) // EXTENDED_STARTUPINFO_PRESENT
+                { Log.Write("run as user: CreateProcess " + Marshal.GetLastWin32Error()); return false; }
+                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                return true;
+            }
+            finally
+            {
+                if (list != IntPtr.Zero) { DeleteProcThreadAttributeList(list); Marshal.FreeHGlobal(list); }
+                if (value != IntPtr.Zero) Marshal.FreeHGlobal(value);
+                CloseHandle(parent);
+            }
+        }
+
+        [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, IntPtr attr, IntPtr value, IntPtr size, IntPtr prev, IntPtr ret);
+        [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pattrs, IntPtr tattrs, bool inherit, int flags, IntPtr env, string dir, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct STARTUPINFO
+        {
+            public int cb; public string lpReserved, lpDesktop, lpTitle;
+            public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; public short wShowWindow, cbReserved2;
+            public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct STARTUPINFOEX { public STARTUPINFO StartupInfo; public IntPtr lpAttributeList; }
+        struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
 
         [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
         [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);

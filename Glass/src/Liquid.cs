@@ -105,7 +105,7 @@ float4 main(float2 uv : TEXCOORD) : COLOR
             PixelShader = Shader();
             UpdateShaderValue(InputProperty);
             // Golden Gate defaults: clear centre, moderate bend at the rim, light from the top left
-            SetValue(LookProperty, new Point4D(9, 3, 26, 0.30));
+            SetValue(LookProperty, new Point4D(9, GlassWindow.Blur, 26, 0.30));
             SetValue(LightProperty, new Point4D(-0.55, -0.85, 0.55, 0.05));
         }
 

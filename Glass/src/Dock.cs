@@ -1134,6 +1134,7 @@ namespace Glass
             var l = (System.Windows.Media.Media3D.Point4D)glass.GetValue(LiquidEffect.LightProperty);
             l.W = GlassWindow.Mix(0.05);
             glass.SetValue(LiquidEffect.LightProperty, l);
+            GlassWindow.Frost(glass);
         }
 
         // A screen pixel's place along the dock in this window's own units (where the icons are laid out)

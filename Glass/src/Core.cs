@@ -447,6 +447,15 @@ namespace Glass
         // The Glass slider (Control Center): 0 = clear (no tint at all), 0.5 = as designed, 1 = tinted (0.35 darker)
         public static double Tint = Settings.Num("glass_tint", 0.5);
         public static bool Solid = Settings.On("solid_glass", false); // Reduce transparency (Settings > General): near-solid panels
+        // The shader's blur follows the slider too: nearly clear at 0, as designed (3) at 0.5, frosted at 1. Thickness alone
+        // barely showed: white glass over a white app looks the same at any setting
+        public static double Blur { get { return Solid ? 3 : 0.5 + 5 * Tint; } }
+        public static void Frost(LiquidEffect g)
+        {
+            var k = (System.Windows.Media.Media3D.Point4D)g.GetValue(LiquidEffect.LookProperty);
+            if (k.Y != Blur) { k.Y = Blur; g.SetValue(LiquidEffect.LookProperty, k); }
+        }
+
         public static double Mix(double milk)
         {
             if (Solid) return Theme.Light ? 0.9 : -0.88;
@@ -460,6 +469,7 @@ namespace Glass
             l.W = Readable(Mix(Milk), behind, Theme.Light);
             l.Z = Highlight;
             glass.SetValue(LiquidEffect.LightProperty, l);
+            Frost(glass);
             if (softTint != null) // (re-coloured on every light/dark switch and slider move: picked once, the labels became unreadable)
             {
                 double a = Solid ? 245 : 110 + 80 * Tint;

@@ -61,6 +61,7 @@ namespace Glass
                 IntPtr region = Native.CreateRectRgn(0, 0, 0, 0);
                 if (region == IntPtr.Zero) return;
                 if (Native.SetWindowRgn(h, region, true) == 0) { Native.DeleteObject(region); return; }
+                lock (blankedOsds) { blankedOsds.RemoveWhere(w => !Native.IsWindow(w)); blankedOsds.Add(h); }
                 DateTime blanked = DateTime.UtcNow;
                 var later = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
                 later.Tick += (s, e) =>
@@ -72,6 +73,16 @@ namespace Glass
                 later.Start();
             };
             Native.SetWinEventHook(0x8000, 0x8002, IntPtr.Zero, osdProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS); // created..shown
+        }
+
+        // Popups blanked since start: their windows are reused and the empty area outlives Glass, so it's put back when
+        // Glass quits, crashes or the freeze guard ends it (any thread: no WPF here)
+        static readonly System.Collections.Generic.HashSet<IntPtr> blankedOsds = new System.Collections.Generic.HashSet<IntPtr>();
+        public static void Unblank()
+        {
+            IntPtr[] list;
+            lock (blankedOsds) { list = new IntPtr[blankedOsds.Count]; blankedOsds.CopyTo(list); blankedOsds.Clear(); }
+            foreach (IntPtr h in list) if (Native.IsWindow(h)) Native.SetWindowRgn(h, IntPtr.Zero, true);
         }
 
         static bool GlassHandledPopup(DateTime changed, DateTime blanked)

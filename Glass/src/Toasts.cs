@@ -139,7 +139,7 @@ namespace Glass
             string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
             string file = Path.Combine(Path.GetTempPath(), "glass-reply-" + Guid.NewGuid().ToString("N") + ".txt");
             try { File.WriteAllText(file, send.InputId + "\n" + text, new UTF8Encoding(false)); }
-            catch (Exception e) { Log.Write("reply: " + e.Message); return false; }
+            catch (Exception e) { Log.Write("reply: " + e.GetType().Name); return false; } // (its message names the temp path)
             bool ran = Native.RunAsUser(self, "--toast " + B64(aumid) + " " + B64(send.Args) + " " + (clsid ?? "-") + " @" + B64(file));
             // (the --toast copy deletes it once read; gone within 20 s whatever happens)
             System.Threading.ThreadPool.QueueUserWorkItem(_ => { System.Threading.Thread.Sleep(ran ? 20000 : 0); try { File.Delete(file); } catch { } });

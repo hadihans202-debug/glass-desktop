@@ -38,7 +38,7 @@ namespace Glass
                 };
                 t.Start();
             }
-            catch (Exception e) { Log.Write(e); }
+            catch (Exception e) { Log.Write("drag out: " + e.GetType().Name); } // (messages hold temp paths: the user name)
         }
 
         // Files dropped on the dock's Trash go to the Recycle Bin as you, not as admin: Windows then refuses system
@@ -51,7 +51,7 @@ namespace Glass
                 File.WriteAllLines(list, files);
                 Native.RunAsUser(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName, "--trash \"" + list + "\"");
             }
-            catch (Exception e) { Log.Write(e); }
+            catch (Exception e) { Log.Write("trash: " + e.GetType().Name); }
         }
 
         // In the helper (normal user): each file or folder to the Recycle Bin (undoable); Windows asks/complains as usual

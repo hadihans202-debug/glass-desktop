@@ -161,17 +161,17 @@ namespace Glass
                 bool done = Downloads.List.Any(d => d.Finished && !dlSeen.Contains(d.Key + d.Finished));
                 bool fresh = now.Any(k => !dlSeen.Contains(k));
                 dlSeen = now;
-                if (fresh) { Event("download"); if (done) Moment(Green); } else Update();
+                if (fresh) { if (Event("download") && done) Moment(Green); } else Update();
             };
             Downloads.Start();
-            Calls.Changed += () => { if (Calls.Active && !wasCall) { Event("call"); Moment(Green); } wasCall = Calls.Active; Update(); };
+            Calls.Changed += () => { if (Calls.Active && !wasCall) { if (Event("call")) Moment(Green); } wasCall = Calls.Active; Update(); };
             Copies.Changed += () => { if (Copies.Active && !since.ContainsKey("copy")) Event("copy"); else Update(); };
             NetStatus.Changed += Update;
-            Earbuds.Changed += () => { if (Earbuds.Low && !wasEarbudsLow) { Event("earbuds"); Moment(Amber); } wasEarbudsLow = Earbuds.Low; Update(); };
+            Earbuds.Changed += () => { if (Earbuds.Low && !wasEarbudsLow) { if (Event("earbuds")) Moment(Amber); } wasEarbudsLow = Earbuds.Low; Update(); };
             LapWatch.Changed += () => { if (LapWatch.Running && !wasStopwatch) Event("stopwatch"); wasStopwatch = LapWatch.Running; Update(); };
-            Scores.Changed += () => { if (Scores.LastEvent != null) { Event("scores"); Moment(Blue); } else Update(); };
+            Scores.Changed += () => { if (Scores.LastEvent != null) { if (Event("scores")) Moment(Blue); } else Update(); };
             GameSession.Changed += () => { if (!GameSession.Active && DateTime.UtcNow < GameSession.LastUntil) Event("game"); else Update(); };
-            Calls.Start(); Copies.Start(); NetStatus.Start(); Earbuds.Start(); LapWatch.Init(); Scores.Start(); GameSession.Start();
+            Calls.Start(); Copies.Start(); NetStatus.Start(); Earbuds.Start(); Scores.Start(); GameSession.Start();
             Update();
             tick.Start();
         }
@@ -242,6 +242,7 @@ namespace Glass
                 case "charging": return Charging() != null;
                 case "shelf":
                     if (Shelf.Count > 0) Shelf.RemoveAll(f => { DateTime t; return shelvedAt.TryGetValue(f, out t) && DateTime.UtcNow - t > TimeSpan.FromDays(1); });
+                    if (shelvedAt.Count > Shelf.Count) foreach (string f in shelvedAt.Keys.ToList()) if (!Shelf.Contains(f, StringComparer.OrdinalIgnoreCase)) shelvedAt.Remove(f); // (files that left the shelf)
                     return Shelf.Count > 0;
                 case "calendar": return Calendar.Next != null;
                 case "bluetooth": return DateTime.UtcNow < btUntil;
@@ -302,15 +303,17 @@ namespace Glass
         }
 
         // Something happened: that activity comes to the front for a few seconds (the pill widens), then the order is
-        // back to how it was
-        public void Event(string kind)
+        // back to how it was. False (nothing shown) when that activity is switched off in Settings: no colour wash then
+        public bool Event(string kind)
         {
+            if (kind != "shelf" && !Settings.On("live_" + LiveGroup(kind), true)) { Update(); return false; }
             since[kind] = DateTime.UtcNow;
             moment = kind;
             momentUntil = DateTime.UtcNow.AddSeconds(4);
             peeking = true;
             settle.Stop(); settle.Start();
             Update();
+            return true;
         }
 
         // A colour wash over the pill and a small bounce: done (green), needs you (amber), a goal (accent)
@@ -427,7 +430,7 @@ namespace Glass
             Restyle();
             Calendar.Event meeting = Calendar.Next;
             string ck = meeting != null ? meeting.Uid + meeting.Start.Ticks + (meeting.Start <= DateTime.Now ? "+" : "") : null;
-            if (ck != calShown) { calShown = ck; if (ck != null) { Event("calendar"); Moment(Blue); return; } }
+            if (ck != calShown) { calShown = ck; if (ck != null) { if (Event("calendar")) Moment(Blue); return; } }
             DateTime now = DateTime.UtcNow;
             foreach (string k in Kinds)
             {
@@ -437,8 +440,9 @@ namespace Glass
             }
             var low = LowBattery();
             bool veryLow = low != null && low.Item1 <= 10;
-            if (veryLow && !wasLowBattery) { Event("battery"); Moment(Red); return; }
-            wasLowBattery = veryLow;
+            bool lowNews = veryLow && !wasLowBattery;
+            wasLowBattery = veryLow; // (before Event: Event runs Update again, which recursed until the stack overflowed)
+            if (lowNews) { if (Event("battery")) Moment(Red); return; }
             if (dropHint) { ShowFront("drop", "", "Drop to keep on the shelf", -1, false); ShowRest(new List<string>()); return; }
             if (now < alertUntil) { ShowFront("alert", alertGlyph, alertText, -1, false); ShowRest(new List<string>()); return; }
             List<string> ranked = Ranked();
@@ -489,19 +493,19 @@ namespace Glass
                     else ShowFront(front, "", (peeking ? d.Name : Short(d.Name, 18)) + "  ·  " + (d.Frac >= 0 ? (int)(d.Frac * 100) + "%" : d.Done > 0 ? Downloads.Size(d.Done) : d.Source) + more, d.Frac, false);
                     break;
                 case "call":
-                    ShowFront(front, Calls.MicMuted ? "" : "", (peeking ? Calls.App + "  ·  " : Short(Calls.App, 14) + "  ·  ") + Elapsed(now - Calls.Since), -1, false);
+                    ShowFront(front, Calls.MicMuted ? "" : "", (peeking ? Calls.App + "  ·  " : Short(Calls.App, 14) + "  ·  ") + Countdown.Text(now - Calls.Since), -1, false);
                     break;
                 case "copy":
                     ShowFront(front, "", (Copies.Count > 1 ? "Copying " + Copies.Count + " jobs" : "Copying") + (Copies.Percent >= 0 ? "  ·  " + Copies.Percent + "%" : ""), Copies.Percent / 100.0, false);
                     break;
                 case "stopwatch":
-                    ShowFront(front, "", (LapWatch.Paused ? "Paused  " : "") + Elapsed(LapWatch.Elapsed), -1, false);
+                    ShowFront(front, "", (LapWatch.Paused ? "Paused  " : "") + Countdown.Text(LapWatch.Elapsed), -1, false);
                     break;
                 case "scores":
                     ShowFront(front, "⚽", Scores.Home + "  " + Scores.HomeScore + " – " + Scores.AwayScore + "  " + Scores.Away + "  ·  " + Scores.Clock, -1, false);
                     break;
                 case "game":
-                    if (GameSession.Active) ShowFront(front, "", (peeking ? GameSession.Name : Short(GameSession.Name, 16)) + "  ·  " + Elapsed(now - GameSession.Since) + (GameSession.Mode != null ? "  ·  " + GameSession.Mode : ""), -1, false);
+                    if (GameSession.Active) ShowFront(front, "", (peeking ? GameSession.Name : Short(GameSession.Name, 16)) + "  ·  " + Countdown.Text(now - GameSession.Since) + (GameSession.Mode != null ? "  ·  " + GameSession.Mode : ""), -1, false);
                     else ShowFront(front, "", "Played " + Charge.Short(GameSession.LastPlayed) + "  ·  " + Short(GameSession.LastName, 16), -1, false);
                     break;
                 case "earbuds":
@@ -518,14 +522,6 @@ namespace Glass
                     break;
             }
             ShowRest(order);
-        }
-
-        // 0:42, 12:05, 1:02:33 (tenths: the stopwatch's 12:05.3)
-        static string Elapsed(TimeSpan t, bool tenths = false)
-        {
-            if (t < TimeSpan.Zero) t = TimeSpan.Zero;
-            string s = t.TotalHours >= 1 ? (int)t.TotalHours + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00") : (int)t.TotalMinutes + ":" + t.Seconds.ToString("00");
-            return tenths && t.TotalHours < 1 ? s + "." + (t.Milliseconds / 100) : s;
         }
 
         static string Short(string s, int n) { return s == null ? "" : s.Length > n ? s.Substring(0, n - 1) + "…" : s; }
@@ -1034,9 +1030,7 @@ namespace Glass
 
         void TakeKeyboard()
         {
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero); // Alt tap: Glass may take the foreground (for Esc and click-away)
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(Handle);
+            Native.TakeForeground(Handle); // Alt tap: Glass may take the foreground (for Esc and click-away)
             Activate();
         }
 
@@ -1250,21 +1244,22 @@ namespace Glass
             // Lyrics, Apple Music style (LyricReel, below)
             var reel = new LyricReel { Margin = new Thickness(0, 10, 0, 0) };
             col.Children.Add(reel);
-            string shownArt = null, shownApp = "";
+            ImageSource shownArt = null;
+            string shownApp = "";
             refresh = () =>
             {
                 if (Media.App != shownApp) { shownApp = Media.App; AppEntry a = SourceApp(Media.App, null); player.Child = a == null ? null : AppChip(a, a.Name, null); }
                 title.Text = Media.Title ?? "";
                 artist.Text = Media.Artist ?? "";
-                if (Media.Art != null && shownArt != Media.Title) { shownArt = Media.Title; art.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; }
+                if (Media.Art != shownArt) { shownArt = Media.Art; art.Background = Media.Art != null ? (Brush)new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill } : Theme.Fill; } // (by the picture, not the title: a song without one showed the last cover)
                 ((TextBlock)play.Child).Text = Media.Playing ? "\uE769" : "\uE768";
                 int sl = SleepTimer.MinutesLeft();
                 string st = sl > 0 ? sl + "m" : "";
                 if (moonLeft.Text != st) { moonLeft.Text = st; moonGlyph.Foreground = sl > 0 ? Theme.Accent : Theme.Secondary; moonLeft.Foreground = moonGlyph.Foreground; }
                 TimeSpan p = Media.Position, d = Media.Duration;
                 fill.Width = d.TotalSeconds > 0 && track.ActualWidth > 0 ? track.ActualWidth * p.TotalSeconds / d.TotalSeconds : 0;
-                at.Text = Clock(p);
-                left.Text = d > TimeSpan.Zero ? "-" + Clock(d - p) : "";
+                at.Text = Countdown.Text(p);
+                left.Text = d > TimeSpan.Zero ? "-" + Countdown.Text(d - p) : "";
                 reel.Tick(p);
             };
             return col;
@@ -1310,9 +1305,11 @@ namespace Glass
                 var ps = System.Windows.Forms.SystemInformation.PowerStatus;
                 int pct = (int)Math.Round(ps.BatteryLifePercent * 100), limit = Charge.Limit();
                 bool charging = (ps.BatteryChargeStatus & System.Windows.Forms.BatteryChargeStatus.Charging) != 0;
+                bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online; // (the low-battery card too: Status() assumes the charger is in)
+                int secs = ps.BatteryLifeRemaining;
                 big.Text = pct + "%";
-                line.Text = Charge.Status(pct, charging);
-                bar.Item2(Math.Min(1, pct / (double)limit));
+                line.Text = plugged ? Charge.Status(pct, charging) : "On battery" + (secs > 0 ? "  ·  " + Charge.Short(TimeSpan.FromSeconds(secs)) + " left" : "");
+                bar.Item2(Math.Min(1, pct / (plugged ? (double)limit : 100)));
             };
             return col;
         }
@@ -1494,8 +1491,6 @@ namespace Glass
 
         static StackPanel Buttons() { return new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(-6, 10, 0, 0) }; }
 
-        static string Long(TimeSpan t) { if (t < TimeSpan.Zero) t = TimeSpan.Zero; return t.TotalHours >= 1 ? (int)t.TotalHours + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00") : (int)t.TotalMinutes + ":" + t.Seconds.ToString("00"); }
-
         // A call: who, how long, and the mic switch (the app keeps its own mute too)
         UIElement CallCard()
         {
@@ -1513,7 +1508,7 @@ namespace Glass
             refresh = () =>
             {
                 if (!Calls.Active) { Collapse(); return; }
-                time.Text = Long(DateTime.UtcNow - Calls.Since);
+                time.Text = Countdown.Text(DateTime.UtcNow - Calls.Since);
                 string m = Calls.MicMuted ? "Unmute mic" : "Mute mic";
                 if (((TextBlock)mute.Child).Text != m) ((TextBlock)mute.Child).Text = m;
             };
@@ -1558,7 +1553,7 @@ namespace Glass
             {
                 if (!LapWatch.Running) { Collapse(); return; }
                 TimeSpan t = LapWatch.Elapsed;
-                big.Text = Long(t) + (t.TotalHours < 1 ? "." + (t.Milliseconds / 100) : "");
+                big.Text = Countdown.Text(t) + (t.TotalHours < 1 ? "." + (t.Milliseconds / 100) : "");
                 ((TextBlock)pause.Child).Text = LapWatch.Paused ? "Resume" : "Pause";
                 if (LapWatch.Laps.Count == shownLaps) return;
                 shownLaps = LapWatch.Laps.Count;
@@ -1566,7 +1561,7 @@ namespace Glass
                 for (int i = LapWatch.Laps.Count - 1; i >= 0 && i >= LapWatch.Laps.Count - 5; i--) // the newest five, newest first
                 {
                     var line = new DockPanel { Margin = new Thickness(0, 2, 0, 0) };
-                    var right = Dropdown.Text(Long(LapWatch.Laps[i]), 12.5, Theme.Primary, false);
+                    var right = Dropdown.Text(Countdown.Text(LapWatch.Laps[i]), 12.5, Theme.Primary, false);
                     DockPanel.SetDock(right, System.Windows.Controls.Dock.Right);
                     line.Children.Add(right);
                     line.Children.Add(Dropdown.Text("Lap " + (i + 1), 12.5, Theme.Secondary, false));
@@ -1612,7 +1607,7 @@ namespace Glass
             col.Children.Add(name); col.Children.Add(big); col.Children.Add(mode);
             refresh = () =>
             {
-                if (GameSession.Active) { name.Text = GameSession.Name ?? "Game"; big.Text = Long(DateTime.UtcNow - GameSession.Since); mode.Text = GameSession.Mode != null ? "Power mode: " + GameSession.Mode : ""; }
+                if (GameSession.Active) { name.Text = GameSession.Name ?? "Game"; big.Text = Countdown.Text(DateTime.UtcNow - GameSession.Since); mode.Text = GameSession.Mode != null ? "Power mode: " + GameSession.Mode : ""; }
                 else if (DateTime.UtcNow < GameSession.LastUntil) { name.Text = GameSession.LastName ?? "Game"; big.Text = "Played " + Charge.Short(GameSession.LastPlayed); mode.Text = ""; }
                 else Collapse();
             };
@@ -1701,8 +1696,6 @@ namespace Glass
             g.Children.Add(fill);
             return Tuple.Create((FrameworkElement)g, (Action<double>)(f => fill.Width = Math.Max(0, Math.Min(1, f)) * Math.Max(0, g.ActualWidth)));
         }
-
-        static string Clock(TimeSpan t) { return (int)t.TotalMinutes + ":" + t.Seconds.ToString("00"); }
 
         // A new lyric line rises a few pixels into place while it fades in (instead of just swapping)
         public static void Glide(TextBlock t, string text)

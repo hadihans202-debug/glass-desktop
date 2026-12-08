@@ -129,7 +129,12 @@ namespace Glass
                 case "Restart": return () => LogoMenu.Confirm("Restart now", "/r /t 0");
                 case "Shut Down": return () => LogoMenu.Confirm("Shut down now", "/s /t 0");
                 case "Mission Control": return MissionControl.Toggle;
-                case "Live Text": return LiveText.Start;
+                case "Live Text": return () => // (after Spotlight's fade: the screen copy must not have Spotlight on it)
+                {
+                    var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+                    t.Tick += (s, e) => { t.Stop(); LiveText.Start(); };
+                    t.Start();
+                };
                 default: return GamesWindow.Toggle;
             }
         }
@@ -176,8 +181,6 @@ namespace Glass
         public static bool WantsClipboard(string q) { return Regex.IsMatch(q.Trim(), @"^(clip|clipboard|paste)\b", RegexOptions.IgnoreCase); }
 
         // Windows' own clipboard history (Win+V), newest first; picking one puts it back on the clipboard
-        public static void ClipHistory(Action<List<Hit>> done) { ClipHistory("", done); }
-
         // filter: only items containing it (what you typed after "clip"); picking one also pastes it
         public static void ClipHistory(string filter, Action<List<Hit>> done)
         {

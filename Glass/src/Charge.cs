@@ -13,8 +13,10 @@ namespace Glass
         {
             if ((DateTime.UtcNow - limitRead).TotalSeconds < 20) return limit; // (the charging card asks 10 times a second)
             int v = GHelper("charge_limit");
-            limit = v >= 40 && v <= 100 ? v : 100;
+            bool had = limitRead != default(DateTime);
             limitRead = DateTime.UtcNow;
+            if (v == -1 && had) return limit; // (unreadable now, G-Helper may be rewriting it: the last value, not "no limit")
+            limit = v >= 40 && v <= 100 ? v : 100;
             return limit;
         }
 

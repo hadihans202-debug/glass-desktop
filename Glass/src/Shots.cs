@@ -119,7 +119,6 @@ namespace Glass
         static bool previewed;
         static string trayAnimation = "FAIL tray animation did not finish";
         static void Later(int ms, Action a) { var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) }; t.Tick += (s, e) => { t.Stop(); a(); }; t.Start(); }
-        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
 
         // Self-check for the click-blocking bug: clear parts of the screen must belong to other apps, not Glass
         static void ClickCheck(string dir)
@@ -143,7 +142,7 @@ namespace Glass
             bool pass = true;
             foreach (var pt in points)
             {
-                IntPtr h = WindowFromPoint(new POINT { X = pt.X, Y = pt.Y });
+                IntPtr h = Native.WindowFromPoint(new POINT { X = pt.X, Y = pt.Y });
                 int pid; Native.GetWindowThreadProcessId(h, out pid);
                 bool ours = pid == me;
                 // a desktop widget you placed there is meant to be clicked (the "left middle" spot fell on Desktop Stacks)

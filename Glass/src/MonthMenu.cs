@@ -103,7 +103,8 @@ namespace Glass
                 status = "Adding…"; d.Rebuild();
                 GoogleCalendar.AddEvent(t, start, allDay ? start : end, allDay, err => // (all day: Google's call takes the last day itself)
                 {
-                    if (err == null) Calendar.Added(new Calendar.Event { Uid = "glass-" + Guid.NewGuid().ToString("N"), Title = t, Start = start, End = end });
+                    // (not an all-day one: it showed as a 24-hour timed event; it arrives with the next calendar read)
+                    if (err == null && !allDay) Calendar.Added(new Calendar.Event { Uid = "glass-" + Guid.NewGuid().ToString("N"), Title = t, Start = start, End = end });
                     status = err ?? "Added to Google Calendar";
                     if (err == null) draftTitle = draftTime = "";
                     if (d.IsLoaded && picked == day) d.Rebuild();
@@ -145,6 +146,7 @@ namespace Glass
             string ampm = parts.Length == 2 ? Clock.Match(parts[1]).Groups[3].Value : ""; // "3-4pm": the start takes the end's pm
             TimeSpan a, b = TimeSpan.Zero;
             if (!At(parts[0], ampm, out a) || parts.Length == 2 && !At(parts[1], "", out b)) return false;
+            if (ampm.StartsWith("p") && a > b) At(parts[0], "am", out a); // "11-1pm" is 11 am to 1 pm (a start with its own am/pm keeps it)
             start = day.Date + a;
             end = parts.Length == 2 ? day.Date + b : start.AddHours(1);
             if (end <= start) end = end.AddDays(1); // (past midnight)
@@ -177,6 +179,7 @@ namespace Glass
             if (!ok("3-4pm", d.AddHours(15), d.AddHours(16), false)) bad.Add("3-4pm");
             if (!ok("11pm-1am", d.AddHours(23), d.AddHours(25), false)) bad.Add("11pm-1am");
             if (!ok("12am", d, d.AddHours(1), false)) bad.Add("12am");
+            if (!ok("11-1pm", d.AddHours(11), d.AddHours(13), false)) bad.Add("11-1pm");
             if (ParseWhen(d, "25:00", out s, out e, out all) || ParseWhen(d, "lunch", out s, out e, out all)) bad.Add("accepted nonsense");
             return bad.Count == 0 ? "PASS calendar event times (3pm, 3-4pm, 15:00-16:30, past midnight, all day)" : "FAIL calendar event times: " + string.Join(", ", bad);
         }

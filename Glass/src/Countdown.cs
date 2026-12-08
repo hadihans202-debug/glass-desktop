@@ -39,7 +39,8 @@ namespace Glass
             return (ok ? "PASS" : "FAIL") + " timer parse check";
         }
 
-        public static string Text(TimeSpan t) { return t.TotalHours >= 1 ? ((int)t.TotalHours) + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00") : ((int)t.TotalMinutes) + ":" + t.Seconds.ToString("00"); }
+        // 0:42, 12:05, 1:02:33 (the one clock format: timers, calls, games, the stopwatch, song times)
+        public static string Text(TimeSpan t) { if (t < TimeSpan.Zero) t = TimeSpan.Zero; return t.TotalHours >= 1 ? ((int)t.TotalHours) + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00") : ((int)t.TotalMinutes) + ":" + t.Seconds.ToString("00"); }
 
         public static void Start(TimeSpan t)
         {

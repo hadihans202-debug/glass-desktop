@@ -95,6 +95,7 @@ namespace Glass
             {
                 try { Taskbar.Restore(); } catch (Exception e) { Log.Write(e); }
                 try { Notify.Stop(); } catch (Exception e) { Log.Write(e); }
+                try { Hud.Unblank(); } catch (Exception e) { Log.Write(e); }
             }) { IsBackground = true };
             cleanup.Start();
             if (!cleanup.Join(5000)) Log.Write("freeze guard: the taskbar / banner restore didn't finish within 5 s");

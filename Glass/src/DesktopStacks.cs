@@ -91,7 +91,7 @@ namespace Glass
                     w.EnableRaisingEvents = true;
                     watchers.Add(w);
                 }
-                catch (Exception ex) { Log.Write(ex); }
+                catch (Exception ex) { Log.Write("desktop stacks watch: " + ex.GetType().Name); } // (messages hold the folder's path)
             Build(-1);
         }
 
@@ -128,7 +128,7 @@ namespace Glass
                     if (!string.IsNullOrEmpty(d) && Directory.Exists(d))
                         all.AddRange(new DirectoryInfo(d).EnumerateFileSystemInfos().Where(f => (f.Attributes & (FileAttributes.Hidden | FileAttributes.System)) == 0));
                 }
-                catch (Exception e) { Log.Write(e); }
+                catch (Exception e) { Log.Write("desktop stacks: " + e.GetType().Name); }
             return all;
         }
 

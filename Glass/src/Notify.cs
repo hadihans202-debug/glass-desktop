@@ -46,13 +46,13 @@ namespace Glass
                 {
                     if (status != UserNotificationListenerAccessStatus.Allowed) { Log.Write("notifications: access " + status); return; }
                     WindowsBanners(false);
-                    Poll(true);
+                    Poll();
                     // Windows only sends change events to Store apps. Windows saves a notification ~0.3 s before it's in
                     // the list Glass reads, so after a new one is seen the list is read again every 0.2 s for ~2 s.
                     var soon = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
-                    soon.Tick += (s, e) => { soon.Stop(); Poll(false); };
+                    soon.Tick += (s, e) => { soon.Stop(); Poll(); };
                     retry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
-                    retry.Tick += (s, e) => { retry.Stop(); Poll(false); };
+                    retry.Tick += (s, e) => { retry.Stop(); Poll(); };
                     // 3x a second, read just the newest notification's number from Windows' notification file (cheap),
                     // and read the full list (pulled from Windows piece by piece, costly) only when it changed. (A file
                     // watcher heard nothing most of the time: Windows writes the file through a memory map.)
@@ -69,7 +69,7 @@ namespace Glass
                         if (!first) App.Wpf.Dispatcher.BeginInvoke(new Action(() => { if (newer) retries = 10; if (!soon.IsEnabled) soon.Start(); })); // (a removal: one read)
                     }, null, 300, 300);
                     var t = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(30) }; // safety net (dismissals made elsewhere, an unreadable file)
-                    t.Tick += (s, e) => Poll(false);
+                    t.Tick += (s, e) => Poll();
                     t.Start();
                 });
             }
@@ -81,7 +81,7 @@ namespace Glass
         // --shot: read the current list once, changing nothing
         public static void Peek()
         {
-            try { listener = UserNotificationListener.Current; Poll(true); } catch (Exception e) { Log.Write(e); }
+            try { listener = UserNotificationListener.Current; Poll(); } catch (Exception e) { Log.Write(e); }
         }
 
         static bool polling, again; // one read at a time; a change during a read reads once more after
@@ -92,7 +92,7 @@ namespace Glass
         static Dictionary<uint, Note> known = new Dictionary<uint, Note>(); // already read, by Windows' id
         static int retries; // reads left after a save, until the new notification shows up in the list
 
-        static void Poll(bool first)
+        static void Poll()
         {
             if (polling && (DateTime.UtcNow - pollStarted).TotalSeconds < 10) { again = true; return; } // (a read that never answered is given up after 10 s)
             polling = true;
@@ -102,7 +102,7 @@ namespace Glass
             {
                 if (request != pollSerial) return;
                 polling = false; // (it used to block reads for 10 s)
-                if (again) { again = false; Poll(false); return; } // (a change came in while this read was out)
+                if (again) { again = false; Poll(); return; } // (a change came in while this read was out)
                 if (retry != null && retries > 0) { retries--; retry.Start(); }
             };
             global::Windows.Foundation.IAsyncOperation<IReadOnlyList<UserNotification>> op;
@@ -144,8 +144,9 @@ namespace Glass
         {
             if (request != pollSerial) return;
             polling = false;
-            if (again) { again = false; App.Wpf.Dispatcher.BeginInvoke(new Action(() => Poll(false))); }
+            if (again) { again = false; App.Wpf.Dispatcher.BeginInvoke(new Action(() => Poll())); }
             known = still;
+            Banner.Gone(still); // a call or alarm answered elsewhere: its banner goes too
             notes = notes.OrderByDescending(x => x.When).ToList();
             var fresh = history.Fresh(notes, DateTime.UtcNow);
             if (!Current.SequenceEqual(notes))
@@ -299,13 +300,14 @@ namespace Glass
             catch (Exception e) { Log.Write(e); }
         }
 
-        // Turns one app's Windows banners off; false if it was already off (then it's the user's choice, not ours)
+        // Windows' own prompts, whose buttons only Windows can press: they keep Windows' banners and get no Glass banner
         static bool SystemToast(string aumid)
         {
             return aumid != null && (aumid.StartsWith("Windows.SystemToast.", StringComparison.OrdinalIgnoreCase) ||
                 aumid.StartsWith("Microsoft.WindowsAlarms_", StringComparison.OrdinalIgnoreCase)); // (Clock: alarms and timers, whose Snooze only Windows can press)
         }
 
+        // Turns one app's Windows banners off; false if it was already off (then it's the user's choice, not ours)
         static bool BannerOff(RegistryKey root, string app)
         {
             using (RegistryKey k = root.OpenSubKey(app, true))
@@ -566,6 +568,14 @@ namespace Glass
             if (b.centred && NowBar.Current != null) NowBar.Current.Nudge(); // (it drops out of the island)
         }
 
+        // Sticky banners (calls, alarms) whose notification Windows no longer lists
+        internal static void Gone(Dictionary<uint, Note> still)
+        {
+            foreach (Banner b in shown.ToArray())
+                if (!b.typing && b.info != null && b.info.Sticky && b.latest.Id != 0 && !still.ContainsKey(b.latest.Id)
+                    && !still.Values.Any(n => (n.Aumid ?? n.App) == b.from && n.Title == b.latest.Title)) b.Dismiss(); // (re-posted under a new ID: still ringing)
+        }
+
         static void Restack()
         {
             double y = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 8;
@@ -782,14 +792,10 @@ namespace Glass
             }));
         }
 
-        // The card inside a banner and in Notification Center
-        public static Border Card(Note x, Action open, Action close) { return Card(x, open, close, 1); }
-
-        // count > 1: a stack (several from this app in a row): "3 new" next to the app name
-        public static Border Card(Note x, Action open, Action close, int count) { return Card(x, open, close, count, null); }
-
-        // toast: its buttons (Answer / Decline, Mark as read…) go under the message; each does what Windows' own would
-        public static Border Card(Note x, Action open, Action close, int count, ToastInfo toast)
+        // The card inside a banner and in Notification Center. count > 1: a stack (several from this app in a row): "3 new"
+        // next to the app name. toast: its buttons (Answer / Decline, Mark as read…) go under the message; each does what
+        // Windows' own would
+        public static Border Card(Note x, Action open, Action close, int count = 1, ToastInfo toast = null)
         {
             var app = new Image { Width = 34, Height = 34 };
             RenderOptions.SetBitmapScalingMode(app, BitmapScalingMode.HighQuality);

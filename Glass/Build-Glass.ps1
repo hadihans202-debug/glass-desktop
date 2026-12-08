@@ -11,5 +11,7 @@ $refs = @(
   "$md\Windows.Foundation.winmd", "$md\Windows.Media.winmd", "$md\Windows.Storage.winmd", "$md\Windows.Devices.winmd", "$md\Windows.Networking.winmd", "$md\Windows.Security.winmd", "$md\Windows.UI.winmd", "$md\Windows.ApplicationModel.winmd", "$md\Windows.Graphics.winmd"
 ) | ForEach-Object { "/r:$_" }
 $src = Get-ChildItem (Join-Path $PSScriptRoot 'src') -Filter *.cs | ForEach-Object { $_.FullName }
+Remove-Item -LiteralPath $Out -ErrorAction SilentlyContinue # (csc leaves an older exe in place on errors: never deploy that by mistake)
 & "$fw\csc.exe" /nologo /optimize+ /target:winexe /platform:x64 "/out:$Out" $refs $src
 if ($LASTEXITCODE -eq 0) { "Built: $Out" } else { "Build failed ($LASTEXITCODE)" }
+exit $LASTEXITCODE

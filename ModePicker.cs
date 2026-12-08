@@ -60,6 +60,7 @@ static class Native
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)] public static extern int PdhOpenQuery(string source, IntPtr user, out IntPtr query);
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)] public static extern int PdhAddEnglishCounter(IntPtr query, string path, IntPtr user, out IntPtr counter);
     [DllImport("pdh.dll")] public static extern int PdhCollectQueryData(IntPtr query);
+    [DllImport("pdh.dll")] public static extern int PdhCloseQuery(IntPtr query);
     [DllImport("setupapi.dll")] public static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
@@ -798,6 +799,7 @@ static class GpuWatch
 
     const string PrefsKey = @"HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences";
     static IntPtr query, counter;
+    static bool noCounter; // the GPU memory counter couldn't be opened
     static readonly Dictionary<string, int> seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     static readonly Dictionary<string, DateTime> snoozed = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     static readonly HashSet<string> ruledOut = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // games, or apps that already have a GPU choice
@@ -842,11 +844,14 @@ static class GpuWatch
     static List<int> Pids()
     {
         var pids = new List<int>();
+        if (noCounter) return pids;
         if (query == IntPtr.Zero &&
             (Native.PdhOpenQuery(null, IntPtr.Zero, out query) != 0 ||
              Native.PdhAddEnglishCounter(query, "\\GPU Process Memory(*)\\Dedicated Usage", IntPtr.Zero, out counter) != 0))
         {
+            if (query != IntPtr.Zero) Native.PdhCloseQuery(query);
             query = IntPtr.Zero;
+            noCounter = true; // shortcut: not retried every minute; a counter that appears later (new driver) is seen after a restart
             return pids;
         }
         if (Native.PdhCollectQueryData(query) != 0) return pids;
@@ -974,7 +979,10 @@ static class Downloads
         lastNet = NetBytes();
         if (query == IntPtr.Zero && (Native.PdhOpenQuery(null, IntPtr.Zero, out query) != 0 ||
             Native.PdhAddEnglishCounter(query, "\\PhysicalDisk(_Total)\\Disk Write Bytes/sec", IntPtr.Zero, out diskWrites) != 0))
+        {
+            if (query != IntPtr.Zero) Native.PdhCloseQuery(query); // (opened, but the counter couldn't be added)
             query = IntPtr.Zero;
+        }
         if (query != IntPtr.Zero) Native.PdhCollectQueryData(query);
         SetThreadExecutionState(Continuous | SystemRequired); // the screen can still turn off
     }
@@ -1703,7 +1711,7 @@ static class Tweaks
     // OLED care: the lock screen is a still image, so it turns off a minute after you lock (never while you're using it)
     public static bool ScreenOffAfterLock
     {
-        get { if (lockOff >= 0) return lockOff == 1; int s = LockScreenSeconds(); return s > 0 && s <= 120; }
+        get { if (lockOff >= 0) return lockOff == 1; int s = LockScreenSeconds(); return s > 0 && s <= 60; } // (On writes exactly 60; Off copies the screen timeout, which can be 1-2 min)
         set
         {
             lockOff = value ? 1 : 0;
@@ -1870,6 +1878,9 @@ static class WindowsAccent
             foreach (string name in new[] { "AccentColor", "ColorizationColor", "ColorPrevalence" })
                 Registry.SetValue(DwmKey, name, (int)State.Long("orig_dwm_" + name), RegistryValueKind.DWord);
             Broadcast();
+            // put back: the next switch-on saves whatever you have then (unless it was switched back on meanwhile: that
+            // switch-on kept this saved copy and already applied the mode's colour, so clearing it would lose your accent)
+            if (!Feature.On("winaccent")) State.Set("orig_accent_palette", null);
         });
     }
 }
@@ -2600,34 +2611,41 @@ static class BatteryStats
     static readonly string FilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "battery-stats.txt");
     static Dictionary<int, double> watts;
 
-    static void Load()
+    // false if the file exists but can't be read right now (as State.Load): a later Sample must not overwrite
+    // what was learned with a single mode
+    static bool Load()
     {
-        if (watts != null) return;
-        watts = new Dictionary<int, double>();
+        if (watts != null) return true;
+        var v = new Dictionary<int, double>();
         try
         {
-            foreach (string line in File.ReadAllLines(FilePath))
+            // A save that failed halfway can leave only the .tmp (Windows' replace step may have removed the original)
+            string path = !File.Exists(FilePath) && File.Exists(FilePath + ".tmp") ? FilePath + ".tmp" : FilePath;
+            foreach (string line in File.ReadAllLines(path))
             {
                 string[] p = line.Split('=');
                 int mode; double w;
                 if (p.Length == 2 && int.TryParse(p[0], out mode) &&
-                    double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out w)) watts[mode] = w;
+                    double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out w)) v[mode] = w;
             }
         }
-        catch { }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        catch { return false; }
+        watts = v;
+        return true;
     }
 
     public static double Watts(int mode, double fallback)
     {
-        Load();
         double w;
-        return watts.TryGetValue(mode, out w) ? w : fallback;
+        return Load() && watts.TryGetValue(mode, out w) ? w : fallback;
     }
 
     public static void Sample(int mode, double w)
     {
         if (mode < 0 || w < 1 || w > 200) return;
-        Load();
+        if (!Load()) return;
         double old;
         watts[mode] = watts.TryGetValue(mode, out old) ? old * 0.8 + w * 0.2 : w;
         if (State.ReadOnly) return;
@@ -3192,6 +3210,7 @@ class OptionRow : HoverControl
         }
         Ui.DrawText(g, choice.Desc, Ui.RowDesc, Ui.Muted, new Rectangle(tx, Ui.S(35), textRight - tx, Ui.S(20)), TextFormatFlags.Top);
 
+        if (number <= 0) return; // 0 = no key works here (popups never take focus)
         var key = new Rectangle(keyLeft, (Height - keyBox) / 2, keyBox, keyBox);
         Ui.FillRound(g, key, Ui.S(6), Hover ? Ui.CardOn : Ui.Card, true);
         Ui.DrawText(g, number.ToString(), Ui.Key, Hover ? Ui.Text : Ui.Muted, key, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -3316,7 +3335,7 @@ class PickerForm : RogForm
         for (int i = 0; i < choices.Length; i++)
         {
             Choice c = choices[i];
-            var row = new OptionRow(c, i + 1) { Bounds = new Rectangle(pad, top + i * (rowH + gap), w - 2 * pad, rowH) };
+            var row = new OptionRow(c, 0) { Bounds = new Rectangle(pad, top + i * (rowH + gap), w - 2 * pad, rowH) };
             row.Click += (s, e) => Pick(c);
             Controls.Add(row);
         }
@@ -3492,6 +3511,13 @@ class VolumeRow : HoverControl
     {
         this.line = line;
         SetStyle(ControlStyles.Selectable, true);
+        Reread();
+    }
+
+    // The volume can change outside the panel (volume keys): read it again unless a drag is setting it
+    void Reread()
+    {
+        if (dragging) return;
         try { level = Math.Max(0, Math.Min(1, line.Get())); } catch { }
     }
 
@@ -3515,12 +3541,13 @@ class VolumeRow : HoverControl
     protected override void OnMouseDown(MouseEventArgs e) { dragging = true; Capture = true; SetFromX(e.X); base.OnMouseDown(e); }
     protected override void OnMouseMove(MouseEventArgs e) { if (dragging) SetFromX(e.X); base.OnMouseMove(e); }
     protected override void OnMouseUp(MouseEventArgs e) { dragging = false; Capture = false; base.OnMouseUp(e); }
-    protected override void OnMouseWheel(MouseEventArgs e) { SetLevel(level + Math.Sign(e.Delta) * 0.05f); base.OnMouseWheel(e); }
+    protected override void OnMouseWheel(MouseEventArgs e) { Reread(); SetLevel(level + Math.Sign(e.Delta) * 0.05f); base.OnMouseWheel(e); }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         Rectangle t = Track();
+        Reread();
         if (Pill)
         {
             // White fill grows from the left inside a glass pill; the speaker glyph sits on it
@@ -3656,6 +3683,11 @@ class ControlPanel : RogForm
         if (view != "home") return;
         string[] newChips = model.Chips();
         if (newChips.Length > 0 != chips.Length > 0) { ShowView("home"); return; } // the chips row appears or goes
+        // The mode rows hold their choices: rebuild when the active mode or the power source (AC/battery list) changed
+        Choice[] nowModes = model.Modes();
+        bool same = nowModes.Length == modes.Length;
+        for (int i = 0; same && i < nowModes.Length; i++) same = nowModes[i].Title == modes[i].Title && nowModes[i].IsCurrent == modes[i].IsCurrent;
+        if (!same) { ShowView("home"); return; }
         chips = newChips;
         stats = model.Stats();
         temps = model.TempHistory();
@@ -3665,7 +3697,7 @@ class ControlPanel : RogForm
         battery = model.Battery();
         bool nowCharging = model.Charging();
         if (nowCharging != charging) { charging = nowCharging; if (charging) pulse.Start(); else pulse.Stop(); }
-        Invalidate(true); // everything, in case the mode changed
+        Invalidate(true); // everything (tiles, sound, battery)
     }
 
     Rectangle BatteryBar()
@@ -4203,6 +4235,21 @@ static class ModePicker
             () => { GHelper.ModeAndGpu(2, GHelper.GpuEco); GHelper.Set60Hz(); });
     }
 
+    // The same choice as the chip on the plug popup and in the panel (already plugged in, so it asks about the charger)
+    static Choice UsbCOnPower()
+    {
+        Choice usb = UsbC();
+        usb.Desc = "On USB-C power? Silent" + Dot + "Eco GPU" + Dot + "60 Hz";
+        return usb;
+    }
+
+    // Closes the panel first, so the action's popup has the corner to itself
+    static void CloseThen(Action action)
+    {
+        if (panel != null) panel.Close();
+        action();
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     struct GamingEventAttributes { public int Length; public IntPtr Descriptor; public int Inherit; }
 
@@ -4274,7 +4321,7 @@ static class ModePicker
     }
 
     // Footer when neither choice is the active mode: "Keeping Turbo in 12s"
-    static string KeepingText() { return "Keeping " + GHelper.ModeName(GHelper.ActiveMode()); }
+    static string KeepingText() { return "Keeping " + FriendlyModeName(); }
 
     static PickerForm Unplugged(string heading)
     {
@@ -4283,8 +4330,7 @@ static class ModePicker
 
     static PickerForm PluggedIn(string heading, string[] stats, bool limitBack)
     {
-        Choice usb = UsbC();
-        usb.Desc = "On USB-C power? Silent" + Dot + "Eco GPU" + Dot + "60 Hz";
+        Choice usb = UsbCOnPower();
         string overline = "PLUGGED IN" + (limitBack ? Dot + "CHARGE LIMIT BACK TO " + Power.SavedLimit() + "%" : "");
         return new PickerForm(overline, heading, ModeChoices(true), usb, null, stats) { IdleText = KeepingText() };
     }
@@ -4310,7 +4356,7 @@ static class ModePicker
 
     static PickerForm WeakCharger(int percent)
     {
-        return new PickerForm("PLUGGED IN" + Dot + "BATTERY DRAINING" + Dot + percent + "%", "Charger can't keep up", new[] { UsbC() }, null, Ui.Amber, null);
+        return new PickerForm("PLUGGED IN" + Dot + "BATTERY DRAINING" + Dot + percent + "%", "Charger can't keep up", new[] { UsbC() }, null, Ui.Amber, null) { Group = "battery" };
     }
 
     static PickerForm Hot(int temp, Hog hog)
@@ -4447,13 +4493,7 @@ static class ModePicker
             Battery = Native.Percent,
             Charging = () => Native.Battery().Charging != 0,
             Modes = PanelModes,
-            Chip = () =>
-            {
-                if (!Native.OnAc()) return null;
-                Choice usb = UsbC();
-                usb.Desc = "On USB-C power? Silent" + Dot + "Eco GPU" + Dot + "60 Hz";
-                return usb;
-            },
+            Chip = () => Native.OnAc() ? UsbCOnPower() : null,
             Tiles = PanelTiles,
             Footer = PanelFooter,
             Alerts = AlertSwitches,
@@ -4464,7 +4504,7 @@ static class ModePicker
             SoundClosed = () => Audio.Release(soundApps),
             OpenMixer = () => Bg.Open("ms-settings:apps-volume"),
             FixSound = FixAudio,
-            CloseThen = action => { if (panel != null) panel.Close(); action(); }
+            CloseThen = CloseThen
         };
     }
 
@@ -4549,7 +4589,7 @@ static class ModePicker
         string name;
         Process target; // held open from now on: its number can't go to another program before "Force close anyway" is clicked
         try { target = Process.GetProcessById(pid); name = target.ProcessName; IntPtr held = target.Handle; } catch { return; }
-        if (Hogs.IsProtected(name)) { Show(Info("FORCE CLOSE", "Can't close that one", Ok("It's part of Windows"))); return; }
+        if (Hogs.IsProtected(name)) { target.Dispose(); Show(Info("FORCE CLOSE", "Can't close that one", Ok("It's part of Windows"))); return; }
         string label = Hogs.Describe(name).Label;
         Action kill = () =>
         {
@@ -4563,9 +4603,13 @@ static class ModePicker
             Show(Info("FORCE CLOSE", label + " closed", Ok("It had stopped responding")));
         }
         else
-            Show(Info("FORCE CLOSE", label + " is responding",
+        {
+            PickerForm ask = Info("FORCE CLOSE", label + " is responding",
                 new Choice("", "Force close anyway", "Anything unsaved in it is lost", false, kill),
-                new Choice("", "Leave it open", "Nothing changes", false, () => target.Dispose())));
+                new Choice("", "Leave it open", "Nothing changes", false, () => { }));
+            ask.FormClosed += (s, e) => target.Dispose(); // also when it times out or is closed with X
+            Show(ask);
+        }
     }
 
     // ---- Search the selected text (Ctrl+Alt+S) ----
@@ -4699,9 +4743,12 @@ static class ModePicker
     {
         try
         {
-            if (System.Net.Dns.GetHostAddresses("www.msftconnecttest.com").Length == 0) return false;
-            using (var ping = new System.Net.NetworkInformation.Ping())
-                return ping.Send("1.1.1.1", 3000).Status == System.Net.NetworkInformation.IPStatus.Success;
+            // Windows' own connectivity check over HTTP (works where ping is blocked; a captive portal returns its own page)
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("http://www.msftconnecttest.com/connecttest.txt");
+            req.Timeout = req.ReadWriteTimeout = 3000;
+            using (var res = req.GetResponse())
+            using (var reader = new StreamReader(res.GetResponseStream()))
+                return reader.ReadToEnd().Trim() == "Microsoft Connect Test";
         }
         catch { return false; }
     }
@@ -4804,7 +4851,7 @@ static class ModePicker
     // Tiles close the panel first so their confirmation popup has the corner to itself
     static Tile MakeTile(string glyph, string title, Func<string> status, Func<bool> active, Action run)
     {
-        return new Tile(glyph, title, status, active, () => { if (panel != null) panel.Close(); run(); }) { Tooltip = TileTip(title) };
+        return new Tile(glyph, title, status, active, () => CloseThen(run)) { Tooltip = TileTip(title) };
     }
 
     static string PanelFooter()
@@ -5410,10 +5457,11 @@ static class ModePicker
     {
         pluggedIn = ac;
         warnedWeak = false;
+        // A low-battery or weak-charger popup still waiting out a game is about the old power source: stale now
+        deferred.RemoveAll(f => f.Group == "battery");
         if (ac)
         {
             warned20 = warned10 = false;
-            deferred.RemoveAll(f => f.Group == "battery"); // a battery-low popup still waiting out a game is stale now
             pendingStats = Session.End();
             limitRestored = TripOnPlug();
         }
@@ -5453,7 +5501,12 @@ static class ModePicker
         {
             if (Power.CalibStep == 2) return; // running it down on purpose
             if (!warned20 && oldPct > 20 && pct <= 20) { warned20 = true; Defer(LowBattery(pct, b.RemainingCapacity)); }
-            else if (!warned10 && oldPct > 10 && pct <= 10) { warned10 = true; Show(LowBattery(pct, b.RemainingCapacity)); }
+            else if (!warned10 && oldPct > 10 && pct <= 10)
+            {
+                warned10 = true;
+                deferred.RemoveAll(f => f.Group == "battery"); // the queued 20% one would show after this with old numbers
+                Show(LowBattery(pct, b.RemainingCapacity));
+            }
         }
         else if (!warnedWeak && pct < oldPct && draining)
         {
@@ -5768,6 +5821,11 @@ static class ModePicker
             var delay = new System.Windows.Forms.Timer { Interval = 3000 }; // let G-Helper apply its automatic mode first, so the popup shows the real one
             var pulse = new System.Windows.Forms.Timer { Interval = 30000 };
 
+            // Background work goes through this from here on (set before the tray: its first update starts accent work)
+            var sync = new Control();
+            IntPtr syncHandle = sync.Handle;
+            Bg.Ui = sync;
+
             WindowsAccent.Enabled = true; // before the tray's first update, which applies the current mode's colour
             tray = new Tray(true);
             tray.OpenPanel = () => OpenPanel("home");
@@ -5783,10 +5841,6 @@ static class ModePicker
                 Application.Exit();
             };
 
-            // Follow mode changes made in G-Helper (it rewrites its config on every change)
-            var sync = new Control();
-            IntPtr syncHandle = sync.Handle;
-            Bg.Ui = sync;
             Tweaks.Warm();
             // Glass's Games app ("Gaming" button on a game): switch to Gaming only when that button is clicked.
             // Same switch as the Gaming choice in the popups (Balanced + RTX on)
@@ -5797,6 +5851,7 @@ static class ModePicker
                     sync.BeginInvoke(new Action(() => GHelper.ModeAndGpu(0, GHelper.GpuStandard))), null, -1, false);
             }
             catch (Exception e) { Log.Write(e); }
+            // Follow mode changes made in G-Helper (it rewrites its config on every change)
             var settle = new System.Windows.Forms.Timer { Interval = 800 };
             settle.Tick += (s, e) => { settle.Stop(); tray.Update(-1); };
             FileSystemWatcher config = null;

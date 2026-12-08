@@ -129,8 +129,8 @@ namespace Glass
         {
             TimeSpan p = Media.Position, d = Media.Duration;
             fill.Width = d.TotalSeconds > 0 && track.ActualWidth > 0 ? track.ActualWidth * Math.Min(1, p.TotalSeconds / d.TotalSeconds) : 0;
-            at.Text = Clock(p);
-            left.Text = d > TimeSpan.Zero ? "-" + Clock(d - p) : "";
+            at.Text = Countdown.Text(p);
+            left.Text = d > TimeSpan.Zero ? "-" + Countdown.Text(d - p) : "";
             List<Lyrics.Line> l = Lyrics.Current;
             Visibility v = l == null ? Visibility.Collapsed : Visibility.Visible;
             if (lyrics.Visibility != v) lyrics.Visibility = v;
@@ -151,8 +151,6 @@ namespace Glass
                 LyricReel.Words(now, text, (t - l[i].At).TotalSeconds / Math.Max(0.3, Math.Min((end - l[i].At).TotalSeconds, 0.9 + 0.075 * text.Length)));
             }
         }
-
-        static string Clock(TimeSpan t) { if (t < TimeSpan.Zero) t = TimeSpan.Zero; return (int)t.TotalMinutes + ":" + t.Seconds.ToString("00"); }
 
         // The glass behind a window can't fade, so the card is shown or hidden as a whole
         void Show(bool on)

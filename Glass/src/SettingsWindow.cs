@@ -41,9 +41,7 @@ namespace Glass
             if (current == null || current.closing) { var w = new SettingsWindow(); w.Closed += (s, e) => { if (current == w) current = null; }; current = w; w.Show(); } // (one still fading out is left to close)
             current.confirmIslands = false;
             current.Build();
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero); // Alt tap: Windows lets Glass take the foreground from a menu click
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(current.Handle);
+            Native.TakeForeground(current.Handle); // (Windows lets Glass take the foreground from a menu click)
             current.Activate();
         }
 
@@ -238,8 +236,7 @@ namespace Glass
                     var urls = Calendar.Urls;
                     Group(Row("Google Calendar", urls.Count == 0 ? "Not connected. Your next meeting shows in the Now Bar and the calendar widget." : urls.Count + " connected (read only)",
                         Button(urls.Count == 0 ? "Connect…" : "Add…", Calendar.Ask)));
-                    // shortcut: Calendar.Fetch is private, so a removed calendar's events go at its next 5-minute read; make Fetch public if that matters
-                    if (urls.Count > 0) Group(urls.Select((u, i) => Row("Calendar " + (i + 1), Host(u), Button("Remove", () => Settings.Set("calendar_ics", string.Join(" ", Calendar.Urls.Where(x => x != u)))))).ToArray());
+                    if (urls.Count > 0) Group(urls.Select((u, i) => Row("Calendar " + (i + 1), Host(u), Button("Remove", () => Calendar.SetUrls(Calendar.Urls.Where(x => x != u))))).ToArray());
                     Header("Add Events", "Click a day in the menu bar calendar to add an event; it goes into your Google Calendar (and your phone)");
                     Group(Row("Google sign-in", GoogleCalendar.Ready ? "Connected" : gcalStatus ?? "Needs a free Google \"Desktop app\" key once (Google Cloud Console)",
                         GoogleCalendar.Ready ? Button("Disconnect", () => { GoogleCalendar.Disconnect(); gcalStatus = null; Build(); }) : GoogleCalendar.HasKey ? Buttons(Button("New key…", () => { Settings.Set("gcal_client_id", ""); ConnectGoogle(); }), Button("Connect…", ConnectGoogle)) : Button("Connect…", ConnectGoogle)));

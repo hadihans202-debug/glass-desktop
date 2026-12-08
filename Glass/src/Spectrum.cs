@@ -118,7 +118,9 @@ namespace Glass
                 int filled = 0;
                 var re = new double[N]; var im = new double[N];
                 var raw = new float[Count];
-                var buf = new float[48000 * 8]; // one packet's samples
+                uint bufFrames;
+                client.GetBufferSize(out bufFrames);
+                var buf = new float[Math.Max(1u, bufFrames) * channels]; // one packet's samples (a packet never holds more than the buffer: 48000 * 8 was 1.5 MB)
                 DateTime last = DateTime.UtcNow;
                 while (my == gen)
                 {

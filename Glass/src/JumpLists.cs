@@ -123,7 +123,7 @@ namespace Glass
                 {
                     List<JumpItem> list = null;
                     try { list = Read(appId, exe, true); }
-                    catch (Exception e) { Log.Write(e); }
+                    catch (Exception e) { Log.Write("jump list: " + e.GetType().Name); } // (messages can hold file paths)
                     lock (cache) { reading.Remove(appId); cache[appId] = new KeyValuePair<DateTime, List<JumpItem>>(DateTime.UtcNow, list ?? new List<JumpItem>()); }
                 });
                 }
@@ -332,9 +332,44 @@ namespace Glass
         // Runs an item as the signed-in user (Glass is admin): a task's program with its arguments, a document in its app
         public static void Run(JumpItem j)
         {
-            if (!string.IsNullOrEmpty(j.Args)) Native.RunAsUser(j.Target, j.Args);
+            const string Apps = @"shell:AppsFolder\";
+            // A Store app's item with arguments (Spotify's playlists): CreateProcess can't run a shell: name, so a helper
+            // running as you activates the app with them (Activate below; started with "--activate <file>")
+            if (!string.IsNullOrEmpty(j.Args) && j.Target.StartsWith(Apps, StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    string file = Path.Combine(Path.GetTempPath(), "glass-activate-" + DateTime.UtcNow.Ticks + ".txt");
+                    File.WriteAllText(file, j.Target.Substring(Apps.Length) + "\n" + j.Args); // (a file: arguments can hold quotes)
+                    if (!Native.RunAsUser(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName, "--activate \"" + file + "\"")) File.Delete(file); // (the helper deletes it once read)
+                }
+                catch (Exception e) { Log.Write("jump list activate: " + e.GetType().Name); }
+            }
+            else if (!string.IsNullOrEmpty(j.Args)) Native.RunAsUser(j.Target, j.Args);
             else if (j.With != null) Native.RunAsUser(j.With, Native.Quote(j.Target));
             else Catalog.Open(j.Target);
+        }
+
+        // In the helper (normal user): "<AUMID>\n<arguments>" from the file, handed to the Store app the way the taskbar does
+        public static void Activate(string file)
+        {
+            try
+            {
+                string text = File.ReadAllText(file);
+                int cut = text.IndexOf('\n');
+                if (cut <= 0) return;
+                var m = (IApplicationActivationManager)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")));
+                uint pid;
+                m.ActivateApplication(text.Substring(0, cut), text.Substring(cut + 1), 0, out pid); // AO_NONE
+            }
+            catch { } // (the app was removed: nothing to start)
+            finally { try { File.Delete(file); } catch { } }
+        }
+
+        [ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IApplicationActivationManager
+        {
+            void ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appUserModelId, [MarshalAs(UnmanagedType.LPWStr)] string arguments, int options, out uint processId);
         }
 
         // ---------------------------------------------------------- interop

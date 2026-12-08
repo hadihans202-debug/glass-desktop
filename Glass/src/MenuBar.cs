@@ -175,7 +175,7 @@ namespace Glass
             Radios.Changed += UpdateStatus;
             // The icons change the moment something does: volume (Windows calls back), network, plug/unplug; the 5 s
             // status check covers the rest (Wi-Fi signal, battery level)
-            Volume.Changed += () => sound.Child = BarIcons.Speaker(Volume.Notified); // (only the speaker: the full status refresh ran ~100x/s while a volume key was held)
+            Volume.Changed += () => sound.Child = BarIcons.Speaker(Volume.Muted ? 0 : Volume.Notified); // (only the speaker: the full status refresh ran ~100x/s while a volume key was held)
             global::Windows.Networking.Connectivity.NetworkInformation.NetworkStatusChanged += s => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             Microsoft.Win32.SystemEvents.PowerModeChanged += (s, e) => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             // A GPU switch can send several display and DPI messages before the monitor settles.
@@ -326,6 +326,9 @@ namespace Glass
             IntPtr h = foregroundApp;
             int pid; Native.GetWindowThreadProcessId(h, out pid);
             string exe = Native.ProcessPath(pid), name = app.Text;
+            // A Store app's window belongs to ApplicationFrameHost: act on the app inside (as the window list does), not the host
+            AppWindow me = h == IntPtr.Zero ? null : Glass.Windows.List().FirstOrDefault(w => w.Handle == h);
+            if (me != null && me.Exe != null) { exe = me.Exe; pid = me.Pid; }
             if (h == IntPtr.Zero || exe == null || exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase) && Native.ClassOf(h) != "CabinetWClass") return;
             var wins = Glass.Windows.List().Where(w => string.Equals(w.Exe, exe, StringComparison.OrdinalIgnoreCase)).ToList();
             string version = null;
@@ -584,7 +587,7 @@ namespace Glass
                 });
             }
             Volume.Watch(); // (re-registers only if the output changed, e.g. headphones connected)
-            double vol = Volume.Level;
+            double vol = Volume.Muted ? 0 : Volume.Level; // (muted: the x, as the volume pop-up shows)
             if (vol != soundShown) { soundShown = vol; sound.Child = BarIcons.Speaker(vol); }
             bluetooth.Opacity = Radios.On(Radios.Bt) ? 1 : 0.45;
             nowBar.Update();
@@ -999,7 +1002,7 @@ namespace Glass
         // An app bar along the top: maximized windows start below it (macOS behaviour)
         void Reserve()
         {
-            if (hideWatch != null && hideWatch.IsEnabled) return; // auto-hide: the strip stays with the apps
+            if (Off || (hideWatch != null && hideWatch.IsEnabled)) return; // switched off / auto-hide: the strip stays with the apps (also when Explorer restarts)
             reserved = (int)Math.Round(BarHeight * Dpi);
             Native.ChangeWindowMessageFilterEx(Handle, 0x8000 + 78, 1, IntPtr.Zero); // Explorer's "free area changed" notice reaches admin Glass
             // A copy that was force-closed (an install, a crash) leaves its strip registered for minutes, and the new bar

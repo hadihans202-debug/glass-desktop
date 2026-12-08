@@ -30,9 +30,7 @@ namespace Glass
             using (var g = System.Drawing.Graphics.FromImage(shot)) g.CopyFromScreen(b.Left, b.Top, 0, 0, b.Size); // before our window shows
             var w = new LiveText(shot);
             w.Show();
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero); // Alt tap: Glass may take the foreground (for Esc)
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(new WindowInteropHelper(w).Handle);
+            Native.TakeForeground(new WindowInteropHelper(w).Handle); // (Glass may take the foreground: for Esc)
             w.Activate();
         }
 
@@ -110,6 +108,7 @@ namespace Glass
             SoftwareBitmap bmp = SoftwareBitmap.CreateCopyFromBuffer(writer.DetachBuffer(), BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Premultiplied);
             WinRt.Then(engine.RecognizeAsync(bmp), result =>
             {
+                bmp.Dispose(); // (its pixels are native memory the GC doesn't see: freed now, not at some later collection)
                 string text = string.Join("\r\n", result.Lines.Select(l => l.Text));
                 if (text.Trim().Length == 0) { Tell("No text found there"); return; }
                 Clipboard.SetText(text);

@@ -114,7 +114,7 @@ namespace Glass
         {
             try
             {
-                if (Glass.Focus.GameHold() != null || Recent) return; // (Recent: the file of this screenshot came first)
+                if (!Settings.On("screenshot_thumb", true) || Glass.Focus.GameHold() != null || Recent) return; // (Recent: the file of this screenshot came first; off: no reading the image at all)
                 IntPtr owner = GetClipboardOwner();
                 int pid = 0;
                 if (owner != IntPtr.Zero) Native.GetWindowThreadProcessId(owner, out pid);
@@ -144,7 +144,7 @@ namespace Glass
 
         static void OnFile(string path, int tries)
         {
-            if (ours.Contains(path) || Glass.Focus.GameHold() != null) return;
+            if (!Settings.On("screenshot_thumb", true) || ours.Contains(path) || Glass.Focus.GameHold() != null) return;
             if (current != null && string.Equals(current.File, path, StringComparison.OrdinalIgnoreCase)) return; // (created, then renamed: same file)
             if (Recent && current.File == null) { current.File = path; return; } // the clipboard copy came first: same screenshot, now saved
             BitmapSource img = null;
@@ -282,7 +282,7 @@ namespace Glass
         string Saved()
         {
             try { if (File == null && png != null) File = Screenshot.Save(png); }
-            catch (Exception e) { Log.Write(e); }
+            catch (Exception e) { Log.Write("screenshot save failed: " + e.GetType().Name); } // (its message names the file's path)
             return File;
         }
 

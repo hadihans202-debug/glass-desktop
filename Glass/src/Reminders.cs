@@ -22,22 +22,19 @@ namespace Glass
         public bool Told;                        // its banner has shown
     }
 
-    public class RemindersWidget : WidgetWindow
+    // The reminders and their due check: runs from Glass's start, so a reminder still shows with the widget off
+    public static class ReminderClock
     {
-        public override string Key { get { return "reminders"; } }
-        protected override void OnClick() { Ask(); }
-        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { new GlassMenu.Row("New Reminder…", Ask) }; }
-        static readonly Brush Orange = Freeze(new SolidColorBrush(Color.FromRgb(255, 159, 10)));
-        static readonly Brush Late = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
-        static Brush Freeze(Brush b) { b.Freeze(); return b; }
-        readonly List<Reminder> list = Load();
+        public static readonly List<Reminder> List = Load();
+        public static event Action Checked; // after each check (UI thread): the widget's labels move on
+        static DispatcherTimer tick;
 
-        public RemindersWidget()
+        public static void Start()
         {
-            var tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+            if (tick != null) return;
+            tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
             tick.Tick += (s, e) => Due();
             tick.Start();
-            Build();
         }
 
         // ---------------------------------------------------------- stored as text~dueTicks~told|… in glass-settings
@@ -54,22 +51,42 @@ namespace Glass
             return l;
         }
 
-        void Save() { Settings.Set("reminders", string.Join("|", list.Select(r => Enc(r.Text) + "~" + r.Due.Ticks + "~" + (r.Told ? "1" : "0")))); }
+        public static void Save() { Settings.Set("reminders", string.Join("|", List.Select(r => Enc(r.Text) + "~" + r.Due.Ticks + "~" + (r.Told ? "1" : "0")))); }
 
         // The text with the separators escaped ("~" isn't escaped by EscapeDataString: "Buy milk ~2L" got lost on reload)
-        static string Enc(string text) { return Uri.EscapeDataString(text).Replace("~", "%7E"); }
+        public static string Enc(string text) { return Uri.EscapeDataString(text).Replace("~", "%7E"); }
 
-        void Due()
+        static void Due()
         {
-            bool changed = false;
-            if (Glass.Focus.Held() != null) { Relabel(); return; } // playing / sharing: the reminder shows once you're out of it
-            foreach (Reminder r in list.Where(r => !r.Told && r.Due != DateTime.MinValue && r.Due <= DateTime.Now))
+            if (Glass.Focus.Held() == null) // playing / sharing: the reminder shows once you're out of it
             {
-                r.Told = changed = true;
-                if (!Notify.Dnd) Banner.Pop(new Note { App = "Reminders", Title = r.Text, Body = "Reminder · " + r.Due.ToString("t", CultureInfo.CurrentCulture), When = DateTime.Now });
+                bool changed = false;
+                foreach (Reminder r in List.Where(r => !r.Told && r.Due != DateTime.MinValue && r.Due <= DateTime.Now))
+                {
+                    r.Told = changed = true;
+                    if (!Notify.Dnd) Banner.Pop(new Note { App = "Reminders", Title = r.Text, Body = "Reminder · " + r.Due.ToString("t", CultureInfo.CurrentCulture), When = DateTime.Now });
+                }
+                if (changed) Save();
             }
-            if (changed) Save();
-            Relabel(); // labels ("Today", "Tomorrow") and overdue colours move on
+            Action c = Checked;
+            if (c != null) c();
+        }
+    }
+
+    public class RemindersWidget : WidgetWindow
+    {
+        public override string Key { get { return "reminders"; } }
+        protected override void OnClick() { Ask(); }
+        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { new GlassMenu.Row("New Reminder…", Ask) }; }
+        static readonly Brush Orange = Freeze(new SolidColorBrush(Color.FromRgb(255, 159, 10)));
+        static readonly Brush Late = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
+        readonly List<Reminder> list = ReminderClock.List;
+
+        public RemindersWidget()
+        {
+            ReminderClock.Start(); // (already running from Glass's start; here too so the widget never depends on it)
+            ReminderClock.Checked += Relabel; // labels ("Today", "Tomorrow") and overdue colours move on
+            Build();
         }
 
         // What the rows say; the widget is rebuilt only when that changes
@@ -113,14 +130,13 @@ namespace Glass
                 circle.Fill = Orange; circle.Stroke = Orange;
                 title.Foreground = Theme.Secondary;
                 var later = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
-                later.Tick += (s2, e2) => { later.Stop(); list.Remove(r); Save(); Build(); };
+                later.Tick += (s2, e2) => { later.Stop(); list.Remove(r); ReminderClock.Save(); Build(); };
                 later.Start();
             };
             row.MouseRightButtonUp += (s, e) =>
             {
                 e.Handled = true;
-                POINT p; Native.GetCursorPos(out p);
-                GlassMenu.Show(new List<GlassMenu.Row> { new GlassMenu.Row("Delete", () => { list.Remove(r); Save(); Build(); }), new GlassMenu.Row("New Reminder…", Ask) }, new Point(p.X / Dpi, p.Y / Dpi), false, true);
+                MenuAtCursor(new List<GlassMenu.Row> { new GlassMenu.Row("Delete", () => { list.Remove(r); ReminderClock.Save(); Build(); }), new GlassMenu.Row("New Reminder…", Ask) });
             };
             return row;
         }
@@ -129,7 +145,7 @@ namespace Glass
         {
             if (d.Date == DateTime.Today) return "Today, " + d.ToString("t", CultureInfo.CurrentCulture);
             if (d.Date == DateTime.Today.AddDays(1)) return "Tomorrow, " + d.ToString("t", CultureInfo.CurrentCulture);
-            return d.ToString("ddd d MMM, t", CultureInfo.CurrentCulture);
+            return d.ToString("ddd d MMM, ", CultureInfo.CurrentCulture) + d.ToString("t", CultureInfo.CurrentCulture); // (inside a longer format "t" is the AM/PM letter)
         }
 
         void Ask()
@@ -139,22 +155,23 @@ namespace Glass
                 Reminder r = Parse(text, DateTime.Now);
                 if (r.Text.Length == 0) return;
                 list.Add(r);
-                Save();
+                ReminderClock.Save();
                 Build();
             }).Show();
         }
 
-        // "text [in N min|hours] | [tomorrow] [at] H[:MM][am|pm]"; a time already past today means tomorrow
+        // "text [in N min|hours] | [tomorrow] [at] H[:MM][am|pm]"; a time already past today means tomorrow.
+        // [0-9], not \d: \d also takes Arabic-Indic digits, which int.Parse throws on
         public static Reminder Parse(string s, DateTime now)
         {
             s = s.Trim();
-            Match m = Regex.Match(s, @"^(.*?)\s+in\s+(\d{1,6})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$", RegexOptions.IgnoreCase);
+            Match m = Regex.Match(s, @"^(.*?)\s+in\s+([0-9]{1,6})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$", RegexOptions.IgnoreCase);
             if (m.Success)
             {
                 int n = int.Parse(m.Groups[2].Value);
                 return new Reminder { Text = m.Groups[1].Value, Due = m.Groups[3].Value.StartsWith("h", StringComparison.OrdinalIgnoreCase) ? now.AddHours(n) : now.AddMinutes(n) };
             }
-            m = Regex.Match(s, @"^(.*?)\s+(tomorrow\s+)?(at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$", RegexOptions.IgnoreCase);
+            m = Regex.Match(s, @"^(.*?)\s+(tomorrow\s+)?(at\s+)?([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)?$", RegexOptions.IgnoreCase);
             if (m.Success && (m.Groups[3].Success || m.Groups[5].Success || m.Groups[6].Success))
             {
                 int h = int.Parse(m.Groups[4].Value), min = m.Groups[5].Success ? int.Parse(m.Groups[5].Value) : 0;
@@ -181,8 +198,11 @@ namespace Glass
             bool ok = a.Text == "call mom" && a.Due == new DateTime(2026, 12, 4, 17, 0, 0) && b.Text == "stretch" && b.Due == now.AddMinutes(20)
                 && c.Text == "buy 2" && c.Due == DateTime.MinValue && d.Text == "gym" && d.Due == new DateTime(2026, 12, 4, 9, 0, 0)
                 && e.Text == "pay rent" && e.Due == new DateTime(2026, 12, 3, 21, 30, 0)
-                && !Enc("milk ~2L | eggs").Contains("~") && !Enc("milk ~2L | eggs").Contains("|") && Uri.UnescapeDataString(Enc("milk ~2L | eggs")) == "milk ~2L | eggs"
-                && Parse("x in 99999999999 min", now).Due == DateTime.MinValue;
+                && !ReminderClock.Enc("milk ~2L | eggs").Contains("~") && !ReminderClock.Enc("milk ~2L | eggs").Contains("|") && Uri.UnescapeDataString(ReminderClock.Enc("milk ~2L | eggs")) == "milk ~2L | eggs"
+                && Parse("x in 99999999999 min", now).Due == DateTime.MinValue
+                && Parse("call in ٥ min", now).Due == DateTime.MinValue; // (Arabic-Indic 5: kept as text, no crash)
+            DateTime later = DateTime.Today.AddDays(3).AddHours(17);
+            ok &= When(later).EndsWith(", " + later.ToString("t", CultureInfo.CurrentCulture)); // (the time, not the AM/PM letter)
             return (ok ? "PASS" : "FAIL") + " reminders time check";
         }
     }
@@ -213,9 +233,7 @@ namespace Glass
             Root.Children.Add(col);
             Loaded += (s, e) =>
             {
-                Native.keybd_event(0x12, 0, 0, UIntPtr.Zero); // Alt tap: a click on a widget doesn't make Glass the front app
-                Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-                Native.SetForegroundWindow(Handle);
+                Native.TakeForeground(Handle); // Alt tap: a click on a widget doesn't make Glass the front app
                 Activate();
                 Keyboard.Focus(box);
                 SpringIn(0.95);

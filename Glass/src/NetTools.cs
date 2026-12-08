@@ -67,15 +67,17 @@ namespace Glass
             return string.Join(" · ", parts);
         }
 
-        // ok = exit code 0; output for parsing
+        // ok = exit code 0; output for parsing. Blocks until the tool exits: call off the UI thread (also used by Toggles, StatusMenus)
         public static Tuple<bool, string> Run(string exe, string args)
         {
             try
             {
-                var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
-                string output = p.StandardOutput.ReadToEnd();
-                bool done = p.WaitForExit(90000); // (a renew without DHCP answer can take a minute)
-                return Tuple.Create(done && p.ExitCode == 0, output);
+                using (var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }))
+                {
+                    string output = p.StandardOutput.ReadToEnd(); // (returns when the tool exits: a renew without DHCP answer can take a minute)
+                    bool done = p.WaitForExit(90000);
+                    return Tuple.Create(done && p.ExitCode == 0, output);
+                }
             }
             catch (Exception e) { Log.Write(e); return Tuple.Create(false, ""); }
         }

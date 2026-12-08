@@ -167,13 +167,17 @@ namespace Glass
 
     public static class Log
     {
+        static readonly object writing = new object(); // (written from several threads: a second writer at the same moment lost its line)
         public static void Write(object e)
         {
             try
             {
                 string path = Path.Combine(Settings.Dir, "glass-errors.log");
-                if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024) { File.Copy(path, path + ".old", true); File.Delete(path); } // kept to ~1 MB (+ the one before)
-                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + e + "\r\n");
+                lock (writing)
+                {
+                    if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024) { File.Copy(path, path + ".old", true); File.Delete(path); } // kept to ~1 MB (+ the one before)
+                    File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + e + "\r\n");
+                }
             }
             catch { }
         }
@@ -798,12 +802,6 @@ namespace Glass
         static long cachedBytes;
         static readonly Guid ImageFactoryId = new Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b");
 
-        [StructLayout(LayoutKind.Sequential)]
-        struct BITMAPINFOHEADER { public int biSize, biWidth, biHeight; public short biPlanes, biBitCount; public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant; }
-        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
-        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
-        [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr dc, IntPtr bmp, int start, int lines, byte[] bits, ref BITMAPINFOHEADER bi, int usage);
-
         // An icon for a file, folder or "shell:AppsFolder\<id>", at px physical pixels; null if none
         public static ImageSource Get(string parsingName, int px)
         {
@@ -833,11 +831,11 @@ namespace Glass
                 var bm = new Native.BITMAP();
                 Native.GetObject(hbm, Marshal.SizeOf(typeof(Native.BITMAP)), ref bm);
                 int w = bm.bmWidth, h = Math.Abs(bm.bmHeight);
-                var bi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)), biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32 };
+                var bi = new Native.BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER)), biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32 };
                 var bits = new byte[w * h * 4];
-                IntPtr dc = GetDC(IntPtr.Zero);
-                try { GetDIBits(dc, hbm, 0, h, bits, ref bi, 0); }
-                finally { ReleaseDC(IntPtr.Zero, dc); }
+                IntPtr dc = Native.GetDC(IntPtr.Zero);
+                try { Native.GetDIBits(dc, hbm, 0, h, bits, ref bi, 0); }
+                finally { Native.ReleaseDC(IntPtr.Zero, dc); }
                 var src = BitmapSource.Create(w, h, 96, 96, PixelFormats.Pbgra32, null, bits, w * 4);
                 src.Freeze();
                 return src;
@@ -1095,9 +1093,7 @@ namespace Glass
             IntPtr popup = GetLastActivePopup(h);
             IntPtr target = popup != IntPtr.Zero && Native.IsWindowVisible(popup) ? popup : h;
             if (Native.SetForegroundWindow(target)) return;
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(target);
+            Native.TakeForeground(target);
         }
 
         public static void Close(IntPtr h) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); } // WM_CLOSE
@@ -1326,6 +1322,7 @@ namespace Glass
         {
             if (args.Length >= 2 && args[0] == "--drag") { DragOut.Run(args[1]); return; } // the drag helper (DragOut.cs), running as you
             if (args.Length >= 2 && args[0] == "--trash") { DragOut.Recycle(args[1]); return; } // the Trash helper, running as you
+            if (args.Length >= 2 && args[0] == "--activate") { JumpLists.Activate(args[1]); return; } // a Store app's jump list item with arguments, activated as you (JumpLists.cs)
             if (args.Length >= 3 && args[0] == "--toast") { Toasts.Run(args[1], args[2], args.Length > 3 ? args[3] : null, args.Length > 4 ? args[4] : null); return; } // a notification's click or button, run as you (Toasts.cs)
             if (args.Length >= 2 && args[0] == "--do") { DesktopMenu.Send(args[1]); return; } // desktop right-click (Nilesoft): hand the verb to the running Glass
             bool fresh;
@@ -1343,7 +1340,7 @@ namespace Glass
             DateTime began = DateTime.UtcNow;
             AppDomain.CurrentDomain.UnhandledException += (s, e) =>
             {
-                Log.Write(e.ExceptionObject); Taskbar.Restore(); Notify.Stop();
+                Log.Write(e.ExceptionObject); Taskbar.Restore(); Notify.Stop(); Hud.Unblank();
                 if (fromUpdate && (DateTime.UtcNow - began).TotalSeconds < 60) Updater.RollBack();
             };
             Timeline.DesiredFrameRateProperty.OverrideMetadata(typeof(Timeline), new FrameworkPropertyMetadata(120));
@@ -1387,6 +1384,7 @@ namespace Glass
                 BuildTray,
                 Hud.Start, // Glass's volume/brightness HUD (Windows' own popup hidden); its WMI watcher is slow to connect
                 Calendar.Start, // your next meeting in the Now Bar (when a Google Calendar link is set)
+                ReminderClock.Start, // reminders fire even with the widget off
                 Bluetooth.Watch, // a device connecting shows in the Now Bar
                 Updater.Start);
 
@@ -1533,6 +1531,7 @@ namespace Glass
                 MinimizeFx.Stop();
                 Taskbar.Restore();
                 Notify.Stop(); // Windows shows its own banners again
+                Hud.Unblank(); // and its own volume / G-Helper popups
                 if (MenuBar.Current != null) MenuBar.Current.Unreserve();
                 TrayService.Stop();
                 Events.Stop();

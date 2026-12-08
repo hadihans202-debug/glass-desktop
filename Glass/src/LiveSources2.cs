@@ -27,8 +27,6 @@ namespace Glass
 
         public static TimeSpan Elapsed { get { return clock.Elapsed; } }
 
-        public static void Init() { } // (nothing to set up: the pill reads Elapsed on its own update)
-
         public static void Start()
         {
             if (Running && !Paused) return;

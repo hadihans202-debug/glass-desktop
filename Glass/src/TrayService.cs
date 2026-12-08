@@ -81,8 +81,6 @@ namespace Glass
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
 
-        public static bool Running { get { return window != IntPtr.Zero; } }
-
         public static void Start()
         {
             if (thread != null) return;
@@ -225,7 +223,8 @@ namespace Glass
             if (window != IntPtr.Zero) Native.SetWindowPos(window, Native.HWND_TOPMOST, bar.Left, bar.Top, bar.Width, bar.Height, Native.SWP_NOACTIVATE);
         }
 
-        public static void Place(TrayIcon t, RECT r) { lock (placed) placed[IconKey((uint)t.Hwnd.ToInt64(), t.Id)] = r; }
+        static readonly Dictionary<Guid, RECT> placedGuid = new Dictionary<Guid, RECT>(); // the same, for icons added by GUID (they ask by it alone)
+        public static void Place(TrayIcon t, RECT r) { lock (placed) { placed[IconKey((uint)t.Hwnd.ToInt64(), t.Id)] = r; if (t.Guid != Guid.Empty) placedGuid[t.Guid] = r; } }
 
         // (on the tray thread) questions answered here, as ManagedShell does; false: it goes to Explorer as before
         static bool Answer(COPYDATASTRUCT cds, out IntPtr result)
@@ -238,6 +237,9 @@ namespace Glass
                 switch (amd.dwMessage)
                 {
                     case 5: // ABM_GETTASKBARPOS: the menu bar at the top
+                        // (admin Glass writes into the memory of the process the message names: never an elevated one, so a
+                        // low-rights app can't aim that write at another admin process; those get Explorer's answer)
+                        if (!NotElevated(amd.dwSourceProcessId)) return false;
                         IntPtr p = SHLockShared(new IntPtr(amd.hSharedMemory), (uint)amd.dwSourceProcessId);
                         if (p == IntPtr.Zero) return false;
                         try
@@ -267,7 +269,7 @@ namespace Glass
                 var id = (WINNOTIFYICONIDENTIFIER)Marshal.PtrToStructure(cds.lpData, typeof(WINNOTIFYICONIDENTIFIER));
                 RECT r;
                 bool known;
-                lock (placed) known = placed.TryGetValue(IconKey(id.hWnd, id.uID), out r);
+                lock (placed) known = id.guidItem != Guid.Empty ? placedGuid.TryGetValue(id.guidItem, out r) : placed.TryGetValue(IconKey(id.hWnd, id.uID), out r);
                 if (!known) return false;
                 // 1: its top-left corner, 2: its size (as Explorer answers)
                 if (id.dwMessage == 1) { result = new IntPtr((r.Top << 16) | (r.Left & 0xFFFF)); return true; }
@@ -276,11 +278,31 @@ namespace Glass
             return false;
         }
 
+        [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+        [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int cls, out int value, int length, out int returned);
+
+        // true only when the process runs with normal rights (it can be opened and its token says "not elevated")
+        static bool NotElevated(int pid)
+        {
+            IntPtr proc = Native.OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (proc == IntPtr.Zero) return false;
+            try
+            {
+                IntPtr token;
+                if (!OpenProcessToken(proc, 0x8, out token)) return false; // TOKEN_QUERY
+                try { int elevated, got; return GetTokenInformation(token, 20, out elevated, 4, out got) && elevated == 0; } // TokenElevation
+                finally { Native.CloseHandle(token); }
+            }
+            finally { Native.CloseHandle(proc); }
+        }
+
         // Self-check: the layouts match what Windows sends (64 / 40 bytes) and a placed icon's corner and size come back packed
         public static string AnswerCheck()
         {
             var t = new TrayIcon { Hwnd = new IntPtr(0x1234), Id = 7 };
             Place(t, new RECT { Left = 2500, Top = 0, Right = 2546, Bottom = 54 });
+            var g = new TrayIcon { Hwnd = new IntPtr(0x5678), Id = 1, Guid = Guid.NewGuid() }; // (asked by its GUID alone, hWnd/uID 0)
+            Place(g, new RECT { Left = 2600, Top = 0, Right = 2646, Bottom = 54 });
             var id = new WINNOTIFYICONIDENTIFIER { dwMagic = 0x34753423, dwMessage = 1, cbSize = Marshal.SizeOf(typeof(WINNOTIFYICONIDENTIFIER)), hWnd = 0x1234, uID = 7 };
             IntPtr mem = Marshal.AllocHGlobal(id.cbSize);
             try
@@ -291,12 +313,16 @@ namespace Glass
                 Answer(cds, out r1);
                 id.dwMessage = 2; Marshal.StructureToPtr(id, mem, false);
                 Answer(cds, out r2);
+                var byGuid = new WINNOTIFYICONIDENTIFIER { dwMagic = 0x34753423, dwMessage = 1, cbSize = id.cbSize, guidItem = g.Guid };
+                Marshal.StructureToPtr(byGuid, mem, false);
+                IntPtr r3;
+                Answer(cds, out r3);
                 long corner = r1.ToInt64(), size = r2.ToInt64();
-                bool ok = Marshal.SizeOf(typeof(APPBARMSGDATAV3)) == 64 && id.cbSize == 40 && corner == 2500 && size == ((54L << 16) | 46);
+                bool ok = Marshal.SizeOf(typeof(APPBARMSGDATAV3)) == 64 && id.cbSize == 40 && corner == 2500 && size == ((54L << 16) | 46) && r3.ToInt64() == 2600;
                 bool tips = DrawsOwnTip(new TrayIcon { Version = 4, ShowTip = false }) && !DrawsOwnTip(new TrayIcon { Version = 4 }) && !DrawsOwnTip(new TrayIcon { Version = 3, ShowTip = false });
-                return (ok && tips ? "PASS" : "FAIL") + " tray answers: taskbar position and icon rect layouts, icon corner and size, own hover cards";
+                return (ok && tips ? "PASS" : "FAIL") + " tray answers: taskbar position and icon rect layouts, icon corner and size (also by GUID), own hover cards";
             }
-            finally { Marshal.FreeHGlobal(mem); lock (placed) placed.Remove(IconKey(0x1234, 7)); }
+            finally { Marshal.FreeHGlobal(mem); lock (placed) { placed.Remove(IconKey(0x1234, 7)); placed.Remove(IconKey(0x5678, 1)); placedGuid.Remove(g.Guid); } }
         }
 
         // NIM_ADD 0, NIM_MODIFY 1, NIM_DELETE 2, NIM_SETVERSION 4

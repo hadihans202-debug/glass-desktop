@@ -359,9 +359,7 @@ namespace Glass
             Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
             Top = SystemParameters.PrimaryScreenHeight * 0.2 - Shadow;
             Show();
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(Handle);
+            Native.TakeForeground(Handle);
             Activate();
             box.Focus();
             Keyboard.Focus(box);
@@ -389,7 +387,7 @@ namespace Glass
                 if (File.Exists(ql)) Native.RunAsUser(ql, Native.Quote(hits[selected].File));
                 e.Handled = true;
             }
-            else if (e.Key == Key.Enter && hits.Count > 0)
+            else if (e.Key == Key.Enter && (hits.Count > 0 || typing.IsEnabled)) // (typed fast: no search has run yet)
             {
                 // Results from a search still running don't count: run the latest query first
                 if (typing.IsEnabled) { typing.Stop(); Run(box.Text); }
@@ -575,9 +573,7 @@ namespace Glass
             Filter("");
             scroll.ScrollToTop();
             Show();
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(Handle);
+            Native.TakeForeground(Handle);
             Activate();
             Keyboard.Focus(box);
             SpringIn(1.06);

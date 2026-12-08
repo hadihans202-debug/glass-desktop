@@ -1,7 +1,7 @@
 // Calendar live activity: your next meeting shows in the Now Bar from 10 minutes before it starts, with a Join
 // button when the invite has a Meet / Zoom / Teams link. Events come from Google Calendar's private iCal link, pasted
 // once (Glass Settings > Connect Google Calendar). It's read every 5 minutes, read-only, and only events around now
-// are kept. The link is a secret: it's kept in glass-settings.txt and never written to the log.
+// are kept. The link is a secret: it's kept in Windows Credential Manager (Creds) and never written to a file or the log.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -21,7 +21,23 @@ namespace Glass
         public class Event { public string Uid, Title, Location, Link; public DateTime Start, End; } // local time
 
         // Your calendars' private links (each Google calendar has its own; several are merged), space-separated
-        public static List<string> Urls { get { return Settings.Get("calendar_ics", "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries).ToList(); } }
+        public static List<string> Urls
+        {
+            get
+            {
+                string old = Settings.Get("calendar_ics", ""); // (an older Glass kept them in glass-settings: moved out on first read)
+                if (old.Length > 0 && Creds.Set("calendar_ics", old)) Settings.Set("calendar_ics", "");
+                return (old.Length > 0 ? old : Creds.Get("calendar_ics")).Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+            }
+        }
+
+        // Saves the list (empty: disconnects all) and reads it again. UI thread
+        public static void SetUrls(IEnumerable<string> urls)
+        {
+            if (Creds.Set("calendar_ics", string.Join(" ", urls.Distinct()))) Settings.Set("calendar_ics", "");
+            else Log.Write("calendar links: Windows didn't save them (Credential Manager holds about 2,500 characters)");
+            Fetch();
+        }
         static List<Event> soon = new List<Event>();
         static readonly Dictionary<string, List<Event>> byLink = new Dictionary<string, List<Event>>(); // the last good read of each
         static readonly HashSet<string> dismissed = new HashSet<string>();
@@ -149,13 +165,10 @@ namespace Glass
                 text =>
                 {
                     string t = text.Trim();
-                    if (t.Equals("off", StringComparison.OrdinalIgnoreCase)) { Settings.Set("calendar_ics", ""); Fetch(); return; }
+                    if (t.Equals("off", StringComparison.OrdinalIgnoreCase)) { SetUrls(new string[0]); return; }
                     if (t.StartsWith("webcal://", StringComparison.OrdinalIgnoreCase)) t = "https://" + t.Substring(9);
                     if (!t.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || t.Contains(" ")) return; // (not a link)
-                    List<string> urls = Urls;
-                    if (!urls.Contains(t)) urls.Add(t);
-                    Settings.Set("calendar_ics", string.Join(" ", urls));
-                    Fetch();
+                    SetUrls(Urls.Concat(new[] { t }));
                 }).Show();
         }
 

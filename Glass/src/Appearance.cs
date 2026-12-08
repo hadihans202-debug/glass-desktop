@@ -17,6 +17,8 @@ namespace Glass
         public static void Start()
         {
             Apply();
+            // (Apply only acts on a change: a light Windows theme left from before a restart at night stayed light)
+            if (Mode != "dark" && !Theme.Light && Glass.Focus.GameHold() == null && WindowsLight()) Windows(false);
             var t = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             t.Tick += (s, e) => Apply();
             t.Start();
@@ -37,7 +39,7 @@ namespace Glass
         static void Apply()
         {
             if (Glass.Focus.GameHold() != null) return; // (switching makes every window, the game too, redraw: the 1-minute check applies it after)
-            double lat = Settings.Num("weather_lat", 30.2), lon = Settings.Num("weather_lon", 71.48); // (Multan until a city is set)
+            double lat = Settings.Num("weather_lat", 51.48), lon = Settings.Num("weather_lon", 0.0); // (Greenwich until a city is set)
             DateTime rise, set;
             Sun(DateTime.Today, lat, lon, out rise, out set);
             bool plugged = System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
@@ -47,6 +49,17 @@ namespace Glass
             if (MenuBar.Current != null) MenuBar.Current.BuildTray(); // (one-colour tray icons take the new look's ink)
             GlassWindow.SetTint(GlassWindow.Tint); // every glass surface re-mixes its tint for the new look
             Windows(light);
+        }
+
+        // Either of Windows' two modes still light (so a dark start only writes and tells every app when it must)
+        static bool WindowsLight()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Personalize))
+                    return k != null && (Convert.ToInt32(k.GetValue("AppsUseLightTheme", 0)) != 0 || Convert.ToInt32(k.GetValue("SystemUsesLightTheme", 0)) != 0);
+            }
+            catch { return true; }
         }
 
         // Windows' "app mode" and "Windows mode" (Settings > Personalization > Colors), then tell open apps
@@ -96,16 +109,17 @@ namespace Glass
 
         static double Wrap(double v, double max) { v %= max; return v < 0 ? v + max : v; }
 
-        // --shot self-check: Multan on 3 Dec (sunrise ~06:57, sunset ~17:19 local) and the Auto rule
+        // --shot self-check: Greenwich on 3 Dec (sunrise ~07:50, sunset ~15:54 UTC, read in any time zone) and the Auto rule
         public static string Check()
         {
-            DateTime rise, set;
-            Sun(new DateTime(2026, 12, 3), 30.2, 71.48, out rise, out set);
-            bool sun = TimeZoneInfo.Local.BaseUtcOffset != TimeSpan.FromHours(5) // (the expected times are for Pakistan time)
-                || (Math.Abs((rise - new DateTime(2026, 12, 3, 6, 57, 0)).TotalMinutes) < 12 && Math.Abs((set - new DateTime(2026, 12, 3, 17, 19, 0)).TotalMinutes) < 12);
-            DateTime noon = new DateTime(2026, 12, 3, 12, 0, 0), night = new DateTime(2026, 12, 3, 21, 0, 0);
-            bool rule = Wanted("auto", noon, rise, set, true, false) && !Wanted("auto", noon, rise, set, false, false) && Wanted("auto", noon, rise, set, false, true)
-                && !Wanted("auto", night, rise, set, true, true) && Wanted("light", night, rise, set, false, false) && !Wanted("dark", noon, rise, set, true, true);
+            DateTime day = new DateTime(2026, 12, 3), rise, set;
+            Sun(day, 51.48, 0.0, out rise, out set);
+            TimeSpan utc = TimeZoneInfo.Local.GetUtcOffset(day);
+            Func<DateTime, double, double> off = (t, want) => { double d = Math.Abs((t - utc).TimeOfDay.TotalMinutes - want); return Math.Min(d, 1440 - d); }; // minutes from the UTC time
+            bool sun = off(rise, 7 * 60 + 50) < 12 && off(set, 15 * 60 + 54) < 12;
+            DateTime r = day.AddHours(8), s = day.AddHours(16), noon = day.AddHours(12), night = day.AddHours(21); // (the rule on its own: any time zone)
+            bool rule = Wanted("auto", noon, r, s, true, false) && !Wanted("auto", noon, r, s, false, false) && Wanted("auto", noon, r, s, false, true)
+                && !Wanted("auto", night, r, s, true, true) && Wanted("light", night, r, s, false, false) && !Wanted("dark", noon, r, s, true, true);
             return (sun && rule ? "PASS" : "FAIL") + " appearance check: sunrise " + rise.ToString("HH:mm") + ", sunset " + set.ToString("HH:mm") + ", Auto rules";
         }
     }

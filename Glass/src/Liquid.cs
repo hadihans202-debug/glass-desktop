@@ -165,8 +165,6 @@ float4 main(float2 uv : TEXCOORD) : COLOR
         }
         [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, int affinity);
         [DllImport("dwmapi.dll")] static extern int DwmFlush();
-        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
-        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
         [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
         [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
         [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
@@ -174,9 +172,6 @@ float4 main(float2 uv : TEXCOORD) : COLOR
         [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc, int mode);
         [DllImport("gdi32.dll")] static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, IntPtr old);
         [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int rop);
-        [StructLayout(LayoutKind.Sequential)]
-        struct BITMAPINFOHEADER { public int biSize, biWidth, biHeight; public short biPlanes, biBitCount; public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant; }
-        [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr dc, IntPtr bmp, int start, int lines, byte[] bits, ref BITMAPINFOHEADER bi, int usage);
 
         // rect is in physical pixels. visible = the window is on screen and must hide itself from the capture.
         // shortcut: while hidden from capture (~2 frames) screen recorders miss this window; fine at a few captures a minute
@@ -190,7 +185,7 @@ float4 main(float2 uv : TEXCOORD) : COLOR
             try
             {
                 if (visible) { SetWindowDisplayAffinity(h, 0x11); DwmFlush(); DwmFlush(); } // WDA_EXCLUDEFROMCAPTURE
-                screen = GetDC(IntPtr.Zero);
+                screen = Native.GetDC(IntPtr.Zero);
                 mem = CreateCompatibleDC(screen);
                 bmp = CreateCompatibleBitmap(screen, w, hgt);
                 if (mem == IntPtr.Zero || bmp == IntPtr.Zero) return null;
@@ -201,9 +196,9 @@ float4 main(float2 uv : TEXCOORD) : COLOR
                 SelectObject(mem, old);
                 if (visible) { SetWindowDisplayAffinity(h, 0); visible = false; }
                 if (!read) return null; // lock screen or a permission prompt: nothing to capture
-                var bi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)), biWidth = w, biHeight = -hgt, biPlanes = 1, biBitCount = 32 };
+                var bi = new Native.BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER)), biWidth = w, biHeight = -hgt, biPlanes = 1, biBitCount = 32 };
                 var bits = new byte[w * hgt * 4];
-                if (GetDIBits(mem, bmp, 0, hgt, bits, ref bi, 0) != hgt) return null;
+                if (Native.GetDIBits(mem, bmp, 0, hgt, bits, ref bi, 0) != hgt) return null;
                 BitmapSource bs = BitmapSource.Create(w, hgt, 96, 96, PixelFormats.Bgr32, null, bits, w * 4); // (GDI leaves alpha 0: Bgr32 ignores it)
                 bs.Freeze();
                 return bs;
@@ -214,7 +209,7 @@ float4 main(float2 uv : TEXCOORD) : COLOR
                 if (visible) SetWindowDisplayAffinity(h, 0);
                 if (bmp != IntPtr.Zero) Native.DeleteObject(bmp);
                 if (mem != IntPtr.Zero) DeleteDC(mem);
-                if (screen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screen);
+                if (screen != IntPtr.Zero) Native.ReleaseDC(IntPtr.Zero, screen);
             }
         }
     }

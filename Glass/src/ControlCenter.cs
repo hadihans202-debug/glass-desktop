@@ -232,7 +232,7 @@ namespace Glass
                 watchedId = id;
                 if (watched != null) { watched.UnregisterControlChangeNotify(notice); Marshal.ReleaseComObject(watched); watched = null; }
                 watched = Endpoint();
-                if (watched != null) watched.RegisterControlChangeNotify(notice);
+                if (watched != null) { bool m; if (watched.GetMute(out m) == 0) Muted = m; watched.RegisterControlChangeNotify(notice); } // (muted before any notice: the bar still shows it)
             }
             catch (Exception e) { Log.Write(e); }
         }

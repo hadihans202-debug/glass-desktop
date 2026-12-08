@@ -19,7 +19,7 @@ namespace Glass
         public static TimeSpan Duration;
         static TimeSpan position;
         static DateTime positionAt;
-        static string lastTrack;
+        static string lastTrack, artFor; // artFor: the song whose cover is loading or loaded
         public static event Action Changed;
 
         public static bool Has { get { return session != null && !string.IsNullOrEmpty(Title); } }
@@ -101,8 +101,10 @@ namespace Glass
                     {
                         lastTrack = track;
                         Art = null;
-                        if (props != null && props.Thumbnail != null) LoadArt(props.Thumbnail, track);
+                        artFor = null;
                     }
+                    // (also when the cover comes after the title, as browsers send it: it was never loaded then)
+                    if (Art == null && artFor != track && props != null && props.Thumbnail != null) { artFor = track; LoadArt(props.Thumbnail, track); }
                     Tell();
                 });
             }

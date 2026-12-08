@@ -34,7 +34,7 @@ namespace Glass
                 {
                     bool known;
                     lock (bySource) known = bySource.TryGetValue(src, out img);
-                    if (!known) { img = Load(src, aumid); lock (bySource) { if (bySource.Count > 200) bySource.Clear(); bySource[src] = img; } }
+                    if (!known) { img = Load(src, aumid); if (img != null) lock (bySource) { if (bySource.Count > 200) bySource.Clear(); bySource[src] = img; } } // (a failed load, e.g. offline, is tried again next time)
                 }
                 App.Wpf.Dispatcher.BeginInvoke(new Action(() =>
                 {
@@ -61,11 +61,12 @@ namespace Glass
         static string Source(uint id) { string xml = Payload(id); return xml == null ? null : PhotoIn(xml); }
 
         // The toast's XML (Toasts.cs reads its click target and buttons from it); null when it can't be read
+        static readonly string DbUri = "file:" + Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Windows\Notifications\wpndatabase.db").Replace('\\', '/') + "?mode=ro";
+
         public static string Payload(uint id)
         {
-            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Windows\Notifications\wpndatabase.db");
             IntPtr db, st = IntPtr.Zero;
-            if (sqlite3_open_v2(Z("file:" + path.Replace('\\', '/') + "?mode=ro"), out db, 0x1 | 0x40, IntPtr.Zero) != 0) { sqlite3_close(db); return null; } // READONLY | URI
+            if (sqlite3_open_v2(Z(DbUri), out db, 0x1 | 0x40, IntPtr.Zero) != 0) { sqlite3_close(db); return null; } // READONLY | URI
             try
             {
                 if (sqlite3_prepare_v2(db, Z("SELECT Payload FROM Notification WHERE Id = ?1"), -1, out st, IntPtr.Zero) != 0) return null;
@@ -97,8 +98,7 @@ namespace Glass
             {
                 if (latestSt == IntPtr.Zero)
                 {
-                    string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Windows\Notifications\wpndatabase.db");
-                    if (sqlite3_open_v2(Z("file:" + path.Replace('\\', '/') + "?mode=ro"), out latestDb, 0x1 | 0x40, IntPtr.Zero) != 0 ||
+                    if (sqlite3_open_v2(Z(DbUri), out latestDb, 0x1 | 0x40, IntPtr.Zero) != 0 ||
                         sqlite3_prepare_v2(latestDb, Z("SELECT MAX(Id), COUNT(*) FROM Notification WHERE Type NOT IN ('badge', 'tile')"), -1, out latestSt, IntPtr.Zero) != 0)
                     {
                         sqlite3_close(latestDb); latestDb = latestSt = IntPtr.Zero;
@@ -148,6 +148,7 @@ namespace Glass
                     if (file == null || !File.Exists(file) || new FileInfo(file).Length > 3 * 1024 * 1024) return null;
                     bytes = File.ReadAllBytes(file);
                 }
+                if (!Plain(bytes)) return null;
                 var bmp = new BitmapImage();
                 bmp.BeginInit();
                 bmp.CacheOption = BitmapCacheOption.OnLoad;
@@ -158,6 +159,12 @@ namespace Glass
                 return bmp;
             }
             catch { return null; } // offline, gone, or not a picture: the app icon stays
+        }
+
+        // PNG, JPEG or GIF only: decoded by Windows' own codecs, never an add-on one (HEIF, WebP, RAW) inside elevated Glass
+        static bool Plain(byte[] b)
+        {
+            return b.Length > 4 && ((b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') || (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) || (b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8'));
         }
 
         static string LocalPath(string src, string aumid)
@@ -181,7 +188,8 @@ namespace Glass
             string a = PhotoIn("<toast><visual><binding template=\"ToastGeneric\"><text>x</text><image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"https://a.b/c.png?x=1&amp;y=2\"/></binding></visual></toast>");
             string b = PhotoIn("<toast><visual><binding><image src=\"ms-appdata:///local/p.png\" placement=\"appLogoOverride\"/><image placement=\"hero\" src=\"h.png\"/></binding></visual></toast>");
             string c = PhotoIn("<toast><visual><binding><image placement=\"hero\" src=\"h.png\"/></binding></visual></toast>");
-            bool ok = a == "https://a.b/c.png?x=1&y=2" && b == "ms-appdata:///local/p.png" && c == null;
+            bool ok = a == "https://a.b/c.png?x=1&y=2" && b == "ms-appdata:///local/p.png" && c == null
+                && Plain(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D }) && Plain(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 0 }) && !Plain(Encoding.ASCII.GetBytes("\0\0\0\u0018ftypheic")); // (HEIF: refused)
             return (ok ? "PASS" : "FAIL") + " notification photo check";
         }
 

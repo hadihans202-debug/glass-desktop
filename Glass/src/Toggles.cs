@@ -136,26 +136,29 @@ namespace Glass
             return (ok ? "PASS" : "FAIL") + " energy saver check: switched-on-here turns off, on-by-Windows pauses, off turns on";
         }
 
-        public static void FlipEnergySaver()
+        // powercfg runs off the UI thread (2-3 runs froze the bar and dock); the state is saved only when Windows took the change.
+        // done: on the UI thread once finished
+        static bool saverBusy;
+        public static void FlipEnergySaver(Action done)
         {
-            string plan = SaverPlan(EnergySaverWanted, EnergySaver);
-            if (plan == "restore")
+            if (saverBusy) return;
+            saverBusy = true;
+            string plan = SaverPlan(EnergySaverWanted, EnergySaver), restore = Settings.Get("saver_restore", "20"), paused = Settings.Get("saver_paused", "");
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                SetThreshold(Settings.Get("saver_restore", "20"));
-                Settings.Set("saver_restore", "");
-            }
-            else if (plan == "pause")
-            {
-                Settings.Set("saver_paused", Threshold());
-                SetThreshold("0");
-            }
-            else
-            {
-                string paused = Settings.Get("saver_paused", "");
-                Settings.Set("saver_restore", paused != "" ? paused : Threshold());
-                Settings.Set("saver_paused", "");
-                SetThreshold("100");
-            }
+                try
+                {
+                    if (plan == "restore") { if (SetThreshold(restore)) Settings.Set("saver_restore", ""); }
+                    else if (plan == "pause") { string now = Threshold(); if (SetThreshold("0")) Settings.Set("saver_paused", now); }
+                    else
+                    {
+                        string old = paused != "" ? paused : Threshold();
+                        if (SetThreshold("100")) { Settings.Set("saver_restore", old); Settings.Set("saver_paused", ""); }
+                    }
+                }
+                catch (Exception e) { Log.Write(e); }
+                App.Wpf.Dispatcher.BeginInvoke(new Action(() => { saverBusy = false; if (done != null) done(); }));
+            });
         }
 
         // Plugged in after Energy Saver was switched off at low battery: Windows' own level is put back
@@ -183,13 +186,8 @@ namespace Glass
 
         static string PowerCfg(string args)
         {
-            try
-            {
-                var p = Process.Start(new ProcessStartInfo("powercfg.exe", args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
-                string o = p.StandardOutput.ReadToEnd();
-                return p.WaitForExit(5000) && p.ExitCode == 0 ? o : null; // null: it failed
-            }
-            catch (Exception e) { Log.Write(e); return null; }
+            Tuple<bool, string> r = NetTools.Run("powercfg.exe", args);
+            return r.Item1 ? r.Item2 : null; // null: it failed
         }
 
         // ---- Keep awake: 0 off, 1 for an hour, 2 while plugged in, 3 until switched off. The request belongs to the thread

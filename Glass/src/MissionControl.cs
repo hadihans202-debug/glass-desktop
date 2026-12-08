@@ -35,9 +35,7 @@ namespace Glass
             if (current != null) { current.Leave(IntPtr.Zero); return; }
             current = new MissionControl();
             current.Show();
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero); // Alt tap: lets Glass take the foreground (for Esc)
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(current.Handle);
+            Native.TakeForeground(current.Handle); // Alt tap: lets Glass take the foreground (for Esc)
             current.Activate();
         }
 

@@ -237,12 +237,19 @@ namespace Glass
                 List<GlassMenu.Row> rows = MenuRows() ?? new List<GlassMenu.Row>();
                 if (rows.Count > 0) rows.Add(GlassMenu.Row.Line);
                 rows.Add(new GlassMenu.Row("Edit Widgets…", WidgetGallery.Open));
-                POINT p;
-                Native.GetCursorPos(out p);
-                GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi), false, true);
+                MenuAtCursor(rows);
                 e.Handled = true;
             };
         }
+
+        protected void MenuAtCursor(List<GlassMenu.Row> rows)
+        {
+            POINT p;
+            Native.GetCursorPos(out p);
+            GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi), false, true);
+        }
+
+        public static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
 
         protected virtual void OnClick() { }
 
@@ -329,11 +336,10 @@ namespace Glass
         Ellipse glow; // today's soft halo; breathes (10 fps) only while the mouse is over the widget
         static readonly Brush Red = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
         static readonly Brush Halo = Freeze(new RadialGradientBrush(Color.FromArgb(150, 255, 69, 58), Color.FromArgb(0, 255, 69, 58)));
-        static Brush Freeze(Brush b) { b.Freeze(); return b; }
 
         public CalendarWidget()
         {
-            tick.Tick += (s, e) => { if (DateTime.Today != shown) { month = default(DateTime); picked = null; Build(0); } }; // a new day: back to this month
+            tick.Tick += (s, e) => { if (DateTime.Today != shown) Build(0); }; // a new day: back to this month (see Build)
             tick.Start();
             Calendar.Changed += () => Build(0);
             MouseEnter += (s, e) => Breathe(true);
@@ -347,6 +353,8 @@ namespace Glass
         void Build(int dir)
         {
             CultureInfo ci = CultureInfo.CurrentCulture;
+            // A new day: back to this month, no day picked (here, not in the tick: the calendar's own redraw could come first)
+            if (shown != default(DateTime) && DateTime.Today != shown) { month = default(DateTime); picked = null; }
             shown = DateTime.Today;
             if (month.Year < 2) month = new DateTime(shown.Year, shown.Month, 1);
             Body.Children.Clear();
@@ -745,17 +753,15 @@ namespace Glass
             Body.Children.Clear();
             Body.Children.Add(Header("Weather"));
             var t = Text("Click to set your city", 14, Theme.Primary, FontWeights.Normal);
-            Body.Children.Add(t);
-            MouseLeftButtonUp -= Ask;
-            MouseLeftButtonUp += Ask;
+            Body.Children.Add(t); // (the click: OnClick asks for the city)
         }
-
-        void Ask(object s, MouseButtonEventArgs e) { if (Settings.Get("weather_city", "").Length == 0) Weather.AskCity(); }
 
         void Show(string city, Weather.Report r)
         {
             Body.Children.Clear();
             int d = openDay > 0 && openDay < r.High.Length ? openDay : 0; // the day shown up top: today, or the forecast day clicked
+            // The forecast's first day is the city's today (not this PC's: a second city can be a day behind or ahead)
+            DateTime day0 = r.Hours != null && r.Hours.Length > 0 ? r.Hours[0].Date : (DateTime.UtcNow + r.Offset).Date;
             int code = d == 0 ? r.Code : r.Codes[d];
             var top = new DockPanel();
             var big = Text((d == 0 ? r.Temp : r.High[d]) + "°", 44, Theme.Primary, FontWeights.Light);
@@ -775,7 +781,7 @@ namespace Glass
             name.MouseLeftButtonDown += (s, e) => { e.Handled = true; if (Settings.Get("weather_city2", "").Length > 0) ShowCity(1 - slot); else Weather.AskCity(1); }; // (one city: add a second)
             Body.Children.Add(name);
             Body.Children.Add(top);
-            Body.Children.Add(Text((d == 0 ? "" : DateTime.Today.AddDays(d).ToString("dddd", CultureInfo.CurrentCulture) + "  \u00B7  ") + Weather.Describe(code) + "   H:" + r.High[d] + "°  L:" + r.Low[d] + "°", 12.5, Theme.Secondary, FontWeights.Normal));
+            Body.Children.Add(Text((d == 0 ? "" : day0.AddDays(d).ToString("dddd", CultureInfo.CurrentCulture) + "  \u00B7  ") + Weather.Describe(code) + "   H:" + r.High[d] + "°  L:" + r.Low[d] + "°", 12.5, Theme.Secondary, FontWeights.Normal));
             // The glass takes the sky's colour at the city's time of day; rain due within the hour gets a line (and the Now Bar says it once)
             DateTime cityNow = DateTime.UtcNow + r.Offset;
             TimeSpan rise, set;
@@ -800,7 +806,7 @@ namespace Glass
             for (int i = 1; i < Math.Min(5, r.High.Length); i++)
             {
                 var col = new StackPanel();
-                var dn = Text(DateTime.Today.AddDays(i).ToString("ddd", CultureInfo.CurrentCulture), 11.5, Theme.Secondary, FontWeights.SemiBold);
+                var dn = Text(day0.AddDays(i).ToString("ddd", CultureInfo.CurrentCulture), 11.5, Theme.Secondary, FontWeights.SemiBold);
                 var ds = Text(Weather.Symbol(r.Codes[i]), 16, Theme.Primary, FontWeights.Normal);
                 ds.FontFamily = new FontFamily("Segoe UI Symbol");
                 var dt = Text(r.High[i] + "° " + r.Low[i] + "°", 11.5, Theme.Primary, FontWeights.Normal);
@@ -853,10 +859,9 @@ namespace Glass
         readonly DateTime born = DateTime.UtcNow;
         bool running;
         int n;
-        static readonly Brush Sun = Freeze(new SolidColorBrush(Color.FromRgb(255, 204, 0))), Blue = Freeze(new SolidColorBrush(Color.FromRgb(100, 190, 255)));
-        static readonly Pen Ray = Freeze(new Pen(Sun, 2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round }), Rain = Freeze(new Pen(Blue, 1.6) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round });
-        static readonly Geometry Puff = Freeze(Shape()), Bolt = Freeze(Geometry.Parse("M24,23 L19,32 L23,32 L20,40 L28,29 L24,29 L27,23 Z"));
-        static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
+        static readonly Brush Sun = WidgetWindow.Freeze(new SolidColorBrush(Color.FromRgb(255, 204, 0))), Blue = WidgetWindow.Freeze(new SolidColorBrush(Color.FromRgb(100, 190, 255)));
+        static readonly Pen Ray = WidgetWindow.Freeze(new Pen(Sun, 2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round }), Rain = WidgetWindow.Freeze(new Pen(Blue, 1.6) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round });
+        static readonly Geometry Puff = WidgetWindow.Freeze(Shape()), Bolt = WidgetWindow.Freeze(Geometry.Parse("M24,23 L19,32 L23,32 L20,40 L28,29 L24,29 L27,23 Z"));
 
         // A cloud about 30 x 18 around (0, 0), flat at the bottom
         static Geometry Shape()
@@ -971,12 +976,13 @@ namespace Glass
                 var daily = (Dictionary<string, object>)d["daily"];
                 Func<string, int[]> arr = k => ((System.Collections.ArrayList)daily[k]).Cast<object>().Select(o => (int)Math.Round(Convert.ToDouble(o, CultureInfo.InvariantCulture))).ToArray();
                 Func<object, int> num = o => (int)Math.Round(Convert.ToDouble(o, CultureInfo.InvariantCulture));
-                Func<string, string> clock = k => { string iso = ((System.Collections.ArrayList)daily[k])[0] as string; return iso != null && iso.Length >= 16 ? iso.Substring(11, 5) : ""; };
+                Func<string, string[]> clocks = k => ((System.Collections.ArrayList)daily[k]).Cast<object>().Select(o => { string iso = o as string; return iso != null && iso.Length >= 16 ? iso.Substring(11, 5) : ""; }).ToArray();
+                string[] rises = clocks("sunrise"), sets = clocks("sunset");
                 var r = new Report
                 {
                     Temp = num(cur["temperature_2m"]), Code = Convert.ToInt32(cur["weather_code"], CultureInfo.InvariantCulture),
-                    Feels = num(cur["apparent_temperature"]), Uv = num(cur["uv_index"]), Sunrise = clock("sunrise"), Sunset = clock("sunset"),
-                    High = arr("temperature_2m_max"), Low = arr("temperature_2m_min"), Codes = arr("weather_code")
+                    Feels = num(cur["apparent_temperature"]), Uv = num(cur["uv_index"]), Sunrise = rises.Length > 0 ? rises[0] : "", Sunset = sets.Length > 0 ? sets[0] : "",
+                    High = arr("temperature_2m_max"), Low = arr("temperature_2m_min"), Codes = arr("weather_code"), Rises = rises, Sets = sets
                 };
                 // Rain in the next two hours (15-minute slots, the city's clock); the card still shows without it
                 try
@@ -991,8 +997,6 @@ namespace Glass
                 // A day's details (clicking a day in the widget); the card still shows without them
                 try
                 {
-                    Func<string, string[]> clocks = k => ((System.Collections.ArrayList)daily[k]).Cast<object>().Select(o => { string iso = o as string; return iso != null && iso.Length >= 16 ? iso.Substring(11, 5) : ""; }).ToArray();
-                    r.Rises = clocks("sunrise"); r.Sets = clocks("sunset");
                     r.RainChance = arr("precipitation_probability_max"); r.Wind = arr("wind_speed_10m_max");
                     var h = (Dictionary<string, object>)d["hourly"];
                     Func<string, int[]> hours = k => ((System.Collections.ArrayList)h[k]).Cast<object>().Select(o => (int)Math.Round(Convert.ToDouble(o ?? 0, CultureInfo.InvariantCulture))).ToArray();

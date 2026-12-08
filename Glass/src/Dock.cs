@@ -134,11 +134,14 @@ namespace Glass
             pressed = hoverItem = springItem = held = null;
             dragging = dragHover = false;
             IconLayer old = layer;
+            bool wasHidden = hidden;
             layer = new IconLayer(this);
-            layer.Show();
+            // Hidden (a fullscreen game in front): made but not shown, so it doesn't pop up over the game; Watch slides it in
+            if (wasHidden) { new WindowInteropHelper(layer).EnsureHandle(); layer.SlideOut(true); }
+            else layer.Show();
             old.Close();
             items.Clear(); // (their visuals belong to the old window: Refresh builds new ones)
-            hidden = false;
+            hidden = wasHidden;
             Refresh();
             coverChecked = DateTime.MinValue;
             if (Off) SetOn(false); else Watch();
@@ -195,6 +198,7 @@ namespace Glass
                 Previews.Show(hoverItem, IconRect(hoverItem));
             };
             Refresh();
+            CheckTrash(); // (the Trash icon starts empty until this answers)
         }
 
         // ---------------------------------------------------------- items
@@ -462,6 +466,8 @@ namespace Glass
                 App.Wpf.Dispatcher.BeginInvoke(new Action(() => TrashCount(n)));
             });
         }
+
+        public bool TrashFull { get { return trashCount > 0; } }
 
         void TrashCount(long count)
         {
@@ -1121,9 +1127,15 @@ namespace Glass
                 POINT at;
                 Native.DragQueryPoint(w, out at); // client pixels
                 int n = Native.DragQueryFile(w, -1, null, 0);
-                for (int i = 0; i < n; i++) { var sb = new System.Text.StringBuilder(1024); Native.DragQueryFile(w, i, sb, sb.Capacity); files.Add(sb.ToString()); }
+                for (int i = 0; i < n; i++)
+                {
+                    // sized to the path: a fixed buffer cut long paths, and a cut path can name its parent folder (dropped on Trash)
+                    var sb = new System.Text.StringBuilder(Native.DragQueryFile(w, i, null, 0) + 1);
+                    Native.DragQueryFile(w, i, sb, sb.Capacity);
+                    files.Add(sb.ToString());
+                }
                 Native.DragFinish(w);
-                try { dock.DropFiles((V ? at.Y : at.X) / Dpi, files); } catch (Exception ex) { Log.Write(ex); }
+                try { dock.DropFiles((V ? at.Y : at.X) / Dpi, files); } catch (Exception ex) { Log.Write("dock drop: " + ex.GetType().Name); } // (messages can hold the files' paths)
                 return IntPtr.Zero;
             });
         }
@@ -1154,7 +1166,7 @@ namespace Glass
             {
                 case DockKind.Apps: return AppsIcon();
                 case DockKind.Control: return ControlIcon();
-                case DockKind.Trash: { var info = new SHQUERYRBINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(SHQUERYRBINFO)) }; return TrashIcon(Native.SHQueryRecycleBin(null, ref info) == 0 && info.i64NumItems > 0); }
+                case DockKind.Trash: return TrashIcon(dock.TrashFull); // (the last count CheckTrash read off the UI thread: the query wakes every drive)
                 case DockKind.Mission: return MissionIcon();
                 case DockKind.Games: return GamesIcon();
                 case DockKind.Downloads: return Icons.Get(Stack.Folder, 256);
@@ -1462,20 +1474,13 @@ namespace Glass
         public static ImageSource AppsIcon()
         {
             if (appsIcon != null) return appsIcon;
-            var dv = new DrawingVisual();
-            using (DrawingContext dc = dv.RenderOpen())
+            return appsIcon = Tile(Color.FromRgb(96, 112, 140), Color.FromRgb(52, 58, 76), dc =>
             {
-                var bg = new LinearGradientBrush(Color.FromRgb(96, 112, 140), Color.FromRgb(52, 58, 76), 90);
-                dc.DrawRoundedRectangle(bg, null, new Rect(4, 4, 248, 248), 56, 56);
                 var tile = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255));
                 for (int r = 0; r < 3; r++)
                     for (int c = 0; c < 3; c++)
                         dc.DrawRoundedRectangle(tile, null, new Rect(52 + c * 56, 52 + r * 56, 40, 40), 11, 11);
-            }
-            var bmp = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32);
-            bmp.Render(dv);
-            bmp.Freeze();
-            return appsIcon = bmp;
+            });
         }
 
         // Control Center: two white switches on a dark tile
@@ -1483,10 +1488,8 @@ namespace Glass
         public static ImageSource ControlIcon()
         {
             if (controlIcon != null) return controlIcon;
-            var dv = new DrawingVisual();
-            using (DrawingContext dc = dv.RenderOpen())
+            return controlIcon = Tile(Color.FromRgb(84, 90, 108), Color.FromRgb(40, 43, 56), dc =>
             {
-                dc.DrawRoundedRectangle(new LinearGradientBrush(Color.FromRgb(84, 90, 108), Color.FromRgb(40, 43, 56), 90), null, new Rect(4, 4, 248, 248), 56, 56);
                 var white = new SolidColorBrush(Color.FromArgb(240, 255, 255, 255));
                 var pen = new Pen(white, 12);
                 for (int i = 0; i < 2; i++)
@@ -1495,11 +1498,7 @@ namespace Glass
                     dc.DrawRoundedRectangle(null, pen, new Rect(52, y, 152, 52), 26, 26);
                     dc.DrawEllipse(white, null, new Point(i == 0 ? 178 : 78, y + 26), 18, 18);
                 }
-            }
-            var bmp = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32);
-            bmp.Render(dv);
-            bmp.Freeze();
-            return controlIcon = bmp;
+            });
         }
 
         // Windows' own Recycle Bin picture, read fresh when it turns full or empty (the icon cache would keep the first one)
@@ -1616,7 +1615,7 @@ namespace Glass
                     {
                         if (row.Sub != null) { rest.Stop(); OpenSub(b); return; }
                         Dismiss();
-                        try { row.Run(); } catch (Exception ex) { Log.Write(ex); }
+                        try { row.Run(); } catch (Exception ex) { Log.Write("menu row: " + ex.GetType().Name + " in " + ex.TargetSite); } // (not the message: rows open files, it can hold their paths)
                     };
                     stack.Children.Add(b);
                 }

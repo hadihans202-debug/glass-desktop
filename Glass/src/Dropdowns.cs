@@ -440,8 +440,8 @@ namespace Glass
                     case WiFiConnectionStatus.Timeout: message = "Couldn't reach " + net.Ssid + " (timed out)"; break;
                     default: message = "Couldn't join " + net.Ssid + " (try Wi-Fi Settings)"; break;
                 }
-                d.Rebuild();
-            }, () => { joining = null; message = "Couldn't join " + net.Ssid; d.Rebuild(); });
+                if (d.IsVisible) d.Rebuild(); // (closed meanwhile: a rebuild restarted the speed timer for good)
+            }, () => { joining = null; message = "Couldn't join " + net.Ssid; if (d.IsVisible) d.Rebuild(); });
         }
 
         // The Wi-Fi adapter (once), then a fresh scan
@@ -472,9 +472,8 @@ namespace Glass
         {
             try
             {
-                var p = Process.Start(new ProcessStartInfo("netsh.exe", "wlan show profiles") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(3000);
+                string output = NetTools.Run("netsh.exe", "wlan show profiles").Item2;
+                if (output.Length == 0) return; // (it failed: the list stays as it was)
                 var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (Match m in Regex.Matches(output, @"Profile\s*:\s*(.+?)\s*$", RegexOptions.Multiline)) names.Add(m.Groups[1].Value);
                 saved = names;
@@ -482,8 +481,8 @@ namespace Glass
             catch (Exception e) { Log.Write(e); }
         }
 
-        // Rebuild the panel after ms (if it's still open)
-        static void Later(Dropdown d, int ms)
+        // Rebuild the panel after ms (if it's still open); Control Center uses it too
+        internal static void Later(Dropdown d, int ms)
         {
             var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(1, ms)) };
             t.Tick += (s, e) => { t.Stop(); if (d.IsVisible) d.Rebuild(); };
@@ -706,19 +705,19 @@ namespace Glass
             bool wifi = Radios.On(Radios.Wifi), bt = Radios.On(Radios.Bt), plane = Toggles.Airplane, spot = Toggles.HotspotOn;
             var conn = new StackPanel();
             conn.Children.Add(Toggle("", "Wi-Fi", Radios.Wifi == null ? "Not found" : !wifi ? "Off" : net ?? "Not connected", wifi,
-                () => { Radios.Toggle(Radios.Wifi); Again(d); }, () => Open("wifi")));
+                () => { Radios.Toggle(Radios.Wifi); StatusMenus.Later(d, 1200); }, () => Open("wifi")));
             conn.Children.Add(Toggle("", "Bluetooth", Radios.Bt == null ? "Not found" : bt ? "On" : "Off", bt,
-                () => { Radios.Toggle(Radios.Bt); Again(d); }, () => Open("bt")));
-            conn.Children.Add(Toggle("", "Airplane Mode", plane ? "On" : "Off", plane, () => { Toggles.FlipAirplane(); Again(d); }, null));
-            conn.Children.Add(Toggle("", "Hotspot", spot ? "Sharing" : "Off", spot, () => Toggles.FlipHotspot(() => Again(d)), () => { Dropdown.CloseAll(); Catalog.Open("ms-settings:network-mobilehotspot"); }));
+                () => { Radios.Toggle(Radios.Bt); StatusMenus.Later(d, 1200); }, () => Open("bt")));
+            conn.Children.Add(Toggle("", "Airplane Mode", plane ? "On" : "Off", plane, () => { Toggles.FlipAirplane(); StatusMenus.Later(d, 1200); }, null));
+            conn.Children.Add(Toggle("", "Hotspot", spot ? "Sharing" : "Off", spot, () => Toggles.FlipHotspot(() => StatusMenus.Later(d, 1200)), () => { Dropdown.CloseAll(); Catalog.Open("ms-settings:network-mobilehotspot"); }));
             var left = Dropdown.Card(conn);
             left.Margin = new Thickness(0);
             top.Children.Add(left);
             bool saver = Toggles.EnergySaver || Toggles.EnergySaverWanted;
             var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2, Rows = 2, VerticalAlignment = VerticalAlignment.Center };
             grid.Children.Add(Switch("", Focus.Mode == "" ? "Focus" : Focus.Name(Focus.Mode), Focus.Mode != "", Focus.Open)); // Do Not Disturb, Work, Gaming, Sleep
-            grid.Children.Add(Switch("", "Night Light", Toggles.NightLight, () => { Toggles.FlipNightLight(); Again(d); }));
-            grid.Children.Add(Switch("", Toggles.Plugged && saver ? "Saver (battery)" : "Energy Saver", saver, () => { Toggles.FlipEnergySaver(); Again(d); }));
+            grid.Children.Add(Switch("", "Night Light", Toggles.NightLight, () => { Toggles.FlipNightLight(); StatusMenus.Later(d, 1200); }));
+            grid.Children.Add(Switch("", Toggles.Plugged && saver ? "Saver (battery)" : "Energy Saver", saver, () => Toggles.FlipEnergySaver(() => StatusMenus.Later(d, 1200))));
             grid.Children.Add(Switch("", "Nearby Share", Toggles.NearbyShare, () => { Toggles.FlipNearbyShare(); d.Rebuild(); }));
             var right = Dropdown.Card(grid);
             right.Margin = new Thickness(0);
@@ -778,13 +777,6 @@ namespace Glass
         }
 
         static void Open(string which) { if (MenuBar.Current != null) MenuBar.Current.Open(which); }
-
-        static void Again(Dropdown d)
-        {
-            var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
-            t.Tick += (s, e) => { t.Stop(); if (d.IsVisible) d.Rebuild(); };
-            t.Start();
-        }
 
         // Round on/off button, name and status; the button switches it, the name opens its own menu
         static FrameworkElement Toggle(string glyph, string name, string status, bool on, Action flip, Action more)

@@ -42,7 +42,7 @@ namespace Glass
                     .Where(f => !new[] { ".crdownload", ".part", ".tmp", ".partial" }.Contains(f.Extension.ToLowerInvariant()))
                     .OrderByDescending(f => f.CreationTime > f.LastWriteTime ? f.CreationTime : f.LastWriteTime).Take(n).ToList();
             }
-            catch (Exception e) { Log.Write(e); return new List<FileSystemInfo>(); }
+            catch (Exception e) { Log.Write("downloads stack: " + e.GetType().Name); return new List<FileSystemInfo>(); } // (messages hold the folder's path)
         }
 
         Stack(Rect icon)

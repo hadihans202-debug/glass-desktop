@@ -1,7 +1,7 @@
 // Adding events to Google Calendar from Glass (reading stays on the private iCal link, see Calendar.cs).
 // Sign-in is OAuth for installed apps: the owner's own Cloud project (client id + secret), the browser consent page,
 // and a one-off listener on 127.0.0.1 that catches Google's answer. Only the calendar.events scope is asked for.
-// The secret and the refresh token are DPAPI-encrypted (this Windows user only) in glass-settings.txt.
+// The secret and the refresh token are in Windows Credential Manager (Creds); the client id (not a secret) in glass-settings.
 // Never logged: event titles, tokens, codes, the secret, or any URL with a query string.
 using System;
 using System.Collections.Generic;
@@ -28,7 +28,7 @@ namespace Glass
 
         static GoogleCalendar() { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } // TLS 1.2
 
-        public static bool Ready { get { return Settings.Get("gcal_client_id", "") != "" && Settings.Get("gcal_client_secret", "") != "" && Settings.Get("gcal_refresh", "") != ""; } }
+        public static bool Ready { get { return HasKey && Open("gcal_refresh") != ""; } }
 
         class Oops : Exception { public Oops(string m) : base(m) { } } // a plain-English message for the user
 
@@ -73,9 +73,10 @@ namespace Glass
                             "redirect_uri", redirect, "grant_type", "authorization_code", "code_verifier", verifier), null, out reply);
                         var j = Json(reply);
                         if (status != 200 || !j.ContainsKey("refresh_token")) throw new Oops("Google didn't accept the sign-in (" + status + " " + Str(j, "error") + "): check the client ID and secret");
+                        if (!Creds.Set("gcal_client_secret", clientSecret) || !Creds.Set("gcal_refresh", Str(j, "refresh_token")))
+                            throw new Oops("Windows didn't save the Google sign-in (Credential Manager): try again");
+                        Settings.Set("gcal_client_secret", ""); Settings.Set("gcal_refresh", ""); // (an old sealed copy left there would be moved over these)
                         Settings.Set("gcal_client_id", clientId);
-                        Settings.Set("gcal_client_secret", Seal(clientSecret));
-                        Settings.Set("gcal_refresh", Seal(Str(j, "refresh_token")));
                         Keep(j);
                         return;
                     }
@@ -85,14 +86,13 @@ namespace Glass
         }
 
         // Again with the saved key (Google ends a "Testing" app's sign-in after about 7 days): no need to paste it again
-        public static bool HasKey { get { return Settings.Get("gcal_client_id", "") != "" && Settings.Get("gcal_client_secret", "") != ""; } }
+        public static bool HasKey { get { return Settings.Get("gcal_client_id", "") != "" && Open("gcal_client_secret") != ""; } }
         public static void Connect(Action<string> done) { Connect(Settings.Get("gcal_client_id", ""), Open("gcal_client_secret"), done); }
 
         public static void Disconnect()
         {
             string refresh = Open("gcal_refresh");
-            Settings.Set("gcal_refresh", "");
-            lock (gate) access = null;
+            Expire();
             if (refresh == "") return;
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -156,7 +156,7 @@ namespace Glass
             lock (gate) { access = Str(j, "access_token"); accessUntil = DateTime.UtcNow.AddSeconds(Math.Max(0, secs - 60)); return access; }
         }
 
-        static void Expire() { Settings.Set("gcal_refresh", ""); lock (gate) access = null; }
+        static void Expire() { Creds.Set("gcal_refresh", null); Settings.Set("gcal_refresh", ""); lock (gate) access = null; }
 
         // The work runs off the UI thread; done always comes back on it
         static void Run(Action<string> done, Action work)
@@ -232,12 +232,16 @@ namespace Glass
         }
         static string Seal(string s) { return Convert.ToBase64String(Dpapi(Encoding.UTF8.GetBytes(s), true)); }
         static string Unseal(string b64) { return Encoding.UTF8.GetString(Dpapi(Convert.FromBase64String(b64), false)); }
+        // A secret from Credential Manager. An older Glass kept it DPAPI-sealed in glass-settings: moved over on first read
         static string Open(string key)
         {
-            string s = Settings.Get(key, "");
-            if (s == "") return "";
-            try { return Unseal(s); }
-            catch (Exception e) { Log.Write("Google Calendar: a stored key can't be read (" + e.Message + ")"); return ""; } // (another user or PC)
+            string old = Settings.Get(key, "");
+            if (old == "") return Creds.Get(key);
+            string s;
+            try { s = Unseal(old); }
+            catch (Exception e) { Log.Write("Google Calendar: a stored key can't be read (" + e.Message + ")"); s = ""; } // (another user or PC)
+            if (s == "" || Creds.Set(key, s)) Settings.Set(key, "");
+            return s != "" ? s : Creds.Get(key);
         }
 
         // ---------------------------------------------------------------- self-check (offline)
@@ -260,7 +264,8 @@ namespace Glass
                 foreach (string part in new[] { "scope=" + Uri.EscapeDataString(Scope), "code_challenge=CH", "code_challenge_method=S256", "state=ST",
                                                 "redirect_uri=http%3A%2F%2F127.0.0.1%3A5123%2F", "response_type=code", "access_type=offline" })
                     if (url.IndexOf(part, StringComparison.Ordinal) < 0) fails.Add("consent URL lacks " + part);
-                if (Unseal(Seal("s3cret é")) != "s3cret é") fails.Add("DPAPI round trip");
+                if (Unseal(Seal("s3cret é")) != "s3cret é") fails.Add("DPAPI round trip"); // (still reads what an older Glass sealed)
+                if (!Creds.Check().StartsWith("PASS")) fails.Add("Credential Manager round trip");
                 if (Form("a b", "x&y=z") != "a%20b=x%26y%3Dz") fails.Add("form encoding");
                 return fails.Count == 0 ? "PASS google calendar: PKCE, event JSON, consent URL, DPAPI, form encoding"
                                         : "FAIL google calendar: " + string.Join("; ", fails);

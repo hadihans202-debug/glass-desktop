@@ -157,14 +157,14 @@ namespace Glass
 
     public static partial class Volume
     {
-        public class BtAudioDevice { public Guid Container; public string Name; public bool Active; public List<string> Filters = new List<string>(); public int Result; }
+        public class BtAudioDevice { public Guid Container; public List<string> Filters = new List<string>(); public int Result = -1; } // Result: 0 once a filter took the one-shot, else the first refusal
 
         // Bluetooth headphones/speakers Windows has audio outputs for (one entry per device), with their Bluetooth audio
         // driver filters ("bthenum" = stereo, "bthhfenum" = hands-free), the same walk as ToothTray
         public static List<BtAudioDevice> BtAudio() { return BtWalk(Guid.Empty, -1); }
 
-        // Asks each Bluetooth audio filter of that device for a one-shot reconnect (or disconnect); false if it has none
-        public static bool BtOneShot(Guid container, bool connect) { return BtWalk(container, connect ? 0 : 1).Any(b => b.Filters.Count > 0); }
+        // Asks each Bluetooth audio filter of that device for a one-shot reconnect (or disconnect); false if it has none or none took it
+        public static bool BtOneShot(Guid container, bool connect) { return BtWalk(container, connect ? 0 : 1).Any(b => b.Filters.Count > 0 && b.Result == 0); }
 
         static List<BtAudioDevice> BtWalk(Guid only, int property)
         {
@@ -185,8 +185,6 @@ namespace Glass
                         dev.OpenPropertyStore(0, out store);
                         Guid box;
                         if (!Guid.TryParse(PropText(store, "8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c", 2) ?? "", out box) || (only != Guid.Empty && box != only)) continue; // PKEY_Device_ContainerId
-                        int state;
-                        ((IMMDeviceAll)dev).GetState(out state);
                         object o; Guid iid = typeof(IDeviceTopology).GUID;
                         dev.Activate(ref iid, 23, IntPtr.Zero, out o);
                         var topo = (IDeviceTopology)o;
@@ -200,11 +198,10 @@ namespace Glass
                             Marshal.ReleaseComObject(con);
                             if (!linked || !Regex.IsMatch(peer, "bthenum|bthhfenum", RegexOptions.IgnoreCase)) continue;
                             BtAudioDevice b;
-                            if (!found.TryGetValue(box, out b)) found[box] = b = new BtAudioDevice { Container = box, Name = PropText(store, "026e516e-b814-414b-83cd-856d6fef4822", 2) }; // PKEY_DeviceInterface_FriendlyName
-                            b.Active |= state == 1; // DEVICE_STATE_ACTIVE
+                            if (!found.TryGetValue(box, out b)) found[box] = b = new BtAudioDevice { Container = box };
                             if (b.Filters.Contains(peer)) continue;
                             b.Filters.Add(peer);
-                            if (property >= 0) b.Result = OneShot(en, peer, property);
+                            if (property >= 0) { int hr = OneShot(en, peer, property); if (b.Result != 0) b.Result = hr; } // (every filter is asked; one that took it counts)
                         }
                         Marshal.ReleaseComObject(topo);
                     }
@@ -254,14 +251,6 @@ namespace Glass
             int EnumAudioEndpoints(int flow, int stateMask, out IMMDeviceCollection devices);
             [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice device);
             int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
-        }
-        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        interface IMMDeviceAll
-        {
-            int Activate(ref Guid iid, int clsCtx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
-            int OpenPropertyStore(int access, out IPropertyStore store);
-            int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
-            int GetState(out int state);
         }
         [ComImport, Guid("2A07407E-6497-4A18-9787-32F79BD0D98F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IDeviceTopology { int GetConnectorCount(out int n); int GetConnector(int i, out IConnector c); }

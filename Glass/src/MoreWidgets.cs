@@ -238,7 +238,6 @@ namespace Glass
         public override string Key { get { return "screentime"; } }
         readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
         static readonly Brush Bar = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
-        static Brush Freeze(Brush b) { b.Freeze(); return b; }
 
         public ScreenTimeWidget()
         {
@@ -338,8 +337,7 @@ namespace Glass
                     string c = Cities[i, 0];
                     if (!chosen.Contains(c)) add.Add(new GlassMenu.Row(c, () => { Settings.Set("world_cities", string.Join("|", chosen.Concat(new[] { c }))); Build(); }));
                 }
-                POINT p; Native.GetCursorPos(out p);
-                GlassMenu.Show(add, new Point(p.X / Dpi, p.Y / Dpi), false, true);
+                MenuAtCursor(add);
             }));
             foreach (string c in chosen)
             {

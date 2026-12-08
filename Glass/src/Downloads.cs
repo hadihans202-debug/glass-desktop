@@ -208,27 +208,29 @@ namespace Glass
         static List<string> steamApps = new List<string>();
         static readonly Dictionary<string, DateTime> acfStamp = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
-        // (the same library list as GameLib.Steam; libraries added while Glass runs are seen after a restart)
-        static List<string> SteamLibraries()
+        // Every library's steamapps folder (GameLib.Steam uses it too; libraries added while Glass runs are seen after a restart)
+        internal static List<string> SteamLibraries()
         {
             var list = new List<string>();
             string root = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) as string;
             if (root == null) return list;
             root = System.IO.Path.GetFullPath(root);
             list.Add(System.IO.Path.Combine(root, "steamapps"));
-            string folders = System.IO.Path.Combine(root, @"steamapps\libraryfolders.vdf");
-            if (File.Exists(folders))
-                foreach (Match m in Regex.Matches(File.ReadAllText(folders), "\"path\"\\s+\"(.+?)\""))
+            string folders = System.IO.Path.Combine(root, @"steamapps\libraryfolders.vdf"), text = null;
+            try { if (File.Exists(folders)) text = File.ReadAllText(folders); }
+            catch (Exception e) { Log.Write("steam libraries: " + e.GetType().Name); } // (Steam rewrites it at sign-in: the main library still counts)
+            if (text != null)
+                foreach (Match m in Regex.Matches(text, "\"path\"\\s+\"(.+?)\""))
                     list.Add(System.IO.Path.Combine(m.Groups[1].Value.Replace(@"\\", @"\"), "steamapps"));
             return list.Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists).ToList();
         }
 
-        public class Acf { public string Id, Name; public int Flags; public long Done, Total; }
+        public class Acf { public string Id, Name, Dir; public int Flags; public long Done, Total; } // Dir: installdir (under steamapps\common)
 
         internal static Acf ParseAcf(string text)
         {
             Func<string, string> f = k => { Match m = Regex.Match(text, "\"" + k + "\"\\s+\"((?:\\\\.|[^\"\\\\])*)\"", RegexOptions.IgnoreCase); return m.Success ? m.Groups[1].Value.Replace("\\\"", "\"") : null; }; // (escaped quotes in names)
-            var a = new Acf { Id = f("appid"), Name = f("name") };
+            var a = new Acf { Id = f("appid"), Name = f("name"), Dir = f("installdir") };
             int.TryParse(f("StateFlags"), out a.Flags);
             long.TryParse(f("BytesDownloaded"), out a.Done);
             long.TryParse(f("BytesToDownload"), out a.Total);
@@ -599,6 +601,8 @@ namespace Glass
             var fails = new List<string>();
             Acf a = ParseAcf("\"AppState\"\n{\n\t\"appid\"\t\t\"1091500\"\n\t\"name\"\t\t\"Cyberpunk 2077\"\n\t\"StateFlags\"\t\t\"1026\"\n\t\"BytesToDownload\"\t\t\"2000\"\n\t\"BytesDownloaded\"\t\t\"500\"\n}");
             if (a == null || a.Name != "Cyberpunk 2077" || a.Done != 500 || a.Total != 2000 || !SteamBusy(a.Flags)) fails.Add("acf");
+            Acf q2 = ParseAcf("\"appid\"\t\"7\"\n\"name\"\t\"The \\\"X\\\" Game\"\n\"installdir\"\t\"X Game\"\n"); // (GameLib.Steam reads its games with this too)
+            if (q2 == null || q2.Name != "The \"X\" Game" || q2.Dir != "X Game") fails.Add("acf quotes");
             if (SteamBusy(4) || SteamBusy(6) || SteamBusy(1024 | 512) || !SteamBusy(4 | 1048576)) fails.Add("steam flags");
             if (!Partial(@"C:\d\a.zip.crdownload") || !Partial(@"C:\d\b.iso.part") || Partial(@"C:\d\a.zip") || Final(@"C:\d\a.zip.crdownload") != @"C:\d\a.zip") fails.Add("partial names");
             List<string[]> e = EpicStarts("[1]LogBPSInstallerConfig: Build Config: InstallDirectory: C:/ProgramData/Epic/EpicGamesLauncher/Data/EMS/EpicGamesLauncher\r\n[1]LogBPSInstallerConfig: Build Config: StagingDirectory: C:/ProgramData/Epic/EpicGamesLauncher/Data/EMS/stage\r\n" +

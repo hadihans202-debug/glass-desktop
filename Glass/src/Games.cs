@@ -34,9 +34,10 @@ namespace Glass
         public static List<Game> Scan()
         {
             var list = new List<Game>();
-            try { list.AddRange(Steam()); } catch (Exception e) { Log.Write(e); }
-            try { list.AddRange(Epic()); } catch (Exception e) { Log.Write(e); }
-            try { list.AddRange(Xbox()); } catch (Exception e) { Log.Write(e); }
+            // (logged by type only: messages hold paths, Steam's with the account id)
+            try { list.AddRange(Steam()); } catch (Exception e) { Log.Write("game scan steam: " + e.GetType().Name); }
+            try { list.AddRange(Epic()); } catch (Exception e) { Log.Write("game scan epic: " + e.GetType().Name); }
+            try { list.AddRange(Xbox()); } catch (Exception e) { Log.Write("game scan xbox: " + e.GetType().Name); }
             Dictionary<string, long> mine = Played();
             foreach (Game g in list)
             {
@@ -53,38 +54,20 @@ namespace Glass
             string root = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) as string;
             if (root == null) yield break;
             root = Path.GetFullPath(root);
-            var libs = new List<string> { root };
-            string folders = Path.Combine(root, @"steamapps\libraryfolders.vdf");
-            if (File.Exists(folders))
-                foreach (Match m in Regex.Matches(File.ReadAllText(folders), "\"path\"\\s+\"(.+?)\""))
-                {
-                    string p = m.Groups[1].Value.Replace(@"\\", @"\");
-                    if (!libs.Any(l => string.Equals(l.TrimEnd('\\'), p.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))) libs.Add(p);
-                }
-            Dictionary<string, Tuple<long, int>> stats = SteamStats(root);
-            foreach (string lib in libs)
-            {
-                string apps = Path.Combine(lib, "steamapps");
-                if (!Directory.Exists(apps)) continue;
+            Dictionary<string, Tuple<long, int>> stats;
+            try { stats = SteamStats(root); }
+            catch (Exception e) { Log.Write("game scan: " + e.GetType().Name); stats = new Dictionary<string, Tuple<long, int>>(); } // (Steam rewrites it at sign-in: the games still count, without play times)
+            foreach (string apps in Downloads.SteamLibraries()) // (the same library list and manifest reader as the Downloads card)
                 foreach (string acf in FilesOrNone(apps, "appmanifest_*.acf"))
                 {
                     string text = ReadOrNull(acf);
-                    if (text == null) continue;
-                    string id = Field(text, "appid"), name = Field(text, "name"), flags = Field(text, "StateFlags"), dir = Field(text, "installdir");
-                    int f;
-                    if (id == null || name == null || NotGames.Contains(id) || !int.TryParse(flags, out f) || (f & 4) == 0) continue; // 4 = installed
-                    var g = new Game { Key = "steam:" + id, Name = name, Launch = "steam://rungameid/" + id, Cover = SteamCover(root, id), Folder = dir != null ? Path.Combine(apps, "common", dir) : null };
+                    Downloads.Acf a = text != null ? Downloads.ParseAcf(text) : null;
+                    if (a == null || a.Name == null || a.Id == null || NotGames.Contains(a.Id) || (a.Flags & 4) == 0) continue; // 4 = installed
+                    var g = new Game { Key = "steam:" + a.Id, Name = a.Name, Launch = "steam://rungameid/" + a.Id, Cover = SteamCover(root, a.Id), Folder = a.Dir != null ? Path.Combine(apps, "common", a.Dir) : null };
                     Tuple<long, int> st;
-                    if (stats.TryGetValue(id, out st)) { g.Last = DateTimeOffset.FromUnixTimeSeconds(st.Item1).LocalDateTime; g.Minutes = st.Item2; }
+                    if (stats.TryGetValue(a.Id, out st)) { g.Last = DateTimeOffset.FromUnixTimeSeconds(st.Item1).LocalDateTime; g.Minutes = st.Item2; }
                     yield return g;
                 }
-            }
-        }
-
-        static string Field(string vdf, string key)
-        {
-            Match m = Regex.Match(vdf, "\"" + key + "\"\\s+\"(.*?)\"");
-            return m.Success ? m.Groups[1].Value : null;
         }
 
         // The tall library picture from Steam's own cache (newer Steam keeps it in a hashed subfolder)
@@ -296,9 +279,7 @@ namespace Glass
             Top = (SystemParameters.PrimaryScreenHeight - Height) / 2;
             Build(GameLib.All); // what was found last time, at once; a fresh scan follows
             Show();
-            Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
-            Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
-            Native.SetForegroundWindow(Handle);
+            Native.TakeForeground(Handle);
             Activate();
             SpringIn(0.95);
             ThreadPool.QueueUserWorkItem(_ =>

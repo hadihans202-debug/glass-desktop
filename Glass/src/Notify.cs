@@ -556,8 +556,9 @@ namespace Glass
         {
             if (Glass.Focus.GameHold() != null) return;
             Banner same = shown.Find(y => !y.closing && y.from == (x.Aumid ?? x.App));
-            if (same != null) { shown.Remove(same); shown.Add(same); same.Add(x); return; }
-            while (shown.Count >= 3) shown[0].Dismiss();
+            if (same != null && !same.typing) { shown.Remove(same); shown.Add(same); same.Add(x); return; }
+            Banner oldest;
+            while (shown.Count >= 3 && (oldest = shown.Find(y => !y.typing)) != null) oldest.Dismiss();
             var b = new Banner(x);
             shown.Add(b);
             b.Show();
@@ -612,7 +613,7 @@ namespace Glass
             centred = Theme.IPhone && (NowBar.Current == null || !NowBar.Current.CardOpen); // (not over the island's open card)
             Left = centred ? (SystemParameters.PrimaryScreenWidth - Width0) / 2 - Shadow : SystemParameters.PrimaryScreenWidth - 10 - Width0 - Shadow;
             Top = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 8 - Shadow;
-            life.Tick += (s, e) => { if (!IsMouseOver || Glass.Focus.GameHold() != null) Dismiss(); };
+            life.Tick += (s, e) => { if (!typing && (!IsMouseOver || Glass.Focus.GameHold() != null)) Dismiss(); };
             Loaded += (s, e) => { PlaceCard(); if (centred) DropIn(); else SpringIn(0.9); life.Start(); };
             Swipe();
         }
@@ -624,7 +625,7 @@ namespace Glass
             POINT down = new POINT();
             double startLeft = 0;
             bool pressed = false, dragging = false;
-            PreviewMouseLeftButtonDown += (s, e) => { Native.GetCursorPos(out down); startLeft = Left; pressed = true; dragging = false; };
+            PreviewMouseLeftButtonDown += (s, e) => { if (typing) return; Native.GetCursorPos(out down); startLeft = Left; pressed = true; dragging = false; }; // (typing: a drag selects text)
             PreviewMouseMove += (s, e) =>
             {
                 if (!pressed || closing || e.LeftButton != MouseButtonState.Pressed) return;
@@ -719,6 +720,68 @@ namespace Glass
             else SpringOut(0.95, () => { Close(); Restack(); });
         }
 
+        // The card's reply box: Enter sends it to the app (if the app won't take it, the chat opens with it copied), Esc closes
+        static FrameworkElement ReplyBox(Note x, ToastButton send, Action close)
+        {
+            var box = new TextBox { FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Primary, CaretBrush = Theme.Primary, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0, 1, 0, 2), MaxLength = 2000, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, MaxHeight = 80, VerticalAlignment = VerticalAlignment.Center };
+            var hint = Dropdown.Text("Reply to " + x.App + "…", 13, Theme.Secondary, false);
+            hint.IsHitTestVisible = false;
+            hint.VerticalAlignment = VerticalAlignment.Center;
+            var field = new Grid();
+            field.Children.Add(hint);
+            field.Children.Add(box);
+            var sendLabel = Dropdown.Text("Send", 12.5, Theme.Primary, true);
+            var sendButton = Theme.Hover(new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(9, 3, 9, 4), Margin = new Thickness(8, 0, 0, 0), Child = sendLabel, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center }, Theme.Fill);
+            DockPanel.SetDock(sendButton, System.Windows.Controls.Dock.Right);
+            var row = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            row.Children.Add(sendButton);
+            row.Children.Add(field);
+            var frame = new Border { CornerRadius = new CornerRadius(9), Background = Theme.Fill, Padding = new Thickness(10, 5, 5, 5), Margin = new Thickness(0, 8, 0, 0), Child = row };
+            row.Margin = new Thickness(0);
+            Action submit = () =>
+            {
+                string t = box.Text.Trim();
+                if (t.Length == 0) return;
+                close();
+                if (Toasts.Reply(x.Aumid, send, t)) return;
+                try { Clipboard.SetText(t); } catch { } // (couldn't send: the chat opens with the reply ready to paste)
+                Notify.Open(x);
+            };
+            box.TextChanged += (s, e) => hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            box.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape) { e.Handled = true; close(); }
+                else if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0) { e.Handled = true; submit(); }
+            };
+            sendButton.MouseLeftButtonUp += (s, e) => { e.Handled = true; submit(); };
+            frame.MouseLeftButtonUp += (s, e) => e.Handled = true; // (typing in it isn't a click on the card: that opens the app)
+            frame.Loaded += (s, e) => box.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => { box.Focus(); Keyboard.Focus(box); }));
+            return frame;
+        }
+
+        // A banner being replied to: it takes the keyboard (banners never take the focus otherwise), stays up while you
+        // type, grows to fit the box, and goes when you click elsewhere
+        bool typing;
+        internal void Typing()
+        {
+            if (typing || closing) return;
+            typing = true;
+            life.Stop();
+            Native.SetWindowLong(Handle, -20, Native.GetWindowLong(Handle, -20) & ~0x08000000); // GWL_EXSTYLE, WS_EX_NOACTIVATE off
+            Deactivated += (s, e) => { if (typing) { typing = false; Dismiss(); } };
+            Activate();
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (closing) return;
+                pile.Measure(new Size(Width0, double.PositiveInfinity));
+                cardHeight = pile.Children[0].DesiredSize.Height;
+                Root.Height = pile.DesiredSize.Height;
+                Height = Root.Height + 2 * Shadow;
+                PlaceCard();
+                Restack();
+            }));
+        }
+
         // The card inside a banner and in Notification Center
         public static Border Card(Note x, Action open, Action close) { return Card(x, open, close, 1); }
 
@@ -767,7 +830,7 @@ namespace Glass
             if (send != null || (runnable != null && runnable.Count > 0))
             {
                 var buttons = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1, Margin = new Thickness(0, 8, 0, 0) };
-                if (send != null) // Reply: a box to type in, then the text goes to the app as if typed in Windows' own notification
+                if (send != null) // Reply: a box in the card, under the message; the text goes to the app as if typed in Windows' own notification
                 {
                     var label = Dropdown.Text("Reply", 12.5, Theme.Primary, true);
                     label.HorizontalAlignment = HorizontalAlignment.Center;
@@ -775,14 +838,10 @@ namespace Glass
                     button.MouseLeftButtonUp += (s, e) =>
                     {
                         e.Handled = true;
-                        close();
-                        string to = preview ? x.Title : x.App;
-                        new TextPrompt("Reply to " + to, "Enter sends it with " + x.App + "  ·  Esc cancels", t =>
-                        {
-                            if (Toasts.Reply(x.Aumid, send, t.Trim())) return;
-                            try { Clipboard.SetText(t.Trim()); } catch { } // (couldn't send: the chat opens with the reply ready to paste)
-                            Notify.Open(x);
-                        }).Show();
+                        buttons.Visibility = Visibility.Collapsed;
+                        text.Children.Add(ReplyBox(x, send, close));
+                        var banner = Window.GetWindow(button) as Banner;
+                        if (banner != null) banner.Typing(); else { Window w = Window.GetWindow(button); if (w != null) w.Activate(); }
                     };
                     buttons.Children.Add(button);
                 }

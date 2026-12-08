@@ -44,6 +44,7 @@ namespace Glass
             bool light = Wanted(Mode, DateTime.Now, rise, set, plugged, OnBattery);
             if (light == Theme.Light) return;
             Theme.SetLight(light);
+            if (MenuBar.Current != null) MenuBar.Current.BuildTray(); // (one-colour tray icons take the new look's ink)
             GlassWindow.SetTint(GlassWindow.Tint); // every glass surface re-mixes its tint for the new look
             Windows(light);
         }

@@ -217,6 +217,7 @@ namespace Glass
             Native.ToolStyle(Handle, true, false); // never takes focus, not in Alt+Tab
             Native.NoTransitions(Handle);
             // Files dropped on the bar go on the Now Bar's shelf (the old-style file drop gets through to admin Glass)
+            Native.RevokeDragDrop(Handle);
             Native.DragAcceptFiles(Handle, true);
             foreach (int m in new[] { 0x233, 0x49, 0x4A }) Native.ChangeWindowMessageFilterEx(Handle, m, 1, IntPtr.Zero); // WM_DROPFILES, WM_COPYGLOBALDATA, WM_COPYDATA
             HwndSource.FromHwnd(Handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool done) =>
@@ -962,7 +963,8 @@ namespace Glass
             var image = (Image)((Grid)button.Child).Children[0];
             double dpi = Dpi;
             double width = 16, height = 16; // (scaled to fit: 16 px icons from older apps showed at half size on this 200% screen)
-            if (image.Source != icon.Image) image.Source = icon.Image;
+            var shown = TrayService.ForBar(icon, Theme.Light); // (one-colour icons in the bar's own ink)
+            if (image.Source != shown) image.Source = shown;
             if (image.Width != width) image.Width = width;
             if (image.Height != height) image.Height = height;
             string tip = string.IsNullOrEmpty(icon.Tip) || TrayService.DrawsOwnTip(icon) ? null : icon.Tip; // (its own hover card instead: two showed)

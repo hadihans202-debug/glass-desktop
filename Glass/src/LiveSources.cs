@@ -63,12 +63,15 @@ namespace Glass
             return null;
         }
 
-        // A browser on a call: the service in one of its window titles (the open tab), else "Call"
+        // A browser on a call: the service in one of its window titles (the open tab), else the topmost window's tab name,
+        // else "Call". (Windows doesn't say which tab holds the mic, and Chrome/Edge put no mic sign in the title.)
         static readonly string[] Sites = { "Meet", "Zoom", "Teams", "Discord", "WhatsApp", "Slack", "Messenger", "Telegram", "Skype" };
+        static bool IsSite(string name) { return name == "Google Meet" || name == "Microsoft Teams" || Sites.Contains(name); }
+
         static string Site(string exe)
         {
-            string found = null;
-            Native.EnumWindows((h, l) =>
+            string found = null, tab = null;
+            Native.EnumWindows((h, l) => // (top of the Z order first)
             {
                 if (!Native.IsWindowVisible(h)) return true;
                 string t = Native.Title(h);
@@ -77,9 +80,34 @@ namespace Glass
                 if (!string.Equals(Native.ProcessPath(pid), exe, StringComparison.OrdinalIgnoreCase)) return true;
                 foreach (string s in Sites)
                     if (Regex.IsMatch(t, "\\b" + s + "\\b")) { found = s == "Meet" ? "Google Meet" : s == "Teams" ? "Microsoft Teams" : s; return false; }
+                if (tab == null) tab = TabName(t);
                 return true;
             }, IntPtr.Zero);
-            return found ?? "Call";
+            return found ?? tab ?? "Call";
+        }
+
+        // "Gather and 2 more pages - Personal - Microsoft Edge" -> "Gather": the page's own name (the part before the
+        // first " - ", which drops the site, profile and browser), at most 18 characters, or null if there is none
+        internal static string TabName(string title)
+        {
+            if (string.IsNullOrEmpty(title)) return null;
+            string t = Regex.Replace(title, "[\u200b-\u200f]", ""); // (Edge writes "Microsoft\u200b Edge")
+            t = Regex.Split(t, "\\s[-\u2013\u2014]\\s")[0];
+            t = Regex.Replace(t, "\\s+and \\d+ more pages?$", "");
+            t = Regex.Replace(t, "^\\(\\d+\\+?\\)\\s*", "").Trim(); // "(3) Inbox": unread counts
+            if (t.Length == 0 || Regex.IsMatch(t, "^(Google Chrome|Microsoft Edge|Mozilla Firefox|Firefox|Brave|New Tab|Untitled)$", RegexOptions.IgnoreCase)) return null;
+            return t.Length > 18 ? t.Substring(0, 17).TrimEnd() + "\u2026" : t;
+        }
+
+        public static string Check()
+        {
+            bool ok = TabName("Gather - Google Chrome") == "Gather"
+                && TabName("Gather and 2 more pages - Personal - Microsoft\u200b Edge") == "Gather"
+                && TabName("Office | CheckDev - Profile 1 - Microsoft Edge") == "Office | CheckDev"
+                && TabName("(3) A very long page title here - Google Chrome") == "A very long page\u2026"
+                && TabName("Gather \u2014 Mozilla Firefox") == "Gather"
+                && TabName("New Tab - Google Chrome") == null && TabName("Google Chrome") == null && TabName("") == null;
+            return (ok ? "PASS" : "FAIL") + " call tab name check";
         }
 
         static void Poll()
@@ -120,7 +148,9 @@ namespace Glass
                 var pick = found.FirstOrDefault(f => f.Item2 == Exe) ?? found.FirstOrDefault(f => !Regex.IsMatch(System.IO.Path.GetFileNameWithoutExtension(f.Item2) ?? "", "^(" + Known[0][0] + ")$", RegexOptions.IgnoreCase)) ?? found[0];
                 heard = now;
                 if (!Active) { Active = true; Since = now; changed = true; }
-                if (pick.Item2 != Exe || pick.Item1 != App) { App = pick.Item1; Exe = pick.Item2; Aumid = pick.Item3; changed = true; }
+                string name = pick.Item1;
+                if (pick.Item2 == Exe && App != null && App != "Call" && !IsSite(name)) name = App; // (switching tabs mid-call: "Inbox" isn't the call)
+                if (pick.Item2 != Exe || name != App) { App = name; Exe = pick.Item2; Aumid = pick.Item3; changed = true; }
             }
             else if (Active && now - heard >= TimeSpan.FromSeconds(5)) // (a brief mic drop keeps the call)
             {

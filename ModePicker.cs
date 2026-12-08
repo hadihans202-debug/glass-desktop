@@ -367,7 +367,13 @@ static class State
     public static void WriteAtomic(string path, string[] lines)
     {
         string tmp = path + ".tmp";
-        File.WriteAllLines(tmp, lines);
+        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+        using (var w = new StreamWriter(fs, new UTF8Encoding(false, true)))
+        {
+            foreach (string line in lines) w.WriteLine(line);
+            w.Flush();
+            fs.Flush(true); // on disk before Replace, so a power cut can't leave an empty state.txt
+        }
         if (File.Exists(path)) File.Replace(tmp, path, null);
         else File.Move(tmp, path);
     }
@@ -1874,6 +1880,10 @@ static class WindowsAccent
 static class Optimizer
 {
     [DllImport("dnsapi.dll")] static extern bool DnsFlushResolverCache();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandle(SafeFileHandle h, StringBuilder path, uint size, uint flags);
 
     static readonly string[] Keep = { "Highlights", "claude" };
 
@@ -1887,14 +1897,23 @@ static class Optimizer
 
     // Deletes files under root older than cutoff (both created and changed before it; MaxValue = all), skipping files
     // in use; folders stay, and folder links (junctions) are never followed, at the root or below
+    // (also not through a link in a folder above root: this runs as admin on folders the user can change)
     public static double CleanTree(string rootPath, DateTime cutoff)
     {
         double freed = 0;
         var pending = new Stack<DirectoryInfo>();
+        string under;
         try
         {
             var root = new DirectoryInfo(rootPath);
             if (!root.Exists || (root.Attributes & FileAttributes.ReparsePoint) != 0) return 0;
+            string real = FinalPath(rootPath);
+            if (real == null || !string.Equals(real, Path.GetFullPath(rootPath).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                Log.Write("Cleanup skipped " + rootPath + ": it leads to " + real);
+                return 0;
+            }
+            under = real + "\\";
             pending.Push(root);
         }
         catch { return 0; }
@@ -1915,11 +1934,60 @@ static class Optimizer
                     catch { }
                 }
                 foreach (DirectoryInfo d in folder.EnumerateDirectories())
-                    if ((d.Attributes & FileAttributes.ReparsePoint) == 0) pending.Push(d);
+                {
+                    if ((d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    string real = FinalPath(d.FullName);
+                    if (real != null && real.StartsWith(under, StringComparison.OrdinalIgnoreCase)) pending.Push(d);
+                }
             }
             catch { }
         }
         return freed;
+    }
+
+    // Where a folder really is once every link on the way is followed; null if it can't be opened
+    static string FinalPath(string dir)
+    {
+        // 0x80 read attributes; share read/write/delete; open existing; backup semantics (needed to open a folder)
+        using (SafeFileHandle h = CreateFile(dir, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
+        {
+            if (h.IsInvalid) return null;
+            var sb = new StringBuilder(1024);
+            uint n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, 0);
+            if (n == 0 || n >= sb.Capacity) return null;
+            string p = sb.ToString();
+            if (p.StartsWith(@"\\?\UNC\")) p = @"\\" + p.Substring(8);
+            else if (p.StartsWith(@"\\?\")) p = p.Substring(4);
+            return p.TrimEnd('\\');
+        }
+    }
+
+    // Self-check: CleanTree empties a plain folder but deletes nothing reached through a folder link
+    public static string CleanTreeCheck()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "cleantree-check-" + Guid.NewGuid().ToString("N"));
+        string plain = Path.Combine(dir, "plain"), target = Path.Combine(dir, "target"), link = Path.Combine(dir, "link");
+        try
+        {
+            Directory.CreateDirectory(plain);
+            Directory.CreateDirectory(Path.Combine(target, "sub"));
+            File.WriteAllText(Path.Combine(plain, "a.txt"), "x");
+            File.WriteAllText(Path.Combine(target, @"sub\b.txt"), "x");
+            var psi = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"") { CreateNoWindow = true, UseShellExecute = false };
+            using (Process p = Process.Start(psi)) p.WaitForExit();
+            if (!Directory.Exists(Path.Combine(link, "sub"))) return "FAIL could not make the junction";
+            CleanTree(plain, DateTime.MaxValue);
+            if (File.Exists(Path.Combine(plain, "a.txt"))) return "FAIL plain file was not deleted";
+            CleanTree(Path.Combine(link, "sub"), DateTime.MaxValue); // sub is a normal folder; its parent is the link
+            if (!File.Exists(Path.Combine(target, @"sub\b.txt"))) return "FAIL deleted a file through the junction";
+            return "PASS plain folder cleaned, nothing deleted through the junction";
+        }
+        catch (Exception e) { return "FAIL " + e.Message; }
+        finally
+        {
+            try { if (Directory.Exists(link)) Directory.Delete(link); } catch { } // removes the link only
+            try { Directory.Delete(dir, true); } catch { }
+        }
     }
 
     // Sizes come with the directory listing, so this doesn't open every file
@@ -4237,7 +4305,7 @@ static class ModePicker
             () => GHelper.ModeAndGpu(2, GHelper.GpuEco));
         silent.Estimate = BatteryStats.TimeLeft(remainingMwh, 2, SilentWatts);
         choices.Add(silent);
-        return new PickerForm("BATTERY LOW" + Dot + percent + "%", "Time to save power", choices.ToArray(), null, Ui.Amber, null);
+        return new PickerForm("BATTERY LOW" + Dot + percent + "%", "Time to save power", choices.ToArray(), null, Ui.Amber, null) { Group = "battery" };
     }
 
     static PickerForm WeakCharger(int percent)
@@ -5345,6 +5413,7 @@ static class ModePicker
         if (ac)
         {
             warned20 = warned10 = false;
+            deferred.RemoveAll(f => f.Group == "battery"); // a battery-low popup still waiting out a game is stale now
             pendingStats = Session.End();
             limitRestored = TripOnPlug();
         }

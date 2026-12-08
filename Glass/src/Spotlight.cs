@@ -132,10 +132,11 @@ namespace Glass
             string exe = a != null ? a.Exe : h.File != null && h.File.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? h.File : null;
             string where = exe ?? h.File;
             var rows = new List<GlassMenu.Row> { Row("Open", () => { close(); Search.Open(h); }) };
-            // Glass runs as admin, so these start as admin without Windows' prompt (Store apps can't run as admin).
+            // Glass runs as admin, so these start as admin without Windows' prompt.
             // Apps: Windows' own "Run as administrator" on the Start entry, so shortcuts keep their arguments
             // (Discord's entry is Update.exe --processStart Discord.exe; starting Update.exe alone would be wrong).
-            if (a != null && a.Aumid == null)
+            // Shown when Start offers it: most Store apps do too (WhatsApp, Spotify, Claude), a few don't (Calculator).
+            if (a != null && (a.Aumid == null || HasAdminVerb(a)))
                 rows.Add(Row("Run as administrator", () => { close(); RunAsAdmin(a); }));
             // Files: no Windows prompt means no publisher check either, so this asks once first
             else if (exe != null)
@@ -174,7 +175,7 @@ namespace Glass
         // The Dock's basics, like the taskbar's menu for a pinned app (only for apps in Start)
         public static void DockRows(List<GlassMenu.Row> rows, AppEntry a)
         {
-            if (a.Aumid == null) rows.Add(Row("Run as administrator", () => RunAsAdmin(a)));
+            if (a.Aumid == null || HasAdminVerb(a)) rows.Add(Row("Run as administrator", () => RunAsAdmin(a)));
             rows.Add(Row("Create Desktop shortcut", () => DesktopShortcut(a.Parsing, a.Name)));
             if (a.Exe != null) rows.Add(Row("Open file location", () => Search.Reveal(new Hit { File = a.Exe })));
         }
@@ -250,6 +251,36 @@ namespace Glass
             void GetPath(IntPtr file, int cch, IntPtr fd, int flags);
             void GetIDList(out IntPtr pidl);
             void SetIDList(IntPtr pidl);
+        }
+
+        // Whether Start's own menu for the app has "Run as administrator" (the verb's name is the only way Windows
+        // lists it here). shortcut: matches the English name, add other languages if Windows isn't in English.
+        static readonly Dictionary<string, bool> adminVerb = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        static bool HasAdminVerb(AppEntry a)
+        {
+            bool known;
+            if (adminVerb.TryGetValue(a.Id, out known)) return known; // (asking Windows loads every right-click add-on)
+            adminVerb[a.Id] = known = AskAdminVerb(a);
+            return known;
+        }
+
+        static bool AskAdminVerb(AppEntry a)
+        {
+            object shell = null;
+            try
+            {
+                shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                dynamic item = ((dynamic)shell).NameSpace("shell:AppsFolder").ParseName(a.Id);
+                if (item == null) return false;
+                foreach (dynamic v in item.Verbs())
+                {
+                    string name = v.Name;
+                    if (name != null && name.Replace("&", "").Trim().Equals("Run as administrator", StringComparison.OrdinalIgnoreCase)) return true; // (not "Open terminal as administrator")
+                }
+            }
+            catch (Exception e) { Log.Write(e); }
+            finally { if (shell != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(shell); }
+            return false;
         }
 
         public static void RunAsAdmin(AppEntry a)

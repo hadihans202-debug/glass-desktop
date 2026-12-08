@@ -72,17 +72,12 @@ namespace Glass
             sure = false;
             try
             {
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-                using (var wc = new WebClient { Encoding = Encoding.UTF8 })
-                {
-                    wc.Headers[HttpRequestHeader.UserAgent] = "Glass desktop (lyrics in a menu bar widget)";
-                    string json = wc.DownloadString("https://lrclib.net/api/get?track_name=" + Uri.EscapeDataString(title) +
-                        "&artist_name=" + Uri.EscapeDataString(artist) + "&duration=" + secs);
-                    var d = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
-                    object synced;
-                    sure = true;
-                    return d.TryGetValue("syncedLyrics", out synced) && synced is string ? Parse((string)synced) : null;
-                }
+                string json = Http.Get("https://lrclib.net/api/get?track_name=" + Uri.EscapeDataString(title) +
+                    "&artist_name=" + Uri.EscapeDataString(artist) + "&duration=" + secs, 10000, "Glass desktop (lyrics in a menu bar widget)");
+                var d = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                object synced;
+                sure = true;
+                return d.TryGetValue("syncedLyrics", out synced) && synced is string ? Parse((string)synced) : null;
             }
             catch (WebException e)
             {

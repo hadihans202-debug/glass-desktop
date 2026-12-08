@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Windows.Threading;
 using System.Windows;
 
 namespace Glass
@@ -62,9 +64,36 @@ namespace Glass
             return rows;
         }
 
+        // Opened once the menu that was clicked has finished closing (opened during its close, it could go with it)
         public static void Confirm(string text, string args)
         {
-            Show(new List<GlassMenu.Row> { R(text, () => Run("shutdown.exe", args)), R("Cancel", () => { }) });
+            var wait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            wait.Tick += (s, e) =>
+            {
+                wait.Stop();
+                Show(new List<GlassMenu.Row> { R(text, () => Power(args)), R("Cancel", () => { }) });
+            };
+            wait.Start();
+        }
+
+        // shutdown.exe, and its answer in the log when it refuses (nothing showed before)
+        static void Power(string args)
+        {
+            Log.Write("power: shutdown " + args);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    using (Process p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "shutdown.exe"), args)
+                        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true }))
+                    {
+                        string err = p.StandardError.ReadToEnd();
+                        p.WaitForExit(10000);
+                        if (p.HasExited && p.ExitCode != 0) Log.Write("power: shutdown said " + p.ExitCode + " " + err.Trim());
+                    }
+                }
+                catch (Exception e) { Log.Write(e); }
+            });
         }
 
         // shortcut: apps can't start Modern Standby directly, so this turns the screen off and Windows goes into

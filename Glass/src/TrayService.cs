@@ -26,6 +26,7 @@ namespace Glass
         public bool ShowTip = true; // NIF_SHOWTIP: the standard tooltip (version 4 apps without it draw their own card on hover)
         public int Pid;
         public string Exe; // full path of the app that owns it
+        internal BitmapSource Shown, ShownFrom; internal bool ShownLight; // Image as the bar shows it (TrayService.ForBar)
         public string Key { get { return Guid != Guid.Empty ? Guid.ToString() : Hwnd.ToInt64() + ":" + Id; } }
     }
 
@@ -383,6 +384,57 @@ namespace Glass
             int cx = (left + right + 1) / 2, cy = (top + bottom + 1) / 2;
             int x0 = Math.Max(0, Math.Min(w - size, cx - size / 2)), y0 = Math.Max(0, Math.Min(h - size, cy - size / 2));
             return new CroppedBitmap(b, new Int32Rect(x0, y0, size, size));
+        }
+
+        // One-colour icons drawn for Windows' taskbar theme (black when Windows says "light", white when "dark") are
+        // turned to the bar's own look, as macOS does with menu bar icons: black ones were invisible on the dark bar.
+        // Coloured icons are left alone.
+        public static BitmapSource ForBar(TrayIcon icon, bool light)
+        {
+            if (icon.Image == null) return null;
+            if (icon.ShownFrom != icon.Image || icon.ShownLight != light) { icon.Shown = Ink(icon.Image, light); icon.ShownFrom = icon.Image; icon.ShownLight = light; }
+            return icon.Shown;
+        }
+
+        public static BitmapSource Ink(BitmapSource b, bool light)
+        {
+            try
+            {
+                var c = new FormatConvertedBitmap(b, System.Windows.Media.PixelFormats.Bgra32, null, 0);
+                int w = c.PixelWidth, h = c.PixelHeight;
+                var px = new byte[w * h * 4];
+                c.CopyPixels(px, w * 4, 0);
+                int seen = 0, grey = 0; long sum = 0;
+                for (int i = 0; i < px.Length; i += 4)
+                {
+                    if (px[i + 3] <= 24) continue;
+                    int bl = px[i], g = px[i + 1], r = px[i + 2];
+                    seen++; sum += (r * 54 + g * 183 + bl * 19) >> 8;
+                    if (Math.Max(r, Math.Max(g, bl)) - Math.Min(r, Math.Min(g, bl)) < 40) grey++;
+                }
+                if (seen == 0 || grey < seen * 0.9) return b; // (coloured: as the app drew it)
+                double lum = (double)sum / seen;
+                if (light ? lum < 170 : lum > 90) return b; // (already shows on this bar)
+                for (int i = 0; i < px.Length; i += 4) { px[i] = (byte)(255 - px[i]); px[i + 1] = (byte)(255 - px[i + 1]); px[i + 2] = (byte)(255 - px[i + 2]); }
+                BitmapSource o = BitmapSource.Create(w, h, b.DpiX, b.DpiY, System.Windows.Media.PixelFormats.Bgra32, null, px, w * 4);
+                o.Freeze();
+                return o;
+            }
+            catch (Exception e) { Log.Write(e); return b; }
+        }
+
+        public static string InkCheck()
+        {
+            Func<byte, byte, byte, BitmapSource> dot = (r, g, bl) =>
+            {
+                var px = new byte[8 * 8 * 4];
+                for (int i = 0; i < px.Length; i += 4) { px[i] = bl; px[i + 1] = g; px[i + 2] = r; px[i + 3] = 255; }
+                var s = BitmapSource.Create(8, 8, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, px, 32); s.Freeze(); return s;
+            };
+            Func<BitmapSource, int> red = s => { var p = new byte[4]; s.CopyPixels(new Int32Rect(0, 0, 1, 1), p, 4, 0); return p[2]; };
+            BitmapSource black = dot(10, 10, 10), white = dot(245, 245, 245), blue = dot(20, 90, 230);
+            bool ok = red(Ink(black, false)) > 200 && Ink(black, true) == black && red(Ink(white, true)) < 60 && Ink(white, false) == white && Ink(blue, false) == blue;
+            return (ok ? "PASS" : "FAIL") + " tray icon ink: black icons turn white on the dark bar, white ones dark on the light bar, coloured ones stay";
         }
 
         public static string TrimCheck()

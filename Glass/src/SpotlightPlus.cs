@@ -159,14 +159,7 @@ namespace Glass
         // The body, "" for 404 (not found), null when offline or slow
         static string Get(string url)
         {
-            try
-            {
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-                var req = (HttpWebRequest)WebRequest.Create(url);
-                req.Timeout = req.ReadWriteTimeout = 2500;
-                req.UserAgent = "Glass desktop";
-                using (var res = req.GetResponse()) using (var r = new StreamReader(res.GetResponseStream(), Encoding.UTF8)) return r.ReadToEnd();
-            }
+            try { return Http.Get(url, 2500); }
             catch (WebException e)
             {
                 var res = e.Response as HttpWebResponse;

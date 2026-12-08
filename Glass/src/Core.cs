@@ -124,12 +124,15 @@ namespace Glass
             }
         }
 
+        static string OneLine(string s) { return s == null ? "" : s.Replace('\r', ' ').Replace('\n', ' '); }
+
         static bool Save(Dictionary<string, string> snapshot)
         {
             try
             {
                 var sb = new StringBuilder("# Glass settings (key=value). Edit while Glass is closed, or use the tray menu.\r\n");
-                foreach (var kv in snapshot.OrderBy(k => k.Key)) sb.Append(kv.Key).Append('=').Append(kv.Value).Append("\r\n");
+                // (one line each: a value holding a line break, e.g. an app's name in Screen Time, would add a setting of its own)
+                foreach (var kv in snapshot.OrderBy(k => k.Key)) sb.Append(OneLine(kv.Key)).Append('=').Append(OneLine(kv.Value)).Append("\r\n");
                 string tmp = FilePath + ".tmp";
                 byte[] bytes = new UTF8Encoding(false).GetBytes(sb.ToString());
                 using (var f = new FileStream(tmp, FileMode.Create, FileAccess.Write)) { f.Write(bytes, 0, bytes.Length); f.Flush(true); } // (on disk before the swap: a power cut could leave a zeroed file)
@@ -460,8 +463,11 @@ namespace Glass
             if (softTint != null) // (re-coloured on every light/dark switch and slider move: picked once, the labels became unreadable)
             {
                 double a = Solid ? 245 : 110 + 80 * Tint;
-                if (!Solid && Tint > 0 && behind >= 0) // (the same rule for the plain tint: over a white page it thickens)
-                    a = Math.Max(a, 255 * (Theme.Light ? (0.8 - behind) / Math.Max(0.965 - behind, 0.01) : (behind - 0.3) / Math.Max(behind - 0.063, 0.01)));
+                if (!Solid && behind >= 0) // (the same rule for the plain tint: what's behind sets the least, the slider adds to it)
+                {
+                    double need = Math.Max(0, Math.Min(1, Theme.Light ? (0.8 - behind) / Math.Max(0.965 - behind, 0.01) : (behind - 0.3) / Math.Max(behind - 0.063, 0.01)));
+                    a = 255 * (1 - (1 - need) * (1 - a / 255));
+                }
                 byte b = (byte)Math.Round(Math.Min(245, a));
                 softTint.Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(b, 246, 246, 248) : Color.FromArgb(b, 16, 16, 20));
             }
@@ -470,15 +476,21 @@ namespace Glass
         // What's behind the glass (0 black .. 1 white: its bright parts, see Brightness); -1 until the first read
         double behind = -1;
 
-        // The glass's milk (the shader: <0 multiplies what's behind by 1 + milk, >0 blends it toward white), pushed just far
-        // enough that the text stays readable over what's behind: white text needs the glass at most ~0.3 bright (dark
-        // appearance), dark text at least ~0.8 (light). Over dark wallpaper nothing changes; over a white page the glass
-        // darkens (or whitens) as much as it must. Clear glass (the slider at 0) is left as the user set it.
+        // The glass's milk (the shader: <0 multiplies what's behind by 1 + milk, >0 blends it toward white). Two layers, as
+        // if stacked: the least that keeps text readable over what's behind (white text needs the glass at most ~0.3
+        // bright in the dark look, dark text at least ~0.8 in the light look), then the slider's own thickness on top.
+        // So the slider always changes it, and even at its minimum white pages don't wash the text out. (It used to take
+        // the larger of the two: over bright apps the slider did nothing, and at 0 the rule was off entirely.)
         public static double Readable(double milk, double behind, bool light)
         {
-            if (Solid || Tint <= 0 || behind < 0) return milk;
-            if (light) return Math.Max(milk, Math.Min(0.92, (0.8 - behind) / Math.Max(1 - behind, 0.01)));
-            return Math.Min(milk, Math.Max(-0.92, 0.3 / Math.Max(behind, 0.01) - 1));
+            if (Solid || behind < 0) return milk;
+            if (light)
+            {
+                double need = Math.Max(0, Math.Min(1, (0.8 - behind) / Math.Max(1 - behind, 0.01)));
+                return need == 0 ? milk : Math.Min(0.92, 1 - (1 - need) * (1 - Math.Max(milk, 0))); // (darkened glass counts as clear here)
+            }
+            double dark = Math.Max(0, 1 - 0.3 / Math.Max(behind, 0.01));
+            return dark == 0 ? milk : Math.Max(-0.92, -(1 - (1 - dark) * (1 + Math.Min(milk, 0)))); // (widgets' slightly light glass too)
         }
 
         // How bright the picture is where it's bright: the 80th percentile of its brightness (a white page with some text is
@@ -524,10 +536,11 @@ namespace Glass
             {
                 double white = Brightness(page(250, 2)), dark = Brightness(page(40, 0));
                 double onWhite = Readable(-0.47, white, false), onDark = Readable(-0.47, dark, false), lightOnBlack = Readable(0.7, 0.02, true);
-                bool ok = white > 0.9 && dark < 0.2 && white * (1 + onWhite) <= 0.31 && onDark == -0.47 && lightOnBlack >= 0.79;
-                Tint = 0;
-                ok &= Readable(-0.05, white, false) == -0.05;
-                return (ok ? "PASS" : "FAIL") + " readable glass: white page " + white.ToString("0.00") + " -> milk " + onWhite.ToString("0.00") + ", dark wallpaper unchanged, light look over black " + lightOnBlack.ToString("0.00");
+                bool ok = white > 0.9 && dark < 0.2 && white * (1 + onWhite) <= 0.31 && Math.Abs(onDark + 0.47) < 1e-9 && lightOnBlack >= 0.79;
+                // the slider still counts over a white page (thicker when it's higher), and at its minimum the text is readable
+                ok &= Readable(-0.8, white, false) < Readable(-0.2, white, false) && white * (1 + Readable(0, white, false)) <= 0.31 && Readable(0, dark, false) == 0
+                    && white * (1 + Readable(0.04, white, false)) <= 0.31 && Readable(0.04, dark, false) == 0.04; // (widgets: slightly light glass)
+                return (ok ? "PASS" : "FAIL") + " readable glass: white page " + white.ToString("0.00") + " -> milk " + onWhite.ToString("0.00") + ", slider counts, minimum readable, dark wallpaper unchanged, light look over black " + lightOnBlack.ToString("0.00");
             }
             finally { Tint = t; Solid = solid; }
         }
@@ -662,7 +675,7 @@ namespace Glass
                 if (CaptureOnce) { brush.ViewportUnits = BrushMappingMode.Absolute; brush.Viewport = new Rect(0, 0, r.Width / dpi, height / dpi); brush.TileMode = TileMode.None; brush.AlignmentY = AlignmentY.Top; } // (pinned to the screen spot it came from, whatever the window's size)
                 RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (SoftwareDraw) Background = brush; // a solid window fades in over the blurred screen, not black
                 double was = behind;
-                if (!Solid && Tint > 0) try { behind = Brightness(bs); } catch (Exception e) { Log.Write(e); } // (only read when the glass can adapt)
+                if (!Solid) try { behind = Brightness(bs); } catch (Exception e) { Log.Write(e); } // (only read when the glass can adapt)
                 if (Math.Abs(behind - was) > 0.03) ApplyLight(); // (darker or lighter glass for what's behind now; same as before: no redraw)
             }
             PlaceGlass();
@@ -1504,7 +1517,8 @@ namespace Glass
             Watchdog.Stop(); // (closing down isn't a freeze)
             try
             {
-                if (!forUpdate) Settings.Set("quit", "1"); // quit on purpose: ModePicker leaves it closed
+                // quit on purpose: ModePicker leaves it closed (retried: a busy file left quit=0, and ModePicker started it again)
+                if (!forUpdate) for (int i = 0; i < 3 && !Settings.TrySetPersisted("quit", "1"); i++) System.Threading.Thread.Sleep(150);
                 ScreenTime.Flush();
                 MinimizeFx.Stop();
                 Taskbar.Restore();

@@ -134,6 +134,9 @@ namespace Glass
         [StructLayout(LayoutKind.Sequential)] public struct GUITHREADINFO { public int cbSize, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public RECT caretRect; }
         [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(int thread, ref GUITHREADINFO info);
         [DllImport("shell32.dll")] public static extern void DragAcceptFiles(IntPtr h, bool accept);
+        // WPF registers its own drop handler on every window; Explorer (not admin) uses that first and Windows blocks it
+        // into admin Glass (the "no" cursor), so it's taken off where the older file drop (WM_DROPFILES) is wanted
+        [DllImport("ole32.dll")] public static extern int RevokeDragDrop(IntPtr h);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int DragQueryFile(IntPtr drop, int i, StringBuilder file, int size);
         [DllImport("shell32.dll")] public static extern bool DragQueryPoint(IntPtr drop, out POINT p);
         [DllImport("shell32.dll")] public static extern void DragFinish(IntPtr drop);

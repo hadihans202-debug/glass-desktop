@@ -135,11 +135,7 @@ namespace Glass
                 byte[] bytes = null;
                 if (src.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || src.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
                 {
-                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-                    var req = (HttpWebRequest)WebRequest.Create(src);
-                    req.Timeout = req.ReadWriteTimeout = 5000;
-                    req.UserAgent = "Glass desktop";
-                    using (var res = req.GetResponse()) using (var s = res.GetResponseStream()) using (var mem = new MemoryStream())
+                    using (var res = Http.Open(src, 5000)) using (var s = res.GetResponseStream()) using (var mem = new MemoryStream())
                     {
                         var buf = new byte[16384]; int got;
                         while ((got = s.Read(buf, 0, buf.Length)) > 0) { mem.Write(buf, 0, got); if (mem.Length > 3 * 1024 * 1024) return null; } // (a contact photo, not a 3 MB+ file)
@@ -166,7 +162,9 @@ namespace Glass
 
         static string LocalPath(string src, string aumid)
         {
-            if (src.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) return new Uri(src).LocalPath;
+            // Never a network path: opening \\host\share makes elevated Glass send the user's NTLM hash, and a dead host stalls the thread
+            if (src.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) { var u = new Uri(src); return u.IsUnc || u.Host.Length > 0 ? null : u.LocalPath; }
+            if (src.StartsWith(@"\\") || src.StartsWith("//")) return null;
             if (Path.IsPathRooted(src)) return src;
             Match m = Regex.Match(src, "^ms-appdata:///(local|roaming|temp)/(.+)$", RegexOptions.IgnoreCase);
             if (!m.Success || aumid == null || aumid.IndexOf('!') < 0) return null;
@@ -185,6 +183,17 @@ namespace Glass
             string c = PhotoIn("<toast><visual><binding><image placement=\"hero\" src=\"h.png\"/></binding></visual></toast>");
             bool ok = a == "https://a.b/c.png?x=1&y=2" && b == "ms-appdata:///local/p.png" && c == null;
             return (ok ? "PASS" : "FAIL") + " notification photo check";
+        }
+
+        // self-check: LocalPath takes a local file and refuses network (UNC) paths
+        public static string LocalPathCheck()
+        {
+            var fails = new List<string>();
+            if (LocalPath(@"C:\Users\a.png", null) != @"C:\Users\a.png") fails.Add("local path");
+            if (LocalPath("file:///C:/Users/a.png", null) != @"C:\Users\a.png") fails.Add("local file uri");
+            foreach (string bad in new[] { @"\\host\s\a.png", "file://host/s/a.png", "//host/s/a.png", @"\\?\UNC\host\s\a.png" })
+                if (LocalPath(bad, null) != null) fails.Add(bad);
+            return fails.Count == 0 ? "PASS notification photo local-path check" : "FAIL notification photo local-path check: " + string.Join(", ", fails);
         }
     }
 }

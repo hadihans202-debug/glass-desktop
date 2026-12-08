@@ -62,13 +62,8 @@ namespace Glass
                     string url = urls[n], which = "calendar " + (n + 1);
                     try
                     {
-                        ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-                        var req = (HttpWebRequest)WebRequest.Create(url);
-                        req.Timeout = req.ReadWriteTimeout = 20000;
-                        req.UserAgent = "Glass desktop";
-                        using (var res = req.GetResponse()) using (var r = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
                         {
-                            string body = r.ReadToEnd();
+                            string body = Http.Get(url, 20000);
                             if (body.IndexOf("BEGIN:VCALENDAR", StringComparison.Ordinal) < 0)
                             {
                                 int seen; lock (lastStatus) lastStatus.TryGetValue(url, out seen);

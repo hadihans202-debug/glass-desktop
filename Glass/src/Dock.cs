@@ -1025,8 +1025,9 @@ namespace Glass
         // The window in DIPs: centred along its screen edge; a side dock along the work area (clear of the menu bar)
         public static Rect Where(int side, double thick, Rect screen, Rect work)
         {
-            if (side == 0) { double w = Math.Min(screen.Width, 1100 * Dock.Unit); return new Rect(screen.Left + (screen.Width - w) / 2, screen.Bottom - thick, w, thick); }
-            double h = Math.Min(work.Height, 1100 * Dock.Unit);
+            // (the whole edge: FitSize shrinks the icons to fit it; capped at 1100 the pill ran past the window's ends)
+            if (side == 0) return new Rect(screen.Left, screen.Bottom - thick, screen.Width, thick);
+            double h = work.Height;
             return new Rect(side < 0 ? screen.Left : screen.Right - thick, work.Top + (work.Height - h) / 2, thick, h);
         }
 
@@ -1104,6 +1105,7 @@ namespace Glass
             SeeThrough.Compose(handle);
             // Files dragged from Explorer: Windows blocks drag-and-drop into admin windows, but lets the older file drop
             // through once these three messages are allowed
+            Native.RevokeDragDrop(handle);
             Native.DragAcceptFiles(handle, true);
             // Windows' shell notices (the taskbar gets these): HSHELL_FLASH = an app wants attention
             int shellMsg = Native.RegisterWindowMessage("SHELLHOOK");
@@ -1231,6 +1233,12 @@ namespace Glass
             if (side == 0) r.Top = r.Bottom - depth;
             else if (side < 0) r.Right = r.Left + depth;
             else r.Left = r.Right - depth;
+            // along the edge: the pill and a little beside it (the window spans the whole edge; the rest of it isn't the dock)
+            double from = V ? Canvas.GetTop(band) : Canvas.GetLeft(band), length = V ? band.Height : band.Width, dpi = Dpi;
+            if (double.IsNaN(from) || length <= 0) return r;
+            int a = (int)Math.Round((from - 12) * dpi), b = (int)Math.Round((from + length + 12) * dpi);
+            if (V) { r.Bottom = Math.Min(r.Bottom, r.Top + b); r.Top = Math.Max(r.Top, r.Top + a); }
+            else { r.Right = Math.Min(r.Right, r.Left + b); r.Left = Math.Max(r.Left, r.Left + a); }
             return r;
         }
 

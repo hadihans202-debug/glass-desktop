@@ -233,15 +233,7 @@ namespace Glass
         // The body, or null when offline / slow / refused
         static string Get(string url)
         {
-            try
-            {
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-                var req = (HttpWebRequest)WebRequest.Create(url);
-                req.Timeout = req.ReadWriteTimeout = 10000;
-                req.UserAgent = "Glass desktop";
-                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-                using (var res = req.GetResponse()) using (var r = new StreamReader(res.GetResponseStream(), Encoding.UTF8)) return r.ReadToEnd();
-            }
+            try { return Http.Get(url, 10000, "Glass desktop", true); } // (the scores feed: compressed, as before)
             catch { return null; }
         }
 

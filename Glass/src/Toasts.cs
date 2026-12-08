@@ -137,7 +137,13 @@ namespace Glass
             if (clsid == "") return false;
             Native.AllowSetForegroundWindow(-1);
             string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
-            return Native.RunAsUser(self, "--toast " + B64(aumid) + " " + B64(send.Args) + " " + (clsid ?? "-") + " " + B64(send.InputId + "\n" + text));
+            string file = Path.Combine(Path.GetTempPath(), "glass-reply-" + Guid.NewGuid().ToString("N") + ".txt");
+            try { File.WriteAllText(file, send.InputId + "\n" + text, new UTF8Encoding(false)); }
+            catch (Exception e) { Log.Write("reply: " + e.Message); return false; }
+            bool ran = Native.RunAsUser(self, "--toast " + B64(aumid) + " " + B64(send.Args) + " " + (clsid ?? "-") + " @" + B64(file));
+            // (the --toast copy deletes it once read; gone within 20 s whatever happens)
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => { System.Threading.Thread.Sleep(ran ? 20000 : 0); try { File.Delete(file); } catch { } });
+            return ran;
         }
 
         static string B64(string s) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(s)); }
@@ -170,7 +176,15 @@ namespace Glass
                     {
                         if (input64 != null) // NOTIFICATION_USER_INPUT_DATA[1] { Key, Value }
                         {
-                            string input = Un64(input64);
+                            string input;
+                            if (input64.StartsWith("@")) // (a file Glass wrote: the reply isn't on the command line)
+                            {
+                                string file = Un64(input64.Substring(1));
+                                if (!Path.GetFileName(file).StartsWith("glass-reply-") || !string.Equals(Path.GetDirectoryName(file).TrimEnd('\\'), Path.GetTempPath().TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return;
+                                input = File.ReadAllText(file, Encoding.UTF8);
+                                try { File.Delete(file); } catch { }
+                            }
+                            else input = Un64(input64);
                             int nl = input.IndexOf('\n');
                             key = Marshal.StringToCoTaskMemUni(input.Substring(0, nl));
                             value = Marshal.StringToCoTaskMemUni(input.Substring(nl + 1));

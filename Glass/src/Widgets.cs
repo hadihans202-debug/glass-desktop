@@ -690,18 +690,11 @@ namespace Glass
     public class WeatherWidget : WidgetWindow
     {
         public override string Key { get { return "weather"; } }
-        // Clicks: the city's name switches to the second city (or asks for one), a day opens its details below, the
-        // rest opens Windows' Weather. No city yet: asks for one.
+        // Clicks: the city's name switches to the second city, a day shows that day up top (again: back to today); both
+        // are handled on the element itself (see Show). The rest opens Windows' Weather. No city yet: asks for one.
         protected override void OnClick()
         {
             if (Settings.Get("weather_city", "").Length == 0) { Weather.AskCity(); return; }
-            for (var hit = InputHitTest(Mouse.GetPosition(this)) as DependencyObject; hit is Visual; hit = VisualTreeHelper.GetParent(hit))
-            {
-                var fe = hit as FrameworkElement;
-                if (fe == null || fe.Tag == null) continue;
-                if ("city".Equals(fe.Tag)) { if (Settings.Get("weather_city2", "").Length == 0) Weather.AskCity(1); else ShowCity(1 - slot); return; }
-                if (fe.Tag is int) { int i = (int)fe.Tag; openDay = openDay == i ? -1 : i; if (shown != null) Show(shownCity, shown); return; }
-            }
             Catalog.Open("msnweather:");
         }
         protected override List<GlassMenu.Row> MenuRows()
@@ -713,7 +706,6 @@ namespace Glass
             return rows;
         }
         int slot, openDay = -1; // the city shown (0 or the second, 1); the day whose details are open
-        Weather.Report shown; string shownCity;
         public void ShowCity(int s) { slot = s; openDay = -1; Refresh(); }
         public static WeatherWidget Current;
         readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMinutes(30) };
@@ -742,7 +734,7 @@ namespace Glass
                     // Offline (e.g. right after sign-in, before Wi-Fi): say so and try again in 2 minutes, not 30
                     tick.Interval = TimeSpan.FromMinutes(r != null ? 30 : 2);
                     if (asked != slot) return; // (switched meanwhile)
-                    if (r != null) { if (slot == 0) Weather.Keep(r); shown = r; shownCity = city; Show(city, r); } // (the menu bar keeps the first city)
+                    if (r != null) { if (slot == 0) Weather.Keep(r); Show(city, r); } // (the menu bar keeps the first city)
                     else if (Body.Children.Count == 0) { Body.Children.Add(Header("Weather")); Body.Children.Add(Text(city + ": weather unavailable", 14, Theme.Primary, FontWeights.Normal)); }
                 }));
             });
@@ -763,13 +755,15 @@ namespace Glass
         void Show(string city, Weather.Report r)
         {
             Body.Children.Clear();
+            int d = openDay > 0 && openDay < r.High.Length ? openDay : 0; // the day shown up top: today, or the forecast day clicked
+            int code = d == 0 ? r.Code : r.Codes[d];
             var top = new DockPanel();
-            var big = Text(r.Temp + "°", 44, Theme.Primary, FontWeights.Light);
+            var big = Text((d == 0 ? r.Temp : r.High[d]) + "°", 44, Theme.Primary, FontWeights.Light);
             big.Margin = new Thickness(-2, -8, 0, -4);
             DockPanel.SetDock(big, System.Windows.Controls.Dock.Left);
             top.Children.Add(big);
-            top.Children.Add(new WeatherIcon { Code = r.Code, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center });
-            var name = new StackPanel { Orientation = Orientation.Horizontal, Tag = "city", Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left };
+            top.Children.Add(new WeatherIcon { Code = code, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center });
+            var name = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left };
             name.Children.Add(Text(city, 14, Theme.Primary, FontWeights.SemiBold));
             if (Settings.Get("weather_city2", "").Length > 0) // which of the two cities (click the name to switch)
             {
@@ -777,9 +771,11 @@ namespace Glass
                 dots.Margin = new Thickness(8, 2, 0, 0);
                 name.Children.Add(dots);
             }
+            // (handled here, not in OnClick: the window's drag/open handler never sees it. One city: nothing to switch to)
+            name.MouseLeftButtonDown += (s, e) => { e.Handled = true; if (Settings.Get("weather_city2", "").Length > 0) ShowCity(1 - slot); else Weather.AskCity(1); }; // (one city: add a second)
             Body.Children.Add(name);
             Body.Children.Add(top);
-            Body.Children.Add(Text(Weather.Describe(r.Code) + "   H:" + r.High[0] + "°  L:" + r.Low[0] + "°", 12.5, Theme.Secondary, FontWeights.Normal));
+            Body.Children.Add(Text((d == 0 ? "" : DateTime.Today.AddDays(d).ToString("dddd", CultureInfo.CurrentCulture) + "  \u00B7  ") + Weather.Describe(code) + "   H:" + r.High[d] + "°  L:" + r.Low[d] + "°", 12.5, Theme.Secondary, FontWeights.Normal));
             // The glass takes the sky's colour at the city's time of day; rain due within the hour gets a line (and the Now Bar says it once)
             DateTime cityNow = DateTime.UtcNow + r.Offset;
             TimeSpan rise, set;
@@ -790,7 +786,7 @@ namespace Glass
                 var line = Text("☂  " + Weather.RainLine(rain), 12.5, Theme.Primary, FontWeights.SemiBold);
                 line.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI Symbol");
                 line.Margin = new Thickness(0, 4, 0, 0);
-                Body.Children.Add(line);
+                if (d == 0) Body.Children.Add(line);
                 if (!rainTold && slot == 0 && NowBar.Current != null) NowBar.Current.Rain(Weather.RainLine(rain)); // (rain in the other city isn't news here)
                 rainTold = true;
                 tick.Interval = TimeSpan.FromMinutes(5); // (keeps the minutes current while it's coming)
@@ -798,8 +794,8 @@ namespace Glass
             else if (r.WetNow < 0.1) rainTold = false; // the spell is over (or never came): the next one is told again
             var more = Text("Feels " + r.Feels + "°   UV " + r.Uv + (r.Aqi >= 0 ? "   AQI " + r.Aqi + " " + Weather.AirWord(r.Aqi) : ""), 12, Theme.Secondary, FontWeights.Normal);
             more.Margin = new Thickness(0, 4, 0, 0);
-            Body.Children.Add(more);
-            if (r.Sunrise.Length > 0) Body.Children.Add(Text("Sunrise " + r.Sunrise + "   Sunset " + r.Sunset, 12, Theme.Secondary, FontWeights.Normal));
+            if (d == 0) Body.Children.Add(more); // (now-only lines: a forecast day shows its own below)
+            if (d == 0 && r.Sunrise.Length > 0) Body.Children.Add(Text("Sunrise " + r.Sunrise + "   Sunset " + r.Sunset, 12, Theme.Secondary, FontWeights.Normal));
             var days = new UniformGrid { Columns = 4, Margin = new Thickness(0, 12, 0, 0) };
             for (int i = 1; i < Math.Min(5, r.High.Length); i++)
             {
@@ -809,21 +805,23 @@ namespace Glass
                 ds.FontFamily = new FontFamily("Segoe UI Symbol");
                 var dt = Text(r.High[i] + "° " + r.Low[i] + "°", 11.5, Theme.Primary, FontWeights.Normal);
                 foreach (TextBlock tb in new[] { dn, ds, dt }) { tb.HorizontalAlignment = HorizontalAlignment.Center; col.Children.Add(tb); }
-                days.Children.Add(new Border { Child = col, Tag = i, CornerRadius = new CornerRadius(8), Padding = new Thickness(0, 3, 0, 4), Background = i == openDay ? Theme.Fill : Brushes.Transparent });
+                var cell = new Border { Child = col, CornerRadius = new CornerRadius(8), Padding = new Thickness(0, 3, 0, 4), Background = i == d ? Theme.Fill : Brushes.Transparent };
+                int day = i;
+                cell.MouseLeftButtonDown += (s, e) => { e.Handled = true; openDay = openDay == day ? -1 : day; Show(city, r); };
+                days.Children.Add(cell);
             }
             Body.Children.Add(days);
-            if (openDay > 0 && openDay < r.High.Length) Body.Children.Add(DayDetails(r, openDay));
+            if (d > 0) Body.Children.Add(DayDetails(r, d));
         }
 
-        // A day's details under the forecast: its weather, rain chance, wind, sun, and the temperature through the day
+        // A day's details under the forecast (its name, weather and H/L are up top): rain chance, wind, sun, and the temperature through the day
         FrameworkElement DayDetails(Weather.Report r, int i)
         {
             var box = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
-            box.Children.Add(Text(DateTime.Today.AddDays(i).ToString("dddd", CultureInfo.CurrentCulture) + "  \u00B7  " + Weather.Describe(r.Codes[i]), 13, Theme.Primary, FontWeights.SemiBold));
-            string line = "H:" + r.High[i] + "\u00B0  L:" + r.Low[i] + "\u00B0";
-            if (r.RainChance != null && i < r.RainChance.Length) line += "   Rain " + r.RainChance[i] + "%";
-            if (r.Wind != null && i < r.Wind.Length) line += "   Wind " + r.Wind[i] + " km/h";
-            box.Children.Add(Text(line, 12, Theme.Secondary, FontWeights.Normal));
+            string line = "";
+            if (r.RainChance != null && i < r.RainChance.Length) line += "Rain " + r.RainChance[i] + "%   ";
+            if (r.Wind != null && i < r.Wind.Length) line += "Wind " + r.Wind[i] + " km/h";
+            if (line.Length > 0) box.Children.Add(Text(line.Trim(), 12, Theme.Secondary, FontWeights.Normal));
             if (r.Rises != null && i < r.Rises.Length && r.Rises[i].Length > 0) box.Children.Add(Text("Sunrise " + r.Rises[i] + "   Sunset " + r.Sets[i], 12, Theme.Secondary, FontWeights.Normal));
             if (r.Hours == null || r.Hours.Length == 0) return box;
             var hours = new UniformGrid { Columns = 6, Margin = new Thickness(0, 8, 0, 0) };
@@ -946,8 +944,6 @@ namespace Glass
             public DateTime[] Hours; public int[] HourTemps, HourCodes;  // hourly, the city's clock, from today 00:00
         }
 
-        static Weather() { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } // TLS 1.2
-
         // The last report (the widget's or the menu bar's), so the other one doesn't ask again
         public static Report Last;
         public static DateTime LastAt;
@@ -958,12 +954,8 @@ namespace Glass
 
         static Dictionary<string, object> Get(string url)
         {
-            using (var wc = new WebClient { Encoding = Encoding.UTF8 })
-            {
-                wc.Headers[HttpRequestHeader.UserAgent] = "Glass-desktop-widget";
-                string json = wc.DownloadString(url);
-                return new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
-            }
+            string json = Http.Get(url, 10000, "Glass-desktop-widget");
+            return new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
         }
 
         static string Num(double d) { return d.ToString("0.####", CultureInfo.InvariantCulture); }

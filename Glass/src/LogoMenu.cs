@@ -40,8 +40,7 @@ namespace Glass
             d.Add(Item("\uE711", IconColors.Orange, "Force Quit…", "Ctrl+Alt+Esc", () => After(250, Glass.ForceQuit.Open))); // (its panel opens once this menu has closed)
             d.Add(Item("\uE72E", IconColors.Teal, "Lock Screen", "Win+L", () => Native.LockWorkStation()));
             d.Add(Item("\uE748", IconColors.Purple, "Log Out…", null, () => After(250, () => PowerSheet.Show(PowerSheet.Kind.LogOut))));
-            d.Add(Dropdown.Line());
-            d.Add(PowerRow());
+            d.Add(PowerRow()); // (its own line on top: the hover caption takes the line's place)
         }
 
         // ---- the card: a laptop in a rounded square, its name, "Windows 11 · up 3 h · Glass b30", About ›
@@ -63,7 +62,7 @@ namespace Glass
             dp.Children.Add(square);
             dp.Children.Add(about);
             dp.Children.Add(text);
-            var card = new Border { CornerRadius = new CornerRadius(12), Background = Theme.Fill, Padding = new Thickness(8), Margin = new Thickness(2, 2, 2, 6), Child = dp, Cursor = Cursors.Hand };
+            var card = new Border { CornerRadius = new CornerRadius(12), Background = Theme.Fill, Padding = new Thickness(8), Margin = new Thickness(2, 4, 2, 6), Child = dp, Cursor = Cursors.Hand }; // (4 above: 12 px from the glass, like the bottom)
             Theme.Hover(card, Theme.Fill);
             card.MouseLeftButtonUp += (s, e) =>
             {
@@ -373,6 +372,7 @@ namespace Glass
 
         // The Recent page (slid in): every kept item with its icon and folder; letters filter it, Backspace takes one off
         static string filter = "";
+        internal static void RecentFill(Dropdown d) { RecentPage(d); } // (MenuCheck)
         static void RecentPage(Dropdown d)
         {
             d.PageKeys = k =>
@@ -412,17 +412,27 @@ namespace Glass
         static FrameworkElement PowerRow()
         {
             var caption = Dropdown.Text("", 11, Theme.Secondary, false);
+            var line = Dropdown.Line();
+            Action<string> say = t => { caption.Text = t; line.Opacity = string.IsNullOrEmpty(t) ? 1 : 0; }; // (the caption takes the line's place; a property-change hook here was never removed and kept each menu alive)
             caption.HorizontalAlignment = HorizontalAlignment.Center;
             caption.Height = 16; // (kept: the menu doesn't change height as the mouse moves)
             var g = new UniformGrid { Columns = 3, Margin = new Thickness(24, 2, 24, 0) };
-            g.Children.Add(Button("\uE708", "Sleep", false, false, caption, () => { Dropdown.CloseAll(); After(300, Sleep); }, null));
-            g.Children.Add(Button(staged ? "\uE895" : "\uE72C", staged ? "Update and restart" : "Restart", true, false, caption,
+            g.Children.Add(Button("\uE708", "Sleep", false, false, say, () => { Dropdown.CloseAll(); After(300, Sleep); }, null));
+            g.Children.Add(Button(staged ? "\uE895" : "\uE72C", staged ? "Update and restart" : "Restart", true, false, say,
                 () => PowerSheet.Show(PowerSheet.Kind.Restart, true), staged ? (Action)(() => PowerSheet.Show(PowerSheet.Kind.Restart, false)) : null));
-            g.Children.Add(Button("\uE7E8", staged ? "Update and shut down" : "Shut Down", true, true, caption,
+            g.Children.Add(Button("\uE7E8", staged ? "Update and shut down" : "Shut Down", true, true, say,
                 () => PowerSheet.Show(PowerSheet.Kind.ShutDown, true), staged ? (Action)(() => PowerSheet.Show(PowerSheet.Kind.ShutDown, false)) : null));
-            var stack = new StackPanel { Margin = new Thickness(0, 0, 0, 2) };
+            // The separator above the buttons, and the hover caption in its place: the line shows at rest, the caption ("Restart",
+            // "Restarting…") replaces it. (Below the buttons its empty line made the bottom padding twice the top, and a shown
+            // caption sat 12 px from the edge; above them it left an empty band.)
+            line.Margin = new Thickness(10, 0, 10, 0);
+            line.VerticalAlignment = VerticalAlignment.Center;
+            var band = new Grid { Height = 16, Margin = new Thickness(0, 2, 0, 2) };
+            band.Children.Add(line);
+            band.Children.Add(caption);
+                        var stack = new StackPanel { Margin = new Thickness(0, 0, 0, 4) };
+            stack.Children.Add(band);
             stack.Children.Add(g);
-            stack.Children.Add(caption);
             return stack;
         }
 
@@ -430,7 +440,7 @@ namespace Glass
         static Action perfRing; // (CcPerf: fills the Restart ring once, doing nothing at the end)
 
         // plain: a right-click's action (the update skipped), null: right-click does nothing
-        static FrameworkElement Button(string glyph, string name, bool hold, bool red, TextBlock caption, Action run, Action plain)
+        static FrameworkElement Button(string glyph, string name, bool hold, bool red, Action<string> say, Action run, Action plain)
         {
             const double D = 40, T = 3;
             var circle = new Ellipse { Fill = red ? IconColors.Brush(IconColors.Red) : Theme.FillHover };
@@ -440,8 +450,8 @@ namespace Glass
             grid.Children.Add(icon);
             Motion.SpringPress(grid);
             string label = hold ? name + " \u00B7 hold" : name;
-            grid.MouseEnter += (s, e) => caption.Text = plain != null ? label + " (right-click: no update)" : label;
-            grid.MouseLeave += (s, e) => caption.Text = "";
+            grid.MouseEnter += (s, e) => say(plain != null ? label + " (right-click: no update)" : label);
+            grid.MouseLeave += (s, e) => say("");
             if (!hold)
             {
                 grid.MouseLeftButtonUp += (s, e) => { e.Handled = true; Safe(run); };
@@ -456,7 +466,7 @@ namespace Glass
             Action<bool, Action> start = (act, what) =>
             {
                 armed = true;
-                caption.Text = name + "…";
+                say(name + "…");
                 var a = new DoubleAnimation(len, 0, TimeSpan.FromMilliseconds(HoldMs));
                 a.Completed += (s, e) => { if (!armed) return; armed = false; ring.BeginAnimation(Shape.StrokeDashOffsetProperty, null); ring.StrokeDashOffset = len; if (act) { Dropdown.CloseAll(); After(250, what); } };
                 ring.BeginAnimation(Shape.StrokeDashOffsetProperty, a);
@@ -465,7 +475,7 @@ namespace Glass
             {
                 if (!armed) return;
                 armed = false;
-                caption.Text = label;
+                say(label);
                 ring.BeginAnimation(Shape.StrokeDashOffsetProperty, new DoubleAnimation(len, TimeSpan.FromMilliseconds(160)) { EasingFunction = Motion.Standard }); // (the ring empties again)
             };
             grid.MouseLeftButtonDown += (s, e) => { e.Handled = true; grid.CaptureMouse(); start(true, run); };

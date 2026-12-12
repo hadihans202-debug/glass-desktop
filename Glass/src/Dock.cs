@@ -627,7 +627,8 @@ namespace Glass
             else if (it != null && it.Kind == DockKind.App && it.Wins.Count > 0 && (now - springSince).TotalSeconds >= 1)
             {
                 springSince = DateTime.MaxValue; // once per hover
-                Glass.Windows.Activate(it.Wins[0].Handle);
+                AppWindow sw = it.Wins.FirstOrDefault(aw => !aw.Hidden); // (never a tray-hidden one: shown from outside it froze, and a hover doesn't start apps)
+                if (sw != null) Glass.Windows.Activate(sw.Handle);
             }
         }
 
@@ -785,8 +786,8 @@ namespace Glass
         // A preview was clicked: that window comes forward (flying out of the dock if it was minimized)
         public void Open(DockItem it, AppWindow w)
         {
-            if (Native.IsIconic(w.Handle) && MinimizeFx.Enabled) MinimizeFx.RestoreFromDock(w.Handle, IconRect(it));
-            else Glass.Windows.Activate(w.Handle);
+            if (!w.Hidden && Native.IsIconic(w.Handle) && MinimizeFx.Enabled) MinimizeFx.RestoreFromDock(w.Handle, IconRect(it)); // (minimized, then hidden to the tray: the tray's way, not the genie)
+            else Glass.Windows.Activate(w.Handle, w.Hidden); // (a tray-hidden one comes back as from the icon: Core.cs)
         }
 
         // A window flashed (Windows' "needs attention", like an orange taskbar button): its app bounces, macOS-style
@@ -1824,6 +1825,7 @@ namespace Glass
         static MenuWindow current;
         internal static void PerfPress(Key k) { if (current != null) current.Press(k); } // (CcPerf's menu run)
         public static string Check() { return MenuWindow.Check(); } // (self-check: submenu pages, breadcrumb, filter, keys)
+        internal static Tuple<FrameworkElement, double> Sample() { return MenuWindow.Sample(); } // (MenuCheck: a typical app menu, laid out off screen)
         public static string NextApp; // the app the next menu belongs to (the Dock sets it): its glass takes the app's colour
         public static bool IsOpen { get { return current != null; } }
 
@@ -1897,7 +1899,7 @@ namespace Glass
             sealed class Page
             {
                 public string Title, Crumbs;
-                public readonly StackPanel Rows = new StackPanel { Margin = new Thickness(5) };
+                public readonly StackPanel Rows = new StackPanel { Margin = new Thickness(5, 8, 5, 8) }; // (8 above and below: text 14 px from the glass's edge, MenuCheck)
                 public readonly DockPanel View = new DockPanel { Background = Brushes.Transparent, LastChildFill = true };
                 public readonly List<Border> Keys = new List<Border>();
                 public readonly TranslateTransform Move = new TranslateTransform();
@@ -1908,6 +1910,27 @@ namespace Glass
             }
 
             public MenuWindow(List<Row> rows, Point anchor, bool above, bool left) : this() { Load(rows, anchor, above, left); }
+
+            // A typical app menu with long names (MenuCheck measures its main page against the menu's padded edge)
+            internal static Tuple<FrameworkElement, double> Sample()
+            {
+                ImageSource icon = Icons.Get(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), 32);
+                var rows = new List<Row>
+                {
+                    Row.Header(icon, "An application with a very long name that runs on", "3 windows · 1.2 GB"),
+                    Row.Title("Windows"),
+                    new Row("Show All Windows\tCtrl+Alt+W", () => { }),
+                    new Row("A very long window title that goes on and on, well past the edge of the menu", () => { }),
+                    Row.Line,
+                    new Row("Recent", new List<Row> { new Row("Report.docx", () => { }) }),
+                    Row.Buttons(new[] { new Row("Hide", () => { }), new Row("Quit", () => { }) }),
+                    Row.Line,
+                    new Row("Quit\tAlt+F4", () => { }) { Danger = true },
+                };
+                var w = new MenuWindow(rows, new Point(100, 100), false, false);
+                try { return Tuple.Create((FrameworkElement)w.open[0].View, w.W); }
+                finally { w.closing = true; w.Close(); }
+            }
 
             // The window itself, once
             public MenuWindow()
@@ -2114,7 +2137,7 @@ namespace Glass
             // "‹  App › Recent": the chevron (and the whole header) goes back; the typed filter shows on the right
             FrameworkElement Header(Page pg)
             {
-                var head = new DockPanel { Height = 32, Margin = new Thickness(5, 5, 5, 0), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+                var head = new DockPanel { Height = 32, Margin = new Thickness(5, 7, 5, 0), Background = Brushes.Transparent, Cursor = Cursors.Hand };
                 DockPanel.SetDock(head, System.Windows.Controls.Dock.Top);
                 var back = new TextBlock { Text = "", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 12, Foreground = Theme.Primary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(9, 0, 8, 0) };
                 head.Children.Add(back);
@@ -2321,10 +2344,10 @@ namespace Glass
                     g.Children.Add(img);
                 }
                 var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                text.Children.Add(new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 220 });
+                text.Children.Add(new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, TextTrimming = TextTrimming.CharacterEllipsis, HorizontalAlignment = HorizontalAlignment.Left, MaxWidth = 220 });
                 if (!string.IsNullOrEmpty(r.Detail))
                 {
-                    var detail = new TextBlock { Text = r.Detail, FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 1, 0, 0) };
+                    var detail = new TextBlock { Text = r.Detail, FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 1, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
                     text.Children.Add(detail);
                     Func<string> later = r.DetailLater;
                     if (later != null) System.Threading.ThreadPool.QueueUserWorkItem(_ =>

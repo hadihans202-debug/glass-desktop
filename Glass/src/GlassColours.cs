@@ -116,6 +116,22 @@ namespace Glass
         // one (two glides fought, and an instant set within 250 ms was overwritten). One frame loop that ends with the glide
         static readonly Dictionary<System.Windows.Media.Effects.ShaderEffect, Tuple<EventHandler, System.Windows.Media.Media3D.Point4D>> glides =
             new Dictionary<System.Windows.Media.Effects.ShaderEffect, Tuple<EventHandler, System.Windows.Media.Media3D.Point4D>>();
+        // One frame of a glide. The last lands exactly on to: a + (b - a) * 1 can miss it by a rounding error, and then the next
+        // Glide to the same colour started a new glide (the Now Bar card's glass, tinted every 100 ms, never stopped redrawing)
+        static System.Windows.Media.Media3D.Point4D GlideAt(System.Windows.Media.Media3D.Point4D from, System.Windows.Media.Media3D.Point4D to, double t)
+        {
+            if (t >= 1) return to;
+            double p = 1 - Math.Pow(1 - t, 3);
+            Func<double, double, double> l = (a, b) => a + (b - a) * p;
+            return new System.Windows.Media.Media3D.Point4D(l(from.X, to.X), l(from.Y, to.Y), l(from.Z, to.Z), l(from.W, to.W));
+        }
+        internal static string GlideCheck()
+        {
+            var from = new System.Windows.Media.Media3D.Point4D(0.1, 0.7, 0.3, 0.05); var to = new System.Windows.Media.Media3D.Point4D(0.3, 0.1, 0.9, 0.12);
+            bool ok = GlideAt(from, to, 1) == to && GlideAt(from, to, 1.2) == to && GlideAt(from, to, 0) == from;
+            return (ok ? "PASS" : "FAIL") + " glass tint glide: its last frame is exactly the colour asked for";
+        }
+
         public static void Glide(System.Windows.Media.Effects.ShaderEffect glass, DependencyProperty tint, System.Windows.Media.Media3D.Point4D to, double ms)
         {
             Tuple<EventHandler, System.Windows.Media.Media3D.Point4D> running;
@@ -133,9 +149,8 @@ namespace Glass
             {
                 TimeSpan now = ((System.Windows.Media.RenderingEventArgs)e).RenderingTime;
                 if (!began.HasValue) began = now;
-                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms), p = 1 - Math.Pow(1 - t, 3);
-                Func<double, double, double> l = (a, b) => a + (b - a) * p;
-                glass.SetValue(tint, new System.Windows.Media.Media3D.Point4D(l(from.X, to.X), l(from.Y, to.Y), l(from.Z, to.Z), l(from.W, to.W)));
+                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms);
+                glass.SetValue(tint, GlideAt(from, to, t));
                 if (t >= 1) Stop(glass);
             };
             glides[glass] = Tuple.Create(frame, to);

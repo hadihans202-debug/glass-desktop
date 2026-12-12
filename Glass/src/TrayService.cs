@@ -502,21 +502,48 @@ namespace Glass
 
         // What the menu bar shows: one icon per app. Windows' own icons are left out (the bar and Control Center
         // already have volume, network and security), except "Safely Remove Hardware" for USB drives.
+        // Self-check: one icon per app, its newest live one, in the place the app first took; a dead one never shown
+        internal static string ShownCheck()
+        {
+            var a = new System.Windows.Interop.HwndSource(new System.Windows.Interop.HwndSourceParameters("shown check a") { Width = 1, Height = 1, WindowStyle = 0 });
+            var b = new System.Windows.Interop.HwndSource(new System.Windows.Interop.HwndSourceParameters("shown check b") { Width = 1, Height = 1, WindowStyle = 0 });
+            var img = BitmapSource.Create(1, 1, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, new byte[4], 4);
+            Func<IntPtr, string, string, TrayIcon> make = (h, exe, tip) => new TrayIcon { Hwnd = h, Id = 77, Pid = 4, Exe = exe, Tip = tip, Image = img };
+            var made = new[] {
+                make(a.Handle, "C:\\check\\one.exe", "one old"), make(b.Handle, "C:\\check\\two.exe", "two"),
+                make(a.Handle, "C:\\check\\one.exe", "one new"), make(new IntPtr(0x7FFFFFF0), "C:\\check\\one.exe", "one dead") };
+            made[2].Id = 78; made[3].Id = 79;
+            try
+            {
+                Icons.AddRange(made);
+                var mine = Shown.Where(i => (i.Exe ?? "").StartsWith("C:\\check\\")).Select(i => i.Tip).ToList();
+                string got = string.Join(", ", mine);
+                return (got == "one new, two" ? "PASS" : "FAIL") + " menu bar tray icons: newest live icon per app, in its first place (" + got + ")";
+            }
+            finally { foreach (var i in made) Icons.Remove(i); a.Dispose(); b.Dispose(); }
+        }
+
+        static readonly Dictionary<string, int> firstSeen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); // (the order apps' icons first came)
         public static List<TrayIcon> Shown
         {
             get
             {
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var list = new List<TrayIcon>();
+                // one per app: its newest live icon (a killed instance's leftover showed a stale mode; an icon whose window is
+                // gone is never shown), in the place the app first took (a restarted app keeps its spot instead of moving last)
+                var newest = new Dictionary<string, TrayIcon>(StringComparer.OrdinalIgnoreCase);
+                var order = new List<string>();
                 foreach (TrayIcon i in Icons)
                 {
-                    if (i.Hidden || i.Image == null || i.Pid == Self) continue;
+                    if (i.Hidden || i.Image == null || i.Pid == Self || !Native.IsWindow(i.Hwnd)) continue;
                     string file = System.IO.Path.GetFileName(i.Exe ?? "").ToLowerInvariant();
                     bool windows = file == "explorer.exe" || file == "securityhealthsystray.exe" || file == "";
-                    if (windows) { if (i.Tip.StartsWith("Safely Remove", StringComparison.OrdinalIgnoreCase)) list.Add(i); continue; }
-                    if (seen.Add(i.Exe)) list.Add(i);
+                    if (windows && !i.Tip.StartsWith("Safely Remove", StringComparison.OrdinalIgnoreCase)) continue;
+                    string key = windows ? "\\" + i.Key : i.Exe; // (each "Safely Remove" its own)
+                    if (!newest.ContainsKey(key)) order.Add(key);
+                    newest[key] = i;
+                    if (!firstSeen.ContainsKey(key)) firstSeen[key] = firstSeen.Count;
                 }
-                return list;
+                return order.OrderBy(k => firstSeen[k]).Select(k => newest[k]).ToList();
             }
         }
 

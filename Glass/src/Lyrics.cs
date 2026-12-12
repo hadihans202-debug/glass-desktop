@@ -98,7 +98,7 @@ namespace Glass
         static string File(string key)
         {
             ulong h = 14695981039346656037;
-            foreach (char c in key) { h ^= c; h *= 1099511628211; }
+            foreach (char c in "2|" + key) { h ^= c; h *= 1099511628211; } // (2: the lookups got better, "(feat. ...)" dropped: older "none" answers are asked again)
             return Path.Combine(Dir, h.ToString("x16") + ".lrc");
         }
 

@@ -125,6 +125,9 @@ namespace Glass
             Dropdown.Toggle("cc", null, Width, Fill, from);
         }
 
+        // (MenuCheck: Control Center with one tile unfolded, or none)
+        internal static void FillOpen(Dropdown d, string key) { string was = open; open = key; try { Fill(d); } finally { open = was; } }
+
         static void Fill(Dropdown d)
         {
             placed.Clear(); unfolded.Clear(); extras.Clear(); display = null; shownIn = d;
@@ -161,8 +164,7 @@ namespace Glass
             {
                 var edit = Mover(Pill("Edit Controls", false, () => Change(d, () => { editing = true; open = null; })), "~edit");
                 edit.HorizontalAlignment = HorizontalAlignment.Center;
-                edit.Margin = new Thickness(0, 0, 0, 2);
-                d.Add(edit);
+                d.Add(edit); // (no margin below: it ends 10 px from the glass, the tiles start 8 from the top, MenuCheck)
             }
         }
 

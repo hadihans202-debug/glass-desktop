@@ -24,7 +24,7 @@ namespace Glass
     {
         // ---------------------------------------------------------- this build (filled in at install time)
 
-        public const string Build = "b31";
+        public const string Build = "b32";
 
         class Light { public string Glyph, Title, Text, Button; public Color Tint; public Action Run; }
 
@@ -32,32 +32,31 @@ namespace Glass
         {
             return new[]
             {
-                new Light { Glyph = "", Tint = Color.FromRgb(10, 132, 255), Title = "A new menu bar", Button = "Show me",
-                    Text = "Floating pills, six looks, your own icons and clock, a 5-bar battery", Run = () => SettingsWindow.Open("Menu Bar") },
-                new Light { Glyph = "", Tint = Color.FromRgb(255, 159, 10), Title = "Colourful live activities", Button = "Show me",
-                    Text = "Each activity glows in its own colour; two at once split into bubbles", Run = () => SettingsWindow.Open("Live Activities") },
-                new Light { Glyph = "", Tint = Color.FromRgb(48, 209, 88), Title = "Your own lyrics", Button = "Set up",
-                    Text = "Add a lyrics folder, script or server, synced to the song", Run = () => SettingsWindow.Open("Live Activities") },
+                new Light { Glyph = "", Tint = Color.FromRgb(10, 132, 255), Title = "Status icons your way", Button = "Show me",
+                    Text = "One button for Control Center, or each icon opening its own menu", Run = () => SettingsWindow.Open("Menu Bar") },
+                new Light { Glyph = "", Tint = Color.FromRgb(255, 159, 10), Title = "A calmer song pill", Button = "Show me",
+                    Text = "Just the cover and bars; the title shows on a new song or hover", Run = () => SettingsWindow.Open("Live Activities") },
+                new Light { Glyph = "", Tint = Color.FromRgb(48, 209, 88), Title = "Minimized windows in Mission Control", Button = "Got it",
+                    Text = "A shelf above the Dock; click one to bring it back", Run = () => { } },
             };
         }
 
         static readonly string[] New =
         {
-            "Menu bar: floating pills like the mock, with Light, Outlined, Bubbles, Album and No-background looks",
-            "Menu bar: choose each icon's style and every part of the date and time",
-            "Song pill: album cover, title and an equaliser in the album's colours",
-            "Live activities: calls with voice levels, timers, recording, downloads, charging, meetings, mic/camera, Focus, game mode",
-            "Lyrics: your own folder, script or server, plus more free sources",
-            "Scroll over the sound icon to change the volume",
+            "Menu bar: thinner (32 px), pills closer to the screen edges, a soft highlight on hover and press",
+            "Status icons: One button (opens Control Center) or Separate with a Control Center button",
+            "Song pill: tiny at rest, grows for 3 s on a new song, full player on click",
+            "Mission Control: a shelf of minimized windows",
+            "Desktop widgets keep even 12 px gaps and glide when a card changes size",
         };
 
         static readonly string[] Fixes =
         {
-            "Apps grid and Mission Control reopen in milliseconds and no longer pile up memory",
-            "Minimize and restore follow one smooth path, mirrored",
-            "F6 takes a screenshot everywhere again, Chrome included",
-            "The Games key box stays open until you save",
-            "Copied passwords never show on screen",
+            "Graphics memory no longer climbs while the music card is open (it reached 8 GB in b31)",
+            "Discord and other tray apps come back from the Dock",
+            "Sound sliders are visible in light mode; menus no longer touch their edges",
+            "The music card's corners and shadow are clean",
+            "The ModePicker tray icon follows the power mode",
         };
 
         // ---------------------------------------------------------- when to show

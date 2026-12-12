@@ -295,7 +295,10 @@ namespace Glass
         // way): the sites list the song without it (only the song's title: on the site's side it would also cut the artist after it)
         internal static string Bare(string title)
         {
-            return Regex.Replace(title ?? "", @"\s[-\u2013\u2014]\s[^-\u2013\u2014]*\b(remaster(ed)?|live|edit|remix|mix|version|mono|stereo|acoustic|\d{4})\b[^-\u2013\u2014]*$", "", RegexOptions.IgnoreCase);
+            string t = Regex.Replace(title ?? "", @"\s*[\(\[](?i:feat\.?|ft\.?|featuring)\s[^\)\]]*[\)\]]", "");
+            // "(with Swae Lee)": a lowercase "with" and only capitalised names after it ("(With Me)" is part of the title)
+            t = Regex.Replace(t, @"\s*[\(\[]with\s+\p{Lu}[^\s\)\]]*(\s+(&|and|x|,)?\s*\p{Lu}[^\s\)\]]*)*[\)\]]", "").Trim(); // (" (feat. The Weeknd)": the sites list the song without it)
+            return Regex.Replace(t, @"\s[-\u2013\u2014]\s[^-\u2013\u2014]*\b(remaster(ed)?|live|edit|remix|mix|version|mono|stereo|acoustic|\d{4})\b[^-\u2013\u2014]*$", "", RegexOptions.IgnoreCase);
         }
 
         // Every word of the title, and one of the artist's (when it has any), is in what the site shows. Your folder (all): every word
@@ -487,7 +490,7 @@ namespace Glass
             if (sp == null || sp.Count != 4 || sp[0].Text != "One line" || sp[0].At != TimeSpan.FromSeconds(6) || sp[3].At >= TimeSpan.FromSeconds(95)) bad.Add("plain spread");
             if (!Same("Blinding Lights (feat. X) The Weeknd", "Blinding Lights", "The Weeknd") || Same("Blinding", "Blinding Lights", "The Weeknd")) bad.Add("matching");
             if (!Same("Here Comes the Sun The Beatles", "Here Comes the Sun - Remastered 2009", "The Beatles") || !Same("Wonderwall Oasis", "Wonderwall - Live at Knebworth", "Oasis")
-                || !Same("Self Control Frank Ocean", "Self Control", "Frank Ocean") || Bare("Rock - Paper") != "Rock - Paper" || !Same("Here Comes the Sun - Remastered 2009 The Beatles", "Here Comes the Sun - Remastered 2009", "The Beatles")) bad.Add("remaster / live titles");
+                || !Same("Self Control Frank Ocean", "Self Control", "Frank Ocean") || Bare("Rock - Paper") != "Rock - Paper" || Bare("Hold On (With Me)") != "Hold On (With Me)" || Bare("Sunflower (with Swae Lee)") != "Sunflower" || Bare("My Only Vice (feat. Someone)") != "My Only Vice" || !Same("Here Comes the Sun - Remastered 2009 The Beatles", "Here Comes the Sun - Remastered 2009", "The Beatles")) bad.Add("remaster / live titles");
             // LRCLIB search: a remaster title, the wrong length skipped, synced preferred
             string ls = "[{\"trackName\":\"Here Comes The Sun\",\"artistName\":\"The Beatles\",\"duration\":240.0,\"syncedLyrics\":\"[00:01.00] x\\n[00:02.00] y\"}," +
                         "{\"trackName\":\"Here Comes The Sun\",\"artistName\":\"The Beatles\",\"duration\":187.4,\"plainLyrics\":\"plain\",\"syncedLyrics\":null}," +

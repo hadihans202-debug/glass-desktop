@@ -467,8 +467,9 @@ namespace Glass
     // slides (a transform, clipped by the rounded track): dragging never lays anything out again.
     public class PillSlider : Grid
     {
-        readonly Border track = new Border { Background = Theme.FillHover };
-        readonly Border fill = new Border { Background = new SolidColorBrush(Color.FromArgb(238, 255, 255, 255)) };
+        // (live theme brushes: white fill on dark glass, accent blue on light, where white on white vanished)
+        readonly Border track = new Border { Background = Theme.Track };
+        readonly Border fill = new Border { Background = Theme.OnFill };
         readonly TranslateTransform shift = new TranslateTransform();
         readonly RectangleGeometry round = new RectangleGeometry();
         readonly TextBlock icon;
@@ -483,7 +484,7 @@ namespace Glass
             Clip = round;
             Children.Add(track);
             Children.Add(fill);
-            icon = new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 13, Foreground = new SolidColorBrush(Color.FromRgb(28, 28, 34)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0), IsHitTestVisible = false };
+            icon = new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 13, Foreground = Theme.OnInk, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0), IsHitTestVisible = false };
             Children.Add(icon);
             Cursor = Cursors.Hand;
             MouseLeftButtonDown += (s, e) => { CaptureMouse(); FromX(e.GetPosition(this).X); e.Handled = true; };

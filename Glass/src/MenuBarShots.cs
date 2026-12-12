@@ -17,6 +17,9 @@ namespace Glass
     // The menu bar's test pictures (Glass.exe --desktop "barshots|<folder>"), kept apart from the bar itself
     public partial class MenuBar
     {
+        bool pictureWash, pictureLong;
+        static bool picturing;
+        static readonly List<string> insetFails = new List<string>();
         // ---- Pictures of the real bar, made off screen (Glass.exe --desktop "barshots|<folder>"): the default look and mixed
         // choices, each over a plain wallpaper (and an app window below, when "maximised"). The bar is made here, never shown;
         // the choices are set in this copy's own settings and put back after
@@ -26,7 +29,7 @@ namespace Glass
             Settings.NoSave = true; // (every choice below is set and put back in memory: glass-settings.txt is never written)
             var keys = new[] { "bar_style", "bar_maximised", "bar_left", "bar_clock", "bar_size", "bar_sound", "bar_cc", "bar_tray", "bar_colour", "bar_ampm", "bar_logo",
                 "bar_icon_wifi", "bar_icon_bt", "bar_icon_sound", "bar_icon_cc", "bar_icon_focus", "bar_app_icon", "bar_battery_style", "bar_battery_pct_at", "bar_battery_text", "bar_battery_low",
-                "bar_weekday", "bar_day", "bar_month", "bar_year", "bar_24h", "bar_date_first", "clock_seconds", "bar_spacing", "bar_charge_anim", "bar_island_look", "bar_light_follow", "island_song_colour", "island_song_details", "island_song_icon" };
+                "bar_weekday", "bar_day", "bar_month", "bar_year", "bar_24h", "bar_date_first", "clock_seconds", "bar_spacing", "bar_charge_anim", "bar_island_look", "bar_light_follow", "island_song_colour", "island_song_details", "island_song_icon", "bar_status" };
             var saved = keys.ToDictionary(k => k, k => Settings.Get(k, null));
             var shots = new List<Tuple<string, bool, string[]>>
             {
@@ -49,7 +52,10 @@ namespace Glass
                 Tuple.Create("21-battery-charging-55", false, new[] { "pct=55+" }), Tuple.Create("22-battery-plugged-full", false, new[] { "pct=100+" }),
                 Tuple.Create("25-look-light", false, new[] { "bar_island_look=light" }), Tuple.Create("26-look-outlined", false, new[] { "bar_island_look=outlined" }),
                 Tuple.Create("27-look-bubbles", false, new[] { "bar_island_look=bubbles" }), Tuple.Create("28-look-bare", false, new[] { "bar_island_look=bare" }), Tuple.Create("29-look-album", false, new[] { "bar_island_look=album", "art=1" }),
-                Tuple.Create("30-song-note-no-cover", false, new[] { "nocolours=1" }), Tuple.Create("34-song-eq-only", false, new[] { "island_song_icon=eq", "art=1" }), Tuple.Create("35-song-compact-maximised", true, new[] { "bar_size=compact", "art=1" }), Tuple.Create("36-song-note-only", false, new[] { "island_song_icon=note", "art=1" }), Tuple.Create("31-song-equaliser-light", false, new[] { "bar_island_look=light", "art=1" }),
+                Tuple.Create("30-song-note-no-cover", false, new[] { "nocolours=1" }), Tuple.Create("34-song-eq-only", false, new[] { "island_song_icon=eq", "art=1" }), Tuple.Create("35-song-compact-maximised", true, new[] { "bar_size=compact", "art=1" }), Tuple.Create("36-song-note-only", false, new[] { "island_song_icon=note", "art=1" }),
+                Tuple.Create("37-status-one-button-hover", false, new[] { "bar_status=one", "art=1", "wash=1" }), Tuple.Create("38-status-separate-cc-hover-wifi", false, new[] { "bar_status=separate", "art=1", "wash=1" }), Tuple.Create("39-status-one-button-rest", false, new[] { "bar_status=one", "art=1" }), Tuple.Create("40-status-one-button-light", false, new[] { "bar_status=one", "art=1", "bar_island_look=light" }),
+                Tuple.Create("41-one-button-compact", false, new[] { "bar_status=one", "art=1", "bar_size=compact" }), Tuple.Create("42-tight-compact-maximised", true, new[] { "bar_spacing=tight", "bar_size=compact", "art=1" }),
+                Tuple.Create("43-long-app-name-and-menus", false, new[] { "long=1", "art=1" }), Tuple.Create("44-separate-compact-bubbles", false, new[] { "bar_status=separate", "bar_size=compact", "bar_island_look=bubbles", "art=1" }), Tuple.Create("31-song-equaliser-light", false, new[] { "bar_island_look=light", "art=1" }),
                 Tuple.Create("32-song-charcoal", false, new[] { "island_song_colour=charcoal", "art=1" }), Tuple.Create("33-song-full-details", false, new[] { "island_song_details=full", "art=1" }),
                 Tuple.Create("23-spacing-tight-maximised", true, new[] { "bar_spacing=tight" }), Tuple.Create("24-spacing-float-maximised", true, new[] { "bar_spacing=float" }),
             };
@@ -65,16 +71,20 @@ namespace Glass
                 foreach (var shot in shots)
                 {
                     Put(keys, saved);
+                    bool wash = false;
                     b.pretendPct = null; b.pretendPlugged = false; Media.Art = null;
                     ArtColors.Pretend = new[] { Color.FromRgb(236, 72, 153), Color.FromRgb(139, 92, 246) }; // (the mock song's cover colours: pink, violet)
-                    foreach (string kv in shot.Item3) { int eq = kv.IndexOf('='); if (kv == "nocolours=1") ArtColors.Pretend = null; // (no cover colours: the green note)
+                    foreach (string kv in shot.Item3) { int eq = kv.IndexOf('='); if (kv == "wash=1") wash = true; else if (kv == "long=1") { } // (a hover, still: the group's wash, or Wi-Fi's own)
+                        else if (kv == "nocolours=1") ArtColors.Pretend = null; // (no cover colours: the green note)
                         else if (kv == "art=1") { var px = new byte[64 * 64 * 4]; for (int i = 0; i < px.Length; i += 4) { int x = i / 4 % 64, y = i / 256; double k = (x + y) / 126.0; px[i] = (byte)(153 + (246 - 153) * k); px[i + 1] = (byte)(72 + (92 - 72) * k); px[i + 2] = (byte)(236 + (139 - 236) * k); px[i + 3] = 255; } Media.Art = System.Windows.Media.Imaging.BitmapSource.Create(64, 64, 96, 96, PixelFormats.Bgra32, null, px, 256); } // (a pink-to-violet cover: the same colours as ArtColors.Pretend)
                         else if (kv.StartsWith("pct=")) { b.pretendPlugged = kv.EndsWith("+"); b.pretendPct = int.Parse(kv.Substring(4).TrimEnd('+')); } else Settings.Set(kv.Substring(0, eq), kv.Substring(eq + 1)); }
+                    b.pictureWash = wash; b.pictureLong = shot.Item3.Contains("long=1");
                     made.Add(b.Picture(System.IO.Path.Combine(dir, shot.Item1 + ".png"), shot.Item2));
                 }
             }
             catch (Exception e) { made.Add("failed: " + e); }
-            finally { Put(keys, saved); Settings.NoSave = false; ArtColors.Pretend = null; Bars.PretendLevels = null; Media.Pretend = false; }
+            finally { picturing = false; Put(keys, saved); Settings.NoSave = false; ArtColors.Pretend = null; Bars.PretendLevels = null; Media.Pretend = false; }
+            made.Add((insetFails.Count == 0 ? "PASS" : "FAIL") + " bar insets: every text and glyph clear of its pill (4 px, compact 3; ends 10; washes 3) in " + shots.Count + " pictures (tightest: " + Tightest.ToString("0.##") + " px, " + TightestWhat + ")" + (insetFails.Count == 0 ? "" : ": " + insetFails.Count + " found"));
             return string.Join(Environment.NewLine, made);
         }
 
@@ -82,12 +92,16 @@ namespace Glass
 
         string Picture(string file, bool maximised)
         {
+            picturing = true;
             Options();
             if (wifi.Child == null) wifi.Child = BarIcons.Wifi(4); // (the status read comes later, off the UI thread)
             if (sound.Child == null) ShowSound(0.7); // (the volume read comes later too)
             string claude = System.Diagnostics.Process.GetProcessesByName("claude").Select(pr => Native.ProcessPath(pr.Id)).FirstOrDefault(x => x != null); // (the app's own icon, from its process)
-            SetApp("Claude", claude != null ? Glass.Icons.Get(claude, 32) : null);
-            FillAppMenus(new[] { "File", "Window", "Help" }.Select(t => new AppMenus.Menu { Title = t, Open = () => { } }).ToList());
+            SetApp(pictureLong ? "Microsoft Visual Studio Code - Insiders Preview Edition" : "Claude", claude != null ? Glass.Icons.Get(claude, 32) : null);
+            FillAppMenus((pictureLong ? new[] { "File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Window", "Help", "Extensions and Marketplace Settings", "Accounts", "Debug Console" } : new[] { "File", "Window", "Help" })
+                .Select(t => new AppMenus.Menu { Title = t, Open = () => { } }).ToList());
+            menuTitles.BeginAnimation(OpacityProperty, null); // (their fade-in would still be at 0 in the picture)
+            FitMenus();
             Media.Title = "Love Me Harder"; Media.Artist = "Ariana Grande"; Media.Playing = true;
             Media.Pretend = true; // (the mock's song; this helper's own copy)
             Bars.PretendLevels = new[] { 0.5, 0.9, 0.35, 0.7 }; // (no sound off screen: the equaliser's bars held at these heights)
@@ -115,6 +129,7 @@ namespace Glass
             root.Width = w; root.Height = BarHeight;
             root.Measure(new Size(w, BarHeight));
             root.Arrange(new Rect(0, 0, w, BarHeight));
+            if (pictureWash) { Color c = Theme.BarInk.Color; ApplyStatus(); c.A = (byte)(255 * (StatusMode == "one" ? 0.14 + GroupRest : 0.14)); if (StatusMode == "one") groupWash.Color = c; else items["wifi"].Background = new SolidColorBrush(c); } // (a hover, held for the picture)
             root.UpdateLayout();
             var barPic = new System.Windows.Media.Imaging.RenderTargetBitmap((int)(w * scale), (int)(BarHeight * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
             barPic.Render(root);
@@ -131,7 +146,10 @@ namespace Glass
             var png = new System.Windows.Media.Imaging.PngBitmapEncoder();
             png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(pic));
             using (var f = System.IO.File.Create(file)) png.Save(f);
-            return file + "  (music: has " + Media.Has + ", capsule " + nowBar.Capsule.Visibility + " " + nowBar.Capsule.Opacity.ToString("0.00") + " " + nowBar.Capsule.ActualWidth.ToString("0") + ", middle " + (middleIsland == null ? "none" : middleIsland.Visibility + " " + middleIsland.ActualWidth.ToString("0")) + ")";
+            file += "  (menus " + menuTitles.Children.Count + ", shown " + menuTitles.Children.OfType<UIElement>().Count(m => m.Visibility == Visibility.Visible) + ", opacity " + menuTitles.Opacity + ")";
+            var inset = InsetFails(System.IO.Path.GetFileNameWithoutExtension(file));
+            insetFails.AddRange(inset);
+            return file + "  (music: has " + Media.Has + ", capsule " + nowBar.Capsule.Visibility + " " + nowBar.Capsule.Opacity.ToString("0.00") + " " + nowBar.Capsule.ActualWidth.ToString("0") + ", middle " + (middleIsland == null ? "none" : middleIsland.Visibility + " " + middleIsland.ActualWidth.ToString("0")) + ")" + (inset.Count == 0 ? ", insets OK" : ", INSETS: " + string.Join(" | ", inset));
         }
     }
 }

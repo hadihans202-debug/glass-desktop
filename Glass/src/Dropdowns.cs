@@ -23,7 +23,9 @@ namespace Glass
         internal static Dropdown Current { get { return current; } } // (CcPerf)
         static string lastKey;
         static DateTime closedAt;
-        public readonly StackPanel Body = new StackPanel { Margin = new Thickness(6) };
+        // (8 top, 10 bottom: with a header's or a last row's own spacing, the text and icons sit 14 px from the glass's top and
+        // bottom edge, the owner's rule (MenuCheck); the sides keep 6, the row highlight's inset, and rows pad their text to 14)
+        public readonly StackPanel Body = new StackPanel { Margin = new Thickness(6, 8, 6, 10) };
         double width; // (a spare window takes the next menu's)
         Action<Dropdown> fill; // (a warm panel takes the opener's)
         bool asleep; // a warm panel, hidden: nothing rebuilds it until it opens again
@@ -389,6 +391,11 @@ namespace Glass
             return true;
         }
 
+        // (MenuCheck: a menu built off screen, never shown)
+        internal static Dropdown Sample(double width) { return new Dropdown(width); }
+        internal static void Unsample(Dropdown d) { try { d.Close(); } catch (Exception e) { Log.Write(e); } }
+        internal static void PageSample(Dropdown d, string title, Action<Dropdown> page) { d.Add(PageHeader(d, title)); page(d); } // (a slid-in page, as Push builds it)
+
         Dropdown(double width)
         {
             GC.KeepAlive(displaysHooked); GC.KeepAlive(spareArmed);
@@ -588,7 +595,7 @@ namespace Glass
         public static FrameworkElement Info(string text)
         {
             var t = Text(text, 12.5, Theme.Secondary, false);
-            t.Margin = new Thickness(10, 2, 10, 2);
+            t.Margin = new Thickness(10, 2, 10, 5); // (5 below: a note that ends the menu keeps the 14 px bottom padding)
             t.TextWrapping = TextWrapping.Wrap; // (a long note wraps instead of being cut at the menu's edge)
             t.TextTrimming = TextTrimming.None;
             return t;
@@ -1749,9 +1756,9 @@ namespace Glass
             bool muted = Volume.MicMuted;
             var glyph = Dropdown.Glyph(muted ? "" : "", 13, Theme.Primary); // mic off / mic
             var mute = Theme.Hover(new Border { Width = 28, Height = 28, CornerRadius = new CornerRadius(14), Child = glyph, Cursor = Cursors.Hand, Margin = new Thickness(0, 0, 8, 0), ToolTip = "Mute microphone" }, Brushes.Transparent);
-            var level = new Border { Height = 6, Width = 0, CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left, Background = Theme.Primary };
+            var level = new Border { Height = 6, Width = 0, CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left, Background = Theme.OnFill }; // (the sliders' fill colour)
             var track = new Grid { VerticalAlignment = VerticalAlignment.Center, Opacity = muted ? 0.35 : 1 };
-            track.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = Theme.FillHover });
+            track.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = Theme.Track });
             track.Children.Add(level);
             mute.MouseLeftButtonUp += (s, e) => { muted = !muted; Volume.SetMicMute(muted); glyph.Text = muted ? "" : ""; track.Opacity = muted ? 0.35 : 1; e.Handled = true; };
             var dp = new DockPanel { Margin = new Thickness(8, 2, 14, 4) };

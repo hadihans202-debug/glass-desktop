@@ -56,6 +56,8 @@ namespace Glass
             var plate = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x22));
             if (App.Wpf == null) App.Wpf = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown }; // (the test has no app of its own)
             Media.Pretend = true; Media.Title = null;
+            bool noSave = Settings.NoSave; Settings.NoSave = true; // (the Full scene changes a setting: in memory only, put back after)
+            string details = Settings.Get("island_song_details", null);
             var bar = new NowBar();
             bar.Islands = true;
             Type nb = typeof(NowBar);
@@ -77,11 +79,18 @@ namespace Glass
                 Put(bar, nb, "copiedUntil", DateTime.MinValue); Put(bar, nb, "backUntil", DateTime.MinValue); Put(bar, nb, "focusUntil", DateTime.MinValue); GameSession.PlanName = null; GameSession.BackToPlan = null;
                 ((Dictionary<string, DateTime>)nb.GetField("since", Any).GetValue(bar)).Clear();
                 Put(bar, nb, "moment", null); Put(bar, nb, "pinned", null);
+                if (details == null) Settings.Clear("island_song_details"); else Settings.Set("island_song_details", details);
+                Media.Title = Media.Artist = Media.Album = null; Media.Playing = false; Media.Shuffle = null; Media.Repeat = null; Media.Duration = TimeSpan.Zero; Media.Art = null; ArtColors.Pretend = null; Bars.PretendLevels = null; Put(bar, nb, "peeking", false); Put(bar, nb, "pillHover", false);
                 Privacy.MicApps = new List<string>(); Privacy.CamApps = new List<string>(); Put(null, nb, "milliwatts", 0);
                 bar.Update(); Pump(500);
             };
             var scenes = new List<KeyValuePair<string, Action>>
             {
+                // the approved music states: idle (cover + bars), a new song (the title over the artist, ~3 s), and hovered
+                Scene("music-idle", () => Song()),
+                Scene("music-track-change", () => { Song(); Put(bar, nb, "peeking", true); }),
+                Scene("music-hover", () => { Song(); Put(bar, nb, "pillHover", true); }),
+                Scene("music-full", () => { Song(); Settings.Set("island_song_details", "full"); }),
                 Scene("timer", () => Countdown.Start(TimeSpan.FromMinutes(4.5))),
                 Scene("timer-last-minute", () => Countdown.Start(TimeSpan.FromSeconds(35))),
                 Scene("timer-last-10s", () => Countdown.Start(TimeSpan.FromSeconds(8))),
@@ -117,7 +126,7 @@ namespace Glass
                     sc.Value();
                     keepCall(); bar.Update(); Pump(2000); keepCall(); bar.Update(); Pump(300);
                     Save(bar.Capsule, Path.Combine(dir, "compact-" + sc.Key + ".png"), wall, 420, 90);
-                    done.Add(sc.Key);
+                    done.Add(sc.Key + Clearance(bar));
                 }
                 catch (Exception e) { done.Add(sc.Key + " FAILED " + e.GetType().Name + ": " + e.Message); }
             }
@@ -126,26 +135,28 @@ namespace Glass
             {
                 reset();
                 callApp = "Discord"; callSince = DateTime.UtcNow.AddMinutes(-3); keepCall();
-                bar.Update(); Pump(900); keepCall(); bar.Update(); Pump(800); keepCall(); bar.Update(); Pump(100); Save(bar.Capsule, Path.Combine(dir, "split-1.png"), wall, 420, 90);
+                bar.Update(); Pump(900); keepCall(); bar.Update(); Pump(800); keepCall(); bar.Update(); Pump(100); Save(bar.Capsule, Path.Combine(dir, "split-1.png"), wall, 420, 90); done.Add("split-1" + Clearance(bar));
                 Countdown.Start(TimeSpan.FromMinutes(9));
-                keepCall(); bar.Update(); Pump(900); keepCall(); bar.Update(); Pump(800); keepCall(); bar.Update(); Pump(100); Save(bar.Capsule, Path.Combine(dir, "split-2.png"), wall, 420, 90);
+                keepCall(); bar.Update(); Pump(900); keepCall(); bar.Update(); Pump(800); keepCall(); bar.Update(); Pump(100); Save(bar.Capsule, Path.Combine(dir, "split-2.png"), wall, 420, 90); done.Add("split-2" + Clearance(bar));
                 Downloads.List.Add(new Downloads.Item { Key = "a", Name = "a.zip", Source = "x", Done = 1, Total = 4, Speed = 1000000 });
                 Put(bar, nb, "copiedText", "Copied  \u00B7  Image"); Put(bar, nb, "copiedUntil", DateTime.UtcNow.AddMinutes(5));
-                keepCall(); bar.Update(); Pump(900); keepCall(); bar.Update(); Pump(800); keepCall(); bar.Update(); Pump(100); Save(bar.Capsule, Path.Combine(dir, "split-3-plus.png"), wall, 420, 90);
+                keepCall(); bar.Update(); Pump(900); keepCall(); bar.Update(); Pump(800); keepCall(); bar.Update(); Pump(100); Save(bar.Capsule, Path.Combine(dir, "split-3-plus.png"), wall, 420, 90); done.Add("split-3-plus" + Clearance(bar));
                 keepCall(); bar.Update(); nb.GetMethod("Fan", Any).Invoke(bar, new object[] { true }); Pump(900);
-                Save(bar.Capsule, Path.Combine(dir, "split-4-fanned.png"), wall, 420, 90);
+                Save(bar.Capsule, Path.Combine(dir, "split-4-fanned.png"), wall, 420, 90); done.Add("split-4-fanned" + Clearance(bar));
                 nb.GetMethod("Fan", Any).Invoke(bar, new object[] { false });
                 done.Add("split");
             }
             catch (Exception e) { done.Add("split FAILED " + e.GetType().Name + ": " + e.Message); }
             // expanded: each card's content on a dark plate (the real card's frosted glass needs the screen behind it)
-            foreach (string kind in new[] { "call", "timer", "recording", "download", "stopwatch", "calendar", "battery", "charging", "bluetooth", "game" })
+            foreach (string kind in new[] { "music", "call", "timer", "recording", "download", "stopwatch", "calendar", "battery", "charging", "bluetooth", "game" })
             {
                 try
                 {
                     reset();
                     switch (kind)
                     {
+                        case "music": Song(); Media.Album = "Album"; Media.Duration = TimeSpan.FromSeconds(195); Put(null, typeof(Media), "position", TimeSpan.FromSeconds(72));
+                            Put(null, typeof(Media), "positionAt", DateTime.UtcNow); Media.Shuffle = false; Media.Repeat = global::Windows.Media.MediaPlaybackAutoRepeatMode.List; break;
                         case "call": callApp = "Microsoft Teams"; callSince = DateTime.UtcNow.AddMinutes(-12); keepCall(); break;
                         case "timer": Countdown.Start(TimeSpan.FromMinutes(4.5)); break;
                         case "recording": Put(null, typeof(ShareX), "Recording", true); ShareX.RecordingSince = DateTime.UtcNow.AddSeconds(-83); break;
@@ -165,18 +176,204 @@ namespace Glass
                     var refresh = typeof(NowCard).GetField("refresh", Any).GetValue(card) as Action;
                     keepCall(); if (refresh != null) refresh();
                     Pump(300);
+                    var clip = content.Clip as RectangleGeometry; // (the card's morph: how much of it shows, the same rect it gives the glass)
+                    string shown = clip != null ? " clip " + Math.Round(clip.Rect.Height, 1) + " of " + Math.Round(content.ActualHeight, 1) : "";
+                    content.Clip = null; // (its open morph re-clips it each frame; off screen it never ends)
                     Save(new Border { Background = plate, CornerRadius = new CornerRadius(22), Padding = new Thickness(4), Child = content }, Path.Combine(dir, "expanded-" + kind + ".png"), wall, 420, 300);
                     card.Close();
-                    done.Add("expanded " + kind);
+                    done.Add("expanded " + kind + shown);
                 }
-                catch (Exception e) { done.Add("expanded " + kind + " FAILED " + e.GetType().Name + ": " + e.Message); }
+                catch (Exception e) { done.Add("expanded " + kind + " FAILED " + e.GetType().Name + ": " + e.Message + " at " + string.Join(" < ", e.StackTrace.Split('\n').Take(6).Select(x => x.Trim()))); }
             }
             File.Delete(Path.Combine(dir, "compact-warmup.png"));
             reset();
-            Media.Pretend = false;
+            Media.Pretend = false; Settings.NoSave = noSave;
             return string.Join("\n", done);
         }
 
         static KeyValuePair<string, Action> Scene(string name, Action a) { return new KeyValuePair<string, Action>(name, a); }
+
+        // Every pill at 28 and 24 px (the regular and compact floating islands), each with its clearance check
+        public static string Sizes(string dir)
+        {
+            FieldInfo style = typeof(MenuBar).GetField("testStyle", Any), compact = typeof(MenuBar).GetField("compact", Any);
+            object was = compact.GetValue(null);
+            var r = new List<string>();
+            try
+            {
+                style.SetValue(null, "islands");
+                foreach (bool c in new[] { false, true })
+                {
+                    compact.SetValue(null, c);
+                    r.Add("== " + MenuBar.PillTall + " px ==");
+                    r.Add(Run(Path.Combine(dir, ((int)MenuBar.PillTall).ToString())));
+                }
+            }
+            finally { style.SetValue(null, null); compact.SetValue(null, was); }
+            return string.Join("\n", r);
+        }
+
+        // The owner's rule: nothing within 4 px of a pill's top or bottom (3 on 24 px pills), at least 10 px at its ends, no text
+        // cut off (its own width over its MaxWidth shows as "…", that's allowed); "" when clear, else what's too close
+        static string Clearance(NowBar bar)
+        {
+            var nb = typeof(NowBar);
+            var pill = (Border)nb.GetField("pill", Any).GetValue(bar);
+            var row = (Panel)nb.GetField("row", Any).GetValue(bar);
+            var mini = (Border)nb.GetField("mini", Any).GetValue(bar);
+            double room = pill.ActualHeight >= 26 ? 4 : 3;
+            var bad = new List<string>();
+            Action<FrameworkElement, FrameworkElement, string, bool> check = (holder, e, name, ends) =>
+            {
+                if (e.Visibility != Visibility.Visible || e.ActualWidth <= 0 || holder.Visibility != Visibility.Visible) return;
+                Rect b = e.TransformToAncestor(holder).TransformBounds(new Rect(0, 0, e.ActualWidth, e.ActualHeight));
+                if (e is TextBlock) { var t = (TextBlock)e; double ink = t.FontSize * 1.0; b = new Rect(b.X, b.Y + (b.Height - ink) / 2, b.Width, ink); } // (the letters, not the line box)
+                if (b.Top < room - 0.6 || b.Bottom > holder.ActualHeight - room + 0.6) bad.Add(name + " " + Math.Round(b.Top, 1) + ".." + Math.Round(b.Bottom, 1) + " of " + holder.ActualHeight);
+                if (ends && (b.Left < 9.5 || b.Right > holder.ActualWidth - 9.5)) bad.Add(name + " x " + Math.Round(b.Left, 1) + ".." + Math.Round(b.Right, 1) + " of " + Math.Round(holder.ActualWidth, 1));
+            };
+            int i = 0;
+            if (pill.ActualWidth > pill.ActualHeight + 1) // (a round pill with just its icon has no ends to pad)
+                foreach (FrameworkElement e in row.Children) check(pill, e, e.GetType().Name + i++, true);
+            var badge = nb.GetField("badge", Any).GetValue(bar);
+            if (mini.Child is Panel) foreach (FrameworkElement e in ((Panel)mini.Child).Children) if (e != badge) check(mini, e, "mini." + e.GetType().Name, false); // (the "+N" badge sits on the corner by design)
+            return bad.Count == 0 ? "  ok" : "  TOO CLOSE: " + string.Join("; ", bad);
+        }
+
+        // The music card's GPU memory (the b31 leak: ~200 MB/min while it was open): the real card with the mock song, parked
+        // off screen as a hover card (it takes no focus), open `secs` per variant; this process's shared GPU memory before,
+        // after, after a GC and after closing. Variants turn one live piece on at a time
+        public static string CardLeak(string file, int secs)
+        {
+            if (App.Wpf == null) App.Wpf = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            Media.Pretend = true;
+            var bar = new NowBar(); bar.Islands = true;
+            // the bar in a window of its own, off screen too (the card reads the pill's place on screen)
+            var host = new Window { WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Left = -20000, Top = 0, Width = 600, Height = 60, Content = bar.Capsule };
+            host.Show();
+            Func<double> shared = LeakProbe.Shared;
+            var lines = new List<string> { "variant: shared MB before -> after " + secs + " s (per minute) -> after GC -> after close" };
+            var lyric = new List<Lyrics.Line>();
+            for (int i = 0; i < 120; i++) lyric.Add(new Lyrics.Line { At = TimeSpan.FromSeconds(i * 1.5), Text = "line number " + i + " of the words being sung" });
+            var variants = new List<Tuple<string, Action<NowCard>>>
+            {
+                Tuple.Create("card as now (eq still, no lyrics)", (Action<NowCard>)(c => { })),
+                Tuple.Create("+ lyrics (a new line each 1.5 s, words lighting)", (Action<NowCard>)(c => Lyrics.Current = lyric)),
+                Tuple.Create("+ card eq moving", (Action<NowCard>)(c => { foreach (var b in Find<Bars>(c)) b.Still = false; })),
+                Tuple.Create("+ tint glide every tick (the b31 Wash bug)", (Action<NowCard>)(c => { var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) }; int k = 0;
+                    t.Tick += (s, e) => { if (!c.IsVisible) { t.Stop(); return; } typeof(GlassWindow).GetMethod("GlassTint", Any).Invoke(c, new object[] { Color.FromRgb(120, (byte)(40 + k++ % 2), 160), 0.45, 450 }); }; t.Start(); })),
+            };
+            string only = Environment.GetEnvironmentVariable("GLASS_CARDLEAK_ONLY");
+            foreach (var v in variants)
+            {
+                if (!string.IsNullOrEmpty(only) && v.Item1.IndexOf(only, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                Song(); Media.Album = "Album"; Media.Duration = TimeSpan.FromMinutes(4); Put(null, typeof(Media), "position", TimeSpan.FromSeconds(10)); Put(null, typeof(Media), "positionAt", DateTime.UtcNow);
+                Bars.PretendLevels = null; Lyrics.Current = null;
+                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                var card = new NowCard(bar, new Rect(600, 6, 200, 26), "music", true);
+                bool seen = Environment.GetEnvironmentVariable("GLASS_CARDLEAK_ONSCREEN") == "1"; // (on screen: needs the owner's OK; off screen nothing grew)
+                if (!seen) { card.Left = -20000; card.Top = 0; }
+                card.ShowActivated = false; // (activated, it closes the moment it loses focus)
+                var away = (DispatcherTimer)typeof(NowCard).GetField("away", Any).GetValue(card); // (the hover card closes when the mouse is away)
+                card.ContentRendered += (s, e) => away.Stop(); // (after the card's own handler started it)
+                card.Show(); Pump(1500); away.Stop();
+                v.Item2(card);
+                Pump(1500); away.Stop();
+                double before = shared();
+                var hold = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) }; hold.Tick += (s, e) => away.Stop(); hold.Start();
+                Pump(secs * 1000); hold.Stop();
+                double after = shared();
+                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); Pump(1000);
+                double gc = shared();
+                card.Close(); Pump(2000);
+                double closed = shared();
+                lines.Add(string.Format("{0}: {1:F0} -> {2:F0} ({3:+0;-0;0}, {4:+0;-0;0}/min) -> {5:F0} -> {6:F0}", v.Item1, before, after, after - before, (after - before) * 60 / secs, gc, closed));
+                File.WriteAllLines(file, lines);
+            }
+            Media.Pretend = false; Lyrics.Current = null; host.Content = null; host.Close();
+            return string.Join("\n", lines);
+        }
+
+        static IEnumerable<T> Find<T>(DependencyObject root) where T : DependencyObject
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            {
+                var c = VisualTreeHelper.GetChild(root, i);
+                if (c is T) yield return (T)c;
+                foreach (var d in Find<T>(c)) yield return d;
+            }
+        }
+
+        // NowBar.Resize after a live Regular <-> Compact switch: the pill, bubble, rings, layers and stack take the new height
+        public static string ResizeCheck()
+        {
+            if (App.Wpf == null) App.Wpf = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            FieldInfo style = typeof(MenuBar).GetField("testStyle", Any), compact = typeof(MenuBar).GetField("compact", Any);
+            object was = compact.GetValue(null);
+            try
+            {
+                style.SetValue(null, "islands"); compact.SetValue(null, false);
+                var bar = new NowBar(); bar.Islands = true;
+                var nb = typeof(NowBar);
+                Func<string, FrameworkElement> f = n => (FrameworkElement)nb.GetField(n, Any).GetValue(bar);
+                var bad = new List<string>();
+                foreach (bool c in new[] { true, false })
+                {
+                    compact.SetValue(null, c);
+                    bar.Resize();
+                    double h = MenuBar.PillTall, inner = h - 2 * (h >= 26 ? 4 : 3);
+                    var layers = (Border[])nb.GetField("layers", Any).GetValue(bar);
+                    Action<string, double, double> want = (n, got, w) => { if (Math.Abs(got - w) > 0.01) bad.Add(n + " " + got + " (want " + w + ") at " + h); };
+                    want("pill", f("pill").Height, h); want("mini", f("mini").Width, h); want("miniArt", f("miniArt").Width, inner); want("miniRing", f("miniRing").Width, inner);
+                    want("dlRing", f("dlRing").Width, Math.Min(17, inner)); want("stack", f("stack").Height, h + 3); want("cover", f("cover").Width, inner);
+                    foreach (var l in layers) { want("layer", l.Height, h); want("layer sliver", ((RectangleGeometry)l.Clip).Rect.Top, h - 1.5); }
+                    want("corner", ((Border)f("pill")).CornerRadius.TopLeft, h / 2);
+                }
+                return bad.Count == 0 ? "PASS now bar resize (Regular <-> Compact: pill, bubble, rings, layers, stack, cover)" : "FAIL now bar resize: " + string.Join("; ", bad);
+            }
+            finally { style.SetValue(null, null); compact.SetValue(null, was); }
+        }
+
+        // NowCard.GlassOutline against the shader's own distance (Liquid.cs sdBox): every point of the outline on the glass's edge
+        public static string OutlineCheck()
+        {
+            bool was = Theme.IPhone;
+            try
+            {
+                double worst = 0; string at = "";
+                foreach (bool iphone in new[] { true, false })
+                    foreach (var r in new[] { new Rect(0, 0, 360, 420), new Rect(5, 3, 120, 40) })
+                    {
+                        Theme.IPhone = iphone;
+                        double radius = 26, hx = r.Width / 2, hy = r.Height / 2, rr = Math.Min(radius * (iphone ? 1.25 : 1), Math.Min(hx, hy));
+                        double k = iphone ? 4 - 2 * Math.Max(0, Math.Min(1, (rr / Math.Min(hx, hy) - 0.7) / 0.3)) : 2;
+                        var flat = NowCard.GlassOutline(r, radius).GetFlattenedPathGeometry(0.01, ToleranceType.Absolute);
+                        foreach (var f in flat.Figures)
+                            foreach (var seg in f.Segments)
+                            {
+                                var poly = seg as PolyLineSegment; if (poly == null) continue;
+                                foreach (var pt in poly.Points)
+                                {
+                                    double px = Math.Abs(pt.X - r.X - hx) - hx + rr, py = Math.Abs(pt.Y - r.Y - hy) - hy + rr;
+                                    double mx = Math.Max(px, 0.0001), my = Math.Max(py, 0.0001);
+                                    double d = Math.Pow(Math.Pow(mx, k) + Math.Pow(my, k), 1 / k) + Math.Min(Math.Max(px, py), 0) - rr;
+                                    if (Math.Abs(d) > worst) { worst = Math.Abs(d); at = (iphone ? "iphone " : "round ") + r + " at " + pt.X.ToString("0.0") + "," + pt.Y.ToString("0.0"); }
+                                }
+                            }
+                    }
+                return worst < 0.25 ? "PASS card outline matches the glass (worst " + worst.ToString("0.00") + " px)" : "FAIL card outline off the glass by " + worst.ToString("0.00") + " px (" + at + ")";
+            }
+            finally { Theme.IPhone = was; }
+        }
+
+        // The mock's song: a pink-to-violet cover, its colours, and the equaliser held at the mock's heights
+        static void Song()
+        {
+            var px = new byte[64 * 64 * 4];
+            for (int i = 0; i < px.Length; i += 4) { double k = (i / 4 % 64 + i / 256) / 126.0; px[i] = (byte)(153 + 93 * k); px[i + 1] = (byte)(72 + 20 * k); px[i + 2] = (byte)(236 - 97 * k); px[i + 3] = 255; }
+            var art = BitmapSource.Create(64, 64, 96, 96, PixelFormats.Bgra32, null, px, 64 * 4); art.Freeze();
+            Media.Title = "Song title"; Media.Artist = "Artist"; Media.Playing = true; Media.Art = art;
+            ArtColors.Pretend = new[] { Color.FromRgb(236, 72, 153), Color.FromRgb(139, 92, 246) };
+            Bars.PretendLevels = new[] { 0.5, 0.9, 0.35, 0.7 };
+        }
     }
 }

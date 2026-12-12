@@ -48,6 +48,8 @@ namespace Glass
         readonly DispatcherTimer typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
         readonly DispatcherTimer idle = new DispatcherTimer { Interval = TimeSpan.FromMinutes(IdleMinutes) }; // hidden this long: closed (see HideAnimated)
         const int IdleMinutes = 2;
+        readonly DispatcherTimer shrink = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) }; // hidden this long: made 1x1 (see HideAnimated)
+        double fullW, fullH; bool shrunk;
         readonly List<Cell> cells = new List<Cell>();
         readonly Dictionary<string, Cell> byId = new Dictionary<string, Cell>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<Folder, Cell> folderCell = new Dictionary<Folder, Cell>();
@@ -64,7 +66,7 @@ namespace Glass
 
         public Launchpad()
         {
-            Closed += (s, e) => { idle.Stop(); App.LaunchpadClosed(this); };
+            Closed += (s, e) => { idle.Stop(); shrink.Stop(); App.LaunchpadClosed(this); };
             Topmost = true;
             RoundCorners = false;
             FlatGlass = true; // (a plain tint over the blurred screen, drawn by the GPU; Hidden between openings, Closed after IdleMinutes unused so its graphics memory is let go)
@@ -79,6 +81,7 @@ namespace Glass
             Left = Quiet ? -32000 : 0; Top = Quiet ? -32000 : 0; ShowActivated = !Quiet;
             Width = SystemParameters.PrimaryScreenWidth;
             Height = SystemParameters.PrimaryScreenHeight;
+            fullW = Width; fullH = Height;
             stride = Width;
             left = (stride - Cols * TileW) / 2;
             int rows = Math.Max(2, (int)((Height - 190 - 70) / TileH)); // (the pill, chips and dots take what is left of the screen)
@@ -101,6 +104,7 @@ namespace Glass
             box.TextChanged += (s, e) => { typing.Stop(); typing.Start(); };
             typing.Tick += (s, e) => { typing.Stop(); query = box.Text.Trim(); page = 0; GoTo(0, false); Relayout(true); };
             idle.Tick += (s, e) => { idle.Stop(); if (IsVisible) return; Close(); TrimSoon(); Rearm(); };
+            shrink.Tick += (s, e) => Shrink();
             SetupSwipe();
             PreviewMouseWheel += (s, e) => { Wheel(e.Delta); e.Handled = true; };
             PreviewKeyDown += OnKey;
@@ -168,8 +172,9 @@ namespace Glass
         {
             if (IsVisible && !hiding) { HideAnimated(); return; }
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            idle.Stop();
+            idle.Stop(); shrink.Stop();
             if (!IsVisible && hiding && Stale()) { Close(); App.Launchpad.Toggle(); return; } // (the screen's size or scale changed since: a kept window would keep the old one)
+            if (shrunk) { Width = fullW; Height = fullH; shrunk = false; } // (made 1x1 while hidden: full size again before it shows)
             if (!IsVisible && hiding) Settle(); // (a window kept from the last opening: what that left half-done is put back)
             hiding = false;
             Shown = true;
@@ -243,10 +248,22 @@ namespace Glass
             if (hiding || !IsVisible) return;
             hiding = true;
             Shown = false;
-            SpringOut(1.04, () => { Hide(); idle.Start(); TrimSoon(); });
+            SpringOut(1.04, () => { Hide(); idle.Start(); shrink.Start(); TrimSoon(); });
         }
 
-        bool Stale() { return Width != SystemParameters.PrimaryScreenWidth || Height != SystemParameters.PrimaryScreenHeight || Math.Abs(Dpi - ScreenDpi()) > 0.01; }
+        // Hidden a few seconds: 1x1, which frees the window's graphics surfaces (a hidden full-screen one kept ~50 MB of shared GPU memory; measured 50 -> 7 MB)
+        void Shrink() { shrink.Stop(); if (!IsVisible && !shrunk) { shrunk = true; Width = 1; Height = 1; } }
+
+        // The window Windows has, not WPF's Width: null when it is the screen's size (a 1x1 one would give the backdrop a 1x1 capture)
+        internal static string RealSize(Window w)
+        {
+            RECT r;
+            if (!Native.GetWindowRect(new System.Windows.Interop.WindowInteropHelper(w).Handle, out r)) return "no window rectangle";
+            double sw = SystemParameters.PrimaryScreenWidth * ((GlassWindow)w).Dpi, sh = SystemParameters.PrimaryScreenHeight * ((GlassWindow)w).Dpi;
+            return Math.Abs(r.Width - sw) <= 2 && Math.Abs(r.Height - sh) <= 2 ? null : "the window is " + r.Width + "x" + r.Height + ", not the screen's size";
+        }
+
+        bool Stale() { return fullW != SystemParameters.PrimaryScreenWidth || fullH != SystemParameters.PrimaryScreenHeight || Math.Abs(Dpi - ScreenDpi()) > 0.01; }
         public static double ScreenDpi() { using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96.0; }
 
         // What a hidden window may have been left in the middle of: a folder, a drag, a swipe, a menu ask, the opening's grow and fade
@@ -910,6 +927,8 @@ namespace Glass
                 {
                     w.Toggle();
                     if (!w.IsVisible || !Shown) return "opening " + i + " didn't show";
+                    if (w.shrunk || w.Width != w.fullW || w.Height != w.fullH || w.Stale()) return "opening " + i + " didn't get its full size back";
+                    string real = RealSize(w); if (real != null) return "opening " + i + ": " + real;
                     if (w.folderOpen || w.box.Text.Length > 0 || w.query.Length > 0 || w.typing.IsEnabled) return "opening " + i + " came back with the last one's folder or search";
                     if (tiles < 0) tiles = w.cells.Count; else if (w.cells.Count != tiles) return "the tiles were built again";
                     if (i % 3 == 1) // (left half done: a folder open, something typed)
@@ -919,7 +938,8 @@ namespace Glass
                         w.box.Text = "zz";
                     }
                     w.HideAnimated();
-                    if (w.IsVisible || Shown || !w.idle.IsEnabled) return "closing " + i + " didn't hide it";
+                    if (w.IsVisible || Shown || !w.idle.IsEnabled || !w.shrink.IsEnabled) return "closing " + i + " didn't hide it";
+                    if (i % 4 == 2) { w.Shrink(); if (!w.shrunk || w.Width != 1) return "it wasn't made 1x1"; } // (the next opening must give the full size back, and not take the shrunk window for a changed screen)
                 }
                 int n = System.Windows.Application.Current.Windows.OfType<Launchpad>().Count();
                 return n == before + 1 ? null : "the window count went " + before + " -> " + n + " (one expected)";

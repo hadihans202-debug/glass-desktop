@@ -31,14 +31,14 @@ namespace Glass
         // Capsule = what the menu bar places: the main pill (with the pancake layers of a stack under it) and, when two or
         // more activities run, a small round pill for the second one beside it (the iPhone's split island)
         public readonly Border Capsule = new Border { Margin = new Thickness(3, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand, Visibility = Visibility.Collapsed, Background = Brushes.Transparent };
-        readonly Border pill = new Border { Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Padding = new Thickness(5, 0, 11, 0), VerticalAlignment = VerticalAlignment.Top, ClipToBounds = true, RenderTransformOrigin = new Point(0.5, 0.5) };
+        readonly Border pill = new Border { Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Padding = new Thickness(10, 0, 11, 0), VerticalAlignment = VerticalAlignment.Top, ClipToBounds = true, RenderTransformOrigin = new Point(0.5, 0.5) };
         readonly Grid stack = new Grid { VerticalAlignment = VerticalAlignment.Center }; // the pill on top of its layers
         readonly Border[] layers = new Border[2];
         readonly Border mini = new Border { Width = PillH, Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed, RenderTransformOrigin = new Point(0.5, 0.5), Opacity = 0 };
         readonly Grid miniFace = new Grid();
-        readonly Ring miniRing = new Ring { Width = PillH - 4, Height = PillH - 4 };
+        readonly Ring miniRing = new Ring { Width = PillH - 2 * Room, Height = PillH - 2 * Room };
         readonly TextBlock miniGlyph = new TextBlock { FontFamily = Dropdown.Icons, FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-        readonly Border miniArt = new Border { Width = PillH - 4, Height = PillH - 4, CornerRadius = new CornerRadius((PillH - 4) / 2), Visibility = Visibility.Collapsed };
+        readonly Border miniArt = new Border { Width = PillH - 2 * Room, Height = PillH - 2 * Room, CornerRadius = new CornerRadius((PillH - 2 * Room) / 2), Visibility = Visibility.Collapsed };
         readonly StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, RenderTransform = new TranslateTransform() };
         readonly TextBlock icon = new TextBlock { FontFamily = Dropdown.Icons, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
         readonly Grid iconBox = new Grid { VerticalAlignment = VerticalAlignment.Center }; // the icon, and a download's progress ring around it
@@ -48,12 +48,12 @@ namespace Glass
                 StrokeLineJoin = PenLineJoin.Round, Data = Geometry.Parse("M3,17 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 M13,17 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 M9,17 V4 H19 V17 M9,8 H19") } };
         const string NoteGlyph = "\u266A"; // (ShowFront draws the note above for this glyph)
         bool songTint; // the islands' song pill in the album's main colour (Settings "Song pill colour", default on; the "album" look always)
-        readonly Ellipse dlRing = new Ellipse { Width = 17, Height = 17, StrokeThickness = 1.6, Visibility = Visibility.Collapsed, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new RotateTransform(-90), IsHitTestVisible = false };
+        readonly Ellipse dlRing = new Ellipse { Width = Math.Min(17, PillH - 2 * Room), Height = Math.Min(17, PillH - 2 * Room), StrokeThickness = 1.6, Visibility = Visibility.Collapsed, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new RotateTransform(-90), IsHitTestVisible = false };
         string dlDone; // the download whose tick has popped
-        readonly TextBlock text = new TextBlock { FontFamily = Theme.Text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 1), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 230 };
+        readonly TextBlock text = new TextBlock { Visibility = Visibility.Collapsed, FontFamily = Theme.Text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 1), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 230 };
         readonly Bars bars = new Bars(4) { Width = 16, Height = 12, Margin = new Thickness(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         readonly Border cover = new Border { Width = 18, Height = 18, CornerRadius = new CornerRadius(4.5), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed }; // the song's album art
-        readonly Border progress = new Border { Height = 2, CornerRadius = new CornerRadius(1), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 2) };
+        readonly Border progress = new Border { Height = 2, CornerRadius = new CornerRadius(1), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 3) };
         readonly SolidColorBrush fill = new SolidColorBrush(), miniFill = new SolidColorBrush(), layerFill = new SolidColorBrush(); // own brushes: a moment can tint them
         readonly ScaleTransform pillScale = new ScaleTransform(1, 1), miniScale = new ScaleTransform(1, 1);
         readonly TranslateTransform miniMove = new TranslateTransform(); // (iPhone style: the small pill pinches off the big one's side)
@@ -65,7 +65,8 @@ namespace Glass
         string alertGlyph, alertText; double alertLevel; bool alertRed; DateTime alertUntil;
         readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) }, settle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         readonly DispatcherTimer hoverWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) }, gestureEnd = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
-        static double PillH { get { return MenuBar.PillTall; } } // (the islands' height: the mock's pills are all one height; read when the pill is made)
+        static double PillH { get { return MenuBar.PillTall; } }
+        static double Room { get { return PillH >= 26 ? 4 : 3; } } // (the owner: nothing touches a pill's top or bottom: 4 px clear, 3 on the compact 24 px pills) // (the islands' height: the mock's pills are all one height; read when the pill is made)
         readonly List<string> order = new List<string>(); // what shows: the front one first, then the rest by rank
         readonly Dictionary<string, DateTime> since = new Dictionary<string, DateTime>(); // when each came on (or last had news)
         string pinned, moment; DateTime momentUntil; // a swipe's choice; a short "look at this" that covers it
@@ -91,7 +92,7 @@ namespace Glass
         readonly SolidColorBrush ringBrush = new SolidColorBrush(Colors.Transparent), miniRingBrush = new SolidColorBrush(Colors.Transparent);
         Color ringTo, miniRingTo;
         bool urgent; // the glow breathes: timer done, battery at 5 % or less, a meeting starting now
-        readonly Border badge = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(3, 0, 3, 0), MinWidth = 12, Height = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3, -4, 0), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        readonly Border badge = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(3, 0, 3, 0), MinWidth = 12, Height = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 0, -8, 0), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
         readonly StackPanel fan = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed }; // the rest, fanned out from the bubble on hover
         bool timerDone, wasTimer, plugSeen; // the countdown ran out: it stays (shaken once, breathing) until tapped
         DateTime timerEnd = DateTime.MaxValue; // (when the running timer would end: told apart from Stop, which also ends it)
@@ -100,6 +101,7 @@ namespace Glass
         bool bigDigits; // the timer's last 10 s: the digits large
         DateTime chargeUntil, gameUntil, copiedUntil, savedUntil, backUntil, focusUntil;
         string focusText, backTold;
+        bool pillHover; // the pointer is on the main pill: the compact song pill shows its title
         // v6 (owner approved all of it): the call's waves, the mic / camera dot at the island's edge
         readonly Waves waves = new Waves { Width = 17, Height = 12, Margin = new Thickness(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         readonly StackPanel privacy = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(5, 0, 0, 0),
@@ -128,11 +130,11 @@ namespace Glass
             alertFill.Background = frontTint;
             iconBox.Children.Add(dlRing); iconBox.Children.Add(icon); iconBox.Children.Add(note);
             ((System.Windows.Shapes.Path)note.Child).Stroke = frontTint;
-            iconBox.Margin = icon.Margin; icon.Margin = new Thickness(0);
+            iconBox.Margin = new Thickness(0); icon.Margin = new Thickness(0); // (the pill's own padding places it: see ShowFront)
             icon.HorizontalAlignment = HorizontalAlignment.Center;
             // a download (Settings > Animations "Downloads"): the arrow bobs while it runs
             Motion.Live("download", () => shownFront == "download" && Downloads.List.Count > 0 && !Downloads.List[0].Finished && pill.IsVisible && Motion.Style("download") == 0, Motion.Bob(icon, "download", 4, 700));
-            row.Children.Add(cover); row.Children.Add(iconBox); row.Children.Add(alertTrack); row.Children.Add(text); row.Children.Add(timerKeys); row.Children.Add(waves); row.Children.Add(bars);
+            row.Children.Add(cover); row.Children.Add(iconBox); row.Children.Add(alertTrack); text.RenderTransform = titleSlide; row.Children.Add(text); row.Children.Add(timerKeys); row.Children.Add(waves); row.Children.Add(bars);
             // the timer's Pause and +1 right in the pill (a click on them doesn't open the card)
             Func<string, bool, Action, TextBlock> key = (gl, glyphFont, act) =>
             {
@@ -164,8 +166,8 @@ namespace Glass
             halo.RenderTransformOrigin = new Point(0.5, 0.5); halo.RenderTransform = pillScale; // (bounces with the pill)
             stack.Children.Add(halo);
             stack.Children.Add(pill);
-            pill.BorderBrush = ringBrush; pill.BorderThickness = new Thickness(1.5); // (always 1.5: the ring fades in, nothing reflows)
-            mini.BorderBrush = miniRingBrush; mini.BorderThickness = new Thickness(1.5);
+            pill.BorderBrush = fill; pill.BorderThickness = new Thickness(1.5); // (always 1.5: the ring fades in, nothing reflows; at rest it's the fill, see Ring)
+            mini.BorderBrush = miniFill; mini.BorderThickness = new Thickness(1.5);
             stack.Height = PillH + 3; // (two 1.5 px slivers: fits the 30 px bar with the pill centred on the islands)
             miniFace.Children.Add(miniRing); miniFace.Children.Add(miniGlyph); miniFace.Children.Add(miniArt);
             badge.Child = new TextBlock { FontFamily = Theme.Text, FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
@@ -190,7 +192,8 @@ namespace Glass
             mini.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (order.Count > 1) Pick(order[1]); };
             Capsule.MouseWheel += (s, e) => { e.Handled = true; if (order.Count > 0 && order[0] == "music" && !mini.IsMouseOver) WheelVolume(e.Delta); else Wheel(e.Delta); };
             // Rest the mouse on a pill and its card opens (a click keeps it open); moving away closes it
-            pill.MouseEnter += (s, e) => { hoverKind = "front"; hoverWait.Stop(); hoverWait.Start(); };
+            pill.MouseEnter += (s, e) => { hoverKind = "front"; hoverWait.Stop(); hoverWait.Start(); pillHover = true; if (shownFront == "music") Update(); };
+            pill.MouseLeave += (s, e) => { pillHover = false; if (shownFront == "music") Update(); };
             mini.MouseEnter += (s, e) => { hoverKind = "mini"; if (order.Count > 2 && Islands) Fan(true); else { hoverWait.Stop(); hoverWait.Start(); } };
             Capsule.MouseLeave += (s, e) => Fan(false);
             pill.MouseLeave += (s, e) => hoverWait.Stop();
@@ -303,8 +306,8 @@ namespace Glass
             Color k = act ? KindColour(shownFront) : Colors.Transparent, mk = miniAct ? KindColour(shownMini) : Colors.Transparent;
             Glide(fill, ref fillTo, tone ?? (act ? (tintOn ? Mix(dark, k, tintK, c.A) : dark) : Islands ? c : Washed(c, frontTo))); // (the mock: no wash; a moment's colour still runs on top)
             Glide(miniFill, ref miniFillTo, miniAct ? (tintOn ? Mix(dark, mk, tintK, c.A) : dark) : Washed(c, miniTo));
-            GlideRing(ringBrush, ref ringTo, act && glowOn ? k : Colors.Transparent);
-            GlideRing(miniRingBrush, ref miniRingTo, miniAct && glowOn ? mk : Colors.Transparent);
+            Ring(pill, ringBrush, fill, ref ringTo, act && glowOn, k);
+            Ring(mini, miniRingBrush, miniFill, ref miniRingTo, miniAct && glowOn, mk);
             // The glow only where the bar keeps its own strip (else windows sit right under it: it would take their clicks), and only
             // as far up and down as the window has room (mostly sideways): it fades out before any edge, never cut flat
             bool strip = MenuBar.ReserveWanted(MenuBar.Style);
@@ -822,15 +825,20 @@ namespace Glass
                         ShowFront(front, NoteGlyph, song + (string.IsNullOrEmpty(Media.Artist) ? "" : "  " + Short(Media.Artist, 18)), frac, true, song, true);
                         break;
                     }
+                    // Simple (default): compact, the cover and the equaliser; the title opens out for ~3 s when a new song starts
+                    // (peeking), and while the pointer is on the pill (or its card is open)
+                    bool open = peeking || pillHover || card != null;
+                    // one line, "Title · Artist" (two lines can't keep 4 px clear in a 28 px pill), trimmed with "…" (text MaxWidth)
+                    string title = open ? Short(Media.Title ?? "", 28) : "", two = open && !string.IsNullOrEmpty(Media.Artist) ? title + "  \u00B7  " + Short(Media.Artist, 24) : title;
                     if (Islands && SongIcon() == "cover")
                     {
-                        ShowFront(front, NoteGlyph, Short(Media.Title ?? "", 28), -1, true);
+                        ShowFront(front, NoteGlyph, two, -1, true, open ? title : null);
                         break;
                     }
                     if (Islands) // "eq": the equaliser in the cover's place (the green note with no colours); "note": the green note
                     {
                         bool eq = SongIcon() == "eq" && coloured;
-                        ShowFront(front, eq ? "" : NoteGlyph, Short(Media.Title ?? "", 28), -1, eq, null, false, eq);
+                        ShowFront(front, eq ? "" : NoteGlyph, two, -1, eq, open ? title : null, false, eq);
                         break;
                     }
                     ShowFront(front, Media.Playing ? "\uE8D6" : "\uE769", peeking ? Media.Title + (Media.Artist != null ? "  " + Media.Artist : "") : "", frac, true, peeking ? Media.Title : null); // (idle: just the art and the bars, which lie flat while paused)
@@ -990,9 +998,9 @@ namespace Glass
             waves.Visibility = kind == "call" ? Visibility.Visible : Visibility.Collapsed;
             if (kind == "call") TextElement.SetForeground(waves, frontTint);
             if (kind != shownFront) Motion.Recheck(); // (the call's waves, the charging pulse: start or stop with what's in front)
-            double cs = Islands ? 20 : 18; // (the islands: a round 20 px cover, the bars 14 px tall)
+            double cs = Islands ? PillH - 2 * Room : 18; // (the islands: a rounded-square cover 4 px clear of the pill's edges (3 compact), the bars 14 px tall)
             if (cover.Width != cs) { cover.Width = cover.Height = cs; bars.Height = Islands ? 14 : 12; }
-            cover.CornerRadius = new CornerRadius(Islands ? cs / 2 : 4.5);
+            cover.CornerRadius = new CornerRadius(Islands ? 5 : 4.5);
             bars.Fallback = Islands && music && Media.Art == null ? (Color?)(MenuBar.Look == "light" ? NoteGreenDeep : NoteGreen) : null; // (no cover: green bars by the note)
             progress.Background = album ? ink : frontTint; // (on the album's colour its own tint wouldn't show)
             if (kind != "download") Ring(-1);
@@ -1008,6 +1016,10 @@ namespace Glass
             if (art && shownCover != Media.Art) { shownCover = Media.Art; cover.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; }
             cover.Visibility = art ? Visibility.Visible : Visibility.Collapsed;
             iconBox.Visibility = art || eq ? Visibility.Collapsed : Visibility.Visible;
+            // Even ends (cc-redesign's audit: the note's ink sat 16.5 from the left end, 12.5 from the right): the left padding
+            // takes what's first in from the ink's own inset; measured (cc-redesign, 2x): the cover's and the eq's ink sit 1.5 in, a glyph's ~2.5
+            var pad = new Thickness(art || eq ? 11 : 10, 0, 11, 0);
+            if (pill.Padding != pad) pill.Padding = pad;
             Visibility track = kind == "alert" && alertLevel >= 0 ? Visibility.Visible : Visibility.Collapsed;
             if (track == Visibility.Visible)
             {
@@ -1021,7 +1033,13 @@ namespace Glass
             double fs = kind == "timer" && bigDigits ? 15 : 12;
             bigDigits = false;
             if (text.FontSize != fs) { text.FontSize = fs; text.FontWeight = fs > 12 ? FontWeights.SemiBold : FontWeights.Normal; }
-            if (text.Text != label || alertTrack.Visibility != track || timerKeys.Visibility != kv) GrowTo(() => { Label(label, bold); alertTrack.Visibility = track; timerKeys.Visibility = kv; });
+            // The song's title opening (hover, a new song) and closing glide with it fading and sliding; closing, it stays in the
+            // layout until the pill has narrowed (taken out at once, the pill snapped)
+            bool songShut = kind == "music" && !changed && label.Length == 0 && text.Visibility == Visibility.Visible && text.Text.Length > 0;
+            bool songOpen = kind == "music" && !changed && label.Length > 0 && (text.Visibility != Visibility.Visible || shutting);
+            if (songShut) { if (!shutting) ShutTitle(); }
+            else if (songOpen && shutting) { double w = pillClip.Rect.Width; Unshut(); GrowTo(() => Label(label, bold), true, w); }
+            else if (text.Text != label || alertTrack.Visibility != track || timerKeys.Visibility != kv) GrowTo(() => { Label(label, bold); alertTrack.Visibility = track; timerKeys.Visibility = kv; }, songOpen);
             bars.Visibility = music && (!album || Islands) ? Visibility.Visible : Visibility.Collapsed;
             bool line = frac >= 0.02 && (!music || album); // (a line just begun was a stray dot)
             progress.Visibility = line ? Visibility.Visible : Visibility.Collapsed;
@@ -1114,10 +1132,11 @@ namespace Glass
             }
         }
 
+        ImageSource miniCover;
         void FillMini(string kind)
         {
             bool art = kind == "music" && Media.Art != null;
-            if (art) miniArt.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill };
+            if (art && miniCover != Media.Art) { miniCover = Media.Art; miniArt.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; } // (not on every update)
             miniArt.Visibility = art ? Visibility.Visible : Visibility.Collapsed;
             miniGlyph.Visibility = art ? Visibility.Collapsed : Visibility.Visible;
             string g = MiniGlyph(kind);
@@ -1133,6 +1152,7 @@ namespace Glass
         void Fan(bool open)
         {
             if (open && (order.Count < 3 || !Islands)) open = false;
+            GlassWindow.Fade(badge, open ? 0 : 1, 160); // (fanned, every activity shows: no "+N", which crowded the next bubble)
             string key = string.Join(",", order.Skip(2).Take(6));
             if (!open)
             {
@@ -1416,6 +1436,46 @@ namespace Glass
         }
 
         // The ring: in from clear (its own colour, alpha 0) and out to clear, always a glide (Glide snaps in from alpha 0)
+        // At rest the 1.5 px ring is painted with the fill's own brush: WPF paints a Border's background inside its border, so a
+        // see-through ring left the pill 3 px shorter than PillH (glass-animations measured 21 in 24). Lit, its own brush glides in
+        // from the fill's colour; going out it glides back to the fill's colour as it is each frame (the fill may be gliding too), then
+        // hands over to the fill again
+        static void Ring(Border b, SolidColorBrush ring, SolidColorBrush fillB, ref Color now, bool on, Color k)
+        {
+            if (on)
+            {
+                if (b.BorderBrush != ring || b.Tag != null) // (at rest, or lit again mid fade-out: on from the colour it shows now)
+                {
+                    Color cur = b.BorderBrush == ring ? ring.Color : fillB.Color;
+                    b.Tag = null; ring.BeginAnimation(SolidColorBrush.ColorProperty, null); ring.Color = now = cur; b.BorderBrush = ring;
+                }
+                GlideRing(ring, ref now, k);
+            }
+            else if (b.BorderBrush == ring && b.Tag == null)
+            {
+                Color from = ring.Color;
+                ring.BeginAnimation(SolidColorBrush.ColorProperty, null); ring.Color = from;
+                double ms = Motion.T("island", 320).TotalMilliseconds;
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                TimeSpan? began = null;
+                EventHandler frame = null;
+                frame = (s, e) =>
+                {
+                    if (b.Tag != (object)frame) { CompositionTarget.Rendering -= frame; return; } // (lit again: it took over)
+                    TimeSpan t0 = ((RenderingEventArgs)e).RenderingTime;
+                    if (!began.HasValue) began = t0;
+                    double t = ms <= 0 ? 1 : Math.Min(1, (t0 - began.Value).TotalMilliseconds / ms), p = ease.Ease(t);
+                    Color f = fillB.Color;
+                    ring.Color = Color.FromArgb((byte)(from.A + (f.A - from.A) * p), (byte)(from.R + (f.R - from.R) * p), (byte)(from.G + (f.G - from.G) * p), (byte)(from.B + (f.B - from.B) * p));
+                    if (t < 1) return;
+                    CompositionTarget.Rendering -= frame;
+                    b.Tag = null; b.BorderBrush = fillB;
+                };
+                b.Tag = frame; now = Colors.Transparent;
+                CompositionTarget.Rendering += frame;
+            }
+        }
+
         static void GlideRing(SolidColorBrush b, ref Color now, Color to)
         {
             if (now == to || (now.A == 0 && to.A == 0)) return;
@@ -1601,18 +1661,20 @@ namespace Glass
         readonly RectangleGeometry pillClip = new RectangleGeometry { RadiusX = PillH / 2, RadiusY = PillH / 2 };
         readonly TranslateTransform rowMove = new TranslateTransform();
         int grows;
-        void GrowTo(Action change)
+        // soft: the song's title opening (~280 ms ease-out, the title fading and sliding in); fromW: the width it shows now (-1: its own)
+        void GrowTo(Action change, bool soft = false, double fromW = -1)
         {
-            double from = pill.ActualWidth;
+            double from = fromW > 0 ? fromW : pill.ActualWidth;
             change();
             if (from <= 0 || Capsule.Visibility != Visibility.Visible) return;
             EndGrow(); // (a glide still running lands first)
             pill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double to = pill.DesiredSize.Width;
             bool smooth = Motion.Rich("island"); // (the picked look: a smooth 350 ms Standard morph, no overshoot)
-            double ms = Motion.T("island", smooth ? 350 : 420).TotalMilliseconds;
+            double ms = Motion.T("island", soft ? 280 : smooth ? 350 : 420).TotalMilliseconds;
             if (Math.Abs(to - from) < 0.5 || ms <= 0) return;
-            IEasingFunction ease = smooth ? (IEasingFunction)Motion.Standard : new Spring();
+            IEasingFunction ease = soft ? new CubicEase { EasingMode = EasingMode.EaseOut } : smooth ? (IEasingFunction)Motion.Standard : new Spring();
+            if (soft) TitleFade(true, ms);
             double wide = Math.Max(from, to);
             pill.Width = wide;
             pill.Clip = pillClip;
@@ -1638,14 +1700,97 @@ namespace Glass
             Moving((int)ms); // (islands: the window's shape follows)
         }
 
+        // The title fades and slides (6 px) in or out over the glide
+        readonly TranslateTransform titleSlide = new TranslateTransform();
+        void TitleFade(bool open, double ms)
+        {
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var d = TimeSpan.FromMilliseconds(open ? ms : ms * 0.6); // (going, it's gone before the cover reaches it)
+            text.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(open ? 0 : 1, open ? 1 : 0, d) { EasingFunction = ease });
+            titleSlide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(open ? -6 : 0, open ? 0 : -6, d) { EasingFunction = ease });
+        }
+
+        // The title closing: the pill narrows by the title's width (FLIP clip, its right edge staying put) while the title fades;
+        // the cover rides the clip's left edge over where the title was; laid out without it once it lands
+        bool shutting;
+        readonly TranslateTransform leadMove = new TranslateTransform();
+        void ShutTitle()
+        {
+            double ms = Motion.T("island", 280).TotalMilliseconds;
+            double from = pill.ActualWidth, to = from - text.ActualWidth - text.Margin.Left - text.Margin.Right;
+            if (ms <= 0 || from <= 0 || Capsule.Visibility != Visibility.Visible) { Label("", null); return; }
+            EndGrow();
+            shutting = true;
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            pill.Width = from;
+            pill.Clip = pillClip;
+            cover.RenderTransform = leadMove; iconBox.RenderTransform = leadMove;
+            if (row.Children.IndexOf(bars) < row.Children.IndexOf(iconBox)) bars.RenderTransform = leadMove; // (Song pill icon = eq: the bars lead, the clip cut them)
+            TitleFade(false, ms);
+            int n = grows;
+            TimeSpan? began = null;
+            EventHandler frame = null;
+            frame = (s, e) =>
+            {
+                if (n != grows) { CompositionTarget.Rendering -= frame; return; } // (another change took over: it put things back)
+                TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
+                if (!began.HasValue) began = now;
+                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms), w = Math.Max(0, from + (to - from) * ease.Ease(t)), x = from - w;
+                pillClip.Rect = new Rect(x, 0, w, PillH);
+                leadMove.X = x;
+                if (halo.Size > 0) halo.Span(x, w);
+                for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(x, PillH - 1.5, Math.Max(0, w - 14 * (i + 1)), 1.5);
+                if (t < 1) return;
+                CompositionTarget.Rendering -= frame;
+                Unshut();
+                Label("", null);
+                EndGrow();
+            };
+            CompositionTarget.Rendering += frame;
+            Moving((int)ms);
+        }
+
+        // Puts back what ShutTitle moved (the title shows again)
+        void Unshut()
+        {
+            if (!shutting) return;
+            shutting = false;
+            grows++; // (stops its frames)
+            cover.RenderTransform = null; iconBox.RenderTransform = null; if (bars.RenderTransform == leadMove) bars.RenderTransform = null; leadMove.X = 0;
+            text.BeginAnimation(UIElement.OpacityProperty, null); text.Opacity = 1;
+            titleSlide.BeginAnimation(TranslateTransform.XProperty, null); titleSlide.X = 0;
+        }
+
         void EndGrow()
         {
+            if (shutting) Unshut(); // (something else changed the pill mid-close: the title's back, the new change lays out from there)
             grows++;
             pill.Width = double.NaN;
             pill.Clip = null;
             rowMove.X = 0;
             halo.Span(0, -1);
             for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(0, PillH - 1.5, 10000, 1.5);
+        }
+
+        // Settings > Menu Bar "Size" switched live (Regular <-> Compact): every size taken from the pill's height when the bar was
+        // made follows the new one (MenuBar.ApplySize calls it; until then the song pill stayed 26 tall in a 22 px bar)
+        public void Resize()
+        {
+            double h = PillH, inner = h - 2 * Room;
+            Fan(false); // (its bubbles are made at the height of the moment)
+            EndGrow();
+            pill.Height = h; pill.CornerRadius = new CornerRadius(h / 2);
+            pillClip.RadiusX = pillClip.RadiusY = h / 2;
+            mini.Width = mini.Height = h; mini.CornerRadius = new CornerRadius(h / 2);
+            miniRing.Width = miniRing.Height = inner;
+            miniArt.Width = miniArt.Height = inner; miniArt.CornerRadius = new CornerRadius(inner / 2);
+            dlRing.Width = dlRing.Height = Math.Min(17, inner);
+            foreach (var l in layers) { l.Height = h; l.CornerRadius = new CornerRadius(h / 2); }
+            EndGrow(); // (the layers' slivers at the new bottom)
+            halo.Height = h + 2 * Halo.Max;
+            stack.Height = h + 3;
+            if (Islands) cover.Width = cover.Height = inner;
+            Update();
         }
 
         // ---------------------------------------------------------- card
@@ -1847,7 +1992,7 @@ namespace Glass
         readonly Grid content = new Grid();
         readonly DispatcherTimer live = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         Action refresh = () => { };
-        const double W = 360, MaxH = 330, Gap = 6; // W: the widest card (the window is made that wide)
+        const double W = 360, MaxH = 330, Gap = 10; // W: the widest card (the window is made that wide)
         double CardW { get { return kindShown == "music" ? 300 : W; } } // the music player is narrower
         double Corner { get { return kindShown == "music" ? 26 : 24; } }
 
@@ -1867,7 +2012,7 @@ namespace Glass
             CaptureHeight = MaxH + MenuBar.BarHeight + 2 * Shadow; // (read at the tallest the card can get)
             PassOutside = true; // (its window reaches up over the menu bar, so the card can grow out of the pill)
             Milk = -0.45; // darker frost than menus: white text stays readable over bright pages
-            Highlight = Dropdown.Look[2];
+            Highlight = kind == "music" ? 0 : Dropdown.Look[2]; // (the music card's colour wash: the glass rim showed as white bits at its corners)
             Soften = (int)Dropdown.Look[0];
             // Window: from the capsule's top down to the tallest card, wide enough for the card (and the capsule)
             double sw = SystemParameters.PrimaryScreenWidth;
@@ -1914,13 +2059,15 @@ namespace Glass
             live.Tick += (s, e) =>
             {
                 refresh();
-                Wash(); // (a new song's cover, light / dark mode)
-                // The card's content grew or shrank (lyrics arrived, a file left the shelf): reshape to it
-                if (closing) return;
+                Wash(); // (a new song's cover, light / dark mode: only when its colour changes)
+                if (clipIPhone != Theme.IPhone && !morphing && content.Clip != null) { PlaceGlassAt(shape, radius, true); ClipContent(clipRect, clipRadius); } // (the iPhone look switched with the card open)
+                // The card's content grew or shrank (lyrics arrived, a file left the shelf): reshape to it (checked once a second)
+                if (closing || ++liveTicks % 10 != 0) return;
                 Rect t = Target();
                 if (!morphing && Math.Abs(t.Height - target.Height) > 6) { Fit(t.Bottom); Begin(t, Corner); }
             };
             Closed += (s, e) => { live.Stop(); away.Stop(); CompositionTarget.Rendering -= Frame; };
+            IsVisibleChanged += (s, e) => { if (IsVisible && !closing) live.Start(); else live.Stop(); }; // (hidden: nothing ticks)
             ContentRendered += (s, e) => { if (Hovering) away.Start(); else TakeKeyboard(); };
             // A hover card closes once the mouse has been off both the card and the pills for ~0.35 s
             away.Tick += (s, e) =>
@@ -2019,9 +2166,24 @@ namespace Glass
         // deep enough under white text; grey colours leave the glass as it is
         string kindShown;
         protected override bool OwnTint { get { return true; } } // (its activity's colour, not Settings > General "Glass colour")
+        string washed; // the wash last given to the glass: it changes the glass's shader, so only when it changes
+        int liveTicks;
         void Wash()
         {
             if (kindShown == null) return;
+            Color[] art = kindShown == "music" ? ArtColors.Get() : null;
+            string key = kindShown + "|" + Theme.IPhone + "|" + Theme.Light + "|" + NowBar.TintColor(kindShown) + "|" + (art != null ? art[0].ToString() : "");
+            if (key == washed) return;
+            washed = key;
+            // The music card: the glass itself takes the cover's main colour (the colour wash over it stopped a hair short of
+            // the glass's edge: over a bright page the milky glass showed there as a white ring round the card)
+            if (art != null)
+            {
+                Color a = art[0];
+                if (Theme.Light) GlassTint(a, 0.3);
+                else GlassTint(Color.FromRgb((byte)(a.R * 0.5), (byte)(a.G * 0.5), (byte)(a.B * 0.5)), 0.45);
+                return;
+            }
             if (!Theme.IPhone) { GlassTint(Colors.Black, 0); return; } // (switched off while open: back to plain glass)
             Color c = NowBar.TintColor(kindShown);
             bool grey = Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) < 40;
@@ -2068,9 +2230,7 @@ namespace Glass
             shape = new Rect(Lerp(start.Left, target.Left, p), Lerp(start.Top, target.Top, p), Math.Max(1, Lerp(start.Width, target.Width, p)), Math.Max(1, Lerp(start.Height, target.Height, p)));
             radius = Lerp(radiusFrom, radiusTo, Math.Min(1, p));
             PlaceGlassAt(shape, radius, t >= 1);
-            if (content.Clip != morphClip) content.Clip = morphClip; // (one geometry, moved each frame: no new object per frame)
-            morphClip.Rect = new Rect(shape.Left - target.Left, shape.Top - target.Top, shape.Width, shape.Height);
-            morphClip.RadiusX = morphClip.RadiusY = radius;
+            ClipContent(new Rect(shape.Left - target.Left, shape.Top - target.Top, shape.Width, shape.Height), radius);
             content.Margin = new Thickness(target.Left, target.Top, 0, 0);
             // Content: fades in once the card is half open; out quickly when closing
             if (closing) { content.Opacity = Math.Max(0, 1 - t * 2.5); Opacity = Math.Min(1, (1 - t) * 3); } // (the glass fades as it lands: no pop)
@@ -2085,6 +2245,50 @@ namespace Glass
 
         static double Lerp(double a, double b, double t) { return a + (b - a) * t; }
         readonly RectangleGeometry morphClip = new RectangleGeometry();
+
+        // The card's content cut to the glass: one RectangleGeometry moved each frame, or with the iPhone look the glass's squircle
+        // (GlassOutline), rebuilt only when the rect, the radius or the look changed
+        Geometry outline; Rect clipRect; double clipRadius; bool clipIPhone;
+        void ClipContent(Rect clip, double r)
+        {
+            bool iphone = Theme.IPhone;
+            if (iphone)
+            {
+                if (outline == null || !clipIPhone || clip != clipRect || r != clipRadius) outline = GlassOutline(clip, r);
+                if (content.Clip != outline) content.Clip = outline;
+            }
+            else
+            {
+                if (content.Clip != morphClip) content.Clip = morphClip;
+                morphClip.Rect = clip;
+                morphClip.RadiusX = morphClip.RadiusY = r;
+            }
+            clipRect = clip; clipRadius = r; clipIPhone = iphone;
+        }
+
+        // The glass's own outline, as Liquid.cs's sdBox draws it: a circular corner, or with the iPhone look a power-4 superellipse
+        // on a 1.25x longer corner (back to a circle as the corners meet). The owner saw a cream crescent at each corner of the
+        // music card: its colour wash was cut to a 26 px circle, the squircle glass reaches ~3.5 px further into the corner
+        public static Geometry GlassOutline(Rect r, double radius)
+        {
+            if (!Theme.IPhone) { double c = Math.Min(radius, Math.Min(r.Width, r.Height) / 2); var round = new RectangleGeometry(r, c, c); round.Freeze(); return round; } // (one radius on both axes, as the shader: WPF clamps each axis apart)
+            double hx = r.Width / 2, hy = r.Height / 2, rr = Math.Min(radius * 1.25, Math.Min(hx, hy));
+            double k = 4 - 2 * Math.Max(0, Math.Min(1, (rr / Math.Min(hx, hy) - 0.7) / 0.3));
+            var g = new StreamGeometry();
+            using (var c = g.Open())
+            {
+                double[] cx = { r.Right - rr, r.Right - rr, r.Left + rr, r.Left + rr }, cy = { r.Top + rr, r.Bottom - rr, r.Bottom - rr, r.Top + rr };
+                for (int q = 0; q < 4; q++)
+                    for (int i = 0; i <= 12; i++)
+                    {
+                        double a = (q * 90 - 90 + 90.0 * i / 12) * Math.PI / 180, ca = Math.Cos(a), sa = Math.Sin(a);
+                        var pt = new Point(cx[q] + rr * Math.Sign(ca) * Math.Pow(Math.Abs(ca), 2 / k), cy[q] + rr * Math.Sign(sa) * Math.Pow(Math.Abs(sa), 2 / k));
+                        if (q == 0 && i == 0) c.BeginFigure(pt, true, true); else c.LineTo(pt, true, true);
+                    }
+            }
+            g.Freeze();
+            return g;
+        }
 
         // ---------------------------------------------------------- the four cards
 
@@ -2115,10 +2319,15 @@ namespace Glass
             AppEntry shownEntry = null;
             source.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (shownEntry == null) return; Collapse(); Catalog.Launch(shownEntry); };
             names.Children.Add(title); names.Children.Add(artist); names.Children.Add(source);
+            // the album's colours. Still: every frame inside the card repaints its glass, and each repaint left GPU memory behind
+            // (b31 leak test, ~200 MB/min with the card open). shortcut: held still until the glass's repaints stop leaking (Core.cs, glass-animations), then live
+            var cardBars = new Bars(4, 20) { Width = 18, Height = 16, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Still = true };
+            DockPanel.SetDock(cardBars, System.Windows.Controls.Dock.Right);
+            top.Children.Add(cardBars);
             top.Children.Add(names);
             col.Children.Add(top);
             // Seek bar: drag (or click) to a place; the song jumps there when you let go. The fill is a transform: no layout
-            var track = new Grid { Height = 14, Margin = new Thickness(0, 14, 0, 0), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+            var track = new Grid { Height = 14, Background = Brushes.Transparent, Cursor = Cursors.Hand };
             var rail = new Grid { Height = 4, VerticalAlignment = VerticalAlignment.Center };
             rail.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Theme.FillHover });
             var fillMove = new TranslateTransform();
@@ -2139,25 +2348,43 @@ namespace Glass
                 refresh();
             };
             track.LostMouseCapture += (s, e) => drag = -1;
-            col.Children.Add(track);
-            var times = new DockPanel();
+            // the time played and the time left either side of the bar
+            var times = new DockPanel { Margin = new Thickness(0, 14, 0, 2) };
             var at = Dropdown.Text("", 11, Theme.Secondary, false);
             var left = Dropdown.Text("", 11, Theme.Secondary, false);
+            at.VerticalAlignment = left.VerticalAlignment = VerticalAlignment.Center;
+            at.MinWidth = left.MinWidth = 30; // (the bar doesn't jump as the digits change)
+            at.Margin = new Thickness(0, 0, 8, 0); left.Margin = new Thickness(8, 0, 0, 0);
+            left.TextAlignment = TextAlignment.Right;
+            DockPanel.SetDock(at, System.Windows.Controls.Dock.Left);
             DockPanel.SetDock(left, System.Windows.Controls.Dock.Right);
-            times.Children.Add(left); times.Children.Add(at);
+            times.Children.Add(at); times.Children.Add(left); times.Children.Add(track);
             col.Children.Add(times);
-            // shuffle, back, the big white play / pause, next, and the sleep timer's moon (the play button stays in the middle)
-            var controls = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            // repeat, shuffle, back | the big white play / pause | next, the sleep timer's moon: three columns, so the play
+            // button stays in the middle whichever switches the app offers
+            var controls = new Grid { VerticalAlignment = VerticalAlignment.Center };
+            controls.ColumnDefinitions.Add(new ColumnDefinition());
+            controls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            controls.ColumnDefinitions.Add(new ColumnDefinition());
+            var leftKeys = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var rightKeys = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Left };
+            Grid.SetColumn(rightKeys, 2);
+            controls.Children.Add(leftKeys); controls.Children.Add(rightKeys);
+            var repeat = Button("\uE8EE", 14, Media.NextRepeat);
+            repeat.ToolTip = "Repeat";
             var shuffle = Button("\uE8B1", 14, () => { if (Media.Shuffle != null) Media.SetShuffle(!Media.Shuffle.Value); });
             shuffle.ToolTip = "Shuffle";
-            controls.Children.Add(shuffle);
-            controls.Children.Add(Button("\uE892", 17, Media.Previous));
+            var back = Button("\uE892", 17, Media.Previous);
+            foreach (var k in new[] { repeat, shuffle, back }) { k.Width = 34; leftKeys.Children.Add(k); } // (34: six keys fit the 264 px inside)
             var playGlyph = Dropdown.Glyph("\uE768", 18, Brushes.Black);
             var play = new Border { Width = 46, Height = 46, CornerRadius = new CornerRadius(23), Background = Brushes.White, Child = playGlyph, Cursor = Cursors.Hand, Margin = new Thickness(6, 0, 6, 0) };
             play.MouseLeftButtonUp += (s, e) => { e.Handled = true; try { Media.Toggle(); } catch (Exception ex) { Log.Write(ex); } };
             Theme.Pressable(play);
+            Grid.SetColumn(play, 1);
             controls.Children.Add(play);
-            controls.Children.Add(Button("\uE893", 17, Media.Next));
+            var next = Button("\uE893", 17, Media.Next);
+            next.Width = 34;
+            rightKeys.Children.Add(next);
             // Sleep timer: the moon. A tap swaps the controls for the choices in the same row (the card doesn't grow); a
             // choice swaps them back. While it runs, the moon is lit with the minutes left.
             var playRow = new Grid { Margin = new Thickness(0, 2, 0, 0) };
@@ -2169,9 +2396,9 @@ namespace Glass
             moonLeft.Margin = new Thickness(0, 0, 4, 1);
             var moonRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             moonRow.Children.Add(moonLeft); moonRow.Children.Add(moonGlyph);
-            var moon = Theme.Hover(new Border { MinWidth = 40, Height = 36, Padding = new Thickness(6, 0, 6, 0), CornerRadius = new CornerRadius(10), Child = moonRow, Cursor = Cursors.Hand,
+            var moon = Theme.Hover(new Border { MinWidth = 34, Height = 36, Padding = new Thickness(6, 0, 6, 0), CornerRadius = new CornerRadius(10), Child = moonRow, Cursor = Cursors.Hand,
                 VerticalAlignment = VerticalAlignment.Center, ToolTip = "Sleep timer" }, Brushes.Transparent);
-            controls.Children.Add(moon);
+            rightKeys.Children.Add(moon);
             bool picking = false;
             Action<bool> pick = open =>
             {
@@ -2195,13 +2422,13 @@ namespace Glass
             col.Children.Add(playRow);
             // The line being sung glides in (two lines tall, so the card doesn't change size with each line); right-click: timing
             var lyric = new TextBlock { FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.Bold, Foreground = Theme.Primary, TextWrapping = TextWrapping.Wrap,
-                TextTrimming = TextTrimming.CharacterEllipsis, Height = 42, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed, Background = Brushes.Transparent };
+                TextTrimming = TextTrimming.CharacterEllipsis, Height = 42, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed, Background = Brushes.Transparent, TextAlignment = TextAlignment.Center };
             lyric.MouseRightButtonUp += (s, e) => { e.Handled = true; LyricReel.Timing(lyric); };
             col.Children.Add(lyric);
             // No source (nor your folder) has lyrics: said so, with a web search (the browser opens only when pressed) and "Add lyrics…"
             var none = new StackPanel { Margin = new Thickness(0, 12, 0, 0), Visibility = Visibility.Collapsed };
-            none.Children.Add(new TextBlock { Text = "No lyrics found", FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Secondary, Margin = new Thickness(0, 0, 0, 7) });
-            var noneRow = new StackPanel { Orientation = Orientation.Horizontal };
+            none.Children.Add(new TextBlock { Text = "No lyrics found", FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Secondary, Margin = new Thickness(0, 0, 0, 7), TextAlignment = TextAlignment.Center });
+            var noneRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
             noneRow.Children.Add(Pill("Search the web", () =>
             {
                 if (Media.Title != null) Catalog.Open("https://www.google.com/search?q=" + Uri.EscapeDataString(((Media.Artist ?? "") + " " + LyricSources.Bare(Media.Title) + " lyrics").Trim()));
@@ -2213,7 +2440,7 @@ namespace Glass
             ImageSource shownArt = null;
             string shownApp = "", shownLine = null;
             Color[] shownColors = null;
-            bool colorsRead = false;
+            bool colorsRead = false; bool washIPhone = Theme.IPhone; string timesFor = null;
             int lineAt = -2;
             // Under the line: "Not synced" for plain words spread over the song (or the nudge in use), and on hover the nudge itself,
             // kept per song and for any source: -0.5 s (lyrics are early), +0.5 s (late), Reset
@@ -2253,22 +2480,33 @@ namespace Glass
                 artist.Text = (Media.Artist ?? "") + (Media.Album != null && Media.Album != Media.Artist ? "  ·  " + Media.Album : "");
                 if (Media.Art != shownArt) { shownArt = Media.Art; art.Background = Media.Art != null ? (Brush)new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill } : Theme.Fill; } // (by the picture, not the title: a song without one showed the last cover)
                 Color[] cc = ArtColors.Get();
-                if (cc != shownColors || !colorsRead)
+                if (cc != shownColors || !colorsRead || washIPhone != Theme.IPhone)
                 {
-                    shownColors = cc; colorsRead = true;
-                    ArtColors.Tint(artWash, Corner, 1.6); // the card's gradient: the cover's two colours (none for a grey cover)
+                    shownColors = cc; colorsRead = true; washIPhone = Theme.IPhone; artWash.Tag = null; // (Tint skips an unchanged colour: the corner changes with the look)
+                    ArtColors.Tint(artWash, Theme.IPhone ? 0 : Corner, 1.6); // (iPhone look: the card's squircle clip shapes it, see GlassOutline) // the card's gradient: the cover's two colours (none for a grey cover)
                     Motion.Tint(accent, cc != null ? cc[0] : ((SolidColorBrush)Theme.Accent).Color, "island", 500);
                 }
                 playGlyph.Text = Media.Playing ? "\uE769" : "\uE768";
-                shuffle.Visibility = Media.Shuffle == null ? Visibility.Hidden : Visibility.Visible; // (hidden, not gone: the play button stays centred)
+                shuffle.Visibility = Media.Shuffle == null ? Visibility.Collapsed : Visibility.Visible; // (the columns keep play centred)
                 ((TextBlock)shuffle.Child).Foreground = Media.Shuffle == true ? accent : Theme.Secondary;
+                repeat.Visibility = Media.Repeat == null ? Visibility.Collapsed : Visibility.Visible;
+                ((TextBlock)repeat.Child).Text = Media.Repeat == global::Windows.Media.MediaPlaybackAutoRepeatMode.Track ? "\uE8ED" : "\uE8EE"; // (this song: the "1" arrows)
+                ((TextBlock)repeat.Child).Foreground = Media.Repeat == global::Windows.Media.MediaPlaybackAutoRepeatMode.None || Media.Repeat == null ? Theme.Secondary : accent;
                 int sl = SleepTimer.MinutesLeft();
                 string st = sl > 0 ? sl + "m" : "";
                 if (moonLeft.Text != st) { moonLeft.Text = st; moonGlyph.Foreground = sl > 0 ? Theme.Accent : Theme.Secondary; moonLeft.Foreground = moonGlyph.Foreground; }
                 TimeSpan p = Media.Position, d = Media.Duration;
                 if (drag >= 0 && d.TotalSeconds > 0) p = TimeSpan.FromSeconds(d.TotalSeconds * drag);
                 double frac = d.TotalSeconds > 0 ? Math.Min(1, p.TotalSeconds / d.TotalSeconds) : 0;
-                fillMove.X = (frac - 1) * rail.ActualWidth;
+                double fx = Math.Round((frac - 1) * rail.ActualWidth); // (whole pixels: it moves about once a second, not on every 100 ms tick: each move repaints the card's glass)
+                if (fillMove.X != fx) fillMove.X = fx;
+                string widest = "-" + System.Text.RegularExpressions.Regex.Replace(Countdown.Text(d), @"\d", "0"); // (sized for this song's longest time: a 10-minute song's bar didn't jump once)
+                if (widest != timesFor)
+                {
+                    timesFor = widest;
+                    var ft = new FormattedText(widest, System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight, new Typeface(left.FontFamily, left.FontStyle, left.FontWeight, left.FontStretch), left.FontSize, Brushes.Black, 1.0);
+                    at.MinWidth = left.MinWidth = Math.Max(30, Math.Ceiling(ft.Width) + 1);
+                }
                 at.Text = Countdown.Text(p);
                 left.Text = d > TimeSpan.Zero ? "-" + Countdown.Text(d - p) : "";
                 // the line being sung (as the Now Playing widget does): a new line rises in, its words light up as it's sung
@@ -2788,6 +3026,7 @@ namespace Glass
         readonly int maxFps; // (its own cap; Settings > Animations "Live animations" 15 / 30 caps it too)
         int ticks, rate;
         public bool OnDesktop; // a desktop widget: also rests while windows cover it
+        public bool Still; // drawn settled, never moving (the music card: each frame repainted its glass, which leaked GPU memory)
         // Every bar's colour when there are no album colours (the islands with no cover: green), else null: the ink
         public Color? Fallback { get { return fallback; } set { if (fallback != value) { fallback = value; InvalidateVisual(); } } }
         Color? fallback;
@@ -2829,7 +3068,7 @@ namespace Glass
         {
             Pace();
             if (Colours() != usedColors) InvalidateVisual(); // a new song's colours, even while the bars rest
-            bool playing = IsVisible && Media.Playing;
+            bool playing = IsVisible && Media.Playing && !Still;
             bool want = playing && Motion.On("now_bars") && (Spectrum.Allowed || Motion.Rich("now_bars")) && Spectrum.ScreenIsOn
                 && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront() && !Covered();
             bool real = want && Spectrum.Allowed;

@@ -731,7 +731,7 @@ namespace Glass
                         Row("Show AM/PM", "With the 12-hour clock", mbSwitch("bar_ampm", false)),
                         Row("Battery", "Segments: the mock's (five bars in a rounded outline, all in the level's colour)", mbPick("bar_battery_style", Settings.Get("bar_battery_style", "segments"), new[] { "Segments", "Outline", "Solid", "Slim" }, new[] { "segments", "outline", "solid", "slim" }, 340)),
                         Row("Charging animation", "A small bolt shows beside the battery while it's plugged in", mbPick("bar_charge_anim", Settings.Get("bar_charge_anim", "pulse"), new[] { "Pulse", "Shimmer", "None" }, new[] { "pulse", "shimmer", "none" }, 280)),
-                        Row("Battery percentage", "Inside: with the Outline battery", mbPick("bar_battery_text", Settings.Get("bar_battery_text", Settings.On("battery_pct", true) ? "both" : "icon"),
+                        Row("Battery percentage", "Inside: with the Outline battery", mbPick("bar_battery_text", MenuBar.BatteryText,
                             new[] { "Shown", "Off", "When low" }, new[] { "both", "icon", "low" }, 280)),
                         Row("Percentage place", null, mbPick("bar_battery_pct_at", Settings.Get("bar_battery_pct_at", "beside"), new[] { "Beside", "Inside" }, new[] { "beside", "inside" }, 220)),
                         Row("Low battery colours", "Green, then orange at 40% and red at 20% (with Icon Colours on in General)", mbSwitch("bar_battery_low", true)),
@@ -759,7 +759,7 @@ namespace Glass
                         Row("Bluetooth", null, Opt("bar_bt", true)),
                         Row("Wi-Fi", null, Opt("bar_wifi", true)),
                         Row("Focus", "A moon while a Focus is on", Switch(Settings.On("bar_focus", true), v => { Settings.Set("bar_focus", v ? "1" : "0"); mbApply(); })),
-                        Row("Control Center", "Its icon; a click on the status icons opens it too", Opt("bar_cc", false)),
+                        Row("Status icons", "One button: sound, Wi-Fi, Bluetooth and the battery open Control Center together. Separate: each opens its own menu, and a Control Center button is added", mbPick("bar_status", MenuBar.StatusMode, new[] { "One button", "Separate + CC button" }, new[] { "one", "separate" }, 320)),
                         Row(Friday.Name, "Your assistant (not set up yet)", Opt("bar_friday", false)));
                     Header("Menu Bar Icons", "Switched on: always shown in the bar; off: in the ›› grid (or drag icons between the two)");
                     var icons = TrayService.Shown.Where(t => !string.IsNullOrEmpty(t.Exe)).GroupBy(t => t.Exe, StringComparer.OrdinalIgnoreCase).OrderBy(g => System.IO.Path.GetFileNameWithoutExtension(g.Key))

@@ -264,6 +264,138 @@ namespace Glass
             w.Keep(home);
             if (mine != null) foreach (WidgetWindow x in All.Where(x => x != w && mine.Keys.Contains(x.Key))) { x.Keep(home); x.Left = home.X; x.Top = home.Y; } // (the stack moves together)
             Glide(w, home);
+            Shifted(w, at.Y + g.Height); // (into a column: the gap above it evens out, cards it now covers move down)
+        }
+
+        // ---------------------------------------------------------- b31: one clear gap between cards in a column
+
+        public const double Gap = 12, Chain = 96; // (Chain: 4 grid steps; cards further apart are separate groups)
+
+        // A column keeps one clear gap. at: each card's glass (logical px) as it is now; was: its bottom before this change;
+        // h: its height now (-Gap: it just hid, it only passes its place on); free: it may move (else it stays, the others
+        // only keep clear of it); bottom: the area's. A free card whose top was within Chain px of the bottom of a card above
+        // it (overlapping sideways by a third) sits exactly Gap under it; any other free card is only pushed clear of what's
+        // above it. A pushed card stops at `bottom` (then it may overlap: better than under the Dock). The new tops
+        public static double[] Column(Rect[] at, double[] was, double[] h, bool[] free, double bottom)
+        {
+            var top = new double[at.Length];
+            var done = new List<int>();
+            foreach (int b in Enumerable.Range(0, at.Length).OrderBy(i => at[i].Top).ThenBy(i => i))
+            {
+                done.Add(b);
+                top[b] = at[b].Top;
+                if (!free[b]) continue;
+                double chained = double.NegativeInfinity, clear = double.NegativeInfinity;
+                foreach (int a in done)
+                {
+                    if (a == b) continue;
+                    double side = Math.Min(at[a].Right, at[b].Right) - Math.Max(at[a].Left, at[b].Left);
+                    if (side < Math.Min(at[a].Width, at[b].Width) / 3) continue;
+                    double under = top[a] + h[a] + Gap;
+                    if (at[b].Top - was[a] <= Chain) chained = Math.Max(chained, under);
+                    else clear = Math.Max(clear, under);
+                }
+                double want = Math.Max(double.IsNegativeInfinity(chained) ? at[b].Top : chained, clear);
+                top[b] = Math.Max(Math.Min(want, bottom - h[b]), Math.Min(want, at[b].Top)); // (never pushed past the bottom; never lifted for it)
+            }
+            return top;
+        }
+
+        // The card being dragged: no reflow moves it (Reflow would glide it back to its old place under the pointer)
+        public static WidgetWindow Dragging;
+
+        // Cards changed since the last pass, with their glass bottoms before (the first change counts; NaN: as it is); one pass per
+        // dispatcher turn, so a flick (one hides, the next shows) moves the cards under it once
+        readonly Dictionary<WidgetWindow, double> shifted = new Dictionary<WidgetWindow, double>();
+        bool reflowQueued;
+        void Shifted(WidgetWindow w, double wasBottom)
+        {
+            if (Off) return;
+            if (!shifted.ContainsKey(w)) shifted[w] = wasBottom;
+            if (reflowQueued) return;
+            reflowQueued = true;
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Reflow));
+        }
+
+        void Reflow()
+        {
+            reflowQueued = false;
+            double s = GlassWindow.Shadow;
+            var cards = All.Where(x => x != Dragging && x.ActualHeight > 2 * s && (x.IsVisible || shifted.ContainsKey(x))).ToList();
+            var at = cards.Select(x => new Rect(x.Home.X + s, x.Home.Y + s, x.ActualWidth - 2 * s, x.ActualHeight - 2 * s)).ToArray();
+            var was = new double[cards.Count];
+            var h = new double[cards.Count];
+            var changed = new List<int>();
+            for (int i = 0; i < cards.Count; i++)
+            {
+                if (shifted.ContainsKey(cards[i])) changed.Add(i);
+                if (!shifted.TryGetValue(cards[i], out was[i]) || double.IsNaN(was[i])) was[i] = at[i].Bottom;
+                h[i] = cards[i].IsVisible ? at[i].Height : -Gap;
+            }
+            shifted.Clear();
+            // only the changed cards' columns, from each one's top down: two cards elsewhere aren't evened out
+            var free = Enumerable.Range(0, cards.Count).Select(b => changed.Any(c => at[b].Top >= at[c].Top
+                && Math.Min(at[c].Right, at[b].Right) - Math.Max(at[c].Left, at[b].Left) >= Math.Min(at[c].Width, at[b].Width) / 3)).ToArray();
+            double[] top = Column(at, was, h, free, Area().Bottom);
+            var moves = new Dictionary<WidgetWindow, Point>();
+            for (int i = 0; i < cards.Count; i++)
+            {
+                WidgetWindow w = cards[i];
+                if (!w.IsVisible || Math.Abs(top[i] - at[i].Top) < 0.5) continue;
+                Point home = new Point(w.Home.X, top[i] - s);
+                Pile p = PileOf(w.Key);
+                // not saved: its own place (Keep) stays, so it goes back there once there's room (and a restart starts from it)
+                foreach (WidgetWindow x in All.Where(x => x == w || (p != null && p.Keys.Contains(x.Key)))) x.Home = home; // (its stack moves with it)
+                moves[w] = home;
+            }
+            if (moves.Count == 0) return;
+            GlideAll(moves);
+            Settle(); // (lower cards over higher ones: a card's shadow falls under the next card, not on its header)
+        }
+
+        // Cards gliding together: one per-frame step moves them all in one DeferWindowPos batch (a WPF Left/Top animation per
+        // card cost two SetWindowPos calls per card per frame: 10 of 62 frames over 25 ms with 3 cards)
+        [DllImport("user32.dll")] static extern IntPtr BeginDeferWindowPos(int n);
+        [DllImport("user32.dll")] static extern IntPtr DeferWindowPos(IntPtr info, IntPtr h, IntPtr after, int x, int y, int cx, int cy, int flags);
+        [DllImport("user32.dll")] static extern bool EndDeferWindowPos(IntPtr info);
+        static readonly Dictionary<WidgetWindow, Point[]> gliding = new Dictionary<WidgetWindow, Point[]>(); // from, to, now
+        static System.Diagnostics.Stopwatch glideClock;
+        static int glideMs;
+
+        static void GlideAll(Dictionary<WidgetWindow, Point> moves)
+        {
+            glideMs = Motion.On("widgets") ? Motion.Ms("widgets", 220) : 0;
+            foreach (var m in moves)
+            {
+                Point[] g;
+                Point now = gliding.TryGetValue(m.Key, out g) ? g[2] : new Point(m.Key.Left, m.Key.Top);
+                m.Key.BeginAnimation(Window.LeftProperty, null); m.Key.BeginAnimation(Window.TopProperty, null); // (a drop's own glide)
+                gliding[m.Key] = new[] { now, m.Value, now };
+            }
+            if (glideMs <= 0) { GlideStep(null, null); return; }
+            foreach (Point[] g in gliding.Values) g[0] = g[2]; // (all restart together from where they are)
+            bool running = glideClock != null;
+            glideClock = System.Diagnostics.Stopwatch.StartNew();
+            if (!running) CompositionTarget.Rendering += GlideStep;
+        }
+
+        static void GlideStep(object sender, EventArgs e)
+        {
+            double t = glideMs <= 0 ? 1 : Math.Min(1, glideClock.ElapsedMilliseconds / (double)glideMs), k = Motion.Decelerate.Ease(t);
+            if (Dragging != null) gliding.Remove(Dragging); // (picked up mid-glide: the pointer has it)
+            IntPtr batch = BeginDeferWindowPos(gliding.Count);
+            foreach (var g in gliding)
+            {
+                Point[] p = g.Value;
+                p[2] = new Point(p[0].X + (p[1].X - p[0].X) * k, p[0].Y + (p[1].Y - p[0].Y) * k);
+                if (batch != IntPtr.Zero && g.Key.Handle != IntPtr.Zero)
+                    batch = DeferWindowPos(batch, g.Key.Handle, IntPtr.Zero, (int)Math.Round(p[2].X * g.Key.Dpi), (int)Math.Round(p[2].Y * g.Key.Dpi), 0, 0, Native.SWP_NOSIZE | 0x4 | Native.SWP_NOACTIVATE);
+            }
+            if (batch != IntPtr.Zero) EndDeferWindowPos(batch);
+            if (t < 1) return;
+            foreach (var g in gliding) { g.Key.Left = g.Value[1].X; g.Key.Top = g.Value[1].Y; } // (WPF's own idea of where it is)
+            gliding.Clear();
+            if (glideClock != null) { glideClock = null; CompositionTarget.Rendering -= GlideStep; }
         }
 
         static void Glide(WidgetWindow w, Point to)
@@ -431,6 +563,9 @@ namespace Glass
             w.Left = w.Home.X; w.Top = w.Home.Y;
             w.BackdropOffset = 0.5 * (All.Count % 10);
             All.Add(w);
+            // b31: a card that grows, shrinks, shows or hides moves the cards under it (Reflow)
+            w.SizeChanged += (s, e) => { if (e.HeightChanged && w.IsVisible && e.PreviousSize.Height > 0) Shifted(w, w.Home.Y + e.PreviousSize.Height - GlassWindow.Shadow); };
+            w.IsVisibleChanged += (s, e) => Shifted(w, w.IsVisible ? double.NaN : w.Home.Y + w.ActualHeight - GlassWindow.Shadow); // (shown: chained by where it is now)
         }
 
         public static bool Off; // all widgets switched off in Glass's settings (Now Playing stays away too)
@@ -457,7 +592,7 @@ namespace Glass
             // Inserting after a topmost window can promote a widget into the capture overlay's z-order band.
             if (!SafeAnchor(above, above == IntPtr.Zero ? 0 : Native.GetWindowLong(above, Native.GWL_EXSTYLE))) return;
             const int flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE;
-            foreach (WidgetWindow w in All)
+            foreach (WidgetWindow w in All.OrderBy(x => x.Home.Y)) // (each goes just under `above`: the last, lowest on screen, ends on top)
             {
                 if (w.Handle == IntPtr.Zero) continue;
                 if ((Native.GetWindowLong(w.Handle, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) != 0)
@@ -501,6 +636,29 @@ namespace Glass
             var screen = new Rect(0, 0, 1100, 950);
             bool drops = Clamp(new Point(500, 840), new Size(360, 350), area, screen) == new Point(320, 510) && Clamp(new Point(1500, 400), new Size(360, 350), area, screen) == null;
             return (ok && spots && drops ? "PASS" : "FAIL") + " widget stacking: ignores screenshots and unsafe z-order anchors; gallery free spots and drops; paused widgets refresh";
+        }
+
+        // b31: overlapping cards end 12 px apart; a growing card pushes its column; a hidden one passes its place on;
+        // a card in another column, or far below, stays
+        public static string GapCheck()
+        {
+            Func<Rect[], double[], double[], double[]> col = (at, was, h) => Column(at, was, h, at.Select(r => true).ToArray(), double.PositiveInfinity);
+            var a = new[] { new Rect(0, 0, 300, 400), new Rect(0, 380, 300, 220), new Rect(0, 590, 300, 200), new Rect(320, 100, 300, 100), new Rect(0, 1000, 300, 100) };
+            double[] t = col(a, a.Select(r => r.Bottom).ToArray(), a.Select(r => r.Height).ToArray());
+            bool overlap = t[0] == 0 && t[1] == 412 && t[2] == 644 && t[3] == 100 && t[4] == 1000;
+            var b = new[] { new Rect(0, 0, 300, 450), new Rect(0, 412, 300, 220) }; // the first grew 400 -> 450
+            t = col(b, new[] { 400.0, 632 }, new[] { 450.0, 220 });
+            bool grow = t[1] == 462;
+            var c = new[] { new Rect(0, 0, 300, 100), new Rect(0, 112, 300, 200), new Rect(0, 324, 300, 100) }; // the middle one hid
+            t = col(c, new[] { 100.0, 312, 424 }, new[] { 100.0, -Gap, 100 });
+            bool hide = t[2] == 112;
+            // b32: a pushed card stops at the area's bottom; a card that may not move (above the change) stays, 24 px gap and all
+            t = Column(b, new[] { 400.0, 632 }, new[] { 450.0, 220 }, new[] { true, true }, 650);
+            bool clamp = t[1] == 430;
+            var d = new[] { new Rect(0, 0, 300, 100), new Rect(0, 124, 300, 100), new Rect(0, 236, 300, 100) };
+            t = Column(d, new[] { 100.0, 224, 336 }, new[] { 100.0, 100, 100 }, new[] { false, false, true }, 1000);
+            bool still = t[0] == 0 && t[1] == 124 && t[2] == 236;
+            return (overlap && grow && hide && clamp && still ? "PASS" : "FAIL") + " widget gaps: overlaps end 12 px apart, a growing card pushes its column, a hidden one closes up, other columns stay, the bottom holds, cards above a change stay";
         }
 
         public static string V3Check()
@@ -592,9 +750,9 @@ namespace Glass
             MouseLeftButtonDown += (s, e) =>
             {
                 Point before = new Point(Left, Top);
-                dragging = true;
+                dragging = true; Widgets.Dragging = this;
                 try { DragMove(); } catch { }
-                dragging = false;
+                dragging = false; Widgets.Dragging = null;
                 if (App.Widgets != null) App.Widgets.Grid(null);
                 if (Math.Abs(Left - before.X) > 2 || Math.Abs(Top - before.Y) > 2)
                 {

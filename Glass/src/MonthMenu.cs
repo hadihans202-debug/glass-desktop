@@ -210,7 +210,7 @@ namespace Glass
         {
             if (!GoogleCalendar.Ready)
             {
-                d.Add(Dropdown.Row("", "Add events…", "Set up", false, () => { Dropdown.CloseAll(); SettingsWindow.Open("Calendar"); }));
+                d.Add(Dropdown.Row("\uE787", "Add events…", "Set up", false, () => { Dropdown.CloseAll(); SettingsWindow.Open("Calendar"); }));
                 return;
             }
             TextBox box = Box("Quick add: lunch fri 1pm");

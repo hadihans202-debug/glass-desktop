@@ -25,6 +25,15 @@ namespace Glass
             var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
             t.Tick += (s, e) => Sample();
             t.Start();
+            if (Environment.GetEnvironmentVariable("GLASS_LEAKRUN") != null) LeakProbe.Drive(); // (the timed phases: LeakProbe.cs)
+        }
+
+        // A phase line in the trace (the leak run's driver)
+        public static void Mark(string what)
+        {
+            if (string.IsNullOrEmpty(file)) return;
+            string line = string.Format("---- {0,4:F0}s  {1}", clock.Elapsed.TotalSeconds, what);
+            lock (clock) File.AppendAllText(file, line + Environment.NewLine);
         }
 
         static void Sample()
@@ -43,7 +52,7 @@ namespace Glass
                     string gpu = GpuMemory.Detail();
                     long priv, ws;
                     using (var p = Process.GetCurrentProcess()) { priv = p.PrivateMemorySize64 >> 20; ws = p.WorkingSet64 >> 20; }
-                    string line = string.Format("{0,6:F0}s  {1}; private {2} MB, WS {3} MB; windows {4} ({5} shown)", secs, gpu, priv, ws, count, shown)
+                    string line = string.Format("{0,6:F0}s  {1}; private {2} MB, WS {3} MB; windows {4} ({5} shown); bar region cuts {6}", secs, gpu, priv, ws, count, shown, MenuBar.RegionCuts)
                         + (changed ? Environment.NewLine + "        " + list : "");
                     lock (clock) File.AppendAllText(file, line + Environment.NewLine);
                 }

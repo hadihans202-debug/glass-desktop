@@ -15,6 +15,7 @@ namespace Glass
         static GlobalSystemMediaTransportControlsSession session;
         public static string Title, Artist, Album, App;   // App: the playing app's AUMID (to open it); Album: null when unknown
         public static bool? Shuffle; // null: the app offers Windows no shuffle switch
+        public static global::Windows.Media.MediaPlaybackAutoRepeatMode? Repeat; // None / List / Track; null: the app offers Windows no repeat switch
         public static bool Playing;
         public static ImageSource Art;
         public static TimeSpan Duration;
@@ -88,10 +89,11 @@ namespace Glass
         {
             try
             {
-                if (session == null) { Title = Artist = Album = App = null; Shuffle = null; Playing = false; Art = null; lastTrack = null; Tell(); return; }
+                if (session == null) { Title = Artist = Album = App = null; Shuffle = null; Repeat = null; Playing = false; Art = null; lastTrack = null; Tell(); return; }
                 var info = session.GetPlaybackInfo();
                 Playing = info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
                 Shuffle = info.Controls.IsShuffleEnabled ? info.IsShuffleActive == true : (bool?)null;
+                Repeat = info.Controls.IsRepeatEnabled ? info.AutoRepeatMode ?? global::Windows.Media.MediaPlaybackAutoRepeatMode.None : (global::Windows.Media.MediaPlaybackAutoRepeatMode?)null;
                 App = session.SourceAppUserModelId;
                 Timeline();
                 var asked = session;
@@ -186,9 +188,32 @@ namespace Glass
         public static void SetShuffle(bool on)
         {
             if (session == null || Shuffle == null) return;
-            session.TryChangeShuffleActiveAsync(on);
+            WinRt.Then(session.TryChangeShuffleActiveAsync(on), ok => { if (!ok) ReadControls(); }, ReadControls);
             Shuffle = on; // shown at once; PlaybackInfoChanged confirms or corrects it
             Tell();
+        }
+        // Repeat: off -> the list -> this song -> off (as the music apps' own button goes)
+        public static void NextRepeat()
+        {
+            if (session == null || Repeat == null) return;
+            var to = Repeat == global::Windows.Media.MediaPlaybackAutoRepeatMode.None ? global::Windows.Media.MediaPlaybackAutoRepeatMode.List
+                : Repeat == global::Windows.Media.MediaPlaybackAutoRepeatMode.List ? global::Windows.Media.MediaPlaybackAutoRepeatMode.Track : global::Windows.Media.MediaPlaybackAutoRepeatMode.None;
+            WinRt.Then(session.TryChangeAutoRepeatModeAsync(to), ok => { if (!ok) ReadControls(); }, ReadControls);
+            Repeat = to; // shown at once; PlaybackInfoChanged confirms or corrects it
+            Tell();
+        }
+        // The app refused a shuffle / repeat change (or the call failed): show what it really has again
+        static void ReadControls()
+        {
+            try
+            {
+                if (session == null) return;
+                var info = session.GetPlaybackInfo();
+                Shuffle = info.Controls.IsShuffleEnabled ? info.IsShuffleActive == true : (bool?)null;
+                Repeat = info.Controls.IsRepeatEnabled ? info.AutoRepeatMode ?? global::Windows.Media.MediaPlaybackAutoRepeatMode.None : (global::Windows.Media.MediaPlaybackAutoRepeatMode?)null;
+                Tell();
+            }
+            catch (Exception e) { Log.Write("media: " + e.Message); }
         }
         public static void OpenApp() { if (App != null) Catalog.Open("shell:AppsFolder\\" + App); }
     }

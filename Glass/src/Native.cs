@@ -185,22 +185,34 @@ namespace Glass
         // Starts a program as the signed-in user, not as admin (Glass is admin): through Explorer's desktop window, or when
         // Windows doesn't hand that over (on this PC it never did: "Object reference not set", and banner buttons, jump
         // list tasks and Quick Look did nothing) as a child of Explorer. false: neither worked.
+        // shortcut: after two failures the desktop window path stays off until Glass restarts (the fallback works; a retry cost a
+        // COM round trip and a log line on every F6). Two: a first one at login, before Explorer is ready, can be passing
+        static int deskShellFails;
+        static bool deskShellBroken { get { return deskShellFails >= 2; } }
         public static bool RunAsUser(string file, string args)
         {
-            try
+            if (!deskShellBroken)
             {
-                var windows = (IShellWindows)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
-                object loc = 0, root = null; // CSIDL_DESKTOP
-                int hwnd;
-                var sp = (IServiceProvider)windows.FindWindowSW(ref loc, ref root, 8, out hwnd, 1); // SWC_DESKTOP, SWFO_NEEDDISPATCH
-                Guid top = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"), browserId = typeof(IShellBrowser).GUID, dispatch = new Guid("00020400-0000-0000-C000-000000000046");
-                var browser = (IShellBrowser)sp.QueryService(ref top, ref browserId);
-                dynamic view = browser.QueryActiveShellView().GetItemObject(0, ref dispatch); // SVGIO_BACKGROUND
-                dynamic shell = view.Application;
-                shell.ShellExecute(file, args, System.IO.Path.GetDirectoryName(file) ?? "", "open", 1);
-                return true;
+                string step = "shell windows";
+                try
+                {
+                    var windows = (IShellWindows)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
+                    object loc = 0, root = null; // CSIDL_DESKTOP
+                    int hwnd;
+                    step = "desktop window";
+                    var sp = (IServiceProvider)windows.FindWindowSW(ref loc, ref root, 8, out hwnd, 1); // SWC_DESKTOP, SWFO_NEEDDISPATCH
+                    Guid top = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"), browserId = typeof(IShellBrowser).GUID, dispatch = new Guid("00020400-0000-0000-C000-000000000046");
+                    step = "browser";
+                    var browser = (IShellBrowser)sp.QueryService(ref top, ref browserId);
+                    step = "view";
+                    dynamic view = browser.QueryActiveShellView().GetItemObject(0, ref dispatch); // SVGIO_BACKGROUND
+                    step = "execute";
+                    dynamic shell = view.Application;
+                    shell.ShellExecute(file, args, System.IO.Path.GetDirectoryName(file) ?? "", "open", 1);
+                    return true;
+                }
+                catch (Exception e) { deskShellFails++; Log.Write("run as user: Explorer's desktop window gave no way in (" + step + ": " + e.Message + (deskShellBroken ? "); starting as a child of Explorer from now on" : "); as a child of Explorer this time, tried again next time")); }
             }
-            catch (Exception e) { Log.Write("run as user (desktop window): " + e.Message); }
             return RunUnderExplorer(file, args);
         }
 

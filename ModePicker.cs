@@ -603,6 +603,7 @@ static class GHelper
         Native.keybd_event(fkey, 0, UP, UIntPtr.Zero);
         Array.Reverse(mods);
         foreach (byte m in mods) Native.keybd_event(m, 0, UP, UIntPtr.Zero);
+        ModePicker.RefreshTrayLater();
     }
 
     public static void Hotkeys(params byte[] keys)
@@ -5341,7 +5342,7 @@ class Tray : IDisposable
 {
     readonly NotifyIcon icon = new NotifyIcon();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
-    string iconKey;
+    string iconKey, shownKey;
     int lastTemp = -1;
     public Action OpenPanel, OpenSettings, OpenGHelper, Quit;
 
@@ -5418,10 +5419,20 @@ class Tray : IDisposable
         return r;
     }
 
-    public void Update(int temp)
+    public void Update(int temp) { Apply(temp, GHelper.ModeName(GHelper.ActiveMode())); }
+
+    internal bool Settled { get { return shownKey == iconKey; } } // the icon on screen is the latest one wanted
+
+    internal void Apply(int temp, string name)
     {
-        if (temp > 0) lastTemp = temp;
-        string name = GHelper.ModeName(GHelper.ActiveMode());
+        if (temp > 0)
+        {
+            lastTemp = temp;
+            // the 30 s pulse: an icon that never finished arriving is drawn again, and the shown one is sent to the shell again
+            // (it may have restarted, or the menu bar re-read its tray)
+            if (shownKey != iconKey) { if (Motion.Running == 0) iconKey = null; }
+            else if (lastBmp != null) SetIconBitmap(lastBmp);
+        }
         string glyph = GHelper.ModeGlyph(name);
         Ui.SetAccent(Ui.ModeColor(name)); // the whole app follows the mode's colour
         WindowsAccent.Follow(Ui.Accent);  // and so does Windows' accent (if that's switched on)
@@ -5444,14 +5455,47 @@ class Tray : IDisposable
                     if (e < 1 && now - lastSet < 30) return;
                     lastSet = now;
                     using (Bitmap f = e >= 1 ? (Bitmap)nb.Clone() : Morph(pb, nb, e)) SetIconBitmap(f);
+                    if (e >= 1) shownKey = key;
                 }, () => pb.Dispose(), () => { if (id == fadeId) return false; pb.Dispose(); return true; });
             }
-            else { SetIconBitmap(nb); if (pb != null) pb.Dispose(); }
+            else { SetIconBitmap(nb); shownKey = key; if (pb != null) pb.Dispose(); }
         }
         string tip = ModePicker.FriendlyModeName() + " · " + Native.Percent() + "%" + (lastTemp > 0 ? " · CPU " + lastTemp + "°C" : "") +
             (Power.TripActive ? " · trip charge" : Power.CalibStep > 0 ? " · calibrating" : "") +
             (Downloads.On ? " · staying awake" : "");
         icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+    }
+
+    // --render self-check: after a run of quick mode changes the icon on screen is the last one asked for, whether the morph plays or not
+    public static string SelfCheck()
+    {
+        bool frozen = Motion.Frozen, ignore = Motion.IgnoreGame;
+        Motion.Frozen = false; Motion.IgnoreGame = true;
+        string bad = "";
+        try
+        {
+            using (var t = new Tray(false))
+            {
+                string[][] runs = { new[] { "Silent", "Max Battery" }, new[] { "Balanced", "Turbo", "Plugged In", "Silent" } };
+                foreach (string[] run in runs)
+                {
+                    foreach (string m in run) { t.Apply(-1, m); int t0 = Environment.TickCount; while (Environment.TickCount - t0 < 90) Application.DoEvents(); }
+                    int w0 = Environment.TickCount;
+                    while (!t.Settled && Environment.TickCount - w0 < 1500) Application.DoEvents();
+                    if (!t.Settled) bad += " stuck-after-" + run[run.Length - 1];
+                }
+                t.Apply(-1, "Turbo");
+                t.Apply(40, "Turbo"); // a pulse in the middle of a morph must not break it
+                int p0 = Environment.TickCount;
+                while (!t.Settled && Environment.TickCount - p0 < 1500) Application.DoEvents();
+                if (!t.Settled) bad += " pulse-mid-morph";
+                t.Apply(40, "Turbo");
+                if (!t.Settled) bad += " pulse";
+            }
+        }
+        catch (Exception e) { bad += " " + e.GetType().Name; }
+        Motion.Frozen = frozen; Motion.IgnoreGame = ignore;
+        return bad == "" ? "PASS Tray icon follows quick mode changes" : "FAIL Tray icon:" + bad;
     }
 
     void Build()
@@ -5495,7 +5539,10 @@ class Tray : IDisposable
     public void Dispose()
     {
         icon.Visible = false;
+        Icon shown = icon.Icon;
         icon.Dispose();
+        if (shown != null) shown.Dispose();
+        if (lastBmp != null) lastBmp.Dispose();
         menu.Dispose();
     }
 }
@@ -5741,6 +5788,7 @@ static class Scrub
         text += " dhcp network address 0x3C7C3F123456 usb USBSTOR#Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00#4C530000010530116105&0#{53f56307-b6bf-11d0-94f2-00a0c91efb8b} bt BTHENUM\\Dev_A0B1C2D3E4F5\\7&2a&0&BluetoothDevice_A0B1C2D3E4F5 who Pat Example uses Pat's AirPods";
         text += " spaced C:\\Users\\John Smith\\Documents\\a.txt unlearned C:\\Users\\Mary Jones\\Desktop\\b.txt flag --token abcDEF123456xyz sid S-1-5-21-1234567890-123456789-987654321-1001 net Fake Registry SSID";
         var fails = new List<string>();
+        if (!Gemini.LooksLikeKey("AIzaSyD4fakefakefakefakefakefakefake9Q") || !Gemini.LooksLikeKey("AQ.Ab8fakefakefakefakefake-fakefakefakefake") || Gemini.LooksLikeKey("two words here that are long") || Gemini.LooksLikeKey("short")) fails.Add("key shapes");
         // a network name read from the registry the way the real code does it (under a throwaway key)
         var names = new List<string> { "janedoe", "CoffeeShop-Guest", "John Smith", "Pat Example", "Pat's AirPods" };
         string testKey = @"Software\ModePicker-selftest";
@@ -5811,7 +5859,7 @@ static class Gemini
         finally { Marshal.Copy(new byte[b.Length], 0, c.Blob, b.Length); Marshal.FreeHGlobal(c.Blob); }
     }
 
-    public static bool LooksLikeKey(string s) { return s != null && Regex.IsMatch(s, "^[A-Za-z0-9_\\-]{20,80}$"); }
+    public static bool LooksLikeKey(string s) { return s != null && Regex.IsMatch(s, "^[A-Za-z0-9_.\\-]{20,200}$"); } // (Google's newer keys start "AQ." and have dots)
 
     // After a 429 (quota) Gemini is left alone for 6 hours
     public static bool Paused { get { return State.Time("gemini_off_until") > DateTime.UtcNow; } }
@@ -7925,7 +7973,10 @@ static class ModePicker
     {
         string text = "";
         try { text = Clipboard.ContainsText() ? Clipboard.GetText().Trim() : ""; } catch { }
-        if (!Gemini.LooksLikeKey(text)) { geminiNote = "The clipboard doesn't hold a key"; return; }
+        text = text.Trim('"', '\'', ' ', '`', '\u201c', '\u201d', '\u2018', '\u2019'); // copied with quotes around it
+        if (text.Length == 0) { geminiNote = "The clipboard is empty: copy the key first"; return; }
+        if (Regex.IsMatch(text, "\\s")) { geminiNote = "That has spaces or several lines: copy just the key"; return; }
+        if (!Gemini.LooksLikeKey(text)) { geminiNote = "That doesn't look like a key (" + text.Length + " characters)"; return; }
         if (!Gemini.SetKey(text)) { geminiNote = "Windows wouldn't save it"; return; }
         try { Clipboard.Clear(); } catch { }
         geminiNote = "Saved. Tap Test the key to check it";
@@ -8704,6 +8755,10 @@ static class ModePicker
 
     static void RefreshTray() { if (tray != null) tray.Update(-1); }
 
+    // G-Helper applies a mode a second or two after its hotkey and writes its config then; the config watcher usually sees that,
+    // these two looks cover it when it doesn't
+    internal static void RefreshTrayLater() { Bg.Post(() => { After(1500, RefreshTray); After(4000, RefreshTray); }); }
+
     static PickerForm TripPopup()
     {
         int limit = Power.SavedLimit();
@@ -9172,7 +9227,7 @@ static class ModePicker
         Save(Info("WI-FI FIX", "Back online", Ok("Connected to Home5G")), dir, "wifi.png");
         Save(Info("AUDIO FIX", "Sound is back", Ok("Playing through Speakers (Realtek(R) Audio)")), dir, "audio-fix.png");
         using (var n = new NoteForm()) using (Bitmap b = n.Snapshot()) b.Save(Path.Combine(dir, "note.png"), ImageFormat.Png);
-        File.WriteAllText(Path.Combine(dir, "ai-check.txt"), Gemini.Check() + "\n" + Scrub.Check() + "\n" + Check.SelfCheck() + "\n" + Optimizer.CleanTreeCheck() + "\n" + SwitchCheck() + "\n" + CardCheck() + "\n" + PlanHero.SelfCheck() + "\n" + Motion.SelfCheck());
+        File.WriteAllText(Path.Combine(dir, "ai-check.txt"), Gemini.Check() + "\n" + Scrub.Check() + "\n" + Check.SelfCheck() + "\n" + Optimizer.CleanTreeCheck() + "\n" + SwitchCheck() + "\n" + CardCheck() + "\n" + Tray.SelfCheck() + "\n" + PlanHero.SelfCheck() + "\n" + Motion.SelfCheck());
         File.WriteAllText(Path.Combine(dir, "audio.txt"), "headphones=" + Audio.Headphones() + " muted=" + Audio.Muted +
             " playing=" + Audio.Playing() + " wifi=" + WifiName() + " driver=" + Shaders.NvidiaDriver() + " slash=" + Slash.Present() + " panel=" + GHelper.InternalPanel() + " rates=" + string.Join("/", GHelper.Rates(GHelper.InternalPanel()).ConvertAll(r => r.ToString()).ToArray()) + " screen_auto=" + GHelper.ConfigInt("screen_auto", -1) +
             " autohide=" + Tweaks.TaskbarAutoHide + " lockoff=" + Tweaks.ScreenOffAfterLock + " dark=" + Tweaks.DarkMode);
@@ -9382,8 +9437,12 @@ static class ModePicker
             try
             {
                 config = new FileSystemWatcher(Path.GetDirectoryName(GHelper.ConfigPath), "config.json")
-                { NotifyFilter = NotifyFilters.LastWrite, SynchronizingObject = sync };
-                config.Changed += (s, e) => { settle.Stop(); settle.Start(); };
+                { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName, SynchronizingObject = sync };
+                // (not restarted by every write: a run of them would otherwise keep the update waiting; each burst gets one look)
+                FileSystemEventHandler changed = (s, e) => { if (!settle.Enabled) settle.Start(); };
+                config.Changed += changed;
+                config.Created += changed;
+                config.Renamed += (s, e) => { if (!settle.Enabled) settle.Start(); };
                 FileSystemWatcher watching = config;
                 config.Error += (s, e) => // overflowed or the folder was recreated: start watching again
                 {

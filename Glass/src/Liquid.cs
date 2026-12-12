@@ -44,7 +44,8 @@ float4 main(float2 uv : TEXCOORD) : COLOR
     {
         if (Look.w <= 0) return float4(0, 0, 0, 0);
         float ds = sdBox(p - float2(0, Look.z * 0.3), hs, r);
-        float s = Look.w * exp(-max(ds, 0) / (Look.z * 0.42));
+        // (and down to 0 before the window's edge, its 26 px margin less the drop: cut there by the window region it showed as a square)
+        float s = Look.w * exp(-max(ds, 0) / (Look.z * 0.42)) * saturate(1 - max(ds, 0) / (Look.z * 0.7));
         return float4(0, 0, 0, s < 0.01 ? 0 : s); // exactly 0 past the shadow: Windows sends clicks through only fully clear pixels
     }
     float dx = sdBox(p + float2(1, 0), hs, r) - sdBox(p - float2(1, 0), hs, r);

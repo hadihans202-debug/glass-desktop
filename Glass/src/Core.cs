@@ -198,7 +198,8 @@ namespace Glass
         public static readonly SolidColorBrush Primary = new SolidColorBrush(), Secondary = new SolidColorBrush(), Faint = new SolidColorBrush(),
             Fill = new SolidColorBrush(), FillHover = new SolidColorBrush(), FillHover2 = new SolidColorBrush(), Bar = new SolidColorBrush(), // Bar: the menu bar
             BarInk = new SolidColorBrush(), // the menu bar's text and icons
-            OnFill = new SolidColorBrush(), OnInk = new SolidColorBrush(); // a switched-on button: white on dark glass, accent blue on light (white vanished there)
+            OnFill = new SolidColorBrush(), OnInk = new SolidColorBrush(), // a switched-on button: white on dark glass, accent blue on light (white vanished there)
+            Track = new SolidColorBrush(); // a slider's empty track: a clear grey on white menus too (FillHover vanished there)
         // BarInk: soft ~80% white on the dark bar (less OLED wear, all day on screen)
         public static bool Light { get; private set; }
 
@@ -218,6 +219,7 @@ namespace Glass
             BarInk.Color = light ? Primary.Color : Color.FromRgb(205, 205, 208);
             OnFill.Color = light ? Color.FromRgb(10, 132, 255) : Color.FromArgb(240, 255, 255, 255);
             OnInk.Color = light ? Colors.White : Color.FromRgb(28, 28, 34);
+            Track.Color = light ? Color.FromArgb(46, 20, 20, 26) : FillHover.Color;
         }
         public static readonly Brush Selected = Freeze(new SolidColorBrush(Color.FromArgb(70, 120, 170, 255)));
         public static readonly Brush Accent = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
@@ -1399,9 +1401,15 @@ namespace Glass
                 // with dead buttons. Started again, its single-instance check brings the window back the app's own way
                 // An app with a tray icon is shown its own way first: a double-click on its icon (started again, OBS said
                 // "already running" or opened a second copy); started again only without an icon
-                if (relaunch && TrayShow(h)) return;
                 string again = relaunch ? RelaunchTarget(h) : null;
-                if (again != null) { Catalog.Open(again); return; }
+                if (relaunch)
+                {
+                    int pid; Native.GetWindowThreadProcessId(h, out pid); // (read now: the app may destroy h before the check)
+                    if (pid != 0 && pendingRelaunch.Contains(pid)) return; // (a double-click on the Dock icon: the first is still on its way)
+                    TrayIcon icon = pid == 0 ? null : TrayIconOf(pid);
+                    if (icon != null && TrayShow(icon, pid, again)) return;
+                }
+                if (again != null) { startApp(again); return; }
                 if (!Native.IsIconic(h)) ShowWindowAsync(h, 5); // (nothing safe to start: shown as before)
             }
             if (Native.IsIconic(h)) ShowWindowAsync(h, Native.SW_RESTORE);
@@ -1427,15 +1435,80 @@ namespace Glass
         }
 
         // The tray icon of h's app (its process, or another process of the same exe), double-clicked; false: no icon took it
-        static bool TrayShow(IntPtr h)
+        // Self-check (--desktop check): showing a tray-hidden app sends its icon a whole double-click (click, NIN_SELECT,
+        // double-click), as Explorer does; a stand-in window takes the place of the app's icon
+        internal static string TrayShowCheck()
         {
-            int pid; Native.GetWindowThreadProcessId(h, out pid);
+            var got = new List<int>();
+            var src = new System.Windows.Interop.HwndSource(new System.Windows.Interop.HwndSourceParameters("tray check") { Width = 1, Height = 1, WindowStyle = 0 });
+            try
+            {
+                src.AddHook((IntPtr hw, int msg, IntPtr w, IntPtr l, ref bool handled) => { if (msg == 0x8001) got.Add(l.ToInt32() & 0xFFFF); return IntPtr.Zero; });
+                var icon = new TrayIcon { Hwnd = src.Handle, Callback = 0x8001, Id = 1, Version = 4, Pid = System.Diagnostics.Process.GetCurrentProcess().Id };
+                TrayService.Icons.Add(icon);
+                var showing = appShowing; var start = startApp; var started = new List<string>();
+                appShowing = p => false; startApp = started.Add; // (the stand-in never shows: the whole sequence, and no real start)
+                try
+                {
+                    Activate(src.Handle, true); Activate(src.Handle, true); // (a double-click on the Dock icon)
+                    var f = new System.Windows.Threading.DispatcherFrame(); After(1700, () => f.Continue = false); System.Windows.Threading.Dispatcher.PushFrame(f);
+                }
+                finally { TrayService.Icons.Remove(icon); appShowing = showing; startApp = start; }
+                string seq = string.Join(",", got.Select(m => "0x" + m.ToString("X")));
+                bool ok = seq == "0x201,0x202,0x400,0x203,0x202" && pendingRelaunch.Count == 0;
+                return (ok ? "PASS" : "FAIL") + " dock shows a tray-hidden app: two Dock clicks, its icon gets one click + double-click (" + seq + "), then let go";
+            }
+            finally { src.Dispose(); }
+        }
+
+        // Apps being shown from their tray icon right now (a second Dock click waits for the first: two copies of OBS)
+        static readonly HashSet<int> pendingRelaunch = new HashSet<int>();
+        // (the self-check swaps these for stand-ins)
+        internal static Func<int, bool> appShowing = PidShowing;
+        internal static Action<string> startApp = Catalog.Open;
+
+        // Any visible top-level window of the process (not a tool window or an owned popup)
+        static bool PidShowing(int pid)
+        {
+            bool found = false;
+            Native.EnumWindows((w, l) =>
+            {
+                int p; Native.GetWindowThreadProcessId(w, out p);
+                if (p == pid && Native.IsWindowVisible(w) && Native.GetWindow(w, 4) == IntPtr.Zero && (Native.GetWindowLong(w, Native.GWL_EXSTYLE) & 0x80) == 0) { found = true; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        // The app's newest live tray icon (its process, or another process of the same exe)
+        static TrayIcon TrayIconOf(int pid)
+        {
             string exe = Native.ProcessPath(pid);
-            TrayIcon icon = TrayService.Icons.FirstOrDefault(i => i.Pid == pid) ??
-                (exe == null ? null : TrayService.Icons.FirstOrDefault(i => string.Equals(i.Exe, exe, StringComparison.OrdinalIgnoreCase)));
-            if (icon == null) return false;
+            return TrayService.Icons.LastOrDefault(i => i.Pid == pid && Native.IsWindow(i.Hwnd)) ??
+                (exe == null ? null : TrayService.Icons.LastOrDefault(i => string.Equals(i.Exe, exe, StringComparison.OrdinalIgnoreCase) && Native.IsWindow(i.Hwnd)));
+        }
+
+        // Explorer's whole double-click, in two steps: the click first (Discord and other Electron apps open on it and ignore the
+        // double-click alone), the double-click only if no window came (Telegram toggles on each click: it opened, then hid
+        // again). Still nothing after 1.5 s: started again, its single-instance check shows the window the app's own way
+        static bool TrayShow(TrayIcon icon, int pid, string again)
+        {
             POINT at; Native.GetCursorPos(out at);
-            return TrayService.Click(icon, false, at, true);
+            if (!TrayService.Click(icon, false, at)) return false;
+            pendingRelaunch.Add(pid);
+            After(300, () =>
+            {
+                if (!appShowing(pid)) TrayService.Click(icon, false, at, true);
+                After(1200, () => { pendingRelaunch.Remove(pid); if (again != null && !appShowing(pid)) startApp(again); });
+            });
+            return true;
+        }
+
+        static void After(int ms, Action a)
+        {
+            var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
+            t.Tick += (s, e) => { t.Stop(); a(); };
+            t.Start();
         }
 
         public static void Close(IntPtr h) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); } // WM_CLOSE

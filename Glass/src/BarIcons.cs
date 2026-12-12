@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 // Menu bar icons drawn as vectors in the style of macOS's symbols (thin round strokes, solid where macOS fills),
 // instead of Windows' icon font. All fit a 16 x 16 box.
 using System.Windows;
@@ -49,7 +50,14 @@ namespace Glass
         // Speaker with three sound waves by volume (each steps in on a change: Motion.Waves); an x when muted
         public static FrameworkElement Speaker(double volume)
         {
+            var g = (Grid)SpeakerParts(volume);
+            foreach (var p in g.Children.OfType<Path>()) { p.Data = p.Data.CloneCurrentValue(); p.Data.Transform = new TranslateTransform(-1, 0); } // (centred ink; the box stays)
+            return g;
+        }
+        static FrameworkElement SpeakerParts(double volume)
+        {
             Path body = Solid("M1.5,5.8 H4.3 L8.2,2.6 V13.4 L4.3,10.2 H1.5 Z");
+            // (its ink runs 1.5 to 16.6: one unit right of the box's centre, so a pill or bubble looked heavier on its left)
             if (volume < 0.01) return Box(body, Line("M10.6,6.1 L14.4,9.9 M14.4,6.1 L10.6,9.9", 1.5));
             if (Style("sound", "waves") == "bars") // (three level bars by the volume)
             {

@@ -50,7 +50,7 @@ namespace Glass
         }
 
         internal static long BuildMs; // (perf check: how long the last fill took)
-        static void Fill(Dropdown d)
+        internal static void Fill(Dropdown d) // (internal: MenuCheck)
         {
             var took = System.Diagnostics.Stopwatch.StartNew();
             try { FillIn(d); } finally { BuildMs = took.ElapsedMilliseconds; }

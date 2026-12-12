@@ -27,17 +27,18 @@ namespace Glass
         // The mock (round 6, redone): the pills float, clear of the screen's top and sides, taller than the text (~1/3).
         // Full bar keeps the strip of 30 / 26
         static bool Floating { get { return Style != "full"; } }
-        public static double PillTall { get { return Floating ? (compact ? 28 : 32) : BarHeight - 4; } }
-        // Settings > Menu Bar "Window spacing": Flush (the default: windows start right under the pills, 42), Small gap (46),
-        // Tight (the pills 4 px from the top, 36), Float over (nothing reserved). Compact scales down with it
+        public static double PillTall { get { return Floating ? (compact ? 22 : 26) : BarHeight - 4; } } // (owner: a bar of 32, pills centred in it)
+        // Settings > Menu Bar "Window spacing" (b31: the owner found 42 too tall, most of it above the pills): the pills sit in
+        // the middle of a thinner strip. Flush (the default: 4 above and below, 36), Small gap (4 more below, 40), Tight (2 and
+        // 2, 32), Float over (nothing reserved). Compact: 3 and 3 round 24 px pills (30 / 34 / 28)
         static string Spacing { get { return Settings.Get("bar_spacing", "flush"); } }
-        static double PillTop { get { return !Floating ? 2 : Spacing == "tight" ? (compact ? 2 : 4) : compact ? 6 : 10; } }
-        static double PillSide { get { return Floating ? 16 : 6; } }
-        public static double BarHeight { get { return Floating ? PillTop + PillTall + (Spacing == "gap" ? 4 : 0) : compact ? 26 : 30; } }
+        static double PillTop { get { return !Floating || Spacing == "tight" ? 2 : 3; } } // (regular 3 + 26 + 3 = 32; compact 3 + 22 + 3 = 28; tight 30; gap 36)
+        static double PillSide { get { return Floating ? 8 : 6; } } // (owner: the pills 8 from the screen's edges)
+        public static double BarHeight { get { return Floating ? 2 * PillTop + PillTall + (Spacing == "gap" ? 4 : 0) : compact ? 26 : 30; } }
         static readonly FontFamily BarFont = new FontFamily("Segoe UI Variable Text, Segoe UI");
         public static MenuBar Current;
         static readonly FontFamily Icons = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
-        readonly TextBlock app = new TextBlock { FontFamily = BarFont, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 1) };
+        readonly TextBlock app = new TextBlock { MaxWidth = 200, TextTrimming = TextTrimming.CharacterEllipsis, FontFamily = BarFont, FontSize = TextSize, FontWeight = FontWeights.SemiBold, Foreground = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 1) };
         // OLED care: the bar's contents move a pixel or two every 10 minutes and dim when the mouse stays away
         Grid bar;
         readonly bool islands;
@@ -110,7 +111,7 @@ namespace Glass
             // same colour behind them; Minimal: a clock pill)
             MockDefaults();
             bar = new Grid { Height = BarHeight, RenderTransform = shift };
-            var right = rightPanel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 8, 0) };
+            var right = rightPanel = new StackPanel { Orientation = Orientation.Horizontal };
             DockPanel.SetDock(right, System.Windows.Controls.Dock.Right);
             right.Children.Add(nowBar.Capsule);
             right.Children.Add(nowBar.Side);
@@ -161,11 +162,11 @@ namespace Glass
             var tile = new LinearGradientBrush(Color.FromRgb(0x5A, 0xB4, 0xFF), Color.FromRgb(0x0A, 0x5C, 0xE0), 90); tile.Freeze();
             var logo = new Border { Width = 17, Height = 17, CornerRadius = new CornerRadius(4.5), Background = tile, VerticalAlignment = VerticalAlignment.Center,
                 Child = new Border { Width = 9.5, Height = 7, CornerRadius = new CornerRadius(2.3), Background = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
-            var left = leftPanel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 0, 0, 0) };
+            var left = leftPanel = new StackPanel { Orientation = Orientation.Horizontal };
             left.Children.Add(LogoItem = Item(logo, () => LogoMenu.Open(), null));
             left.Children.Add(searchItem = Item(Glyph("\uE721"), () => App.Spotlight.Toggle(), "Search (Alt+Space)")); // (no need to press the Windows key)
             RenderOptions.SetBitmapScalingMode(appIcon, BitmapScalingMode.HighQuality);
-            front = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent }; // the app in front: right-click for its options
+            front = new StackPanel { Orientation = Orientation.Horizontal, Background = Brushes.Transparent, Margin = new Thickness(0, 0, 5, 0) }; // (5: as an item's own, 10 from the pill's end) // the app in front: right-click for its options
             front.Children.Add(appIcon);
             front.Children.Add(app);
             front.MouseRightButtonUp += (s, e) => { e.Handled = true; AppMenu(); };
@@ -182,7 +183,7 @@ namespace Glass
                 right.Children.Remove(nowBar.Side);
                 right.Children.Remove(tray);
                 rightIsland = Island(right, System.Windows.Controls.Dock.Right);
-                rightIsland.MouseLeftButtonUp += (s, e) => { if (e.Handled) return; e.Handled = true; Open("cc"); }; // (Control Center grows out of the right pill)
+                rightIsland.MouseLeftButtonUp += (s, e) => { if (e.Handled || StatusMode != "one") return; e.Handled = true; Open("cc"); }; // (one menu: Control Center grows out of the right pill, from its gaps too)
                 trayIsland = Island(tray, System.Windows.Controls.Dock.Right);
                 Fit(trayIsland, 0);
                 trayIsland.Margin = new Thickness(0, PillTop, 8, 0);
@@ -329,6 +330,7 @@ namespace Glass
         // lagged.) The pills' edges are smoothed by DWM's see-through drawing (OnSourceInitialized).
         Border leftIsland, middleIsland, rightIsland, trayIsland;
         string shaped;
+        public static int RegionCuts; // (MemTrace logs it: the b31 leak test showed them rare, ~0.5/s, and not the leak)
         [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern int CombineRgn(IntPtr dest, IntPtr a, IntPtr b, int mode);
 
@@ -357,6 +359,7 @@ namespace Glass
             string key = string.Join(";", rects.Select(r => r.X + "," + r.Y + "," + r.Width + "," + r.Height));
             if (key == shaped) return; // (LayoutUpdated fires often; only a real change re-cuts the window)
             shaped = key;
+            RegionCuts++;
             IntPtr all = Native.CreateRectRgn(0, 0, 0, 0);
             for (int i = 0; i < rects.Count; i++)
             {
@@ -439,6 +442,7 @@ namespace Glass
             IslandFill.Color = IslandColour();
             // The ink follows the look, not Windows: the pills are charcoal in light mode too (Theme.SetLight resets it, then this runs again)
             Theme.BarInk.Color = look == "light" ? Color.FromRgb(28, 28, 30) : Color.FromRgb(205, 205, 208);
+            GroupWashAtRest(); // (the group's wash in the new ink)
             if (leftIsland == null || look == lookShown) return;
             lookShown = look;
             monos = new System.Runtime.CompilerServices.ConditionalWeakTable<ImageSource, ImageSource>(); // (the one-colour app icon takes the new ink)
@@ -452,6 +456,7 @@ namespace Glass
             System.Windows.Media.Effects.Effect halo = look == "bare" ? new System.Windows.Media.Effects.DropShadowEffect { ShadowDepth = 0, BlurRadius = 3, Opacity = 0.7, Color = Colors.Black } : null;
             leftPanel.Effect = halo; rightPanel.Effect = halo; tray.Effect = halo;
             Bubbles(look == "bubbles");
+            ApplyStatus(); // (the group's look depends on Bubbles)
             shaped = null;
             Dispatcher.BeginInvoke(new Action(Shape), DispatcherPriority.Loaded);
         }
@@ -470,14 +475,13 @@ namespace Glass
                 if (!on || !(k is Border)) { rightPanel.Children.Add(k); continue; }
                 var item = (Border)k;
                 item.Margin = new Thickness(0, 3, 0, 3);
-                var bub = new Border { Tag = "bubble", Background = IslandFill, Height = PillTall, MinWidth = PillTall, CornerRadius = new CornerRadius(PillTall / 2), Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(2, 0, 2, 0), VerticalAlignment = VerticalAlignment.Top };
+                var bub = new Border { Tag = "bubble", Background = IslandFill, Height = PillTall, MinWidth = PillTall, CornerRadius = new CornerRadius(PillTall / 2), Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(3, 0, 3, 0), VerticalAlignment = VerticalAlignment.Top }; // (3: its hover wash clear of the round edge)
                 bub.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = item });
                 bub.Child = item;
                 rightPanel.Children.Add(bub);
             }
             rightIsland.Background = on ? Brushes.Transparent : (Brush)IslandFill;
-            rightIsland.Padding = on ? new Thickness(0) : new Thickness(9, 0, 9, 0);
-            rightPanel.Margin = on ? new Thickness(0) : new Thickness(0, 0, 8, 0);
+            rightIsland.Padding = on ? new Thickness(0) : new Thickness(5, 0, 5, 0); // (as Island() makes it: switching back left it 16 px wider)
         }
 
         // Settings > Menu Bar "Colour": dark glass (the bar's own colour), your Glass colour (as before), or the wallpaper's
@@ -497,7 +501,7 @@ namespace Glass
             var b = new Border
             {
                 Background = IslandFill, VerticalAlignment = VerticalAlignment.Top, Child = content,
-                Padding = new Thickness(9, 0, 9, 0), // (+ each item's own 5: 14 at the rounded ends)
+                Padding = new Thickness(5, 0, 5, 0), // (+ each item's own 5: 10 at the rounded ends)
                 HorizontalAlignment = l ? HorizontalAlignment.Left : HorizontalAlignment.Right
             };
             Fit(b, l ? -1 : 1);
@@ -577,7 +581,8 @@ namespace Glass
             GlassMenu.Show(rows, new Point(p.X / Dpi, p.Y / Dpi + 4), false, true);
         }
 
-        static TextBlock Label(string s) { return new TextBlock { Text = s, FontFamily = BarFont, FontSize = 13, Foreground = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center }; }
+        static double TextSize { get { return compact ? 12 : 13; } } // (Compact's 22 px pills: 13 px text left under 3 px above and below)
+        static TextBlock Label(string s) { return new TextBlock { Text = s, FontFamily = BarFont, FontSize = TextSize, Foreground = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center }; }
         static TextBlock Glyph(string s) { return new TextBlock { Text = s, FontFamily = Icons, FontSize = 14, Foreground = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center }; }
 
         static Brush MenuInk { get { var c = ((SolidColorBrush)Theme.BarInk).Color; var b = new SolidColorBrush(Color.FromArgb(166, c.R, c.G, c.B)); b.Freeze(); return b; } }
@@ -616,20 +621,105 @@ namespace Glass
         }
 
         // A clickable spot on the bar with a soft rounded highlight on hover
-        static Border Item(UIElement content, Action click, string tip)
+        static Border Item(UIElement content, Action click, string tip, Func<SolidColorBrush> shared = null)
         {
-            var b = new Border { Padding = new Thickness(5, 0, 5, 0), Margin = new Thickness(0, 3, 0, 3), CornerRadius = new CornerRadius(8), Background = Brushes.Transparent, Child = content, ToolTip = tip }; // (the mock: icons ~10 apart)
-            Theme.Hover(b, Brushes.Transparent);
+            var b = new Border { Padding = new Thickness(5, 0, 5, 0), Margin = new Thickness(0, 3, 0, 3), CornerRadius = new CornerRadius(8), Child = content, ToolTip = tip }; // (the mock: icons ~10 apart)
+            Highlight(b, shared);
             b.MouseLeftButtonUp += (s, e) => { try { click(); } catch (Exception ex) { Log.Write(ex); } e.Handled = true; };
             return b;
+        }
+
+        // Hover and press: a soft rounded wash of the bar's own ink behind the item (white on the charcoal pills, dark on the
+        // light ones; Theme.FillHover follows Windows' theme, near-invisible on the pills), fading in and out; a press deepens it
+        // shared: a wash the item paints with instead of its own (Status icons "One button": the four share one)
+        static void Highlight(Border b, Func<SolidColorBrush> shared = null)
+        {
+            b.Background = new SolidColorBrush(Colors.Transparent); // (never null: the whole item takes the mouse)
+            Action<double> to = a =>
+            {
+                SolidColorBrush wash = (shared != null ? shared() : null) ?? b.Background as SolidColorBrush;
+                if (wash == null || wash.IsFrozen) b.Background = wash = new SolidColorBrush(Colors.Transparent);
+                Color c = Theme.BarInk.Color; c.A = (byte)(255 * a);
+                if (wash.Color.A == 0) { Color from = c; from.A = 0; wash.Color = from; } // (fades from clear ink, not from grey)
+                wash.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(c, TimeSpan.FromMilliseconds(a == 0 ? 160 : 110)));
+            };
+            Func<double> rest = () => shared != null && shared() != null ? GroupRest : 0; // (One button: the group keeps a faint wash at rest)
+            b.MouseEnter += (s, e) => to(0.14 + rest());
+            b.MouseLeave += (s, e) => to(rest());
+            b.PreviewMouseLeftButtonDown += (s, e) => to(0.26 + rest());
+            b.PreviewMouseLeftButtonUp += (s, e) => to(b.IsMouseOver ? 0.14 + rest() : rest());
+            Theme.Pressable(b); // (iPhone style: it sinks a little too)
+        }
+
+        // Settings > Menu Bar "Status icons" (the owner's two): "one", sound, Wi-Fi, Bluetooth and the battery are one button that
+        // opens Control Center (no CC icon); "separate", each opens its own menu and the CC icon opens Control Center. Unset: as
+        // the CC icon was (shown: separate). The date (the month) and the time (Notification Center) keep their own in both
+        public static string StatusMode { get { return Settings.Get("bar_status", Settings.On("bar_cc", false) ? "separate" : "one"); } }
+        static readonly string[] Grouped = { "sound", "wifi", "bt", "battery" };
+        // Self-check: with no Status icons choice yet, the old "Control Center button" setting decides (on: Separate + CC)
+        internal static string StatusModeCheck()
+        {
+            bool was = Settings.NoSave; Settings.NoSave = true;
+            string status = Settings.Get("bar_status", null), cc = Settings.Get("bar_cc", null);
+            try
+            {
+                Settings.Clear("bar_status");
+                Settings.Set("bar_cc", "1"); string on = StatusMode;
+                Settings.Set("bar_cc", "0"); string off = StatusMode;
+                Settings.Set("bar_status", "one"); Settings.Set("bar_cc", "1"); string kept = StatusMode;
+                bool ok = on == "separate" && off == "one" && kept == "one";
+                return (ok ? "PASS" : "FAIL") + " menu bar status icons: an old Control Center button setting moves over (" + on + ", " + off + ", " + kept + ")";
+            }
+            finally
+            {
+                if (status == null) Settings.Clear("bar_status"); else Settings.Set("bar_status", status);
+                if (cc == null) Settings.Clear("bar_cc"); else Settings.Set("bar_cc", cc);
+                Settings.NoSave = was;
+            }
+        }
+        // Settings > Menu Bar "Battery percentage": One button leaves the % out unless asked (the five bars show the level: the group stays short)
+        public static string BatteryText { get { return Settings.Get("bar_battery_text", StatusMode == "one" ? "icon" : Settings.On("battery_pct", true) ? "both" : "icon"); } }
+        readonly SolidColorBrush groupWash = new SolidColorBrush(Colors.Transparent);
+        const double GroupRest = 0.08; // (One button at rest: drawn as one grouped button, as the earliest island mock)
+        void GroupWashAtRest() { Color c = Theme.BarInk.Color; c.A = (byte)(255 * (StatusMode == "one" ? GroupRest : 0)); groupWash.BeginAnimation(SolidColorBrush.ColorProperty, null); groupWash.Color = c; }
+
+        // One button drawn as one: not in the Bubbles look, where each icon has its own bubble (the clicks still follow StatusMode)
+        // The right pill's first shown item (the song's capsule and side live in the middle pill)
+        UIElement FirstShown()
+        {
+            if (rightPanel == null) return null;
+            rightPanel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity)); // (sizes before layout: ApplyStatus runs right after a change)
+            return rightPanel.Children.Cast<UIElement>().FirstOrDefault(c => c.Visibility == Visibility.Visible && c.DesiredSize.Width > 0.5);
+        }
+
+        static bool GroupLook { get { return StatusMode == "one" && Look != "bubbles"; } }
+
+        // One button: the shown four paint one wash, rounded only at the group's two ends (one highlight for all of it)
+        void ApplyStatus()
+        {
+            bool one = GroupLook;
+            GroupWashAtRest();
+            // the group's wash 3 in from the pill's end, as it is from its top and bottom (it led the pill: 14.5 | 10.5 ends)
+            if (rightIsland != null && Look != "bubbles") rightIsland.Padding = new Thickness(one && FirstShown() is Border && Grouped.Any(k => items.ContainsKey(k) && items[k] == FirstShown()) ? 3 : 5, 0, 5, 0);
+            var shown = Grouped.Select(k => { Border b; return items.TryGetValue(k, out b) ? b : null; }).Where(b => b != null && b.Visibility == Visibility.Visible).ToList();
+            foreach (string k in Grouped)
+            {
+                Border b; if (!items.TryGetValue(k, out b)) continue;
+                int i = shown.IndexOf(b);
+                b.Background = one ? groupWash : new SolidColorBrush(Colors.Transparent);
+                // One button: glyphs 6 apart (3 + 3), 8 inside the wash at its two ends. Separate: 3 + 3 between the icons too (5 + 5
+                // left them 15 apart beside 10.5 to the next items), 5 at the group's outer ends. Bubbles: each its own 5 + 5
+                b.Padding = Look == "bubbles" ? new Thickness(5, 0, 5, 0) : new Thickness(i == 0 ? (one ? 8 : 5) : 3, 0, i == shown.Count - 1 ? (one ? 8 : 5) : 3, 0);
+                b.CornerRadius = !one || shown.Count == 1 ? new CornerRadius(8) : i == 0 ? new CornerRadius(8, 0, 0, 8) : i == shown.Count - 1 ? new CornerRadius(0, 8, 8, 0) : new CornerRadius(0);
+            }
         }
 
         // A bar icon that opens its own menu
         Border Menu(string which, UIElement content)
         {
-            bool status = which == "wifi" || which == "bt" || which == "battery";
-            Border b = Item(content, () => Open(status ? "cc" : which), null);
-            if (status) b.MouseRightButtonUp += (s, e) => { e.Handled = true; Open(which); };
+            bool grouped = Grouped.Contains(which);
+            Border b = Item(content, () => Open(grouped && StatusMode == "one" ? "cc" : which), null, grouped ? (Func<SolidColorBrush>)(() => GroupLook ? groupWash : null) : null);
+            if (grouped) b.MouseRightButtonUp += (s, e) => { e.Handled = true; Open(which); }; // (right-click: its own menu, in both)
             items[which] = b;
             return b;
         }
@@ -779,8 +869,9 @@ namespace Glass
             foreach (string k in new[] { "sound", "battery", "bt", "wifi", "cc", "friday" })
             {
                 Border b;
-                if (items.TryGetValue(k, out b)) b.Visibility = Settings.On("bar_" + k, k != "cc" && k != "friday") && (k != "friday" || Friday.On) ? Visibility.Visible : Visibility.Collapsed;
+                if (items.TryGetValue(k, out b)) b.Visibility = (k == "cc" ? StatusMode == "separate" : Settings.On("bar_" + k, k != "friday")) && (k != "friday" || Friday.On) ? Visibility.Visible : Visibility.Collapsed;
             }
+            ApplyStatus();
             bool dateFirst = Settings.On("bar_date_first", true);
             if ((when.Children[0] == date) != dateFirst) { when.Children.Clear(); if (dateFirst) { when.Children.Add(date); when.Children.Add(clockBox); } else { when.Children.Add(clockBox); when.Children.Add(date); } }
             date.Margin = dateFirst ? new Thickness(0, 0, 5, 0) : new Thickness(5, 0, 0, 0);
@@ -869,6 +960,7 @@ namespace Glass
         int menusFor;
         void ShowAppMenus(IntPtr h, string exe)
         {
+            if (picturing) return; // (the bar pictures keep their pretend app's menus)
             int ask = ++menusFor;
             appMenus = new List<AppMenus.Menu>();
             menuTitles.Children.Clear();
@@ -891,11 +983,82 @@ namespace Glass
                 Border at = null;
                 var title = Label(m.Title);
                 title.Foreground = MenuInk; // (the mock: the app's name bold, its menus lighter)
+                title.MaxWidth = 140; title.TextTrimming = TextTrimming.CharacterEllipsis; // (a long title ends in "…")
                 at = Item(title, () => OpenAppMenu(menu, at), null);
                 at.Padding = new Thickness(6, 0, 6, 0);
                 menuTitles.Children.Add(at);
             }
             if (IsVisible && !Theme.ReduceMotion) menuTitles.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)));
+            Dispatcher.BeginInvoke(new Action(FitMenus), DispatcherPriority.Loaded);
+        }
+
+        // As macOS: the menus that don't fit are left out (from the last), so the left pill never runs into the song's pill;
+        // it may take up to 40% of the screen's width
+        void FitMenus()
+        {
+            if (leftPanel == null) return;
+            foreach (UIElement m in menuTitles.Children) m.Visibility = Visibility.Visible;
+            leftPanel.UpdateLayout();
+            double screen = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth; // (0 before its first show)
+            double room = screen * 0.4 - (leftPanel.ActualWidth - menuTitles.ActualWidth) - 2 * 9, used = 0;
+            foreach (FrameworkElement m in menuTitles.Children)
+            {
+                m.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                used += m.DesiredSize.Width;
+                if (used > room) m.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        // Self-check (--shot and the bar pictures): every text and glyph sits inside its pill with room to spare: 4 px above
+        // and below (3 in Compact), 10 px from a pill's ends (bubbles: round, the same all round); hover washes 3 px in
+        static void Texts(DependencyObject d, Action<TextBlock> each)
+        {
+            foreach (object c in LogicalTreeHelper.GetChildren(d)) { var t = c as TextBlock; if (t != null) each(t); else if (c is DependencyObject) Texts((DependencyObject)c, each); }
+        }
+
+        internal static double Tightest = double.MaxValue; internal static string TightestWhat; // (the check's closest call: shows it measures)
+        internal List<string> InsetFails(string tag)
+        {
+            var fails = new List<string>();
+            double v = compact ? 3 : 4;
+            var pills = new List<Tuple<FrameworkElement, double>>();
+            foreach (Border p in new[] { leftIsland, trayIsland, rightIsland }) if (p != null && p.Visibility == Visibility.Visible && p.ActualWidth > 0 && p.Background != Brushes.Transparent) pills.Add(Tuple.Create((FrameworkElement)p, 10.0));
+            foreach (Border bub in rightPanel.Children.OfType<Border>().Where(x => "bubble".Equals(x.Tag) && x.Visibility == Visibility.Visible)) pills.Add(Tuple.Create((FrameworkElement)bub, v));
+            if (middleIsland != null && middleIsland.Visibility == Visibility.Visible) foreach (FrameworkElement part in nowBar.IslandParts()) if (part.Visibility == Visibility.Visible && part.ActualWidth > 0 && !(part is Halo)) pills.Add(Tuple.Create(part, 10.0));
+            foreach (var pt in pills)
+            {
+                FrameworkElement pill = pt.Item1; double h = pt.Item2;
+                string name = pill == leftIsland ? "left pill" : pill == rightIsland ? "right pill" : pill == trayIsland ? "tray" : "bubble".Equals(pill.Tag) ? "a bubble" : "song pill";
+                // every pill the bar's own height and place, so they line up and none touches the bar's edge (a song pill made
+                // before a Regular <-> Compact switch kept its old height: 2 px low, on the full bar's bottom edge)
+                Rect at = bar.IsAncestorOf(pill) ? pill.TransformToAncestor(bar).TransformBounds(new Rect(0, 0, pill.ActualWidth, pill.ActualHeight)) : Rect.Empty; // (bar: the pictures' bar is never shown; a part in its own window isn't on it)
+                if (!at.IsEmpty && (Math.Abs(at.Height - PillTall) > 0.5 || Math.Abs(at.Top - PillTop) > 0.5))
+                    fails.Add(string.Format("{0} {1}: {2:0.#} tall at {3:0.#} from the top; the bar's pills are {4:0.#} at {5:0.#}", tag, name, at.Height, at.Top, PillTall, PillTop));
+                Action<DependencyObject> walk = null;
+                walk = d =>
+                {
+                    for (int i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++)
+                    {
+                        var e = VisualTreeHelper.GetChild(d, i) as FrameworkElement;
+                        if (e == null || e.Visibility != Visibility.Visible || e.ActualWidth <= 0 || e.Opacity == 0) continue; // (not IsVisible: the pictures are drawn off screen)
+                        if ("bubble".Equals(e.Tag) && pill != e) continue; // (its own pill)
+                        Rect r = e.TransformToAncestor(pill).TransformBounds(new Rect(0, 0, e.ActualWidth, e.ActualHeight));
+                        bool leaf = e is TextBlock || e is Image || e is Shape;
+                        bool wash = e is Border && ((Border)e).Background is SolidColorBrush && ((Border)e).Background != Brushes.Transparent && !(e is Border && ((Border)e).Child == null);
+                        double need = leaf ? v : wash ? 3 : -1, side = leaf ? h : 3;
+                        if (leaf) { double gap = Math.Min(r.Top, pill.ActualHeight - r.Bottom); if (gap < Tightest) { Tightest = gap; TightestWhat = tag + " " + name + " " + e.GetType().Name + (e is TextBlock ? " \"" + ((TextBlock)e).Text + "\"" : ""); } }
+                        if (need >= 0 && (r.Top < need - 0.5 || r.Bottom > pill.ActualHeight - need + 0.5 || r.Left < side - 0.5 || r.Right > pill.ActualWidth - side + 0.5))
+                        {
+                            string what = e is TextBlock ? "\"" + ((TextBlock)e).Text + "\"" : e.GetType().Name;
+                            fails.Add(string.Format("{0} {1}: {2} at {3:0.#},{4:0.#} {5:0.#}x{6:0.#} in {7:0.#}x{8:0.#}", tag, name, what, r.X, r.Y, r.Width, r.Height, pill.ActualWidth, pill.ActualHeight));
+                            continue; // (its insides are inside it)
+                        }
+                        if (!leaf) walk(e);
+                    }
+                };
+                walk(pill);
+            }
+            return fails;
         }
 
         void OpenAppMenu(AppMenus.Menu m, Border at)
@@ -1171,7 +1334,7 @@ namespace Glass
             battInside.Text = pct.ToString();
             battInside.Foreground = pct >= 55 ? Brushes.Black : Theme.BarInk; // (on the fill past the middle: dark)
             // Settings > Menu Bar "Battery": icon and % / icon only / % only when low (under 20%, not charging); inside or beside
-            string pctMode = Settings.Get("bar_battery_text", Settings.On("battery_pct", true) ? "both" : "icon");
+            string pctMode = BatteryText;
             batteryText.Visibility = battInside.Visibility = pctMode == "both" || pctMode == "low" && pct < 20 && !charging ? Visibility.Visible : Visibility.Collapsed;
             focusItem.Visibility = Settings.On("bar_focus", true) && Glass.Focus.Mode != "" ? Visibility.Visible : Visibility.Collapsed;
             ShowLevel(pct);
@@ -1446,18 +1609,22 @@ namespace Glass
         }
 
         // Settings > Menu Bar "Size": the window, the islands, the pill and the tray buttons; the strip for windows follows
+        bool? sizedFloating;
         void ApplySize()
         {
             bool want = testCompact ?? Settings.Get("bar_size", "regular") == "compact";
-            if (want == compact && Height == BarHeight) return;
-            compact = want;
+            if (want == compact && Height == BarHeight && sizedFloating == Floating) return; // (the full bar and the floating one are both 30 tall: the style too)
+            compact = want; sizedFloating = Floating;
+            Dispatcher.BeginInvoke(new Action(FitMenus), DispatcherPriority.Loaded); // (a Compact switch changes the menus' room: never into the song pill)
             Height = BarHeight;
             bar.Height = plate.Height = ((FrameworkElement)Content).Height = BarHeight;
             if (leftIsland != null) { Fit(leftIsland, -1); Fit(rightIsland, 1); Fit(trayIsland, 0); trayIsland.Margin = new Thickness(0, PillTop, 8, 0); }
             Fit(pill, 1);
             foreach (Border bub in rightPanel == null ? new Border[0] : rightPanel.Children.OfType<Border>().Where(b => "bubble".Equals(b.Tag)).ToArray())
             { bub.Height = bub.MinWidth = PillTall; bub.CornerRadius = new CornerRadius(PillTall / 2); } // (Bubbles: Compact resizes them too)
-            if (middleIsland != null) middleIsland.Margin = new Thickness(0, PillTop, 0, -6); // (the music pill's own height: set when it's made)
+            if (middleIsland != null) middleIsland.Margin = new Thickness(0, PillTop, 0, -6);
+            nowBar.Resize(); // (the music pill's sizes follow PillTall: Regular <-> Compact live)
+            foreach (Panel side in new[] { leftPanel, rightPanel }) if (side != null) Texts(side, t => { if (t.FontFamily == BarFont && (t.FontSize == 12 || t.FontSize == 13)) t.FontSize = TextSize; });
             pinnedTray.Clear(); hiddenTray.Clear();
             BuildTray(); // (each button's height)
             if (reserved > 0) SetPos();
@@ -1538,7 +1705,7 @@ namespace Glass
                 {
                     var battery = new Border { Width = 11, Height = 6, BorderBrush = ink, BorderThickness = new Thickness(0.8), CornerRadius = new CornerRadius(1.5), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 2, 0), Child = new Border { Background = ink, Margin = new Thickness(0.8), Width = 6, HorizontalAlignment = HorizontalAlignment.Left } };
                     var rightParts = new List<UIElement>();
-                    string bt = Settings.Get("bar_battery_text", Settings.On("battery_pct", true) ? "both" : "icon");
+                    string bt = BatteryText;
                     if (Settings.On("bar_sound", true)) rightParts.Add(glyph(""));
                     if (bt == "both") rightParts.Add(words("62%"));
                     rightParts.Add(battery);
@@ -1598,6 +1765,7 @@ namespace Glass
                     if (App.ShotMode ? reserved != before : !Off && (reserved > 0) != ReserveWanted(st)) fails.Add(st + ": the strip for windows is " + (reserved > 0 ? "kept" : "given back"));
                     if (plateWant != (st == "full")) fails.Add(st + ": bar plate " + (plateWant ? "on" : "off"));
                     if (collapsedNow != (st == "minimal")) fails.Add(st + ": " + (collapsedNow ? "collapsed" : "not collapsed"));
+                    UpdateLayout(); fails.AddRange(InsetFails(st)); // (every text and glyph clear of its pill's edges)
                     bool keep = st != "minimal" && !(st != "full" && Spacing == "float"); // (Float over: the pills sit over windows, nothing reserved)
                     if (ReserveWanted(st) != keep && !Settings.On("bar_autohide", false)) fails.Add(st + ": strip for windows " + (ReserveWanted(st) ? "kept" : "given back"));
                     if (st == "full")
@@ -1613,6 +1781,7 @@ namespace Glass
                     fails.Add("the full-screen clock pill: only over browsers and video players, never a game");
                 testCompact = true;
                 ApplySize();
+                UpdateLayout(); fails.AddRange(InsetFails("compact"));
                 if (Height != BarHeight || leftIsland.Height != PillTall || pill.Height != PillTall) fails.Add("Compact: the bar is " + Height + " px (want " + BarHeight + "), pills " + leftIsland.Height + " / " + pill.Height + " (want " + PillTall + ")");
             }
             catch (Exception e) { fails.Add(e.GetType().Name); }
@@ -1770,23 +1939,28 @@ namespace Glass
         void ShowMore(bool open)
         {
             if (moreButton == null || open && MoreOpen) return;
-            int columns = Math.Max(1, Math.Min(6, hiddenTray.Count));
-            Dropdown.Toggle("tray_more", moreButton, Math.Max(150, columns * 38 + 28), d =>
+            Dropdown.Toggle("tray_more", moreButton, Math.Max(150, MoreColumns * 38 + 28), FillMore);
+        }
+
+        int MoreColumns { get { return Math.Max(1, Math.Min(6, hiddenTray.Count)); } }
+
+        // The "›› N" grid's contents (MenuCheck.TrayMore measures a copy of this layout: keep the two in step)
+        internal void FillMore(Dropdown d)
+        {
+            moreDrop = d;
+            moreButtons.Clear();
+            // (top -2: the 32 px buttons put the first icon's ink 19 px down; 15, as at the bottom)
+            var grid = new WrapPanel { Width = MoreColumns * 38, Margin = new Thickness(4, -2, 4, 2), AllowDrop = true, Background = Brushes.Transparent };
+            foreach (TrayIcon t in hiddenTray)
             {
-                moreDrop = d;
-                moreButtons.Clear();
-                var grid = new WrapPanel { Width = columns * 38, Margin = new Thickness(4, 2, 4, 2), AllowDrop = true, Background = Brushes.Transparent };
-                foreach (TrayIcon t in hiddenTray)
-                {
-                    var b = TrayButton(t);
-                    b.Width = 36; b.Height = 32; b.Margin = new Thickness(1);
-                    moreButtons.Add(b);
-                    grid.Children.Add(b);
-                }
-                grid.Drop += (s, e) => { string exe = e.Data.GetData(TrayDrag) as string; if (exe != null) PinTray(exe, false); e.Handled = true; };
-                d.Add(grid);
-                d.Add(Dropdown.Info("Drag an icon onto the menu bar to keep it there, or off the bar into here to tuck it away."));
-            });
+                var b = TrayButton(t);
+                b.Width = 36; b.Height = 32; b.Margin = new Thickness(1);
+                moreButtons.Add(b);
+                grid.Children.Add(b);
+            }
+            grid.Drop += (s, e) => { string exe = e.Data.GetData(TrayDrag) as string; if (exe != null) PinTray(exe, false); e.Handled = true; };
+            d.Add(grid);
+            d.Add(Dropdown.Info("Drag an icon onto the menu bar to keep it there, or off the bar into here to tuck it away."));
         }
 
         // Dragging a tray button (more than a few pixels with the left button down): from the bar, the grid opens to take it
@@ -1911,7 +2085,7 @@ namespace Glass
             slot.Children.Add(img);
             var b = new Border { Padding = new Thickness(5, 0, 5, 0), Height = PillTall - 6, Margin = islands ? new Thickness(0, 1, 0, 1) : new Thickness(0, 3, 0, 3), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Child = slot };
             RefreshTrayButton(b, icon);
-            Theme.Hover(b, Brushes.Transparent);
+            Highlight(b); // (tray icons: the same wash as the bar's items)
             bool doubled = false, dragged = false;
             TrayDraggable(b, icon, () => dragged = true);
             // where this icon is on screen, for apps that ask (Shell_NotifyIconGetRect) to place their menu by it
@@ -1993,6 +2167,7 @@ namespace Glass
         void RefreshDisplay()
         {
             if (Off || PresentationSource.FromVisual(this) == null) return;
+            Dispatcher.BeginInvoke(new Action(FitMenus), DispatcherPriority.Loaded); // (a new screen width: the menus fitted again)
             reservationRetried = false;
             if (reserved > 0) Reserve();
             else PlaceBar(Native.MonitorArea(Native.PrimaryMonitor()));

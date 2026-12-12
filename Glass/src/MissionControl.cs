@@ -31,8 +31,16 @@ namespace Glass
         readonly Canvas canvas = new Canvas();
         readonly List<Shot> shots = new List<Shot>();
         double dur = OpenMs, dpi = 1;
+        // The shelf of minimized windows along the bottom, above the Dock: an icon and a title each, dimmed; a click restores it
+        class Pick { public AppWindow Win; public Border Tile; public FrameworkElement Icon; public string Name; }
+        readonly List<Pick> shelf = new List<Pick>();
+        Border shelfHost; readonly TranslateTransform shelfMove = new TranslateTransform(); double shelfBlock;
+        Rect pickRect = Rect.Empty;       // the shelf tile a minimized pick is restored from (screen pixels): the genie starts there
+        const double ShelfW = 88, ShelfH = 86;
         IEasingFunction ease; // the picked glide (Emphasized in / out); null = Classic ease-out cubic
         bool closing;
+        readonly DispatcherTimer shrink = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) }; // hidden this long: made 1x1 (its graphics surfaces are freed)
+        double fullW, fullH; bool shrunk;
         readonly DispatcherTimer idle = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) }; // hidden this long: closed, its graphics memory goes
         IntPtr pick;
         Shot selected;
@@ -74,7 +82,8 @@ namespace Glass
             bool again = w != null;                     // the window kept from the last opening
             if (!again) w = new MissionControl();
             current = w;
-            w.idle.Stop();
+            w.idle.Stop(); w.shrink.Stop();
+            if (w.shrunk) { w.Width = w.fullW; w.Height = w.fullH; w.shrunk = false; } // (made 1x1 while hidden: full size again before it shows)
             if (again) w.Reset();
             // the screen is read before the window shows, so the picture is clean (not our own black window) and Loaded needn't read again
             new System.Windows.Interop.WindowInteropHelper(w).EnsureHandle();
@@ -101,6 +110,7 @@ namespace Glass
             Left = Quiet ? -32000 : 0; Top = Quiet ? -32000 : 0; ShowActivated = !Quiet;
             Width = SystemParameters.PrimaryScreenWidth;
             Height = SystemParameters.PrimaryScreenHeight;
+            fullW = Width; fullH = Height;
             Root.Children.Add(canvas);
             Sheet.MouseLeftButtonUp += (s, e) => Leave(IntPtr.Zero);
             PreviewKeyDown += OnKey;
@@ -112,9 +122,10 @@ namespace Glass
                 query += e.Text; Filter(); e.Handled = true;
             };
             idle.Tick += (s, e) => { idle.Stop(); if (current == this) return; Close(); Launchpad.TrimSoon(); };
+            shrink.Tick += (s, e) => Shrink();
             Closed += (s, e) =>
             {
-                idle.Stop();
+                idle.Stop(); shrink.Stop();
                 CompositionTarget.Rendering -= Frame;
                 Unregister();
                 if (kept == this) kept = null;
@@ -122,7 +133,10 @@ namespace Glass
             };
         }
 
-        bool Stale() { return Width != SystemParameters.PrimaryScreenWidth || Height != SystemParameters.PrimaryScreenHeight || Math.Abs(Dpi - Launchpad.ScreenDpi()) > 0.01; }
+        // Hidden a few seconds: 1x1, which frees the window's graphics surfaces (hidden, a full-screen one kept 65 MB of shared GPU memory; measured 65 -> 19 MB)
+        void Shrink() { shrink.Stop(); if (current != this && !shrunk) { shrunk = true; Width = 1; Height = 1; } }
+
+        bool Stale() { return fullW != SystemParameters.PrimaryScreenWidth || fullH != SystemParameters.PrimaryScreenHeight || Math.Abs(Dpi - Launchpad.ScreenDpi()) > 0.01; }
 
         // The kept window's state put back for the next opening (everything Begin builds is made again from the windows there are by then)
         void Reset()
@@ -131,6 +145,7 @@ namespace Glass
             Unregister();
             shots.Clear(); canvas.Children.Clear();
             stripHost = null; stripBlock = 0; lastAlpha = -1; deskIds = null;
+            shelf.Clear(); shelfHost = null; shelfBlock = 0; shelfMove.Y = 0; pickRect = Rect.Empty;
             selected = null; query = ""; queryPill = null; queryText = null; noMatch = null;
             closing = false; settled = false; pick = IntPtr.Zero; afterClose = null; dur = OpenMs; ease = null;
         }
@@ -151,11 +166,21 @@ namespace Glass
             Unregister();
             if (current == this) current = null;
             kept = this;
-            Hide(); idle.Start();
+            Hide(); idle.Start(); shrink.Start();
             Action after = afterClose; afterClose = null;
             if (after != null) Dispatcher.BeginInvoke(DispatcherPriority.Background, after);
-            if (pick != IntPtr.Zero && !Gone(pick)) Glass.Windows.Activate(pick); // (not one that hid itself to the tray meanwhile: Activate would show it again)
-            pick = IntPtr.Zero;
+            if (pick != IntPtr.Zero)
+            {
+                if (!pickRect.IsEmpty) // (a minimized one from the shelf: the Dock's genie, from its tile)
+                {
+                    if (!Native.IsWindow(pick)) { } // (closed while Mission Control was open)
+                    else if (!Native.IsWindowVisible(pick)) Glass.Windows.Activate(pick, true); // (hid itself to the tray: its tray icon or a second start brings it back; ShowWindow left it frozen)
+                    else if (MinimizeFx.Enabled && Native.IsIconic(pick)) MinimizeFx.RestoreFromDock(pick, pickRect);
+                    else Glass.Windows.Activate(pick);
+                }
+                else if (!Gone(pick)) Glass.Windows.Activate(pick); // (not one that hid itself to the tray meanwhile: Activate would show it again)
+            }
+            pick = IntPtr.Zero; pickRect = Rect.Empty;
             Launchpad.TrimSoon(); // (the working set is trimmed a minute after the last close, not now: the next opening faulted it all back in)
         }
 
@@ -164,7 +189,8 @@ namespace Glass
             if (closing || queryPill != null) return; // (left before it was even drawn, or already made for this opening)
             dpi = Dpi;
             // (the list is in front-to-back order: the position is the recency)
-            var ranked = Glass.Windows.List().Where(w => !w.Minimized).Select((w, i) => new KeyValuePair<AppWindow, int>(w, i)).ToList();
+            List<AppWindow> all = Glass.Windows.List();
+            var ranked = all.Where(w => !w.Minimized).Select((w, i) => new KeyValuePair<AppWindow, int>(w, i)).ToList();
             List<AppWindow> wins = ranked.GroupBy(k => k.Key.Aumid ?? k.Key.Exe ?? k.Key.Handle.ToString(), StringComparer.OrdinalIgnoreCase)
                 .OrderBy(g => g.Min(k => k.Value)).SelectMany(g => g.OrderBy(k => k.Value)).Select(k => k.Key).ToList(); // windows of one app side by side
             foreach (AppWindow w in wins)
@@ -178,9 +204,10 @@ namespace Glass
                 MakeFrame(x);
             }
             MakeStrip();
+            MakeShelf(all.Where(w => w.Minimized && !w.Hidden).ToList());
             Place();
             foreach (Shot x in shots) x.Goal = x.To;
-            if (shots.Count == 0) ShowEmpty();
+            if (shots.Count == 0 && shelf.Count == 0) ShowEmpty(); // (every window minimized: the shelf is all there is)
             MakeQuery();
             settled = false;
             Pace(OpenMs, 350, Motion.EmphasizedDecelerate);
@@ -237,7 +264,7 @@ namespace Glass
         void Place()
         {
             List<Shot> vis = Vis();
-            double top = (MenuBar.BarHeight + (stripBlock > 0 ? 30 + stripBlock : 40)) * dpi, bottom = (Dock.PillHeight + 24) * dpi, side = 60 * dpi, under = (Pad + Foot + 44) * dpi; // (under: the card's foot, the badge's lower half and the name)
+            double top = (MenuBar.BarHeight + (stripBlock > 0 ? 30 + stripBlock : 40)) * dpi, bottom = (Dock.PillHeight + 24 + shelfBlock) * dpi, side = 60 * dpi, under = (Pad + Foot + 44) * dpi; // (under: the card's foot, the badge's lower half and the name)
             Rect area = new Rect(side, top, Width * dpi - 2 * side, Height * dpi - top - bottom - under);
             List<Rect> cells = Layout(vis.Select(x => x.From.Size).ToList(), area, 28 * dpi, (Pad + Foot + 44 + 24) * dpi);
             var byRecency = vis.OrderBy(x => x.Rank).ToList();
@@ -288,6 +315,50 @@ namespace Glass
             x.Shadow.BeginAnimation(OpacityProperty, new DoubleAnimation(on ? 1 : 0, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease });
             var grow = new DoubleAnimation(on ? 1.05 : 1, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
             x.Lift.BeginAnimation(ScaleTransform.ScaleXProperty, grow); x.Lift.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+        }
+
+        // ---- the shelf of minimized windows
+
+        void MakeShelf(List<AppWindow> mins)
+        {
+            int max = Math.Max(1, (int)((Width - 240) / ShelfW));
+            if (mins.Count > max) mins = mins.Take(max).ToList(); // (the most recent ones)
+            if (mins.Count == 0) return;
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(10, 8, 10, 8) };
+            foreach (AppWindow w in mins)
+            {
+                AppEntry app = Catalog.Find(w.Exe, w.Aumid);
+                string name = app != null ? app.Name : w.Exe != null ? System.IO.Path.GetFileNameWithoutExtension(w.Exe) : w.Title;
+                var icon = new Image { Width = 40, Height = 40, HorizontalAlignment = HorizontalAlignment.Center };
+                RenderOptions.SetBitmapScalingMode(icon, BitmapScalingMode.HighQuality);
+                var glyph = new TextBlock { Text = "\uE737", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 30, Foreground = Theme.Secondary, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+                IconWorker.Get(app != null ? app.Parsing : w.Exe, (int)Math.Round(40 * dpi), src => { icon.Source = src; if (src == null) glyph.Visibility = Visibility.Visible; }); // (no program path to take an icon from: Windows' generic window glyph)
+                var iconBox = new Grid { Width = 40, Height = 40, HorizontalAlignment = HorizontalAlignment.Center }; iconBox.Children.Add(icon); iconBox.Children.Add(glyph);
+                var cap = new TextBlock { Text = string.IsNullOrEmpty(w.Title) ? name : w.Title, FontFamily = Theme.Text, FontSize = 11.5, Foreground = Theme.Secondary, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Width = ShelfW - 12, Margin = new Thickness(0, 4, 0, 0) };
+                var col = new StackPanel(); col.Children.Add(iconBox); col.Children.Add(cap);
+                var tile = new Border { Width = ShelfW - 4, Margin = new Thickness(2, 0, 2, 0), Padding = new Thickness(0, 4, 0, 4), CornerRadius = new CornerRadius(12), Background = Brushes.Transparent, Cursor = Cursors.Hand, Opacity = 0.72, Child = col };
+                var me = new Pick { Win = w, Tile = tile, Icon = icon, Name = name + " " + w.Title };
+                tile.MouseEnter += (s, e) => { tile.Opacity = 1; tile.Background = Theme.FillHover; };
+                tile.MouseLeave += (s, e) => { tile.Opacity = 0.72; tile.Background = Brushes.Transparent; };
+                tile.MouseLeftButtonDown += (s, e) => e.Handled = true;
+                tile.MouseLeftButtonUp += (s, e) => { e.Handled = true; RestoreMin(me); };
+                row.Children.Add(tile);
+                shelf.Add(me);
+            }
+            var pill = new Border { CornerRadius = new CornerRadius(24), Background = Theme.Fill, BorderBrush = Theme.Faint, BorderThickness = new Thickness(1), Child = row, HorizontalAlignment = HorizontalAlignment.Center };
+            shelfHost = new Border { Width = Width, Child = pill, Opacity = 0, RenderTransform = shelfMove };
+            Canvas.SetLeft(shelfHost, 0); Canvas.SetTop(shelfHost, Height - Dock.PillHeight - 24 - ShelfH - 6);
+            canvas.Children.Add(shelfHost);
+            shelfBlock = ShelfH + 18;
+        }
+
+        // A minimized window picked: Mission Control leaves, then the Dock's genie brings it back from its tile
+        void RestoreMin(Pick p)
+        {
+            if (closing) return;
+            Point o = p.Icon.PointToScreen(new Point(0, 0));
+            pickRect = new Rect(o.X, o.Y, p.Icon.ActualWidth * dpi, p.Icon.ActualHeight * dpi);
+            Leave(p.Win.Handle);
         }
 
         // ---- the desktops strip
@@ -371,7 +442,8 @@ namespace Glass
         void Fade(double alpha)
         {
             lastAlpha = alpha;
-            stripHost.Opacity = alpha;
+            if (stripHost != null) stripHost.Opacity = alpha;
+            if (shelfHost != null) { shelfHost.Opacity = alpha; shelfMove.Y = (1 - alpha) * 14; } // (the shelf slides up a little as it fades in)
             byte o = (byte)Math.Max(0, Math.Min(255, alpha * 255));
             foreach (Mini m in minis)
             {
@@ -408,11 +480,17 @@ namespace Glass
                 Native.DwmUpdateThumbnailProperties(x.Thumb, ref props);
             }
             if (selected != null && selected.Off) { Show(selected, false); selected = null; }
+            int shelfOn = 0; // (shelf tiles that match)
+            if (shelfHost != null)
+            {
+                foreach (Pick p in shelf) { bool m = q.Length == 0 || p.Name.IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0; p.Tile.Visibility = m ? Visibility.Visible : Visibility.Collapsed; if (m) shelfOn++; }
+                shelfHost.Visibility = shelfOn > 0 ? Visibility.Visible : Visibility.Collapsed;
+            }
             queryText.Text = query;
             queryPill.Visibility = query.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             queryPill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             Canvas.SetLeft(queryPill, (Width - queryPill.DesiredSize.Width) / 2);
-            noMatch.Visibility = shots.Count > 0 && Vis().Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            noMatch.Visibility = (shots.Count > 0 || shelf.Count > 0) && Vis().Count == 0 && shelfOn == 0 ? Visibility.Visible : Visibility.Collapsed;
             Canvas.SetLeft(noMatch, Width / 2 - 100);
             List<Shot> vis = Vis();
             if (vis.Count == 0) return;
@@ -435,6 +513,7 @@ namespace Glass
                         List<Shot> vis = Vis();
                         Shot go = selected ?? (vis.Count == 1 ? vis[0] : null);
                         if (go != null) Leave(go.Win.Handle);
+                        else if (vis.Count == 0) { Pick m = shelf.FirstOrDefault(x => x.Tile.Visibility == Visibility.Visible); if (m != null) RestoreMin(m); } // (no window matches: the first minimized one that does)
                         break;
                     }
                 case Key.Delete: if (selected != null) CloseWindow(selected); break;
@@ -500,7 +579,7 @@ namespace Glass
             canvas.Children.Remove(x.Frame);
             if (selected == x) selected = null;
             shots.Remove(x);
-            if (shots.Count == 0) { ShowEmpty(); return; }
+            if (shots.Count == 0) { if (shelf.Count == 0) ShowEmpty(); return; }
             if (Vis().Count == 0) return;
             Place();
             foreach (Shot y in Vis()) { y.Start = y.Now; y.Goal = y == selected ? Grown(y.To, 1.05) : y.To; }
@@ -560,7 +639,7 @@ namespace Glass
                 for (int j = 0; ok && j < i; j++) ok = !cells[i].IntersectsWith(cells[j]) || Rect.Intersect(cells[i], cells[j]).Width * Rect.Intersect(cells[i], cells[j]).Height < 1;
             }
             string why = ok && App.Wpf != null ? Cycles() : null; // (only where the app is running: the bench without one skips it)
-            return (ok && why == null ? "PASS" : "FAIL " + why) + " Mission Control layout check: " + sizes.Count + " windows fit without overlapping" + (App.Wpf != null ? ", five openings reuse one window" : "");
+            return (ok && why == null ? "PASS" : "FAIL " + why) + " Mission Control layout check: " + sizes.Count + " windows fit without overlapping" + (App.Wpf != null ? ", five openings reuse one window, the minimized shelf is made again each time" : "");
         }
 
         // Five openings and leavings, far off screen (the glide skipped: Retire straight away): the one window every time, its pictures made
@@ -580,9 +659,14 @@ namespace Glass
                     if (w == null || !w.IsVisible) return "opening " + i + " didn't show";
                     if (first == null) first = w; else if (w != first) return "a new window for opening " + i;
                     if (i > 0 && w.canvas.Children.OfType<Grid>().Count() != w.shots.Count) return "the pictures weren't made again (" + w.canvas.Children.Count + " on the canvas for " + w.shots.Count + " windows)";
+                    if (i > 0 && (w.shelf.Count > 0) != (w.shelfHost != null)) return "the shelf and its tiles disagree";
+                    if (i > 0 && w.shelfHost != null && (w.canvas.Children.Cast<UIElement>().Count(c => c == w.shelfHost) != 1 || ((StackPanel)((Border)w.shelfHost.Child).Child).Children.Count != w.shelf.Count)) return "the shelf wasn't made again";
+                    if (i > 0 && (w.shrunk || w.Width != w.fullW || w.Height != w.fullH || w.Stale())) return "opening " + i + " didn't get its full size back";
+                    string real = Launchpad.RealSize(w); if (real != null) return "opening " + i + ": " + real;
                     if (i == 0) w.Leave(IntPtr.Zero); // (a new window left before Begin ran, as Esc or a double Alt can: straight to Retire)
                     else { w.closing = true; w.Retire(); }
-                    if (w.IsVisible || kept != w || current != null || w.minis.Count != 0) return "leaving " + i + " didn't hide it";
+                    if (w.IsVisible || kept != w || current != null || w.minis.Count != 0 || !w.shrink.IsEnabled) return "leaving " + i + " didn't hide it";
+                    if (i == 2) { w.Shrink(); if (!w.shrunk || w.Width != 1) return "it wasn't made 1x1"; }
                 }
                 int n = System.Windows.Application.Current.Windows.OfType<MissionControl>().Count();
                 return n == 1 ? null : "the window count is " + n;
@@ -604,7 +688,7 @@ namespace Glass
             }
             double p = ease != null ? ease.Ease(t) : 1 - Math.Pow(1 - t, 3); // ease out
             double alpha = closing ? 1 - p : settled ? 1 : p; // the strip fades in with the opening and out with the closing
-            if (stripHost != null && alpha != lastAlpha) Fade(alpha);
+            if ((stripHost != null || shelfHost != null) && alpha != lastAlpha) Fade(alpha);
             foreach (Shot x in shots)
             {
                 if (x.Off) continue;

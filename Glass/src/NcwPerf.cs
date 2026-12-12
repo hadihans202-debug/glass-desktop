@@ -97,6 +97,7 @@ namespace Glass
                 return;
             }
             Directory.CreateDirectory(dir);
+            if (Environment.GetEnvironmentVariable("GLASS_PERF_GAPS") == "1") { Gaps(dir); return; }
             var steps = new List<Tuple<int, Action>>();
             Action<int, Action> at = (ms, a) => steps.Add(Tuple.Create(ms, a));
             Stopwatch held = null;
@@ -211,6 +212,48 @@ namespace Glass
             at(1200, () => Perf.End("Quick Look opening (thumbnail read off the UI thread)"));
             at(300, () => { Perf.Begin(); Stack.CloseForShot(); });
             at(800, () => Perf.End("stack and Quick Look closing"));
+            at(200, () => { File.WriteAllText(Path.Combine(dir, "perf.txt"), report.ToString()); App.Wpf.Shutdown(); });
+            Play(steps);
+            App.Wpf.Run();
+        }
+
+        // GLASS_PERF_GAPS=1 too (b31 owner report): four cards saved overlapping in one column, as the owner's were. Pictures
+        // of the column once they've settled, after the top card grows and after one hides; frame times for both
+        static void Gaps(string dir)
+        {
+            var steps = new List<Tuple<int, Action>>();
+            Action<int, Action> at = (ms, a) => steps.Add(Tuple.Create(ms, a));
+            double s = GlassWindow.Shadow, x = 28, y0 = 28 + (MenuBar.Current != null ? MenuBar.BarHeight : 0);
+            string[] keys = { "weather", "batteries", "clock", "stacks" };
+            double[] ys = { 0, 230, 330, 470 }; // (glass tops: each card overlaps the one above it)
+            for (int i = 0; i < keys.Length; i++) { Settings.Set("pos_" + keys[i] + "_x", x - s); Settings.Set("pos_" + keys[i] + "_y", y0 + ys[i] - s); Settings.Set("wsize_" + keys[i], 1); }
+            Settings.Set("wstacks", "");
+            Widgets ws = null;
+            Func<string, WidgetWindow> win = key => ws.All.First(w => w.Key == key);
+            // over the apps for the pictures, in Settle's order (lower cards over higher ones); a frame later, the picture
+            Action lift = () => { foreach (WidgetWindow w in ws.All.Where(w => w.IsVisible).OrderBy(w => w.Home.Y)) Native.SetWindowPos(w.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE); };
+            Action<string> shot = name =>
+            {
+                double dpi = App.SystemDpi, bottom = ws.All.Where(w => w.IsVisible).Max(w => w.Top + w.ActualHeight);
+                var r = new Int32Rect((int)(x - s), (int)(y0 - s), (int)((288 + 2 * s) * dpi), (int)((bottom - y0 + 2 * s) * dpi));
+                r.X = (int)(r.X * dpi); r.Y = (int)(r.Y * dpi);
+                var bs = Backdrop.Capture(IntPtr.Zero, r, false, 1);
+                if (bs == null) { report.AppendLine(name + ": no picture"); return; }
+                var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bs));
+                using (var f = File.Create(Path.Combine(dir, name + ".png"))) enc.Save(f);
+                var glass = ws.All.Where(w => w.IsVisible).OrderBy(w => w.Home.Y).Select(w => new Rect(w.Home.X + s, w.Home.Y + s, w.ActualWidth - 2 * s, w.ActualHeight - 2 * s)).ToList();
+                report.AppendLine(name + ": gaps " + string.Join(", ", Enumerable.Range(1, Math.Max(0, glass.Count - 1)).Select(i => (glass[i].Top - glass[i - 1].Bottom).ToString("F0"))) + " px");
+            };
+            at(500, () => { App.Widgets = ws = new Widgets(); foreach (Widgets.Kind k in Widgets.Kinds()) ws.Set(k, keys.Contains(k.Key)); });
+            at(3000, lift);
+            at(200, () => shot("gaps-settled"));
+            at(300, () => { Perf.Begin(); var f = win("weather").Face; f.Margin = new Thickness(f.Margin.Left, f.Margin.Top, f.Margin.Right, f.Margin.Bottom + 60); });
+            at(900, () => { Perf.End("top card 60 px taller: the cards under it glide down"); lift(); });
+            at(200, () => shot("gaps-grown"));
+            at(300, () => { Perf.Begin(); ws.Set(Widgets.Kinds().First(k => k.Key == "batteries"), false); });
+            at(900, () => { Perf.End("a card hidden: the cards under it close up"); lift(); });
+            at(200, () => shot("gaps-hidden"));
             at(200, () => { File.WriteAllText(Path.Combine(dir, "perf.txt"), report.ToString()); App.Wpf.Shutdown(); });
             Play(steps);
             App.Wpf.Run();

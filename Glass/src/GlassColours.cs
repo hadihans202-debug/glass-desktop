@@ -155,6 +155,7 @@ namespace Glass
 
         // The wallpaper's main colour, read once (a 48 px decode of Windows' copy of it) and again when it changes; the
         // Windows accent colour when there's no picture (a solid colour or a live wallpaper app)
+        internal static Color? WallpaperColour() { Color? c = Wallpaper(false); return c.HasValue ? Readable(c.Value, Theme.Light) : c; } // (the menu bar's "Wallpaper" colour)
         static Color? Wallpaper(bool again)
         {
             if (!watching)

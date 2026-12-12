@@ -137,7 +137,7 @@ namespace Glass
             lit.RenderTransform = litMove;
             sideGrid.Children.Add(lit);
             sideGrid.Children.Add(side);
-            bar.Children.Add(Theme.Rubber(new ScrollViewer { Content = sideGrid, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly })); // (scrolls when it's taller than the window)
+            bar.Children.Add(Theme.Smooth(Theme.Rubber(new ScrollViewer { Content = sideGrid, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly }))); // (scrolls when it's taller than the window)
             grid.Children.Add(new Border { Background = Theme.Fill, CornerRadius = new CornerRadius(Radius, 0, 0, Radius), Child = bar });
             Grid.SetColumn(pages, 1);
             grid.Children.Add(pages);
@@ -160,7 +160,7 @@ namespace Glass
                 for (var d = e.OriginalSource as DependencyObject; d != null && d != scroll; d = d is Visual ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d))
                     if (d is PillSlider || d is TextBox) { scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta * 0.4); e.Handled = true; return; }
             };
-            return scroll;
+            return Theme.Smooth(scroll);
         }
 
         // Esc closes (or clears the search first); Ctrl+F searches; Up / Down move between pages
@@ -413,6 +413,9 @@ namespace Glass
             TextBlock t;
             if (sideLabels.TryGetValue(was, out t)) t.Foreground = Theme.Primary;
             if (sideLabels.TryGetValue(now, out t)) t.Foreground = Brushes.White;
+            Border row;
+            if (sideRows.TryGetValue(now, out row)) row.Background = Brushes.Transparent; // (clicked: the pointer's still over it, its hover grey goes)
+            if (sideRows.TryGetValue(was, out row) && row.IsMouseOver) row.Background = Theme.FillHover;
         }
 
         static FrameworkElement GroupLabel(string text)
@@ -438,7 +441,10 @@ namespace Glass
             }
             var b = new Border { CornerRadius = new CornerRadius(7), Padding = narrow ? new Thickness(6) : new Thickness(6, 4, 8, 4), Margin = new Thickness(narrow ? 9 : 10, 1, narrow ? 9 : 10, 1), Child = dp, Cursor = Cursors.Hand, ToolTip = narrow ? s[0] : null };
             sideRows[s[0]] = b;
-            Theme.Hover(b, Brushes.Transparent);
+            // (the open page's row shows only the blue pill: its own hover grey sat offset behind it, a doubled shape)
+            b.Background = Brushes.Transparent;
+            b.MouseEnter += (o, e) => { if (s[0] != last) b.Background = Theme.FillHover; };
+            b.MouseLeave += (o, e) => b.Background = Brushes.Transparent;
             b.MouseLeftButtonUp += (o, e) => Go(s[0]);
             return b;
         }
@@ -682,34 +688,54 @@ namespace Glass
                     break;
 
                 case "Menu Bar":
-                    bool islands = Settings.On("islands", false);
+                    // Round 6 (owner approved): every option of the dynamic menu bar, applied at once (no restart), with a
+                    // drawing of the bar as the choices stand
                     if (!Spectrum.Allowed) resets.Add(() => { Settings.Set("music_bars_sound", "1"); Spectrum.Check(); });
+                    Action mbRedraw;
+                    var mbPreview = MenuBar.Preview(out mbRedraw);
+                    Action mbApply = () => { if (MenuBar.Current != null) MenuBar.Current.Options(); mbRedraw(); };
+                    Func<string, string, string[], string[], double, FrameworkElement> mbPick = (key, current, names, values, w) =>
+                        Chips(names, Math.Max(0, Array.IndexOf(values, current)), i => { Settings.Set(key, values[i]); mbApply(); }, w);
+                    DateTime mbNow = DateTime.Now;
+                    string mbTime = mbNow.ToString(System.Globalization.CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, System.Globalization.CultureInfo.CurrentCulture);
+                    int mbStatus = !Settings.On("bar_sound", true) ? 0 : Settings.On("bar_focus", true) && Settings.On("privacy_dots", true) ? 2 : 1;
+                    Group(mbPreview);
                     Group(Row("Menu bar", null, Toggle("menubar")),
+                        Row("Style", "Automatic: islands on the desktop, a full bar when an app is maximised. Minimal: a clock until the mouse touches the top edge",
+                            mbPick("bar_style", MenuBar.Style, new[] { "Islands", "Automatic", "Full bar", "Minimal" }, new[] { "islands", "auto", "full", "minimal" }, 330)),
+                        Row("When an app is maximised", "With the Islands style", mbPick("bar_maximised", Settings.Get("bar_maximised", "stay"), new[] { "Stay islands", "Melt into a bar" }, new[] { "stay", "melt" }, 260)),
+                        Row("Middle island when nothing plays", "Music, timers, calls and downloads take it while they're on",
+                            mbPick("bar_idle", Settings.Get("bar_idle", "hide"), new[] { "Hide", "Date", "Weather" }, new[] { "hide", "date", "weather" }, 230)),
+                        Row("Size", null, mbPick("bar_size", Settings.Get("bar_size", "regular"), new[] { "Regular", "Compact" }, new[] { "regular", "compact" }, 200)),
+                        Row("Colour", null, mbPick("bar_colour", Settings.Get("bar_colour", "glass"), new[] { "Dark glass", "Glass colour", "Wallpaper" }, new[] { "dark", "glass", "wallpaper" }, 300)),
+                        Row("Full-screen video and games", "Games always hide it; over video the mouse at the top edge brings the bar back",
+                            mbPick("bar_fullscreen", Settings.Get("bar_fullscreen", "pill"), new[] { "Clock pill", "Hide" }, new[] { "pill", "hide" }, 200)),
                         Row("Music bars move with the sound", "Off: Glass stops listening to the sound and the bars stay still", Switch(Spectrum.Allowed, on => { Settings.Set("music_bars_sound", on ? "1" : "0"); Spectrum.Check(); })),
-                        Row("Islands", "The bar splits into floating glass islands. Glass restarts to apply it.", Switch(islands, on => confirmIslands = true)),
                         Row("Hide the menu bar automatically", "It slides away and comes back when the mouse touches the top edge", Opt("bar_autohide", false)),
                         Row("App menus", "File, Edit, View... of the app in front, listed when you click its name", Opt("app_menus", true)));
-                    if (confirmIslands)
-                        Group(Row("Restart Glass now to turn islands " + (islands ? "off" : "on") + "?", "Open apps stay open; Glass is back in a few seconds",
-                            Buttons(Button("Cancel", () => confirmIslands = false), Button("Restart", () => { Settings.Set("islands", islands ? "0" : "1"); App.Restart(); }))));
                     Header("Clock and Status", null);
-                    Group(Row("Show seconds", null, Opt("clock_seconds", false)),
-                        Row("Show the date", null, Opt("clock_date", true)),
-                        Row("Battery percentage", null, Opt("battery_pct", true)),
+                    Group(Row("Clock", null, mbPick("bar_clock", Settings.Get("bar_clock", Settings.On("clock_date", true) ? "full" : "time"),
+                            new[] { mbNow.ToString("ddd d MMM") + " " + mbTime, mbNow.ToString("ddd") + " " + mbTime, mbTime }, new[] { "full", "day", "time" }, 330)),
+                        Row("Show seconds", null, Opt("clock_seconds", false)),
+                        Row("Battery", "Yellow under 20%, red under 10% (with icon colours on)", mbPick("bar_battery_text", Settings.Get("bar_battery_text", Settings.On("battery_pct", true) ? "both" : "icon"),
+                            new[] { "Icon and %", "Icon only", "% when low" }, new[] { "both", "icon", "low" }, 300)),
+                        Row("Status icons", "Wi-Fi, Bluetooth and battery; then volume; then Focus and the mic dot (each can be switched below)",
+                            Chips(new[] { "Basic", "+ Volume", "+ Focus, mic" }, mbStatus, i => { Settings.Set("bar_sound", i >= 1 ? "1" : "0"); Settings.Set("bar_focus", i == 2 ? "1" : "0"); App.Apply("privacy_dots", i == 2); mbApply(); }, 300)),
+                        Row("Left island", null, mbPick("bar_left", Settings.Get("bar_left", "name"), new[] { "Logo, name, menus", "Logo and name" }, new[] { "menus", "name" }, 300)),
                         Row("Weather", Settings.Get("weather_city", "").Length > 0 ? "Temperature next to the date" : "Set a weather city first (Desktop and Widgets)", Opt("bar_weather", false)));
                     Header("Shown in the Bar", null);
                     Group(Row("Spotlight search", null, Opt("bar_search", true)),
                         Row("Mic and camera dots", "Orange / green while an app uses the mic or camera", Opt("privacy_dots", true)),
                         Row("Sound", null, Opt("bar_sound", true)),
-                        Row("Power mode", "G-Helper's mode; click for the Battery menu", Opt("bar_mode", true)),
                         Row("Battery", null, Opt("bar_battery", true)),
                         Row("Bluetooth", null, Opt("bar_bt", true)),
                         Row("Wi-Fi", null, Opt("bar_wifi", true)),
+                        Row("Focus", "A moon while a Focus is on", Switch(Settings.On("bar_focus", true), v => { Settings.Set("bar_focus", v ? "1" : "0"); mbApply(); })),
                         Row("Control Center", null, Opt("bar_cc", true)),
                         Row(Friday.Name, "Your assistant (not set up yet)", Opt("bar_friday", true)));
-                    Header("Menu Bar Icons", "Switched on: always shown in the bar, not under the › arrow");
+                    Header("Menu Bar Icons", "Switched on: always shown in the bar; off: in the ›› grid (or drag icons between the two)");
                     var icons = TrayService.Shown.Where(t => !string.IsNullOrEmpty(t.Exe)).GroupBy(t => t.Exe, StringComparer.OrdinalIgnoreCase).OrderBy(g => System.IO.Path.GetFileNameWithoutExtension(g.Key))
-                        .Select(g => { string exe = g.Key; bool on = MenuBar.TrayPins.Contains(System.IO.Path.GetFileName(exe)); return Row(AppName(exe), null, Switch(on, v => MenuBar.PinTray(exe, v))); }).ToArray();
+                        .Select(g => { string exe = g.Key; bool on = MenuBar.TrayKept(exe); return Row(AppName(exe), null, Switch(on, v => MenuBar.PinTray(exe, v))); }).ToArray();
                     if (icons.Length > 0) Group(icons); else Note("No apps have menu bar icons right now.");
                     break;
 
@@ -735,6 +761,7 @@ namespace Glass
                         Row("Dim widgets", "Widgets fade while an app is in front", Opt("dim_widgets", false)));
                     Group(Row("Weather city", city.Length > 0 ? city + " (also sets sunrise / sunset for Auto appearance)" : "Not set", Button("Change…", Weather.AskCity)));
                     Group(Row("Click wallpaper to show the desktop", "Windows move aside, like macOS", Opt("wallpaper_click", true)),
+                        Row("Glass desktop menu", "Right-click empty desktop for Glass's menu (Shift+right-click: Windows' menu)", Opt("desktop_menu", true)),
                         Row("Screenshot thumbnail", "A small preview bottom right after a screenshot", Opt("screenshot_thumb", true)),
                         Row("Screen time", "Counts time per app for the Screen Time widget", Opt("screen_time", true)));
                     break;
@@ -772,6 +799,8 @@ namespace Glass
                                   new[] { "charging", "Charging and low battery" }, new[] { "calendar", "Next meeting" }, new[] { "game", "Game sessions" },
                                   new[] { "earbuds", "Earbuds and Bluetooth" }, new[] { "rain", "Rain coming" }, new[] { "scores", "Live scores" }, new[] { "vpn", "VPN and hotspot" } }
                         .Select(k => Row(k[1], null, Opt("live_" + k[0], true))).Concat(new[] { Row("Lyrics", "Synced lyrics in the music card", Opt("lyrics", true)) }).ToArray());
+                    Header("Lyrics sources", "Asked in this order until one has synced lyrics; each sees only the song's title, artist and length");
+                    Group(LyricSources.All.Select(id => Row(LyricSources.Name(id), LyricSources.About(id), Opt("lyrics_src_" + id, true))).ToArray());
                     break;
 
                 case "Calendar":
@@ -807,6 +836,9 @@ namespace Glass
                         Row("Error log", File.Exists(log) ? (new FileInfo(log).Length / 1024 + 1) + " KB" : "Nothing logged", File.Exists(log) ? Button("Open", () => Catalog.Open(log)) : null));
                     if (File.Exists(log)) Group(Row("Clear the error log", null, Button("Clear", () => { try { File.WriteAllText(log, ""); } catch (Exception ex) { Log.Write(ex); } })));
                     Group(Row("Settings folder", "Glass's settings and logs", Button("Open", () => Catalog.Open(Settings.Dir))));
+                    Group(Row("What's New after updates", "A short card with the highlights the first time a new build starts", Opt("whats_new", true)),
+                        Row("What's new in " + WhatsNew.Build, null, Button("Show", WhatsNew.ShowNew)),
+                        Row("First-run setup", "Glass colour, Dock side, menu bar style, power plans", Button("Show", WhatsNew.ShowSetup)));
                     if (Updater.Waiting) Group(Row("A new version is waiting", "It goes in by itself while you're away; now restarts Glass", Button("Install now", Updater.InstallNow)));
                     Group(Row("Start Glass when you sign in", null, Switch(Settings.On("autostart", true), AutoStart)),
                         Row("Restart Glass", "Open apps stay open; Glass is back in a few seconds", Button("Restart", App.Restart)),

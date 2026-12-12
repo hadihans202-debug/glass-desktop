@@ -1,8 +1,12 @@
 // Mission Control (Ctrl+Up or the dock button): every open window glides from where it is into a grid of live
 // pictures (DWM thumbnails, drawn by Windows) over the blurred desktop. Click one to jump to it; click empty space,
 // press Esc or Ctrl+Up again to go back. Minimized windows are left out, like macOS.
-// Hover a window: its app icon, title and a close button (macOS's red X) show under it; middle-click closes it too.
-// Keys: arrows / Tab move a ring between windows, Enter or Space jumps to it, Delete closes it. A closed window's
+// Each window sits on a card with its app's icon badge on the card's lower edge and the app's name under it. Windows of one app
+// are side by side, the most recently used is the biggest. Hover (or arrow to) one: it lifts (grows, shadow) and a red X shows at
+// its top-left; middle-click closes it too. Type to filter the windows by name (Esc clears it).
+// A strip of the virtual desktops on top (the current one outlined, mini pictures of their windows, a dashed + to add one): click
+// one to go there (Desktops.cs: Windows' own shortcuts). Dragging a window onto a desktop is not offered (no safe public call).
+// Keys: arrows / Tab move between windows, Enter or Space jumps to it, Delete closes it. A closed window's
 // picture leaves and the rest glide into the new grid.
 using System;
 using System.Collections.Generic;
@@ -28,20 +32,32 @@ namespace Glass
         bool closing;
         IntPtr pick;
         Shot selected;
+        string query = "";                 // typed to filter the windows
+        Border queryPill; TextBlock queryText, noMatch;
+        class Mini { public IntPtr Thumb; public RECT Dest; public bool Inited; }
+        readonly List<Mini> minis = new List<Mini>();   // the strip's mini pictures (Windows draws them, like the big ones)
+        Canvas stripHost; double stripBlock, lastAlpha = -1;
+        List<Guid> deskIds; int curDesk;
+        Action afterClose;                              // a desktop picked: switch once this window is gone
+        bool settled;                      // the opening glide is over: a lift may glide the pictures
         const double OpenMs = 280, CloseMs = 220, RelayoutMs = 200;
 
         class Shot
         {
             public AppWindow Win;
             public IntPtr Thumb;
+            public int Rank;            // 0 = the window used most recently
+            public string AppName;      // what the card says (and what typing filters on, with the title)
+            public bool Off;            // filtered out by what was typed
             public Rect From, To;       // physical pixels (this window covers the screen from 0,0)
             public Rect Start, Goal, Now; // the glide in progress
             public RECT Last;           // what the thumbnail was last told
             public bool Inited, Closing; // Closing: WM_CLOSE already sent (a second Delete / X click must not send another)
-            public Grid Frame;          // hover area: the picture's ring and, under it, the label row
-            public Border Ring;         // white ring around the picture (the picture itself is drawn by Windows, on top)
-            public FrameworkElement Label; // app icon, title and close button (shown on hover or selection)
-            public TextBlock Title;
+            public Grid Frame;          // hover area: the card, its badge and name, the shadow and the close button
+            public Border Card;         // under the picture (the picture itself is drawn by Windows, on top); outlined white when picked
+            public Border Shadow, Badge, Close;
+            public TextBlock NameText;
+            public ScaleTransform Lift = new ScaleTransform(1, 1);
         }
 
         public static void Toggle()
@@ -82,7 +98,9 @@ namespace Glass
             {
                 CompositionTarget.Rendering -= Frame;
                 foreach (Shot x in shots) if (x.Thumb != IntPtr.Zero) Native.DwmUnregisterThumbnail(x.Thumb);
+                foreach (Mini m in minis) Native.DwmUnregisterThumbnail(m.Thumb);
                 if (current == this) current = null;
+                if (afterClose != null) Dispatcher.BeginInvoke(DispatcherPriority.Background, afterClose);
                 if (pick != IntPtr.Zero && !Gone(pick)) Glass.Windows.Activate(pick); // (not one that hid itself to the tray meanwhile: Activate would show it again)
                 Native.TrimMemory();
             };
@@ -91,20 +109,26 @@ namespace Glass
         void Begin()
         {
             dpi = Dpi;
-            List<AppWindow> wins = Glass.Windows.List().Where(w => !w.Minimized).ToList();
+            // (the list is in front-to-back order: the position is the recency)
+            var ranked = Glass.Windows.List().Where(w => !w.Minimized).Select((w, i) => new KeyValuePair<AppWindow, int>(w, i)).ToList();
+            List<AppWindow> wins = ranked.GroupBy(k => k.Key.Aumid ?? k.Key.Exe ?? k.Key.Handle.ToString(), StringComparer.OrdinalIgnoreCase)
+                .OrderBy(g => g.Min(k => k.Value)).SelectMany(g => g.OrderBy(k => k.Value)).Select(k => k.Key).ToList(); // windows of one app side by side
             foreach (AppWindow w in wins)
             {
                 RECT r;
                 if (Native.DwmGetWindowAttribute(w.Handle, 9, out r, System.Runtime.InteropServices.Marshal.SizeOf(typeof(RECT))) != 0 || r.Width <= 0) continue; // DWMWA_EXTENDED_FRAME_BOUNDS
-                var x = new Shot { Win = w, From = new Rect(r.Left, r.Top, r.Width, r.Height) };
+                var x = new Shot { Win = w, Rank = ranked.First(k => k.Key == w).Value, From = new Rect(r.Left, r.Top, r.Width, r.Height) };
                 x.Now = x.Start = x.From;
                 if (Native.DwmRegisterThumbnail(Handle, w.Handle, out x.Thumb) != 0) continue;
                 shots.Add(x);
                 MakeFrame(x);
             }
+            MakeStrip();
             Place();
             foreach (Shot x in shots) x.Goal = x.To;
             if (shots.Count == 0) ShowEmpty();
+            MakeQuery();
+            settled = false;
             Pace(OpenMs, 350, Motion.EmphasizedDecelerate);
             fresh = true;
             CompositionTarget.Rendering += Frame;
@@ -117,66 +141,234 @@ namespace Glass
             canvas.Children.Add(new TextBlock { Text = "No open windows", FontFamily = Theme.Display, FontSize = 22, Foreground = Theme.Secondary, Margin = new Thickness(Width / 2 - 90, Height / 2 - 20, 0, 0) });
         }
 
-        // The WPF side of one window: a ring and a label row. The ring is around the picture (the live picture is drawn by Windows on top of this window)
+        // The WPF side of one window, under the live picture (drawn by Windows on top of this window, so nothing of ours can overlap it):
+        // a card a little bigger than the picture, the app's badge on the card's lower edge, the app's name below, a shadow and the red X
+        // that show when it is picked.
         void MakeFrame(Shot x)
         {
-            x.Ring = new Border { CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(3), BorderBrush = Brushes.Transparent, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center };
-            var title = x.Title = Dropdown.Text(x.Win.Title, 13, Theme.Primary, true);
-            var icon = new Image { Width = 18, Height = 18, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center };
-            var close = new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(11), Background = Theme.Fill, Margin = new Thickness(9, 0, 0, 0), Child = Dropdown.Glyph("\uE711", 10, Theme.Primary), ToolTip = "Close window" };
-            close.MouseEnter += (s, e) => close.Background = Theme.FillHover2;
-            close.MouseLeave += (s, e) => close.Background = Theme.Fill;
-            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top, Opacity = 0 };
-            row.Children.Add(icon); row.Children.Add(title); row.Children.Add(close);
-            x.Label = row;
-            x.Frame = new Grid { Background = Brushes.Transparent };
-            x.Frame.Children.Add(x.Ring); x.Frame.Children.Add(row);
-            Shot me = x;
-            // The app's icon comes from a background thread (the label is hidden till hovered, nobody waits for it)
             AppEntry app = Catalog.Find(x.Win.Exe, x.Win.Aumid);
-            bool perApp = GlassColours.Mode == "perapp"; // Glass colour "Match each app": the tile's frame takes the app's colour, from the icon when it arrives (loading icons here held up the opening)
-            IconWorker.Get(app != null ? app.Parsing : x.Win.Exe, (int)Math.Round(18 * dpi), src =>
+            x.AppName = app != null ? app.Name : x.Win.Exe != null ? System.IO.Path.GetFileNameWithoutExtension(x.Win.Exe) : x.Win.Title;
+            x.Shadow = new Border { CornerRadius = new CornerRadius(22), Background = new SolidColorBrush(Color.FromArgb(70, 0, 0, 0)), Opacity = 0, IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center };
+            x.Card = new Border { CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(2), BorderBrush = Brushes.Transparent, Background = Theme.Fill, VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center };
+            var icon = new Image { Width = 30, Height = 30, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            x.Badge = new Border { Width = 44, Height = 44, CornerRadius = new CornerRadius(11), Background = new SolidColorBrush(Theme.Light ? Color.FromArgb(0xF0, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xE6, 0x3A, 0x3A, 0x40)), BorderBrush = Theme.Faint, BorderThickness = new Thickness(1), Child = icon, IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center };
+            x.NameText = Dropdown.Text(x.AppName, 13, Theme.Primary, true);
+            x.NameText.HorizontalAlignment = HorizontalAlignment.Center; x.NameText.VerticalAlignment = VerticalAlignment.Top; x.NameText.IsHitTestVisible = false;
+            x.Close = new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(11), Background = new SolidColorBrush(Color.FromRgb(0xEC, 0x4A, 0x4A)), Opacity = 0, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left, Child = Dropdown.Glyph("\uE711", 10, Brushes.White) };
+            x.Frame = new Grid { Background = Brushes.Transparent, RenderTransform = x.Lift };
+            x.Frame.Children.Add(x.Shadow); x.Frame.Children.Add(x.Card); x.Frame.Children.Add(x.Badge); x.Frame.Children.Add(x.NameText); x.Frame.Children.Add(x.Close);
+            Shot me = x;
+            // The app's icon comes from a background thread (nobody waits for it)
+            bool perApp = GlassColours.Mode == "perapp"; // Glass colour "Match each app": the card takes the app's colour, from the icon when it arrives
+            IconWorker.Get(app != null ? app.Parsing : x.Win.Exe, (int)Math.Round(30 * dpi), src =>
             {
                 if (src == null) { icon.Visibility = Visibility.Collapsed; return; }
                 icon.Source = src;
                 var bmp = src as System.Windows.Media.Imaging.BitmapSource;
                 Color[] pair = perApp && bmp != null && bmp.PixelWidth > 0 ? ArtColors.From(bmp, Theme.Light) : null;
-                if (pair != null) me.Ring.Background = new SolidColorBrush(Color.FromArgb(140, pair[0].R, pair[0].G, pair[0].B));
+                if (pair != null) me.Card.Background = new SolidColorBrush(Color.FromArgb(140, pair[0].R, pair[0].G, pair[0].B));
             });
             x.Frame.MouseEnter += (s, e) => Select(me);
             x.Frame.MouseLeave += (s, e) => { if (selected == me) Select(null); };
             x.Frame.MouseUp += (s, e) => { if (e.ChangedButton == MouseButton.Middle) { e.Handled = true; CloseWindow(me); } };
-            x.Frame.MouseLeftButtonUp += (s, e) => e.Handled = true; // (the label row's empty space: not "empty desktop")
-            x.Ring.MouseLeftButtonUp += (s, e) => { e.Handled = true; Leave(me.Win.Handle); };
-            close.MouseLeftButtonUp += (s, e) => { e.Handled = true; CloseWindow(me); };
+            x.Frame.MouseLeftButtonUp += (s, e) => e.Handled = true; // (the card's empty space: not "empty desktop")
+            x.Card.MouseLeftButtonUp += (s, e) => { e.Handled = true; Leave(me.Win.Handle); };
+            x.Close.MouseLeftButtonUp += (s, e) => { e.Handled = true; CloseWindow(me); };
             canvas.Children.Add(x.Frame);
         }
+
+        const double Pad = 10, Foot = 34; // the card around a picture: its sides and top, and the room under it for the badge
 
         // The grid for the windows still there: each Shot's To, and its hover area on the canvas
         void Place()
         {
-            double top = (MenuBar.BarHeight + 40) * dpi, bottom = (Dock.PillHeight + 40) * dpi, side = 50 * dpi;
-            Rect area = new Rect(side, top, Width * dpi - 2 * side, Height * dpi - top - bottom);
-            List<Rect> cells = Layout(shots.Select(x => x.From.Size).ToList(), area, 40 * dpi);
-            for (int i = 0; i < shots.Count; i++)
+            List<Shot> vis = Vis();
+            double top = (MenuBar.BarHeight + (stripBlock > 0 ? 30 + stripBlock : 40)) * dpi, bottom = (Dock.PillHeight + 24) * dpi, side = 60 * dpi, under = (Pad + Foot + 44) * dpi; // (under: the card's foot, the badge's lower half and the name)
+            Rect area = new Rect(side, top, Width * dpi - 2 * side, Height * dpi - top - bottom - under);
+            List<Rect> cells = Layout(vis.Select(x => x.From.Size).ToList(), area, 28 * dpi, (Pad + Foot + 44 + 24) * dpi);
+            var byRecency = vis.OrderBy(x => x.Rank).ToList();
+            for (int i = 0; i < vis.Count; i++)
             {
-                Shot x = shots[i];
-                x.To = cells[i];
-                double w = x.To.Width / dpi, h = x.To.Height / dpi, fw = Math.Max(w + 8, 150);
-                x.Ring.Width = w + 8; x.Ring.Height = h + 8;
-                x.Label.Margin = new Thickness(0, h + 8 + 6, 0, 0);
-                x.Title.MaxWidth = Math.Max(40, fw - 18 - 7 - 31); // (icon, gap, and the close button's room)
-                x.Frame.Width = fw; x.Frame.Height = h + 8 + 38;
+                Shot x = vis[i];
+                double k = Math.Max(0.74, 1 - 0.065 * byRecency.IndexOf(x)); // the most recent fills its cell, the others are a little smaller
+                Rect c = cells[i];
+                double nw = c.Width * k, nh = c.Height * k;
+                x.To = new Rect(c.Left + (c.Width - nw) / 2, c.Top + (c.Height - nh) / 2, nw, nh);
+                double w = x.To.Width / dpi, h = x.To.Height / dpi, fw = Math.Max(w + 2 * Pad, 150), fh = h + Pad + Foot + 44;
+                double cardW = w + 2 * Pad, cardH = h + Pad + Foot;
+                x.Card.Width = cardW; x.Card.Height = cardH;
+                x.Shadow.Width = cardW + 8; x.Shadow.Height = cardH + 8; x.Shadow.Margin = new Thickness(0, 10, 0, 0);
+                x.Badge.Margin = new Thickness(0, cardH - 22, 0, 0);
+                x.NameText.Margin = new Thickness(0, cardH + 26, 0, 0); x.NameText.MaxWidth = fw;
+                x.Close.Margin = new Thickness((fw - cardW) / 2 - 8, -8, 0, 0);
+                x.Frame.Width = fw; x.Frame.Height = fh;
+                x.Frame.RenderTransformOrigin = new Point(0.5, (Pad + h / 2) / fh); // (everything grows about the picture's centre)
                 Canvas.SetLeft(x.Frame, (x.To.Left + x.To.Width / 2) / dpi - fw / 2);
-                Canvas.SetTop(x.Frame, x.To.Top / dpi - 4);
+                Canvas.SetTop(x.Frame, x.To.Top / dpi - Pad);
             }
         }
 
+        List<Shot> Vis() { return shots.Where(x => !x.Off).ToList(); }
+
+        static Rect Grown(Rect r, double k) { return new Rect(r.Left - r.Width * (k - 1) / 2, r.Top - r.Height * (k - 1) / 2, r.Width * k, r.Height * k); }
+
+        // Picked (hover or arrow keys): the white outline, the shadow and the red X show, and it grows 5% (the picture too: Windows draws that)
         void Select(Shot x)
         {
-            if (selected != null) { selected.Ring.BorderBrush = Brushes.Transparent; selected.Label.Opacity = 0; }
+            if (selected == x) return;
+            Shot old = selected;
             selected = x;
-            if (x != null) { x.Ring.BorderBrush = Theme.Primary; x.Label.Opacity = 1; }
+            if (old != null) Show(old, false);
+            if (x != null) Show(x, true);
+            if (!settled || closing) return;
+            foreach (Shot y in shots) { y.Start = y.Now; y.Goal = y == selected ? Grown(y.To, 1.05) : y.To; }
+            Glide(Motion.On("mission") ? 150 : 1);
+        }
+
+        void Show(Shot x, bool on)
+        {
+            x.Card.BorderBrush = on ? Theme.Primary : Brushes.Transparent;
+            x.Close.Opacity = on ? 1 : 0;
+            int ms = Motion.On("mission") ? 150 : 1;
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut }; // (the pictures glide the same way, see Frame)
+            x.Shadow.BeginAnimation(OpacityProperty, new DoubleAnimation(on ? 1 : 0, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease });
+            var grow = new DoubleAnimation(on ? 1.05 : 1, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+            x.Lift.BeginAnimation(ScaleTransform.ScaleXProperty, grow); x.Lift.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+        }
+
+        // ---- the desktops strip
+
+        void MakeStrip()
+        {
+            deskIds = Desktops.All();
+            if (deskIds.Count == 0) return;
+            Guid cur = Desktops.Current(deskIds);
+            curDesk = Math.Max(0, deskIds.IndexOf(cur));
+            Dictionary<Guid, List<DeskWin>> others = Desktops.Others(cur);
+            int n = Math.Min(deskIds.Count, 8);
+            double tw = Math.Max(96, Math.Min(210, (Width - 260) / (n + 0.6) - 16)), th = Math.Round(tw * Height / Width), gap = 16, plusW = Math.Round(tw * 0.55);
+            double x0 = (Width - (n * (tw + gap) + plusW)) / 2, y0 = MenuBar.BarHeight + 18;
+            stripBlock = th + 26;
+            stripHost = new Canvas { Opacity = 0 };
+            canvas.Children.Add(stripHost);
+            double sw = Width * dpi, sh = Height * dpi;
+            for (int i = 0; i < n; i++)
+            {
+                int k = i;
+                bool isCur = i == curDesk;
+                var inner = new Canvas();
+                var tile = new Border { Width = tw, Height = th, CornerRadius = new CornerRadius(10), Background = Theme.Fill, BorderThickness = new Thickness(2), BorderBrush = isCur ? Theme.Primary : Theme.Faint, ClipToBounds = true, Cursor = Cursors.Hand, Child = inner };
+                tile.MouseEnter += (s, e) => { if (!isCur) tile.Background = Theme.FillHover; };
+                tile.MouseLeave += (s, e) => tile.Background = Theme.Fill;
+                tile.MouseLeftButtonUp += (s, e) => { e.Handled = true; PickDesktop(k - curDesk, false); };
+                tile.MouseLeftButtonDown += (s, e) => e.Handled = true;
+                double left = x0 + i * (tw + gap);
+                Canvas.SetLeft(tile, left); Canvas.SetTop(tile, y0);
+                stripHost.Children.Add(tile);
+                var label = new TextBlock { Text = "Desktop " + (i + 1), FontFamily = Theme.Text, FontSize = 12, Foreground = isCur ? Theme.Primary : Theme.Secondary, Width = tw, TextAlignment = TextAlignment.Center, IsHitTestVisible = false };
+                Canvas.SetLeft(label, left); Canvas.SetTop(label, y0 + th + 6);
+                stripHost.Children.Add(label);
+                // its windows, back to front: a silhouette with the app's icon (shown if Windows draws no picture), and the picture over it
+                var wins = isCur ? shots.OrderByDescending(x => x.Rank).Select(x => new DeskWin { Handle = x.Win.Handle, Box = x.From, Exe = x.Win.Exe, Aumid = x.Win.Aumid }).ToList()
+                    : others.ContainsKey(deskIds[i]) ? Enumerable.Reverse(others[deskIds[i]]).ToList() : new List<DeskWin>();
+                foreach (DeskWin w in wins)
+                {
+                    Rect r = Rect.Intersect(w.Box, new Rect(0, 0, sw, sh));
+                    if (r.IsEmpty || r.Width < 8 || r.Height < 8) continue;
+                    double mx = 2 + r.Left / sw * (tw - 4), my = 2 + r.Top / sh * (th - 4), mw = r.Width / sw * (tw - 4), mh = r.Height / sh * (th - 4);
+                    var sil = new Border { Width = mw, Height = mh, CornerRadius = new CornerRadius(3), Background = Theme.FillHover2 };
+                    Canvas.SetLeft(sil, mx - 2); Canvas.SetTop(sil, my - 2); // (inside the tile's 2 px border)
+                    if (mw >= 26 && mh >= 26)
+                    {
+                        var ic = new Image { Width = 18, Height = 18, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                        AppEntry app = Catalog.Find(w.Exe, w.Aumid);
+                        IconWorker.Get(app != null ? app.Parsing : w.Exe, (int)Math.Round(18 * dpi), src => ic.Source = src);
+                        sil.Child = ic;
+                    }
+                    inner.Children.Add(sil);
+                    IntPtr th2;
+                    if (Native.DwmRegisterThumbnail(Handle, w.Handle, out th2) != 0) continue;
+                    var m = new Mini { Thumb = th2 };
+                    m.Dest = new RECT { Left = (int)((left + mx) * dpi), Top = (int)((y0 + my) * dpi), Right = (int)((left + mx + mw) * dpi), Bottom = (int)((y0 + my + mh) * dpi) };
+                    minis.Add(m);
+                }
+            }
+            // the dashed + : a new desktop
+            double pl = x0 + n * (tw + gap);
+            var plus = new Grid { Width = plusW, Height = th, Background = Brushes.Transparent, Cursor = Cursors.Hand };
+            plus.Children.Add(new System.Windows.Shapes.Rectangle { RadiusX = 10, RadiusY = 10, Stroke = Theme.Secondary, StrokeThickness = 1.5, StrokeDashArray = new DoubleCollection { 4, 3 }, Margin = new Thickness(1) });
+            var pg = Dropdown.Glyph("\uE710", 18, Theme.Secondary); pg.HorizontalAlignment = HorizontalAlignment.Center; pg.VerticalAlignment = VerticalAlignment.Center;
+            plus.Children.Add(pg);
+            plus.MouseLeftButtonDown += (s, e) => e.Handled = true;
+            plus.MouseLeftButtonUp += (s, e) => { e.Handled = true; PickDesktop(0, true); };
+            Canvas.SetLeft(plus, pl); Canvas.SetTop(plus, y0);
+            stripHost.Children.Add(plus);
+        }
+
+        // Go to another desktop (or make one): this closes first, then Windows' own shortcut is pressed
+        void PickDesktop(int delta, bool add)
+        {
+            if (closing) return;
+            if (delta != 0 || add) afterClose = () => Desktops.Go(delta, add);
+            Leave(IntPtr.Zero);
+        }
+
+        // The strip's opacity: the WPF side, and the mini pictures (Windows draws those, so it is told)
+        void Fade(double alpha)
+        {
+            lastAlpha = alpha;
+            stripHost.Opacity = alpha;
+            byte o = (byte)Math.Max(0, Math.Min(255, alpha * 255));
+            foreach (Mini m in minis)
+            {
+                var props = new DWM_THUMBNAIL_PROPERTIES { dwFlags = m.Inited ? 0x4 : 0x1 | 0x4 | 0x8 | 0x10, rcDestination = m.Dest, opacity = o, fVisible = true, fSourceClientAreaOnly = false };
+                Native.DwmUpdateThumbnailProperties(m.Thumb, ref props);
+                m.Inited = true;
+            }
+        }
+
+        // ---- typing filters the windows by app name or title (the text is only held here and shown, never logged)
+
+        void MakeQuery()
+        {
+            queryText = new TextBlock { FontFamily = Theme.Display, FontSize = 18, Foreground = Theme.Primary };
+            queryPill = new Border { CornerRadius = new CornerRadius(18), Padding = new Thickness(18, 7, 18, 8), Background = Theme.Fill, BorderBrush = Theme.Faint, BorderThickness = new Thickness(1), Child = queryText, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+            Canvas.SetTop(queryPill, MenuBar.BarHeight + 14);
+            canvas.Children.Add(queryPill);
+            noMatch = new TextBlock { Text = "No window matches", FontFamily = Theme.Display, FontSize = 20, Foreground = Theme.Secondary, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+            Canvas.SetTop(noMatch, Height / 2 - 14);
+            canvas.Children.Add(noMatch);
+            PreviewTextInput += (s, e) =>
+            {
+                if (closing || e.Text.Length == 0 || char.IsControl(e.Text[0])) return;
+                query += e.Text; Filter(); e.Handled = true;
+            };
+        }
+
+        void Filter()
+        {
+            string q = query.Trim();
+            foreach (Shot x in shots)
+            {
+                bool on = q.Length == 0 || (x.AppName ?? "").IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0 || (x.Win.Title ?? "").IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0;
+                if (x.Off == !on) continue;
+                x.Off = !on;
+                x.Frame.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                var props = new DWM_THUMBNAIL_PROPERTIES { dwFlags = 0x8, fVisible = on }; // DWM_TNP_VISIBLE
+                Native.DwmUpdateThumbnailProperties(x.Thumb, ref props);
+            }
+            if (selected != null && selected.Off) { Show(selected, false); selected = null; }
+            queryText.Text = query;
+            queryPill.Visibility = query.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            queryPill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Canvas.SetLeft(queryPill, (Width - queryPill.DesiredSize.Width) / 2);
+            noMatch.Visibility = shots.Count > 0 && Vis().Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            Canvas.SetLeft(noMatch, Width / 2 - 100);
+            List<Shot> vis = Vis();
+            if (vis.Count == 0) return;
+            Place();
+            foreach (Shot y in vis) { y.Start = y.Now; y.Goal = y == selected ? Grown(y.To, 1.05) : y.To; }
+            Glide(RelayoutMs);
         }
 
         void OnKey(object s, KeyEventArgs e)
@@ -185,8 +377,16 @@ namespace Glass
             e.Handled = true;
             switch (e.Key)
             {
-                case Key.Escape: Leave(IntPtr.Zero); break;
-                case Key.Enter: case Key.Space: if (selected != null) Leave(selected.Win.Handle); break;
+                case Key.Escape: if (query.Length > 0) { query = ""; Filter(); } else Leave(IntPtr.Zero); break;
+                case Key.Back: if (query.Length > 0) { query = query.Substring(0, query.Length - 1); Filter(); } break;
+                case Key.Space: if (query.Length > 0) { query += " "; Filter(); break; } goto case Key.Enter;
+                case Key.Enter:
+                    {
+                        List<Shot> vis = Vis();
+                        Shot go = selected ?? (vis.Count == 1 ? vis[0] : null);
+                        if (go != null) Leave(go.Win.Handle);
+                        break;
+                    }
                 case Key.Delete: if (selected != null) CloseWindow(selected); break;
                 case Key.Tab: case Key.Right: case Key.Left: case Key.Up: case Key.Down: Step(e.Key); break;
                 default: e.Handled = false; break;
@@ -196,13 +396,14 @@ namespace Glass
         // Arrows go to the nearest window in that direction; Tab (Shift+Tab) walks the list
         void Step(Key k)
         {
-            if (shots.Count == 0) return;
-            if (selected == null) { Select(shots[0]); return; }
-            if (k == Key.Tab) { int i = shots.IndexOf(selected), n = shots.Count; Select(shots[(i + (Keyboard.Modifiers == ModifierKeys.Shift ? n - 1 : 1)) % n]); return; }
+            List<Shot> vis = Vis();
+            if (vis.Count == 0) return;
+            if (selected == null) { Select(vis[0]); return; }
+            if (k == Key.Tab) { int i = vis.IndexOf(selected), n = vis.Count; Select(vis[(i + (Keyboard.Modifiers == ModifierKeys.Shift ? n - 1 : 1)) % n]); return; }
             Point c = Center(selected);
             Shot best = null;
             double bestScore = double.MaxValue;
-            foreach (Shot x in shots)
+            foreach (Shot x in vis)
             {
                 if (x == selected) continue;
                 double dx = Center(x).X - c.X, dy = Center(x).Y - c.Y;
@@ -250,8 +451,9 @@ namespace Glass
             if (selected == x) selected = null;
             shots.Remove(x);
             if (shots.Count == 0) { ShowEmpty(); return; }
+            if (Vis().Count == 0) return;
             Place();
-            foreach (Shot y in shots) { y.Start = y.Now; y.Goal = y.To; }
+            foreach (Shot y in Vis()) { y.Start = y.Now; y.Goal = y == selected ? Grown(y.To, 1.05) : y.To; }
             Glide(RelayoutMs);
         }
 
@@ -265,7 +467,10 @@ namespace Glass
         }
 
         // Rows and columns that make the pictures as big as possible; each keeps its window's shape, never upscaled
-        public static List<Rect> Layout(List<Size> sizes, Rect area, double gap)
+        public static List<Rect> Layout(List<Size> sizes, Rect area, double gap) { return Layout(sizes, area, gap, gap); }
+
+        // (gapY: the rows need room under each picture for the card's foot, the badge and the name)
+        public static List<Rect> Layout(List<Size> sizes, Rect area, double gapX, double gapY)
         {
             var best = new List<Rect>();
             double bestArea = -1;
@@ -273,7 +478,7 @@ namespace Glass
             for (int cols = 1; cols <= Math.Max(1, n); cols++)
             {
                 int rows = (n + cols - 1) / cols;
-                double cw = (area.Width - gap * (cols - 1)) / cols, ch = (area.Height - gap * (rows - 1)) / rows;
+                double cw = (area.Width - gapX * (cols - 1)) / cols, ch = (area.Height - gapY * (rows - 1)) / rows;
                 if (cw <= 0 || ch <= 0) continue;
                 var cells = new List<Rect>();
                 double total = 0;
@@ -282,8 +487,8 @@ namespace Glass
                     int r = i / cols, c = i % cols, inRow = Math.Min(cols, n - r * cols);
                     double k = Math.Min(1, Math.Min(cw / sizes[i].Width, ch / sizes[i].Height));
                     double w = sizes[i].Width * k, h = sizes[i].Height * k;
-                    double rowLeft = area.Left + (area.Width - (inRow * cw + (inRow - 1) * gap)) / 2; // a short last row is centred
-                    double x = rowLeft + c * (cw + gap) + (cw - w) / 2, y = area.Top + r * (ch + gap) + (ch - h) / 2;
+                    double rowLeft = area.Left + (area.Width - (inRow * cw + (inRow - 1) * gapX)) / 2; // a short last row is centred
+                    double x = rowLeft + c * (cw + gapX) + (cw - w) / 2, y = area.Top + r * (ch + gapY) + (ch - h) / 2;
                     cells.Add(new Rect(x, y, w, h));
                     total += w * h;
                 }
@@ -319,8 +524,11 @@ namespace Glass
                 t = Math.Min(1, (re.RenderingTime - began).TotalMilliseconds / dur);
             }
             double p = ease != null ? ease.Ease(t) : 1 - Math.Pow(1 - t, 3); // ease out
+            double alpha = closing ? 1 - p : settled ? 1 : p; // the strip fades in with the opening and out with the closing
+            if (stripHost != null && alpha != lastAlpha) Fade(alpha);
             foreach (Shot x in shots)
             {
+                if (x.Off) continue;
                 x.Now = new Rect(Lerp(x.Start.Left, x.Goal.Left, p), Lerp(x.Start.Top, x.Goal.Top, p), Lerp(x.Start.Width, x.Goal.Width, p), Lerp(x.Start.Height, x.Goal.Height, p));
                 var r = new RECT { Left = (int)x.Now.Left, Top = (int)x.Now.Top, Right = (int)x.Now.Right, Bottom = (int)x.Now.Bottom };
                 if (x.Inited && r.Left == x.Last.Left && r.Top == x.Last.Top && r.Right == x.Last.Right && r.Bottom == x.Last.Bottom) continue; // (nothing moved: no call into Windows)
@@ -331,6 +539,7 @@ namespace Glass
             }
             if (t < 1) return;
             CompositionTarget.Rendering -= Frame;
+            settled = !closing;
             if (closing) Close();
         }
 
@@ -340,6 +549,7 @@ namespace Glass
             if (closing) return;
             closing = true;
             pick = window;
+            queryPill.Visibility = noMatch.Visibility = Visibility.Collapsed;
             foreach (Shot x in shots) { x.Frame.Visibility = Visibility.Collapsed; x.Start = x.Now; x.Goal = x.From; }
             if (shots.Count == 0 || !IsLoaded) { Close(); return; }
             Glide(CloseMs);

@@ -155,7 +155,7 @@ namespace Glass
         // is see-through by nature and costs no memory; Windows draws only the thumbnail into it. Made once and kept
         // hidden: a new WPF window per flight took a few frames to come up, and the minimized window was gone meanwhile
         // (the desktop flashed, then the window popped back to fly). Earlier a layered black-keyed one showed as a black box.
-        // (Not click-through: clicks in a flight's 330 ms land on it. shortcut: fine for a flight; pass them on if missed)
+        // (Not click-through: clicks in a flight's 300 ms land on it. shortcut: fine for a flight; pass them on if missed)
         delegate IntPtr WndProc(IntPtr h, int msg, IntPtr w, IntPtr l);
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         struct WNDCLASSEX { public int cbSize, style; public WndProc lpfnWndProc; public int cbClsExtra, cbWndExtra; public IntPtr hInstance, hIcon, hCursor, hbrBackground; public string lpszMenuName, lpszClassName; public IntPtr hIconSm; }
@@ -192,12 +192,12 @@ namespace Glass
             readonly bool restoring;
             Action done;
             bool ended;
-            readonly double Ms; // the picked look: 450 ms in, 400 ms back out (Classic 330)
+            readonly double Ms; // the picked look: 300 ms in, 270 ms back out, as macOS (450 / 400 felt slow); Classic 240
 
             public Flight(IntPtr source, Rect a, Rect b, bool restore, Action after)
             {
                 from = Turn(a, side); to = Turn(b, side); restoring = restore; done = after;
-                Ms = Motion.Rich("minimize") ? Motion.Ms("minimize", restore ? 400 : 450) : 330;
+                Ms = Motion.Rich("minimize") ? Motion.Ms("minimize", restore ? 270 : 300) : 240;
                 box = Rect.Union(a, b);
                 IntPtr h = Host();
                 if (h == IntPtr.Zero || Native.DwmRegisterThumbnail(h, source, out thumb) != 0) { End(); return; }

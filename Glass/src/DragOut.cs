@@ -47,9 +47,14 @@ namespace Glass
         {
             try
             {
+                long since = DateTime.UtcNow.ToFileTimeUtc(); // (Undo brings back only what this sends)
                 string list = Path.Combine(Path.GetTempPath(), "glass-trash-" + DateTime.UtcNow.Ticks + ".txt");
                 File.WriteAllLines(list, files);
-                Native.RunAsUser(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName, "--trash \"" + list + "\"");
+                if (Native.RunAsUser(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName, "--trash \"" + list + "\""))
+                {
+                    var put = new System.Collections.Generic.List<string>(files); // (the helper deletes its list)
+                    Confirmations.Show("trash", "\uE74D", files.Count, n => "Moved " + Confirmations.Items(n) + " to the Trash", () => Confirmations.Restore(put, since));
+                }
             }
             catch (Exception e) { Log.Write("trash: " + e.GetType().Name); }
         }

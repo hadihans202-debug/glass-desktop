@@ -34,7 +34,7 @@ namespace Glass
             if (!spans.TryGetValue(name, out v)) spans[name] = v = new double[3];
             v[0]++; v[1] += ms; if (ms > v[2]) v[2] = ms;
         }
-        static void Spans() { foreach (var kv in spans.OrderBy(k => k.Key)) Line(string.Format("span {0}: {1} calls, mean {2:F2} ms, max {3:F1} ms", kv.Key, kv.Value[0], kv.Value[1] / kv.Value[0], kv.Value[2])); spans.Clear(); }
+        internal static void Spans() { foreach (var kv in spans.OrderBy(k => k.Key)) Line(string.Format("span {0}: {1} calls, mean {2:F2} ms, max {3:F1} ms", kv.Key, kv.Value[0], kv.Value[1] / kv.Value[0], kv.Value[2])); spans.Clear(); }
         static void OnFrame(object s, EventArgs e)
         {
             double now = clock.Elapsed.TotalMilliseconds;
@@ -100,7 +100,7 @@ namespace Glass
             at(100, () => { Begin(); open = Stopwatch.StartNew(); App.Spotlight.Toggle(); Line("spotlight: Toggle() blocked the UI thread for " + open.ElapsedMilliseconds + " ms"); });
             at(1200, () => { End("spotlight opening (first 1.2 s)"); Spans(); });
             at(300, () => { Begin(); App.Spotlight.TypeForShot("chr"); });
-            at(1300, () => { End("typing 'chr': results appear, glass grows"); Spans(); });
+            at(1300, () => { End("typing 'chr' from the bar: results appear, glass grows"); Spans(); });
             at(300, () => { Begin(); App.Spotlight.TypeForShot("5 km to mi"); });
             at(900, () => { End("typing an answer (maths/units)"); Spans(); });
             at(300, () => { Begin(); App.Spotlight.TypeForShot("a"); });
@@ -112,7 +112,7 @@ namespace Glass
             at(300, () => { Begin(); App.Spotlight.TypeForShot("zzqxjv"); });
             at(1500, () => { End("typing something with no results: glass shrinks"); Spans(); });
             at(300, () => { Begin(); App.Spotlight.TypeForShot(""); });
-            at(1200, () => { End("box emptied: Recent, glass grows back"); Spans(); });
+            at(1200, () => { End("box emptied: glass shrinks back to the search bar"); Spans(); });
             at(300, () => { Begin(); App.Spotlight.Toggle(); });
             at(900, () => { End("spotlight closing"); Spans(); });
             at(2500, () => Mem("2.5 s after Spotlight closed"));
@@ -134,8 +134,11 @@ namespace Glass
         // alive: a small GPU-drawn window stays open the whole run, like the live Glass's dock and menu bar
         public static void Run(string dir, bool alive = false)
         {
+            if (Environment.GetEnvironmentVariable("GLASS_PERF_JANK") == "1") { JankPerf.Run(dir); return; } // (where slow frames come from: JankPerf.cs)
             if (Environment.GetEnvironmentVariable("GLASS_PERF_CC") == "1") { CcPerf.Run(dir); return; } // (the cc-redesign session's Control Center frame timing)
             if (Environment.GetEnvironmentVariable("GLASS_PERF_NCW") == "1") { NcwPerf.Run(dir); return; } // (the nc-widgets session's own frame-time run)
+            if (Environment.GetEnvironmentVariable("GLASS_PERF_LYRICS") == "1") { LyricSources.Probe(dir); return; } // (which lyric sources answer from this PC: LyricSources.cs)
+            if (Environment.GetEnvironmentVariable("GLASS_PERF_ISLAND") == "1") { IslandPerf.Run(dir); return; } // (the Now Bar player and the HUD pill: IslandPerf.cs)
             if (Environment.GetEnvironmentVariable("GLASS_PERF_SPOTLIGHT") == "1") { RunSpotlight(dir); return; }
             if (alive)
             {

@@ -308,6 +308,23 @@ namespace Glass
             finally { if (d != null) Marshal.ReleaseComObject(d); Marshal.ReleaseComObject(en); }
         }
 
+        // A slider drag: the newest level is set off the UI thread (an audio call is ~2-4 ms; a drag sends one per mouse move)
+        static readonly object levelGate = new object();
+        static double nextLevel = -1; static bool setting;
+        public static void SetSoon(double v)
+        {
+            lock (levelGate) { nextLevel = Math.Max(0, Math.Min(1, v)); if (setting) return; setting = true; }
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                while (true)
+                {
+                    double l;
+                    lock (levelGate) { l = nextLevel; nextLevel = -1; if (l < 0) { setting = false; return; } }
+                    Level = l;
+                }
+            });
+        }
+
         public static double Level
         {
             get

@@ -13,7 +13,8 @@ namespace Glass
     {
         static GlobalSystemMediaTransportControlsSessionManager manager;
         static GlobalSystemMediaTransportControlsSession session;
-        public static string Title, Artist, App;   // App: the playing app's AUMID (to open it)
+        public static string Title, Artist, Album, App;   // App: the playing app's AUMID (to open it); Album: null when unknown
+        public static bool? Shuffle; // null: the app offers Windows no shuffle switch
         public static bool Playing;
         public static ImageSource Art;
         public static TimeSpan Duration;
@@ -86,8 +87,10 @@ namespace Glass
         {
             try
             {
-                if (session == null) { Title = Artist = App = null; Playing = false; Art = null; lastTrack = null; Tell(); return; }
-                Playing = session.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                if (session == null) { Title = Artist = Album = App = null; Shuffle = null; Playing = false; Art = null; lastTrack = null; Tell(); return; }
+                var info = session.GetPlaybackInfo();
+                Playing = info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                Shuffle = info.Controls.IsShuffleEnabled ? info.IsShuffleActive == true : (bool?)null;
                 App = session.SourceAppUserModelId;
                 Timeline();
                 var asked = session;
@@ -96,6 +99,7 @@ namespace Glass
                     if (asked != session) return; // (the music app changed meanwhile)
                     Title = props != null ? props.Title : null;
                     Artist = props == null ? null : string.IsNullOrEmpty(props.Artist) ? props.AlbumTitle : props.Artist;
+                    Album = props == null || string.IsNullOrEmpty(props.Artist) || string.IsNullOrEmpty(props.AlbumTitle) ? null : props.AlbumTitle; // (no artist: the album already stands in for it)
                     string track = Title + "|" + Artist;
                     if (track != lastTrack)
                     {
@@ -176,6 +180,13 @@ namespace Glass
             if (session == null) return;
             session.TryChangePlaybackPositionAsync(to.Ticks);
             position = to; positionAt = DateTime.UtcNow; // the bar jumps at once instead of waiting for Windows
+            Tell();
+        }
+        public static void SetShuffle(bool on)
+        {
+            if (session == null || Shuffle == null) return;
+            session.TryChangeShuffleActiveAsync(on);
+            Shuffle = on; // shown at once; PlaybackInfoChanged confirms or corrects it
             Tell();
         }
         public static void OpenApp() { if (App != null) Catalog.Open("shell:AppsFolder\\" + App); }

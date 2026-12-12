@@ -69,20 +69,80 @@ namespace Glass
                 string cls = Native.ClassOf(front);
                 dim = front != IntPtr.Zero && cls != "Progman" && cls != "WorkerW";
             }
-            if (dim == dimmed) return;
             dimmed = dim;
+            Shade();
+        }
+
+        // v3: a widget half under a window dims a little (what shows of it doesn't compete with the window); all of them
+        // dim more with "Dim widgets" while an app is in front. Read when the front window changes or a window is moved,
+        // minimized or restored (Start), not per frame
+        readonly Dictionary<WidgetWindow, double> shade = new Dictionary<WidgetWindow, double>();
+        void Shade()
+        {
+            List<RECT> windows = null;
             foreach (WidgetWindow w in All)
-                w.BeginAnimation(UIElement.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(dim ? 0.45 : 1, Motion.T("widgets", 300)));
+            {
+                if (!w.IsVisible || w.Handle == IntPtr.Zero) continue;
+                if (windows == null) windows = AppWindows();
+                RECT r; Native.GetWindowRect(w.Handle, out r);
+                int pad = (int)(GlassWindow.Shadow * w.Dpi);
+                double to = dimmed ? 0.45 : Covered(new Rect(r.Left + pad, r.Top + pad, Math.Max(0, r.Right - r.Left - 2 * pad), Math.Max(0, r.Bottom - r.Top - 2 * pad)), windows) >= 0.5 ? 0.72 : 1;
+                double was;
+                if (!shade.TryGetValue(w, out was)) was = 1;
+                if (was == to) continue;
+                shade[w] = to;
+                w.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(to, Motion.T("widgets", 300)));
+            }
+        }
+
+        // App windows on screen (physical px), as the Dock's "covered" check sees them. Shared: Dock.Covered (glass-animations'
+        // file) can use this instead of its own copy of the same filter
+        internal static List<RECT> AppWindows()
+        {
+            var list = new List<RECT>();
+            int self = Native.Pid;
+            Native.EnumWindows((h, l) =>
+            {
+                if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
+                int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                if ((ex & Native.WS_EX_TOOLWINDOW) != 0 && (ex & Native.WS_EX_APPWINDOW) == 0) return true;
+                if (Native.Cloaked(h)) return true;
+                string cls = Native.ClassOf(h);
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
+                int pid; Native.GetWindowThreadProcessId(h, out pid);
+                if (pid == self) return true;
+                RECT r;
+                if (Native.DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !Native.GetWindowRect(h, out r)) return true; // DWMWA_EXTENDED_FRAME_BOUNDS
+                list.Add(r);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        // The share of `spot` under the windows. shortcut: two windows over the same part count it twice (capped at all of
+        // it); fine for "half covered", exact union only if that ever matters
+        public static double Covered(Rect spot, IEnumerable<RECT> windows)
+        {
+            double area = spot.Width * spot.Height, hit = 0;
+            if (area <= 0) return 0;
+            foreach (RECT r in windows)
+            {
+                double w = Math.Min(r.Right, spot.Right) - Math.Max(r.Left, spot.Left), h = Math.Min(r.Bottom, spot.Bottom) - Math.Max(r.Top, spot.Top);
+                if (w > 0 && h > 0) hit += w * h;
+            }
+            return Math.Min(1, hit / area);
         }
 
         public void Start()
         {
+            piles = ParseStacks(Settings.Get("wstacks", ""), new HashSet<string>(Kinds().Where(k => k.Key != "music" && Enabled(k)).Select(k => k.Key)));
             int order = 0;
             foreach (Kind k in Kinds()) if (Enabled(k)) Create(k, order++);
             var settle = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(125) };
-            settle.Tick += (s, e) => { settle.Stop(); Settle(); };
+            settle.Tick += (s, e) => { settle.Stop(); Settle(); Shade(); };
             Events.Raised += (ev, h) =>
             {
+                if (ev == 0x0B || ev == Native.EVENT_SYSTEM_MINIMIZESTART || ev == Native.EVENT_SYSTEM_MINIMIZEEND) { settle.Stop(); settle.Start(); return; } // a window moved, minimized or came back: what covers the widgets changed
                 if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
                 if (Editing) { string cls = Native.ClassOf(h); if (cls == "Progman" || cls == "WorkerW") Edit(false); } // a click on the empty desktop ends edit mode
                 settle.Stop();
@@ -112,8 +172,11 @@ namespace Glass
 
         void Create(Kind k, int order = 0)
         {
+            if (Tucked(k.Key)) return; // in a Smart Stack, under the one showing: made when it's flicked to
             WidgetWindow w = Instance(k);
             if (w is NowPlayingWidget || Off) return; // Now Playing shows itself when something plays
+            Pile p = PileOf(k.Key);
+            if (p != null) w.Dots(p.Keys.Count, p.Keys.IndexOf(k.Key));
             w.Show();
             if (Motion.Rich("widgets_in")) w.Enter("widgets_in", order * 80); // (one after another, 80 ms apart)
         }
@@ -123,6 +186,7 @@ namespace Glass
         {
             Settings.Set("widget_" + k.Key, on ? "1" : "0");
             WidgetWindow w = All.FirstOrDefault(x => x.Key == k.Key);
+            if (!on && w != null) Leave(w, false); // (out of its stack: the next one in it shows)
             if (w != null) { w.Return(); w.Pause(!on); } // (its content back from the gallery's preview; its timers rest while it's off the desktop)
             if (on && w == null) Create(k);
             else if (w != null && !(w is NowPlayingWidget && on))
@@ -153,6 +217,168 @@ namespace Glass
             WidgetWindow win = All.FirstOrDefault(x => x.Key == k.Key);
             if (win != null) { win.Home = home; win.Left = home.X; win.Top = home.Y; }
             Set(k, true);
+        }
+
+        // ---------------------------------------------------------- v3: snap to a grid, Smart Stacks
+
+        public const double Step = 24; // the grid (logical px) a dropped widget's glass snaps to, from the area's top left
+
+        // The nearest grid point for a glass of `size` at `at`, kept whole inside the area
+        public static Point Snap(Point at, Size size, Rect area, double step)
+        {
+            Func<double, double, double, double> one = (v, start, room) =>
+            {
+                double n = Math.Floor((v - start) / step + 0.5), most = Math.Floor((room - start) / step);
+                return start + Math.Max(0, Math.Min(n, most)) * step;
+            };
+            return new Point(one(at.X, area.Left, area.Right - size.Width), one(at.Y, area.Top, area.Bottom - size.Height));
+        }
+
+        static Rect GlassOf(WidgetWindow w) { return new Rect(w.Left + GlassWindow.Shadow, w.Top + GlassWindow.Shadow, Math.Max(0, w.ActualWidth - 2 * GlassWindow.Shadow), Math.Max(0, w.ActualHeight - 2 * GlassWindow.Shadow)); }
+
+        // The faint grid while a widget is dragged (null: gone). One still picture for the drag: no fade, which would
+        // redraw a screen-sized see-through window every frame
+        SnapGrid grid;
+        internal void Grid(WidgetWindow dragged)
+        {
+            if (dragged == null) { if (grid != null) { grid.Close(); grid = null; } return; }
+            if (grid != null || !dragged.IsVisible) return;
+            grid = new SnapGrid(Area(), Step);
+            grid.Show();
+            // just above the desktop, under every widget (else its dots would sit on the others)
+            IntPtr below = Native.GetWindow(DesktopHost(), 3), h = new System.Windows.Interop.WindowInteropHelper(grid).Handle; // GW_HWNDPREV: the lowest window over the desktop
+            if (!All.Any(x => x.Handle == below)) below = dragged.Handle;
+            Native.SetWindowPos(h, below, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        }
+
+        // Let go after a drag: onto another widget's middle = stacked with it; else glides to the nearest grid point
+        internal void Drop(WidgetWindow w)
+        {
+            Rect g = GlassOf(w);
+            Point mid = new Point(g.Left + g.Width / 2, g.Top + g.Height / 2);
+            Pile mine = PileOf(w.Key);
+            WidgetWindow onto = w is NowPlayingWidget ? null : All.FirstOrDefault(x => x != w && x.IsVisible && !(x is NowPlayingWidget) && (mine == null || !mine.Keys.Contains(x.Key)) && GlassOf(x).Contains(mid));
+            if (onto != null) { Join(onto, w); return; }
+            Point at = Snap(g.TopLeft, g.Size, Area(), Step);
+            Point home = new Point(at.X - GlassWindow.Shadow, at.Y - GlassWindow.Shadow);
+            w.Keep(home);
+            if (mine != null) foreach (WidgetWindow x in All.Where(x => x != w && mine.Keys.Contains(x.Key))) { x.Keep(home); x.Left = home.X; x.Top = home.Y; } // (the stack moves together)
+            Glide(w, home);
+        }
+
+        static void Glide(WidgetWindow w, Point to)
+        {
+            int ms = Motion.On("widgets") ? Motion.Ms("widgets", 220) : 0;
+            if (ms <= 0) { w.Left = to.X; w.Top = to.Y; return; }
+            var ax = new DoubleAnimation(to.X, TimeSpan.FromMilliseconds(ms)) { EasingFunction = Motion.Decelerate, FillBehavior = FillBehavior.Stop };
+            var ay = new DoubleAnimation(to.Y, TimeSpan.FromMilliseconds(ms)) { EasingFunction = Motion.Decelerate, FillBehavior = FillBehavior.Stop };
+            ax.Completed += (s, e) => w.Left = to.X;
+            ay.Completed += (s, e) => w.Top = to.Y;
+            w.BeginAnimation(Window.LeftProperty, ax);
+            w.BeginAnimation(Window.TopProperty, ay);
+        }
+
+        // A Smart Stack: widgets sharing one place, one showing (Top); saved as "*clock,weather|..." (* = the one showing)
+        public class Pile { public List<string> Keys = new List<string>(); public string Top; }
+        List<Pile> piles = new List<Pile>();
+
+        public static List<Pile> ParseStacks(string saved, HashSet<string> known)
+        {
+            var list = new List<Pile>();
+            var seen = new HashSet<string>();
+            foreach (string part in (saved ?? "").Split('|'))
+            {
+                var p = new Pile();
+                foreach (string raw in part.Split(','))
+                {
+                    string k = raw.Trim().TrimStart('*');
+                    if (k.Length == 0 || !known.Contains(k) || !seen.Add(k)) continue;
+                    p.Keys.Add(k);
+                    if (raw.Trim().StartsWith("*")) p.Top = k;
+                }
+                if (p.Keys.Count < 2) { foreach (string k in p.Keys) seen.Remove(k); continue; } // (one left isn't a stack)
+                if (p.Top == null) p.Top = p.Keys[0];
+                list.Add(p);
+            }
+            return list;
+        }
+
+        public static string FormatStacks(IEnumerable<Pile> piles)
+        {
+            return string.Join("|", piles.Select(p => string.Join(",", p.Keys.Select(k => (k == p.Top ? "*" : "") + k))));
+        }
+
+        void SaveStacks() { Settings.Set("wstacks", FormatStacks(piles)); }
+        Pile PileOf(string key) { return piles.FirstOrDefault(p => p.Keys.Contains(key)); }
+        public bool Stacked(string key) { return PileOf(key) != null; }
+        bool Tucked(string key) { Pile p = PileOf(key); return p != null && p.Top != key; }
+        void Redot(Pile p) { foreach (WidgetWindow x in All) { int i = p == null ? -1 : p.Keys.IndexOf(x.Key); if (i >= 0) x.Dots(p.Keys.Count, i); } }
+
+        // `w` dropped on `onto`: they share onto's place, w showing
+        void Join(WidgetWindow onto, WidgetWindow w)
+        {
+            Leave(w, false);
+            Pile p = PileOf(onto.Key);
+            if (p == null) { p = new Pile(); p.Keys.Add(onto.Key); piles.Add(p); }
+            p.Keys.Add(w.Key);
+            p.Top = w.Key;
+            SaveStacks();
+            Point home = new Point(onto.Left, onto.Top);
+            foreach (WidgetWindow x in All.Where(x => p.Keys.Contains(x.Key))) x.Keep(onto.Home);
+            Glide(w, home);
+            onto.Slide(0, 0, 1, 0, Motion.On("widgets") ? Motion.Ms("widgets", 160) : 1, () => { onto.Hide(); onto.Unslide(); onto.Pause(true); });
+            Redot(p);
+        }
+
+        // Out of its stack (the next one shows in its place); `place`: shown at the next free spot
+        internal void Leave(WidgetWindow w, bool place)
+        {
+            Pile p = PileOf(w.Key);
+            if (p == null) return;
+            bool top = p.Top == w.Key;
+            p.Keys.Remove(w.Key);
+            if (top) p.Top = p.Keys[0];
+            if (p.Keys.Count < 2) piles.Remove(p);
+            SaveStacks();
+            w.Dots(0, 0);
+            Redot(p);
+            if (top) ShowTop(p, w, 1);
+            if (!place) return;
+            Point? at = FreeSpot(All.Where(x => x != w && x.IsVisible).Select(GlassOf), new Size(WidgetWindow.Sizes[WidgetWindow.SizeOf(w.Key)], Math.Max(100, w.ActualHeight - 2 * GlassWindow.Shadow)), Area());
+            if (at.HasValue) { Point home = new Point(at.Value.X - GlassWindow.Shadow, at.Value.Y - GlassWindow.Shadow); w.Keep(home); Glide(w, home); }
+        }
+
+        // The wheel over a stacked widget: the next (dir 1) or previous one slides in. One per 350 ms (a touchpad sends many)
+        int lastFlick;
+        internal bool Flick(WidgetWindow w, int dir)
+        {
+            Pile p = PileOf(w.Key);
+            if (p == null || p.Top != w.Key) return false;
+            if (Environment.TickCount - lastFlick < 350) return true;
+            lastFlick = Environment.TickCount;
+            p.Top = p.Keys[(p.Keys.IndexOf(w.Key) + dir + p.Keys.Count) % p.Keys.Count];
+            SaveStacks();
+            Redot(p);
+            int ms = Motion.On("widgets") ? Motion.Ms("widgets", 150) : 1;
+            w.Slide(0, -14 * dir, 1, 0, ms, () => { w.Hide(); w.Unslide(); w.Pause(true); ShowTop(p, w, dir); });
+            return true;
+        }
+
+        // The stack's top widget shown where `from` was, sliding in
+        void ShowTop(Pile p, WidgetWindow from, int dir)
+        {
+            Kind k = Kinds().FirstOrDefault(x => x.Key == p.Top);
+            if (k == null || Off) return;
+            WidgetWindow next = Instance(k);
+            next.Return();
+            next.Pause(false);
+            Point at = next.Home == from.Home ? new Point(from.Left, from.Top) : next.Home; // (from left by a drop elsewhere: the stack's own place)
+            next.Left = at.X; next.Top = at.Y;
+            next.Dots(p.Keys.Count, p.Keys.IndexOf(p.Top));
+            if (!next.IsVisible) next.Show();
+            Settle();
+            next.Wiggle(Editing, 0);
+            if (Motion.On("widgets")) next.Slide(14 * dir, 0, 0, 1, Motion.Ms("widgets", 260), next.Unslide);
         }
 
         // Where widgets may go: inside the screen's edges, under the menu bar, above the Dock
@@ -214,6 +440,7 @@ namespace Glass
             Off = !on;
             foreach (WidgetWindow w in All)
                 if (!on || !Kinds().Any(k => k.Key == w.Key && Enabled(k))) w.Hide(); // (a gallery-only preview stays hidden)
+                else if (Tucked(w.Key)) continue; // (under the one its stack shows)
                 else if (!(w is NowPlayingWidget) || ((NowPlayingWidget)w).HasMedia) w.Show();
             if (on) Settle();
         }
@@ -276,6 +503,28 @@ namespace Glass
             return (ok && spots && drops ? "PASS" : "FAIL") + " widget stacking: ignores screenshots and unsafe z-order anchors; gallery free spots and drops; paused widgets refresh";
         }
 
+        public static string V3Check()
+        {
+            var area = new Rect(28, 60, 1000, 800);
+            bool snap = Snap(new Point(45, 75), new Size(288, 140), area, 24) == new Point(52, 84)
+                && Snap(new Point(900, 70), new Size(288, 140), area, 24) == new Point(724, 60) // (kept inside on the right)
+                && Snap(new Point(10, 10), new Size(288, 140), area, 24) == new Point(28, 60);
+            var known = new HashSet<string> { "clock", "weather", "batteries", "calendar" };
+            List<Pile> p = ParseStacks("*clock,weather|batteries,*calendar|weather,nope|music,clock", known);
+            bool stacks = p.Count == 2 && p[0].Top == "clock" && p[1].Top == "calendar" && FormatStacks(p) == "*clock,weather|batteries,*calendar"
+                && ParseStacks("", known).Count == 0 && ParseStacks("clock,weather", known)[0].Top == "clock";
+            var spot = new Rect(0, 0, 100, 100);
+            var r = new RECT { Left = 50, Top = 0, Right = 300, Bottom = 300 };
+            bool cover = Covered(spot, new[] { r }) == 0.5 && Covered(spot, new RECT[0]) == 0 && Covered(spot, new[] { r, r, r }) == 1;
+            bool rings = BatteriesWidget.Level(14, false) == BatteriesWidget.Red && BatteriesWidget.Level(15, false) == BatteriesWidget.Yellow
+                && BatteriesWidget.Level(29, false) == BatteriesWidget.Yellow && BatteriesWidget.Level(30, false) == Theme.Green && BatteriesWidget.Level(5, true) == Theme.Green;
+            DateTime now = new DateTime(2026, 12, 12, 14, 20, 0);
+            var hours = Enumerable.Range(0, 48).Select(h => now.Date.AddHours(h)).ToArray();
+            bool hero = ClockWidget.FirstHour(hours, now) == 14 && ClockWidget.FirstHour(hours, now.AddDays(5)) < 0
+                && ClockWidget.Soon(now.AddMinutes(40), now.AddMinutes(90), now).StartsWith("in 40 min") && ClockWidget.Soon(now.AddMinutes(-5), now.AddMinutes(30), now).StartsWith("Now");
+            return (snap && stacks && cover && rings && hero ? "PASS" : "FAIL") + " widgets v3: grid snap, stacks saved, half-covered dims, battery ring colours, hero hours and next event";
+        }
+
         // The window holding the desktop (icons layer): Progman or a WorkerW
         static IntPtr DesktopHost()
         {
@@ -288,6 +537,25 @@ namespace Glass
                 return true;
             }, IntPtr.Zero);
             return found != IntPtr.Zero ? found : progman;
+        }
+    }
+
+    // The faint dot grid shown while a widget is dragged: click-through, under the widgets, one still picture
+    class SnapGrid : Window
+    {
+        public SnapGrid(Rect area, double step)
+        {
+            WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent;
+            ShowInTaskbar = false; ShowActivated = false; ResizeMode = ResizeMode.NoResize; Focusable = false;
+            Left = area.Left - 2; Top = area.Top - 2; Width = area.Width + 4; Height = area.Height + 4;
+            var dot = new GeometryDrawing(WidgetWindow.Freeze(new SolidColorBrush(Theme.Light ? Color.FromArgb(70, 0, 0, 0) : Color.FromArgb(90, 255, 255, 255))), null, new EllipseGeometry(new Point(step / 2, step / 2), 1.6, 1.6));
+            var tile = new DrawingGroup();
+            tile.Children.Add(new GeometryDrawing(Brushes.Transparent, null, new RectangleGeometry(new Rect(0, 0, step, step)))); // (the tile's full size)
+            tile.Children.Add(dot);
+            var brush = new DrawingBrush(tile) { TileMode = TileMode.Tile, Viewport = new Rect(2 - step / 2, 2 - step / 2, step, step), ViewportUnits = BrushMappingMode.Absolute, Stretch = Stretch.None };
+            brush.Freeze();
+            Content = new Border { Background = brush, IsHitTestVisible = false };
+            SourceInitialized += (s, e) => Native.ToolStyle(new System.Windows.Interop.WindowInteropHelper(this).Handle, true, true);
         }
     }
 
@@ -305,8 +573,11 @@ namespace Glass
             GlassWidth = Sizes[SizeOf(Key)];
             SizeToContent = SizeToContent.Height;
             LiveSeconds = 5; // the wallpaper is animated
-            Soften = 6;
-            Milk = 0.04;
+            // v3: the Control Center's frost (its blur, milk and rim light), rounder; the tint is the Glass colour (GlassWindow)
+            Soften = (int)Dropdown.Look[0];
+            Milk = Dropdown.Look[1];
+            Highlight = Dropdown.Look[2];
+            Radius = 22;
             Topmost = Widgets.OnTop;
             Root.Children.Add(Body);
             // shortcut: shown while lent (music starts with the gallery open), it takes its content back and the gallery's preview goes blank until the gallery redraws
@@ -314,27 +585,87 @@ namespace Glass
             Root.Opacity = 0.9;
             MouseEnter += (s, e) => Fade(Root, 1, 180);
             MouseLeave += (s, e) => Fade(Root, 0.9, 400);
+            // A drag shows a faint grid on the desktop (once it really moves) and lets go onto it: snapped to the grid, or
+            // onto another widget to stack the two (Widgets.Drop)
+            bool dragging = false;
+            LocationChanged += (s, e) => { if (dragging && App.Widgets != null) App.Widgets.Grid(this); };
             MouseLeftButtonDown += (s, e) =>
             {
                 Point before = new Point(Left, Top);
+                dragging = true;
                 try { DragMove(); } catch { }
+                dragging = false;
+                if (App.Widgets != null) App.Widgets.Grid(null);
                 if (Math.Abs(Left - before.X) > 2 || Math.Abs(Top - before.Y) > 2)
                 {
                     dragged = true;
-                    Home = new Point(Left, Top);
-                    Settings.Set("pos_" + Key + "_x", Home.X);
-                    Settings.Set("pos_" + Key + "_y", Home.Y);
+                    if (App.Widgets != null) App.Widgets.Drop(this);
+                    else Keep(new Point(Left, Top));
                 }
                 else try { OnClick(); } catch (Exception ex) { Log.Write(ex); } // a click, not a drag: open the widget's app
             };
+            // A stack: the wheel or a touchpad swipe shows the next widget in it
+            MouseWheel += (s, e) => { if (App.Widgets != null && App.Widgets.Flick(this, e.Delta < 0 ? 1 : -1)) e.Handled = true; };
             MouseRightButtonUp += (s, e) =>
             {
                 List<GlassMenu.Row> rows = MenuRows() ?? new List<GlassMenu.Row>();
                 if (rows.Count > 0) rows.Add(GlassMenu.Row.Line);
-                rows.Add(new GlassMenu.Row("Edit Widgets…", WidgetGallery.Open));
+                var edit = new List<GlassMenu.Row>();
+                string[] sizes = { "Small", "Medium", "Large" };
+                for (int i = 0; i < 3; i++) { int sz = i; edit.Add(new GlassMenu.Row((sz == SizeOf(Key) ? "\u2713  " : "      ") + sizes[sz], () => Resize(sz))); }
+                edit.Add(GlassMenu.Row.Line);
+                edit.Add(new GlassMenu.Row("Edit All Widgets\u2026", WidgetGallery.Open));
+                rows.Add(new GlassMenu.Row("Edit Widget", edit));
+                if (App.Widgets != null && App.Widgets.Stacked(Key)) rows.Add(new GlassMenu.Row("Remove from Stack", () => App.Widgets.Leave(this, true)));
+                rows.Add(new GlassMenu.Row("Remove Widget", Remove));
                 MenuAtCursor(rows);
                 e.Handled = true;
             };
+        }
+
+        // Its place on the desktop, saved
+        internal void Keep(Point home)
+        {
+            Home = home;
+            Settings.Set("pos_" + Key + "_x", Home.X);
+            Settings.Set("pos_" + Key + "_y", Home.Y);
+        }
+
+        void Remove()
+        {
+            Widgets.Kind k = Widgets.Kinds().FirstOrDefault(x => x.Key == Key);
+            if (k != null && App.Widgets != null) App.Widgets.Set(k, false);
+        }
+
+        // ---- a Smart Stack's page dots (right edge) and the slide between its widgets: the whole card, by transform
+        StackPanel dots;
+        internal void Dots(int count, int at)
+        {
+            if (count < 2) { if (dots != null) dots.Visibility = Visibility.Collapsed; return; }
+            if (dots == null) { dots = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0), IsHitTestVisible = false }; Root.Children.Add(dots); }
+            dots.Visibility = Visibility.Visible;
+            dots.Children.Clear();
+            for (int i = 0; i < count; i++) dots.Children.Add(new Ellipse { Width = 5, Height = 5, Margin = new Thickness(0, 2.5, 0, 2.5), Fill = Theme.Primary, Opacity = i == at ? 0.85 : 0.3 });
+        }
+
+        TranslateTransform shift;
+        internal void Slide(double fromY, double toY, double fromO, double toO, int ms, Action done)
+        {
+            var frame = (UIElement)Content;
+            var group = frame.RenderTransform as TransformGroup;
+            if (shift == null && group != null && !group.IsFrozen) { shift = new TranslateTransform(); group.Children.Add(shift); }
+            var ease = toO > fromO ? (IEasingFunction)Motion.EmphasizedDecelerate : Motion.Decelerate;
+            var fade = new DoubleAnimation(fromO, toO, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+            if (done != null) fade.Completed += (s, e) => done();
+            if (shift != null) shift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fromY, toY, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease });
+            frame.BeginAnimation(OpacityProperty, fade);
+        }
+        internal void Unslide()
+        {
+            var frame = (UIElement)Content;
+            frame.BeginAnimation(OpacityProperty, null);
+            frame.Opacity = 1;
+            if (shift != null) { shift.BeginAnimation(TranslateTransform.YProperty, null); shift.Y = 0; }
         }
 
         protected void MenuAtCursor(List<GlassMenu.Row> rows)
@@ -409,12 +740,7 @@ namespace Glass
             {
                 removeDot = new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(10), Background = RemoveRed, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(6), Cursor = Cursors.Hand, ToolTip = "Remove", Child = Glyph("\uE738", 10, Brushes.White) };
                 ((TextBlock)removeDot.Child).HorizontalAlignment = HorizontalAlignment.Center;
-                removeDot.MouseLeftButtonDown += (s, e) =>
-                {
-                    e.Handled = true; // (not a drag)
-                    Widgets.Kind k = Widgets.Kinds().FirstOrDefault(x => x.Key == Key);
-                    if (k != null && App.Widgets != null) App.Widgets.Set(k, false);
-                };
+                removeDot.MouseLeftButtonDown += (s, e) => { e.Handled = true; Remove(); }; // (handled: not a drag)
             }
             if (on && removeDot.Parent == null) Root.Children.Add(removeDot);
             else if (!on && removeDot != null) Root.Children.Remove(removeDot);
@@ -463,20 +789,22 @@ namespace Glass
     {
         public override string Key { get { return "clock"; } }
         protected override void OnClick() { Catalog.Open("ms-clock:"); } // Windows Clock
-        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { Row("Open Clock", "ms-clock:"), Row("Date & Time Settings", "ms-settings:dateandtime") }; }
-        readonly TextBlock time = Text("", 64, Theme.Primary, FontWeights.Light);
-        readonly TextBlock date = Text("", 15, Theme.Secondary, FontWeights.Normal);
-        readonly TextBlock meeting = Text("", 13, Theme.Primary, FontWeights.Normal); // your next meeting (Google Calendar)
+        protected override List<GlassMenu.Row> MenuRows() { return new List<GlassMenu.Row> { Row("Open Clock", "ms-clock:"), Row("Open Weather", "msnweather:"), Row("Date & Time Settings", "ms-settings:dateandtime") }; }
+        // v3 hero: "SATURDAY 12", a big thin time, the weather now with high/low and the next hours, then NEXT: the next
+        // Google Calendar event. Weather: what the Weather widget or the menu bar last read (read here only if neither did)
+        readonly TextBlock date = Text("", 12.5, Theme.Secondary, FontWeights.SemiBold);
+        readonly TextBlock time = Text("", 66, Theme.Primary, FontWeights.Thin);
+        readonly Border weather = new Border(), next = new Border();
         readonly DispatcherTimer tick = new DispatcherTimer();
+        string drawn; // what the weather and next lines show (redrawn only when it changes)
 
         public ClockWidget()
         {
-            time.Margin = new Thickness(-3, -10, 0, -4);
-            Body.Children.Add(time);
+            time.Margin = new Thickness(-4, -8, 0, -6);
             Body.Children.Add(date);
-            meeting.Margin = new Thickness(0, 8, 0, 0);
-            meeting.Visibility = Visibility.Collapsed;
-            Body.Children.Add(meeting);
+            Body.Children.Add(time);
+            Body.Children.Add(weather);
+            Body.Children.Add(next);
             tick.Tick += (s, e) => Update();
             Media.Changed += Glow;
             IconColors.Changed += Glow;
@@ -484,8 +812,8 @@ namespace Glass
             Update();
         }
 
-        // A faint album glow while music plays; otherwise the sky's colour now (Settings > General "Icon Colours" > Clock):
-        // blue by day, warm at sunrise and sunset, deep blue at night (today's sunrise and sunset from the weather, else 7 and 19)
+        // A faint album glow while music plays; otherwise, with Settings > General "Icon Colours" > Clock, the sky's colour
+        // now (blue by day, warm at sunrise and sunset, deep blue at night); else the Glass colour like every widget
         void Glow()
         {
             if (Media.Playing) { ArtColors.Tint(Sheet, Radius, 0.6); return; }
@@ -499,17 +827,106 @@ namespace Glass
         {
             TimeZoneInfo.ClearCachedData(); // (once a minute: a new time zone shows without restarting Glass)
             DateTime now = DateTime.Now;
-            string t = now.ToString("h:mm", CultureInfo.CurrentCulture);
-            if (CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H")) t = now.ToString("HH:mm");
-            time.Text = t;
-            date.Text = now.ToString("dddd, MMMM d", CultureInfo.CurrentCulture);
-            Calendar.Event next = Calendar.Upcoming;
-            meeting.Text = next != null ? "\u25CF  " + Calendar.Brief(next) : "";
-            Visibility v = next != null ? Visibility.Visible : Visibility.Collapsed;
-            if (meeting.Visibility != v) meeting.Visibility = v;
+            bool h24 = CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H");
+            time.Text = now.ToString(h24 ? "HH:mm" : "h:mm", CultureInfo.CurrentCulture);
+            date.Text = now.ToString("dddd d", CultureInfo.CurrentCulture).ToUpper(CultureInfo.CurrentCulture);
+            Fetch();
+            Weather.Report r = Weather.Last;
+            Calendar.Event e = Calendar.Upcoming;
+            string want = (r != null ? r.GetHashCode() + "@" + now.Hour : "") + "|" + (e != null ? e.Title + Soon(e.Start, e.End, now) : "") + "|" + SizeOf(Key);
+            if (want != drawn) { drawn = want; weather.Child = r != null ? Sky(r, h24) : null; next.Child = e != null ? Next(e, now) : null; }
             if (now.Minute % 10 == 0 || tick.Interval == TimeSpan.Zero) Glow(); // (the sky moves slowly: every 10 minutes)
             tick.Interval = TimeSpan.FromSeconds(60 - now.Second + 0.2); // wake once a minute, on the minute
             tick.Start();
+        }
+
+        // No fresh weather from the others (Weather widget off, no menu bar weather): read it here, every 30 minutes
+        bool fetching;
+        void Fetch()
+        {
+            if (fetching || Settings.Get("weather_city", "").Length == 0 || (Weather.Last != null && DateTime.UtcNow - Weather.LastAt < TimeSpan.FromMinutes(35))) return;
+            fetching = true;
+            double lat = Settings.Num("weather_lat", 0), lon = Settings.Num("weather_lon", 0);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Weather.Report got = Weather.Fetch(lat, lon);
+                Dispatcher.BeginInvoke(new Action(() => { fetching = false; if (got != null) { Weather.Keep(got); Update(); } }));
+            });
+        }
+
+        // The weather now (symbol, temperature, words, H/L) and the next hours
+        FrameworkElement Sky(Weather.Report r, bool h24)
+        {
+            var box = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+            var line = new DockPanel();
+            var hl = Text("H:" + r.High[0] + "\u00B0  L:" + r.Low[0] + "\u00B0", 12.5, Theme.Secondary, FontWeights.Normal);
+            hl.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(hl, System.Windows.Controls.Dock.Right);
+            line.Children.Add(hl);
+            var now = new StackPanel { Orientation = Orientation.Horizontal };
+            var sym = Text(Weather.Symbol(r.Code), 17, Theme.Primary, FontWeights.Normal);
+            sym.FontFamily = new FontFamily("Segoe UI Symbol");
+            sym.Margin = new Thickness(0, 0, 6, 0);
+            now.Children.Add(sym);
+            now.Children.Add(Text(r.Temp + "\u00B0 ", 15, Theme.Primary, FontWeights.SemiBold));
+            var words = Text(Weather.Describe(r.Code), 13, Theme.Secondary, FontWeights.Normal);
+            words.VerticalAlignment = VerticalAlignment.Center;
+            now.Children.Add(words);
+            line.Children.Add(now);
+            box.Children.Add(line);
+            DateTime cityNow = DateTime.UtcNow + r.Offset;
+            int k0 = r.Hours != null && r.HourTemps != null ? FirstHour(r.Hours, cityNow) : -1;
+            if (k0 < 0) return box;
+            int cols = new[] { 4, 5, 6 }[SizeOf(Key)];
+            var hours = new UniformGrid { Columns = cols, Margin = new Thickness(0, 9, 0, 0) };
+            for (int i = 0; i < cols && k0 + i < Math.Min(r.HourTemps.Length, r.HourCodes.Length); i++)
+            {
+                int k = k0 + i;
+                var col = new StackPanel();
+                var hn = Text(i == 0 ? "Now" : r.Hours[k].ToString(h24 ? "HH" : "h tt", CultureInfo.CurrentCulture), 11, Theme.Secondary, FontWeights.SemiBold);
+                var hs = Text(Weather.Symbol(r.HourCodes[k]), 15, Theme.Primary, FontWeights.Normal);
+                hs.FontFamily = new FontFamily("Segoe UI Symbol");
+                hs.Margin = new Thickness(0, 2, 0, 1);
+                var ht = Text(r.HourTemps[k] + "\u00B0", 12, Theme.Primary, FontWeights.SemiBold);
+                foreach (TextBlock tb in new[] { hn, hs, ht }) { tb.HorizontalAlignment = HorizontalAlignment.Center; col.Children.Add(tb); }
+                hours.Children.Add(col);
+            }
+            box.Children.Add(hours);
+            return box;
+        }
+
+        // The hour slot that holds `now` (the forecast's hours are the city's clock), -1 if the forecast doesn't reach it
+        public static int FirstHour(DateTime[] hours, DateTime now)
+        {
+            DateTime slot = now.Date.AddHours(now.Hour);
+            return Array.IndexOf(hours, slot);
+        }
+
+        // "in 40 min", "Now · until 3:00 PM", "at 4:30 PM"
+        public static string Soon(DateTime start, DateTime end, DateTime now)
+        {
+            if (start <= now) return "Now \u00B7 until " + end.ToString("t", CultureInfo.CurrentCulture);
+            double m = (start - now).TotalMinutes;
+            return m < 60 ? Calendar.InMin(m) : "at " + start.ToString("t", CultureInfo.CurrentCulture);
+        }
+
+        // NEXT: a colour bar, the event, when
+        static FrameworkElement Next(Calendar.Event e, DateTime now)
+        {
+            var box = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
+            var head = Text("NEXT", 11, Theme.Secondary, FontWeights.SemiBold);
+            head.Margin = new Thickness(0, 0, 0, 5);
+            box.Children.Add(head);
+            var row = new DockPanel();
+            var bar = new Border { Width = 3.5, CornerRadius = new CornerRadius(2), Background = Theme.Accent, Margin = new Thickness(0, 1, 9, 1) };
+            DockPanel.SetDock(bar, System.Windows.Controls.Dock.Left);
+            row.Children.Add(bar);
+            var words = new StackPanel();
+            words.Children.Add(Text(e.Title, 13.5, Theme.Primary, FontWeights.SemiBold));
+            words.Children.Add(Text(Soon(e.Start, e.End, now), 12, Theme.Secondary, FontWeights.Normal));
+            row.Children.Add(words);
+            box.Children.Add(row);
+            return box;
         }
     }
 
@@ -715,37 +1132,43 @@ namespace Glass
             });
         }
 
+        // v3: a ring per device, the % under it; yellow under 30%, red under 15%, green while charging
         void Build(List<KeyValuePair<string, int>> levels)
         {
             Body.Children.Clear();
             Body.Children.Add(Header("Batteries"));
             var ps = System.Windows.Forms.SystemInformation.PowerStatus;
-            int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
-            bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
-            Row("", "This laptop", pct, plugged);
+            var rings = new UniformGrid { Columns = SizeOf(Key) == 0 ? 3 : 4 };
+            rings.Children.Add(Ring("\uE7F8", "This laptop", (int)Math.Round(ps.BatteryLifePercent * 100), ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online));
             foreach (KeyValuePair<string, int> d in levels)
             {
-                string glyph = d.Key == "Controller" ? "" : "";
-                Row(glyph, d.Key, d.Value, false);
+                string n = d.Key.ToLowerInvariant();
+                string glyph = d.Key == "Controller" ? "\uE7FC" : n.Contains("mouse") ? "\uE962" : n.Contains("keyboard") ? "\uE765" : n.Contains("pen") ? "\uEDC6" : "\uE7F6";
+                rings.Children.Add(Ring(glyph, d.Key, d.Value, false));
             }
+            Body.Children.Add(rings);
         }
 
-        void Row(string glyph, string name, int pct, bool charging)
+        public static readonly Brush Yellow = Freeze(new SolidColorBrush(Color.FromRgb(255, 214, 10))), Red = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
+        public static Brush Level(int pct, bool charging) { return charging || pct >= 30 ? Theme.Green : pct >= 15 ? Yellow : Red; }
+
+        static FrameworkElement Ring(string glyph, string name, int pct, bool charging)
         {
-            var dp = new DockPanel { Margin = new Thickness(0, 3, 0, 5) };
-            var g = Glyph(glyph, 16, Theme.Primary);
-            g.Margin = new Thickness(0, 0, 10, 0);
-            DockPanel.SetDock(g, System.Windows.Controls.Dock.Left);
-            var p = Text(pct + "%" + (charging ? "  ⚡" : ""), 13, Theme.Secondary, FontWeights.Normal);
-            p.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI Symbol");
-            DockPanel.SetDock(p, System.Windows.Controls.Dock.Right);
-            var name1 = Text(name, 13.5, Theme.Primary, FontWeights.Normal);
-            dp.Children.Add(g); dp.Children.Add(p); dp.Children.Add(name1);
-            var bar = new Grid { Height = 4, Margin = new Thickness(26, 0, 0, 4) };
-            bar.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Theme.Fill });
-            bar.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = pct <= 20 ? Theme.Amber : Theme.Green, HorizontalAlignment = HorizontalAlignment.Left, Width = 2.3 * Math.Max(3, Math.Min(100, pct)) });
-            Body.Children.Add(dp);
-            Body.Children.Add(bar);
+            pct = Math.Max(0, Math.Min(100, pct));
+            const double c = 23, r = 19.5;
+            var g = new Grid { Width = 2 * c, Height = 2 * c, HorizontalAlignment = HorizontalAlignment.Center };
+            g.Children.Add(new Path { Data = Freeze(new EllipseGeometry(new Point(c, c), r, r)), Stroke = Theme.Fill, StrokeThickness = 4.5 });
+            g.Children.Add(new Path { Data = Stack.Arc(pct / 100.0, r, c), Stroke = Level(pct, charging), StrokeThickness = 4.5, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
+            var mark = Glyph(charging ? "\uE945" : glyph, 15, Theme.Primary);
+            mark.HorizontalAlignment = HorizontalAlignment.Center;
+            g.Children.Add(mark);
+            var col = new StackPanel { Margin = new Thickness(0, 2, 0, 2), ToolTip = name + (charging ? ", charging" : ""), Background = Brushes.Transparent };
+            col.Children.Add(g);
+            var p = Text(pct + "%", 12, Theme.Primary, FontWeights.SemiBold);
+            p.HorizontalAlignment = HorizontalAlignment.Center;
+            p.Margin = new Thickness(0, 5, 0, 0);
+            col.Children.Add(p);
+            return col;
         }
     }
 
@@ -894,12 +1317,12 @@ namespace Glass
         // are handled on the element itself (see Show). The rest opens Windows' Weather. No city yet: asks for one.
         protected override void OnClick()
         {
-            if (Settings.Get("weather_city", "").Length == 0) { Weather.AskCity(); return; }
+            if (Settings.Get("weather_city", "").Length == 0) return; // (no city yet: its two buttons ask)
             Catalog.Open("msnweather:");
         }
         protected override List<GlassMenu.Row> MenuRows()
         {
-            var rows = new List<GlassMenu.Row> { Row("Open Weather", "msnweather:"), new GlassMenu.Row("Change City…", () => Weather.AskCity(0)) };
+            var rows = new List<GlassMenu.Row> { Row("Open Weather", "msnweather:"), new GlassMenu.Row("Use My Location", UseLocation), new GlassMenu.Row("Change City…", () => Weather.AskCity(0)) };
             bool two = Settings.Get("weather_city2", "").Length > 0;
             rows.Add(new GlassMenu.Row(two ? "Change Second City…" : "Add a Second City…", () => Weather.AskCity(1)));
             if (two) rows.Add(new GlassMenu.Row("Remove Second City", () => { Settings.Set("weather_city2", ""); ShowCity(0); }));
@@ -949,12 +1372,57 @@ namespace Glass
             });
         }
 
-        void ShowSetup()
+        // No city yet: the owner picks once. Windows' location (only when that button is pressed: that's the OK, and the
+        // place is read once, not followed), or a typed city (looked up by name, no IP lookup)
+        void ShowSetup(string note = null)
         {
             Body.Children.Clear();
             Body.Children.Add(Header("Weather"));
-            var t = Text("Click to set your city", 14, Theme.Primary, FontWeights.Normal);
-            Body.Children.Add(t); // (the click: OnClick asks for the city)
+            var t = Text(note ?? "Show the weather where you are?", 14, Theme.Primary, FontWeights.SemiBold);
+            t.TextWrapping = TextWrapping.Wrap;
+            Body.Children.Add(t);
+            var buttons = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+            buttons.Children.Add(Pill("\uE81D", "Use My Location", true, UseLocation));
+            buttons.Children.Add(Pill("\uE721", "Type a City", false, () => Weather.AskCity(0)));
+            Body.Children.Add(buttons);
+        }
+
+        static Border Pill(string glyph, string text, bool main, Action run)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            Brush ink = main ? Brushes.White : Theme.Primary;
+            var g = Glyph(glyph, 12, ink);
+            g.Margin = new Thickness(0, 0, 6, 0);
+            row.Children.Add(g);
+            row.Children.Add(Text(text, 12.5, ink, FontWeights.SemiBold));
+            var b = new Border { Child = row, CornerRadius = new CornerRadius(14), Padding = new Thickness(11, 6, 12, 6), Margin = new Thickness(0, 0, 8, 6), Background = main ? Theme.Accent : Theme.Fill, Cursor = Cursors.Hand };
+            b.MouseLeftButtonDown += (s, e) => { e.Handled = true; run(); }; // (handled: not a drag of the widget)
+            return b;
+        }
+
+        void UseLocation()
+        {
+            Body.Children.Clear();
+            Body.Children.Add(Header("Weather"));
+            Body.Children.Add(Text("Finding where you are\u2026", 14, Theme.Secondary, FontWeights.Normal));
+            Action failed = () => ShowSetup("Windows didn't share the location (Settings > Privacy > Location). Type a city instead?");
+            try
+            {
+                WinRt.Then(global::Windows.Devices.Geolocation.Geolocator.RequestAccessAsync(), access =>
+                {
+                    if (access != global::Windows.Devices.Geolocation.GeolocationAccessStatus.Allowed) { failed(); return; }
+                    var g = new global::Windows.Devices.Geolocation.Geolocator { DesiredAccuracy = global::Windows.Devices.Geolocation.PositionAccuracy.Default };
+                    WinRt.Then(g.GetGeopositionAsync(), pos =>
+                    {
+                        var at = pos.Coordinate.Point.Position;
+                        Settings.Set("weather_city", "My Location");
+                        Settings.Set("weather_lat", at.Latitude);
+                        Settings.Set("weather_lon", at.Longitude);
+                        ShowCity(0);
+                    }, failed);
+                }, failed);
+            }
+            catch (Exception e) { Log.Write(e); failed(); }
         }
 
         void Show(string city, Weather.Report r)
@@ -986,7 +1454,9 @@ namespace Glass
             // The glass takes the sky's colour at the city's time of day; rain due within the hour gets a line (and the Now Bar says it once)
             DateTime cityNow = DateTime.UtcNow + r.Offset;
             TimeSpan rise, set;
-            if (TimeSpan.TryParse(r.Sunrise, out rise) && TimeSpan.TryParse(r.Sunset, out set)) ArtColors.Tint(Sheet, Radius, Weather.Card(code, cityNow.TimeOfDay, rise, set), 0.7);
+            // (v3: only with Settings > General "Icon Colours" > Weather widget; else the Glass colour like every widget)
+            if (IconColors.On("weather_card") && TimeSpan.TryParse(r.Sunrise, out rise) && TimeSpan.TryParse(r.Sunset, out set)) ArtColors.Tint(Sheet, Radius, Weather.Card(code, cityNow.TimeOfDay, rise, set), 0.7);
+            else ArtColors.Tint(Sheet, Radius, 0);
             int rain = Weather.RainIn(r.WetNow, cityNow, r.Slots, r.Rain);
             if (rain >= 0)
             {

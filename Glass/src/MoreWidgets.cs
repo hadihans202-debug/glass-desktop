@@ -624,9 +624,9 @@ namespace Glass
             Build();
         }
 
-        static List<string> Chosen() { return Settings.Get("world_cities", "Dubai").Split('|').Where(c => c.Length > 0).ToList(); }
+        internal static List<string> Chosen() { return Settings.Get("world_cities", "Dubai").Split('|').Where(c => c.Length > 0).ToList(); }
 
-        static string Zone(string city)
+        internal static string Zone(string city)
         {
             for (int i = 0; i < Cities.GetLength(0); i++) if (Cities[i, 0] == city) return Cities[i, 1];
             return null;

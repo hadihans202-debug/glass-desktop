@@ -1,7 +1,8 @@
-﻿// Desktop Stacks: the files on the Desktop (yours + Public) as piles by kind, in a desktop widget (Windows' desktop
-// can't draw piles itself, and Glass never injects into Explorer). Click a pile: it fans out in place into a grid of its
-// files; click one to open it, drag it out, right-click for Open / Show in Folder / Move to Trash; click the pile's
-// header to fold it back. Live: a FileSystemWatcher on both desktop folders (debounced), no polling; animations run
+﻿// Desktop Stacks: this week's downloads and the files on the Desktop (yours + Public) as piles by kind, in a desktop widget
+// (Windows' desktop can't draw piles itself, and Glass never injects into Explorer). Each pile is fanned cards in its
+// kind's colour with its icon and count; hovering scrubs through its files' thumbnails. Click a pile: its files fan out
+// along an arc; click one to open it, drag it out, right-click for Open / Show in Folder / Move to Trash; click the
+// header (or the widget) to fold them back into the pile. A new file drops onto its pile with a small bounce. Live: a FileSystemWatcher on both desktop folders (debounced), no polling; animations run
 // only while you click.
 using System;
 using System.Collections.Generic;
@@ -23,7 +24,7 @@ namespace Glass
     {
         public override string Key { get { return "stacks"; } }
         public static string[] Folders = { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory) };
-        const int Max = 18; // files shown in a fanned-out pile (the rest: "Show all in Explorer")
+        const int Max = 10; // files fanned out of a pile along its arc (the rest: "Show all in Explorer")
 
         // In display order; anything else is "Other", folders are "Folders"
         static readonly string[][] Kinds =
@@ -57,6 +58,58 @@ namespace Glass
 
         static DateTime Time(FileSystemInfo f) { return f.CreationTime > f.LastWriteTime ? f.CreationTime : f.LastWriteTime; }
 
+        // ---- round 5: how a pile looks and moves (pure, for the self-check)
+
+        // Each kind's colour and type icon (Segoe Fluent Icons)
+        public static Color ColourOf(string kind)
+        {
+            switch (kind)
+            {
+                case "Downloads": return Color.FromRgb(48, 190, 88);
+                case "Images": return Color.FromRgb(191, 90, 242);
+                case "Documents": return Color.FromRgb(10, 132, 255);
+                case "Videos": return Color.FromRgb(255, 69, 58);
+                case "Audio": return Color.FromRgb(255, 55, 95);
+                case "Archives": return Color.FromRgb(172, 142, 104);
+                case "Installers": return Color.FromRgb(94, 92, 230);
+                case "Shortcuts": return Color.FromRgb(100, 160, 255);
+                case "Folders": return Color.FromRgb(50, 173, 230);
+                default: return Color.FromRgb(142, 142, 147);
+            }
+        }
+        static string GlyphOf(string kind)
+        {
+            switch (kind)
+            {
+                case "Downloads": return "\uE896";
+                case "Images": return "\uE91B";
+                case "Documents": return "\uE8A5";
+                case "Videos": return "\uE714";
+                case "Audio": return "\uE8D6";
+                case "Archives": return "\uE7B8";
+                case "Installers": return "\uECAA";
+                case "Shortcuts": return "\uE71B";
+                case "Folders": return "\uE8B7";
+                default: return "\uE7C3";
+            }
+        }
+
+        // Hovering across a pile scrubs its newest files: which one is under x (0..width)
+        public static int Scrub(double x, double width, int count)
+        {
+            if (count <= 0 || width <= 0) return -1;
+            return Math.Max(0, Math.Min(count - 1, (int)(x / width * count)));
+        }
+
+        // A fanned-open pile's rows bow out along an arc: row i of n is pushed right (most in the middle) and turned a little
+        public static Point Arc(int i, int n)
+        {
+            if (n <= 1) return new Point(0, 0);
+            double t = (double)i / (n - 1);
+            return new Point(Bow * Math.Sin(Math.PI * t), (t - 0.5) * 2 * Tilt);
+        }
+        const double Bow = 26, Tilt = 3; // px at the middle of the arc; degrees at its ends
+
         public static string Check()
         {
             bool kinds = KindOf("a.JPG", false) == "Images" && KindOf("r.pdf", false) == "Documents" && KindOf("x.docx", false) == "Documents" &&
@@ -66,25 +119,32 @@ namespace Glass
             var files = new FileSystemInfo[] { new FileInfo(@"C:\x\n.xyz"), new FileInfo(@"C:\x\a.lnk"), new DirectoryInfo(@"C:\x\Work"), new FileInfo(@"C:\x\b.pdf"), new FileInfo(@"C:\x\c.png"), new FileInfo(@"C:\x\d.png") };
             var g = Group(files, false);
             bool piles = string.Join(",", g.Select(p => p.Key + p.Value.Count)) == "Images2,Documents1,Folders1,Other1" && Group(files, true).Any(p => p.Key == "Shortcuts");
-            return (kinds && piles ? "PASS" : "FAIL") + " desktop stacks: files grouped by kind, in order, shortcuts optional";
+            bool scrub = Scrub(0, 76, 5) == 0 && Scrub(75.9, 76, 5) == 4 && Scrub(38, 76, 5) == 2 && Scrub(200, 76, 5) == 4 && Scrub(10, 76, 0) == -1;
+            bool arc = Arc(0, 5) == new Point(0, -Tilt) && Math.Abs(Arc(2, 5).X - Bow) < 0.001 && Arc(2, 5).Y == 0 && Math.Abs(Arc(4, 5).X) < 0.001 && Arc(0, 1) == new Point(0, 0);
+            bool look = ColourOf("Images") != ColourOf("Documents") && ColourOf("Whatever") == ColourOf("Other") && GlyphOf("Folders") != GlyphOf("Other");
+            return (kinds && piles && scrub && arc && look ? "PASS" : "FAIL") + " desktop stacks: files grouped by kind, in order, shortcuts optional; scrub, arc and colours";
         }
 
         string open; // the fanned-out pile, or null
+        Point openFrom; // where that pile sits in the Body (the fan grows out of it and folds back into it)
         Action pressed; // what the current click is on (a pile, the header): run if it was a click, not a drag
-        bool dirty;
+        bool dirty, folding, loaded; // loaded: the first read is in (until then the widget shows just its header)
+        List<KeyValuePair<string, List<FileSystemInfo>>> piles = new List<KeyValuePair<string, List<FileSystemInfo>>>();
+        readonly Dictionary<string, string> newest = new Dictionary<string, string>(); // each pile's newest file last drawn (a new one bounces in)
         readonly DispatcherTimer settle = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
+        static string[] Watched { get { return Folders.Concat(new[] { Stack.Folder }).Where(d => !string.IsNullOrEmpty(d)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(); } }
 
         public DesktopStacksWidget()
         {
             Unhook(() => { foreach (FileSystemWatcher w in watchers) w.Dispose(); });
             PreviewMouseLeftButtonDown += (s, e) => pressed = null; // (the window sees the press before the pile does)
-            settle.Tick += (s, e) => { settle.Stop(); if (Body.IsVisible) Build(-1); else dirty = true; }; // (Body: also lent to the gallery)
-            Body.IsVisibleChanged += (s, e) => { if (Body.IsVisible && dirty) Build(-1); };
-            foreach (string d in Folders.Distinct(StringComparer.OrdinalIgnoreCase))
+            settle.Tick += (s, e) => { settle.Stop(); if (Body.IsVisible) Refresh(); else dirty = true; }; // (Body: also lent to the gallery)
+            Body.IsVisibleChanged += (s, e) => { if (Body.IsVisible && dirty) Refresh(); };
+            foreach (string d in Watched)
                 try
                 {
-                    if (string.IsNullOrEmpty(d) || !Directory.Exists(d)) continue;
+                    if (!Directory.Exists(d)) continue;
                     var w = new FileSystemWatcher(d) { NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName };
                     FileSystemEventHandler changed = (s, e) => Dispatcher.BeginInvoke(new Action(() => { settle.Stop(); settle.Start(); }));
                     w.Created += changed; w.Deleted += changed;
@@ -93,7 +153,8 @@ namespace Glass
                     watchers.Add(w);
                 }
                 catch (Exception ex) { Log.Write("desktop stacks watch: " + ex.GetType().Name); } // (messages hold the folder's path)
-            Build(-1);
+            Build(-1); // (an empty widget at once; the files come from Refresh, off the UI thread: a big Downloads folder mustn't hold up Glass's start)
+            Refresh();
         }
 
         protected override void OnClick()
@@ -111,14 +172,80 @@ namespace Glass
             return new List<GlassMenu.Row>
             {
                 new GlassMenu.Row("Open Desktop Folder", () => Catalog.Open(Folders[0])),
-                new GlassMenu.Row(sc ? "Hide Shortcuts" : "Show Shortcuts", () => { Settings.Set("stacks_shortcuts", sc ? "0" : "1"); Build(-1); }),
+                new GlassMenu.Row(sc ? "Hide Shortcuts" : "Show Shortcuts", () => { Settings.Set("stacks_shortcuts", sc ? "0" : "1"); Refresh(); }),
                 GlassMenu.Row.Line,
                 new GlassMenu.Row(IconsShown() ? "Hide Desktop Icons" : "Show Desktop Icons", ToggleIcons),
             };
         }
 
-        public void Expand(string kind) { open = kind; Build(Order.Length); }
-        public void Collapse() { open = null; Build(-2); }
+        public void Expand(string kind)
+        {
+            FrameworkElement from = Body.Children.OfType<Panel>().SelectMany(g => g.Children.OfType<FrameworkElement>()).FirstOrDefault(x => (x.Tag as string) == kind);
+            openFrom = from != null && Body.IsLoaded ? from.TranslatePoint(new Point(from.ActualWidth / 2, 34), Body) : new Point(Body.ActualWidth / 2, 40);
+            open = kind;
+            Build(0);
+        }
+
+        // Folds back: the rows fly into the pile (transforms only), then the piles return with that one settling
+        public void Collapse()
+        {
+            if (open == null || folding) return;
+            var rows = Fan();
+            int ms = Motion.On("widgets") ? Motion.Ms("widgets", 230) : 0;
+            if (ms <= 0 || rows.Count == 0) { string was = open; open = null; Build(-2, was); return; }
+            folding = true;
+            Body.UpdateLayout();
+            int left = rows.Count;
+            foreach (FrameworkElement r in rows)
+            {
+                Point c = Centre(r);
+                var g = (TransformGroup)r.RenderTransform;
+                var move = (TranslateTransform)g.Children[2];
+                var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+                var tx = new DoubleAnimation(openFrom.X - c.X, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+                var ty = new DoubleAnimation(openFrom.Y - c.Y, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+                var sc = new DoubleAnimation(0.35, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+                var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+                fade.Completed += (s, e) => { if (--left == 0) { folding = false; string was = open; open = null; Build(-2, was); } };
+                move.BeginAnimation(TranslateTransform.XProperty, tx);
+                move.BeginAnimation(TranslateTransform.YProperty, ty);
+                ((ScaleTransform)g.Children[0]).BeginAnimation(ScaleTransform.ScaleXProperty, sc);
+                ((ScaleTransform)g.Children[0]).BeginAnimation(ScaleTransform.ScaleYProperty, sc);
+                r.BeginAnimation(OpacityProperty, fade);
+            }
+        }
+
+        // The files, read off the UI thread (Downloads can hold thousands), then drawn
+        void Refresh()
+        {
+            dirty = false;
+            bool sc = Settings.On("stacks_shortcuts", false);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var read = Read(sc);
+                Dispatcher.BeginInvoke(new Action(() => { piles = read; loaded = true; if (!folding) Build(-1); }));
+            });
+        }
+
+        // The piles: Downloads (what came in this week) first, then the Desktop's files by kind
+        static List<KeyValuePair<string, List<FileSystemInfo>>> Read(bool shortcuts)
+        {
+            var list = Group(Load(), shortcuts);
+            try
+            {
+                DateTime week = DateTime.Now.AddDays(-7);
+                if (Directory.Exists(Stack.Folder))
+                {
+                    var recent = new DirectoryInfo(Stack.Folder).EnumerateFiles().Where(f => (f.Attributes & (FileAttributes.Hidden | FileAttributes.System)) == 0 && Time(f) > week && !Partial(f.Name))
+                        .OrderByDescending(Time).Take(60).Cast<FileSystemInfo>().ToList();
+                    if (recent.Count > 0) list.Insert(0, new KeyValuePair<string, List<FileSystemInfo>>("Downloads", recent));
+                }
+            }
+            catch (Exception e) { Log.Write("desktop stacks downloads: " + e.GetType().Name); }
+            return list;
+        }
+
+        static bool Partial(string name) { string x = Path.GetExtension(name).ToLowerInvariant(); return x == ".crdownload" || x == ".part" || x == ".tmp" || x == ".partial" || x == ".download"; }
 
         static List<FileSystemInfo> Load()
         {
@@ -133,31 +260,30 @@ namespace Glass
             return all;
         }
 
-        // anim: -1 none (a live update), -2 piles pop back in, otherwise the files fly out of the opened pile
-        void Build(int anim)
+        // anim: -1 a live update (a pile with a new file bounces), -2 the piles back (`settle` lands), 0 a pile fans open
+        void Build(int anim, string settleKind = null)
         {
-            dirty = false;
-            var piles = Group(Load(), Settings.On("stacks_shortcuts", false));
             int at = piles.FindIndex(p => p.Key == open);
             if (at < 0) open = null;
-            double cell = Body.ActualWidth > 0 ? Body.ActualWidth / 3 : 84;
             Body.Children.Clear();
             if (open == null)
             {
                 Body.Children.Add(Header("Desktop"));
-                if (piles.Count == 0) { Body.Children.Add(Text("Nothing on the Desktop", 13, Theme.Secondary, FontWeights.Normal)); return; }
+                if (piles.Count == 0) { if (loaded) Body.Children.Add(Text("Nothing on the Desktop", 13, Theme.Secondary, FontWeights.Normal)); newest.Clear(); return; }
                 var grid = new UniformGrid { Columns = 3 };
-                for (int i = 0; i < piles.Count; i++)
+                foreach (var p in piles)
                 {
-                    FrameworkElement p = Pile(piles[i].Key, piles[i].Value);
-                    if (anim == -2) Pop(p, 0, 0, 0.8, i * 18);
-                    grid.Children.Add(p);
+                    string was, now = p.Value[0].FullName;
+                    bool fresh = anim == -1 && newest.TryGetValue(p.Key, out was) && was != now;
+                    newest[p.Key] = now;
+                    grid.Children.Add(Pile(p.Key, p.Value, fresh ? 1 : anim == -2 && p.Key == settleKind ? 2 : 0));
                 }
                 Body.Children.Add(grid);
                 return;
             }
 
             List<FileSystemInfo> files = piles[at].Value;
+            string folder = open == "Downloads" ? Stack.Folder : Folders[0];
             var head = new DockPanel { Cursor = Cursors.Hand };
             var count = Text(files.Count.ToString(), 12, Theme.Secondary, FontWeights.Normal);
             count.VerticalAlignment = VerticalAlignment.Center;
@@ -170,60 +296,170 @@ namespace Glass
             var bar = Theme.Hover(new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(6, 3, 6, 3), Child = head, Margin = new Thickness(-6, -4, -6, 6) }, Brushes.Transparent);
             bar.PreviewMouseLeftButtonDown += (s, e) => pressed = Collapse;
             Body.Children.Add(bar);
-            var fan = new UniformGrid { Columns = 3 };
-            for (int i = 0; i < Math.Min(Max, files.Count); i++)
-            {
-                FrameworkElement t = Tile(files[i], open == "Images");
-                if (anim >= 0) Pop(t, (at % 3 - i % 3) * cell, (at / 3) * 100 - (i / 3) * 86 - 10, 0.4, Math.Min(200, i * 14));
-                fan.Children.Add(t);
-            }
+            var fan = new StackPanel { Tag = "fan", Margin = new Thickness(0, 0, Bow + 4, 0) };
+            int n = Math.Min(Max, files.Count);
+            for (int i = 0; i < n; i++) fan.Children.Add(Tile(files[i], ColourOf(open)));
             Body.Children.Add(fan);
             if (files.Count > Max)
             {
                 var more = Theme.Hover(new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(6, 4, 6, 5), Margin = new Thickness(-6, 4, -6, -4), Child = Text("Show all " + files.Count + " in Explorer  \u203A", 12, Theme.Primary, FontWeights.Normal) }, Brushes.Transparent);
-                more.PreviewMouseLeftButtonDown += (s, e) => pressed = () => Catalog.Open(Folders[0]);
+                more.PreviewMouseLeftButtonDown += (s, e) => pressed = () => Catalog.Open(folder);
                 Body.Children.Add(more);
+            }
+            // The arc: each row's resting transform; opening, they grow out of the pile to it (FLIP: one layout, then transforms)
+            Body.UpdateLayout();
+            int ms = Motion.On("widgets") && anim == 0 ? Motion.Ms("widgets", 420) : 0;
+            List<FrameworkElement> rows = Fan();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                FrameworkElement r = rows[i];
+                Point rest = Arc(i, rows.Count), c = Centre(r);
+                var scale = new ScaleTransform(1, 1);
+                var turn = new RotateTransform(rest.Y);
+                var move = new TranslateTransform(rest.X, 0);
+                var g = new TransformGroup();
+                g.Children.Add(scale); g.Children.Add(turn); g.Children.Add(move);
+                r.RenderTransformOrigin = new Point(0.5, 0.5);
+                r.RenderTransform = g;
+                if (ms <= 0) continue;
+                var begin = TimeSpan.FromMilliseconds(Math.Min(160, i * 16));
+                var ease = Motion.Smooth(ms);
+                Grow(move, TranslateTransform.XProperty, openFrom.X - c.X, rest.X, ms, begin, ease);
+                Grow(move, TranslateTransform.YProperty, openFrom.Y - c.Y, 0, ms, begin, ease);
+                Grow(turn, RotateTransform.AngleProperty, 0, rest.Y, ms, begin, ease);
+                Grow(scale, ScaleTransform.ScaleXProperty, 0.35, 1, ms, begin, ease);
+                Grow(scale, ScaleTransform.ScaleYProperty, 0.35, 1, ms, begin, ease);
+                Grow(r, OpacityProperty, 0, 1, (int)(ms * 0.5), begin, null);
             }
         }
 
-        // A pile: the newest 2-3 files, slightly turned like a stack of prints, the kind and how many
-        FrameworkElement Pile(string kind, List<FileSystemInfo> files)
+        // --perf (NcwPerf): the first pile's kind; a file "landing" on it (its bounce, without touching the Desktop)
+        internal string FirstPile { get { return piles.Count > 0 ? piles[0].Key : null; } }
+        internal void PerfLand() { if (piles.Count == 0 || open != null) return; newest[piles[0].Key] = ""; Build(-1); }
+
+        List<FrameworkElement> Fan()
         {
-            var pile = new Grid { Width = 72, Height = 60, Margin = new Thickness(0, 4, 0, 4) };
-            double[] turn = { 0, 7, -8 }, dx = { 0, 5, -5 }, dy = { 0, -3, -1 };
-            for (int i = Math.Min(3, files.Count) - 1; i >= 0; i--)
+            var fan = Body.Children.OfType<StackPanel>().FirstOrDefault(x => (x.Tag as string) == "fan");
+            return fan == null ? new List<FrameworkElement>() : fan.Children.OfType<FrameworkElement>().ToList();
+        }
+
+        // Where a row's middle sits in the Body by layout alone (its transform left out)
+        Point Centre(FrameworkElement r)
+        {
+            var parent = (UIElement)VisualTreeHelper.GetParent(r);
+            Point inParent = parent.TranslatePoint(new Point(0, 0), Body);
+            Vector off = VisualTreeHelper.GetOffset(r);
+            return new Point(inParent.X + off.X + r.ActualWidth / 2, inParent.Y + off.Y + r.ActualHeight / 2);
+        }
+
+        static void Grow(IAnimatable o, DependencyProperty p, double from, double to, int ms, TimeSpan begin, IEasingFunction ease)
+        {
+            o.BeginAnimation(p, new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(ms)) { BeginTime = begin, EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd });
+        }
+
+        // A pile: two cards fanned behind a front card in the kind's colour with its icon, the count on a badge, the name
+        // under. Hovering scrubs through its newest files (their thumbnails on the front card, the name under).
+        // effect: 1 a new file just landed (the card drops in with a small bounce), 2 it just folded back (settles)
+        FrameworkElement Pile(string kind, List<FileSystemInfo> files, int effect)
+        {
+            Color c = ColourOf(kind);
+            var pile = new Grid { Width = 76, Height = 68, Margin = new Thickness(0, 4, 0, 2) };
+            double[] turn = { -9, 7 }, dx = { -6, 6 };
+            for (int i = 0; i < 2; i++)
             {
-                FrameworkElement t = Thumb(files[i].FullName, kind == "Images", 46);
+                if (files.Count < 2 - i) continue; // (one file: a single card; two: one behind it)
+                var back = new Border { Width = 48, Height = 48, CornerRadius = new CornerRadius(11), Background = WidgetWindow.Freeze(new SolidColorBrush(Color.FromArgb((byte)(i == 0 ? 110 : 170), c.R, c.G, c.B))), VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 8) };
                 var g = new TransformGroup();
                 g.Children.Add(new RotateTransform(turn[i]));
-                g.Children.Add(new TranslateTransform(dx[i], dy[i]));
-                t.RenderTransform = g;
-                t.RenderTransformOrigin = new Point(0.5, 0.5);
-                pile.Children.Add(t);
+                g.Children.Add(new TranslateTransform(dx[i], -2));
+                back.RenderTransformOrigin = new Point(0.5, 1);
+                back.RenderTransform = g;
+                pile.Children.Add(back);
             }
+            var face = new Grid();
+            var glyph = Glyph(GlyphOf(kind), 23, Brushes.White);
+            glyph.HorizontalAlignment = HorizontalAlignment.Center;
+            face.Children.Add(glyph);
+            var pic = new Image { Stretch = Stretch.UniformToFill, Visibility = Visibility.Collapsed };
+            RenderOptions.SetBitmapScalingMode(pic, BitmapScalingMode.HighQuality);
+            face.Children.Add(pic);
+            var front = new Border { Width = 54, Height = 54, CornerRadius = new CornerRadius(12), Background = WidgetWindow.Freeze(new SolidColorBrush(c)), VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 6), Child = face, ClipToBounds = true };
+            face.Clip = new RectangleGeometry(new Rect(0, 0, 54, 54), 12, 12);
+            pile.Children.Add(front);
+            var badge = new Border { MinWidth = 20, Height = 20, CornerRadius = new CornerRadius(10), Background = Brushes.White, Padding = new Thickness(5, 0, 5, 0), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 4, 0), RenderTransformOrigin = new Point(0.5, 0.5) };
+            var num = Text(files.Count > 99 ? "99+" : files.Count.ToString(), 11, WidgetWindow.Freeze(new SolidColorBrush(c)), FontWeights.Bold);
+            num.HorizontalAlignment = HorizontalAlignment.Center; num.VerticalAlignment = VerticalAlignment.Center;
+            badge.Child = num;
+            pile.Children.Add(badge);
             var col = new StackPanel();
             col.Children.Add(pile);
             var name = Text(kind, 12, Theme.Primary, FontWeights.SemiBold);
             name.HorizontalAlignment = HorizontalAlignment.Center;
+            name.MaxWidth = 80;
             col.Children.Add(name);
-            var n = Text(files.Count + (files.Count == 1 ? " item" : " items"), 11, Theme.Secondary, FontWeights.Normal);
-            n.HorizontalAlignment = HorizontalAlignment.Center;
-            col.Children.Add(n);
-            var b = Theme.Hover(new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(2, 2, 2, 6), Child = col, Cursor = Cursors.Hand }, Brushes.Transparent);
+            var b = Theme.Hover(new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(2, 2, 2, 6), Child = col, Cursor = Cursors.Hand, Tag = kind }, Brushes.Transparent);
             b.PreviewMouseLeftButtonDown += (s, e) => pressed = () => Expand(kind);
+            // scrubbing: the newest 12; the shell thumbnail (Thumbs, off the UI thread, cached) or else the file's icon
+            int shown = -1, k = Math.Min(12, files.Count);
+            pile.MouseMove += (s, e) =>
+            {
+                int i = Scrub(e.GetPosition(pile).X, pile.ActualWidth, k);
+                if (i == shown || i < 0) return;
+                shown = i;
+                string path = files[i].FullName;
+                name.Text = files[i].Name;
+                Action<ImageSource> icon = ic => { if (shown != i || ic == null) return; pic.Stretch = Stretch.Uniform; pic.Margin = new Thickness(9); pic.Source = ic; pic.Visibility = Visibility.Visible; glyph.Visibility = Visibility.Collapsed; };
+                if (files[i] is DirectoryInfo) { IconWorker.Get(path, 64, icon); return; }
+                Thumbs.Get(path, 112, t =>
+                {
+                    if (shown != i) return;
+                    if (t == null) { IconWorker.Get(path, 64, icon); return; }
+                    pic.Stretch = Stretch.UniformToFill; pic.Margin = new Thickness(0); pic.Source = t; pic.Visibility = Visibility.Visible; glyph.Visibility = Visibility.Collapsed;
+                });
+            };
+            pile.MouseLeave += (s, e) => { shown = -1; name.Text = kind; pic.Visibility = Visibility.Collapsed; pic.Source = null; glyph.Visibility = Visibility.Visible; };
+            if (effect == 1 && Motion.On("widgets")) Land(front, badge);
+            if (effect == 2 && Motion.On("widgets"))
+            {
+                var s2 = new ScaleTransform(0.88, 0.88);
+                pile.RenderTransformOrigin = new Point(0.5, 0.6);
+                pile.RenderTransform = s2;
+                var a = new DoubleAnimation(0.88, 1, TimeSpan.FromMilliseconds(Motion.Ms("widgets", 380))) { EasingFunction = Motion.Smooth(Motion.Ms("widgets", 380)) };
+                s2.BeginAnimation(ScaleTransform.ScaleXProperty, a);
+                s2.BeginAnimation(ScaleTransform.ScaleYProperty, a);
+            }
             return b;
         }
 
-        // A file in a fanned-out pile: click opens, drag drags it out (as you), right-click for more
-        FrameworkElement Tile(FileSystemInfo f, bool image)
+        // A new file lands on its pile: the front card drops in with a small bounce, the count pops
+        static void Land(Border front, Border badge)
+        {
+            int ms = Motion.Ms("widgets", 520);
+            var fall = new TranslateTransform(0, -22);
+            front.RenderTransform = fall;
+            fall.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-22, 0, TimeSpan.FromMilliseconds(ms)) { EasingFunction = new BounceEase { Bounces = 1, Bounciness = 3, EasingMode = EasingMode.EaseOut } });
+            front.BeginAnimation(OpacityProperty, new DoubleAnimation(0.3, 1, TimeSpan.FromMilliseconds(ms * 0.4)));
+            var pop = new ScaleTransform(1, 1);
+            badge.RenderTransform = pop;
+            var p = new DoubleAnimation(1.35, 1, TimeSpan.FromMilliseconds(ms * 0.7)) { BeginTime = TimeSpan.FromMilliseconds(ms * 0.35), EasingFunction = new BackEase { Amplitude = 0.4, EasingMode = EasingMode.EaseOut } };
+            pop.BeginAnimation(ScaleTransform.ScaleXProperty, p);
+            pop.BeginAnimation(ScaleTransform.ScaleYProperty, p);
+        }
+
+        // A file in a fanned-open pile: its thumbnail and name; click opens, drag drags it out (as you), right-click for more
+        FrameworkElement Tile(FileSystemInfo f, Color c)
         {
             string path = f.FullName;
-            var col = new StackPanel();
-            var thumb = Thumb(path, image, 40);
-            thumb.Margin = new Thickness(0, 4, 0, 4);
-            col.Children.Add(thumb);
-            col.Children.Add(new TextBlock { Text = f.Name, FontFamily = Theme.Text, FontSize = 11, Foreground = Theme.Primary, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 30, Margin = new Thickness(2, 0, 2, 2) });
-            var tile = Theme.Hover(new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(0, 2, 0, 4), Child = col, ToolTip = f.Name }, Brushes.Transparent);
+            var row = new DockPanel();
+            var pic = new Image { Width = 32, Height = 32, Stretch = Stretch.UniformToFill, Clip = new RectangleGeometry(new Rect(0, 0, 32, 32), 7, 7), Margin = new Thickness(0, 0, 10, 0) };
+            RenderOptions.SetBitmapScalingMode(pic, BitmapScalingMode.HighQuality);
+            DockPanel.SetDock(pic, System.Windows.Controls.Dock.Left);
+            row.Children.Add(pic);
+            row.Children.Add(new TextBlock { Text = f.Name, FontFamily = Theme.Text, FontSize = 12.5, Foreground = Theme.Primary, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
+            Action<ImageSource> icon = ic => { if (ic != null && pic.Source == null) { pic.Stretch = Stretch.Uniform; pic.Source = ic; } };
+            IconWorker.Get(path, 64, icon);
+            if (f is FileInfo) Thumbs.Get(path, 96, t => { if (t != null) { pic.Stretch = Stretch.UniformToFill; pic.Source = t; } });
+            var tile = Theme.Hover(new Border { CornerRadius = new CornerRadius(9), Padding = new Thickness(5, 3, 8, 3), Margin = new Thickness(-5, 0, 0, 2), Child = row, ToolTip = f.Name }, Brushes.Transparent);
             Point down = new Point(double.NaN, 0);
             tile.MouseLeftButtonDown += (s, e) => { down = e.GetPosition(this); e.Handled = true; }; // (handled: not a drag of the widget)
             tile.MouseMove += (s, e) =>
@@ -247,87 +483,6 @@ namespace Glass
                 e.Handled = true;
             };
             return tile;
-        }
-
-        // The shell icon; pictures get a small decoded preview in a white print frame (decoded off the UI thread)
-        static FrameworkElement Thumb(string path, bool image, double size)
-        {
-            var img = new Image { Width = size, Height = size, Source = Icons.Get(path, (int)(size * 2)), Stretch = Stretch.Uniform };
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-            if (!image) return img;
-            img.Width = size - 4; img.Height = size * 0.75 - 4;
-            img.Stretch = Stretch.UniformToFill;
-            Preview(img, path);
-            return new Border { Width = size, Height = size * 0.75, Background = Print, BorderBrush = Edge, BorderThickness = new Thickness(0.5), Padding = new Thickness(1.5), Child = img, ClipToBounds = true };
-        }
-
-        static readonly Brush Print = Freeze(new SolidColorBrush(Color.FromRgb(246, 246, 246))), Edge = Freeze(new SolidColorBrush(Color.FromArgb(60, 0, 0, 0)));
-        static Brush Freeze(Brush b) { b.Freeze(); return b; }
-        static readonly Dictionary<string, ImageSource> previews = new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
-
-        static void Preview(Image img, string path)
-        {
-            string key;
-            try
-            {
-                if (((int)File.GetAttributes(path) & (0x1000 | 0x400000)) != 0) return; // offline / recall-on-access (OneDrive online-only): reading it downloads it
-                key = path + "|" + File.GetLastWriteTimeUtc(path).Ticks;
-            }
-            catch { return; }
-            ImageSource done;
-            if (previews.TryGetValue(key, out done)) { if (done != null) img.Source = done; return; }
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                ImageSource b = null;
-                try
-                {
-                    if (new FileInfo(path).Length < 40 * 1024 * 1024)
-                        using (var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                        {
-                            var bmp = new BitmapImage();
-                            bmp.BeginInit();
-                            bmp.CacheOption = BitmapCacheOption.OnLoad;
-                            bmp.DecodePixelWidth = 128;
-                            bmp.StreamSource = s;
-                            bmp.EndInit();
-                            bmp.Freeze();
-                            b = bmp;
-                        }
-                }
-                catch { } // not decodable (no codec, still being written): the icon stays
-                img.Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (previews.Count > 200) previews.Clear();
-                    previews[key] = b;
-                    if (b != null) img.Source = b;
-                }));
-            });
-        }
-
-        // Scale + slide + fade in, after delay ms; 30 fps (each frame redraws the whole see-through widget), held at the end
-        static void Pop(UIElement e, double dx, double dy, double scale, int delay)
-        {
-            var s = new ScaleTransform(scale, scale);
-            var t = new TranslateTransform(dx, dy);
-            var g = new TransformGroup();
-            g.Children.Add(s); g.Children.Add(t);
-            e.RenderTransform = g;
-            e.RenderTransformOrigin = new Point(0.5, 0.5);
-            e.Opacity = 0;
-            var begin = TimeSpan.FromMilliseconds(delay);
-            Anim(t, TranslateTransform.XProperty, dx, 400, begin, true);
-            Anim(t, TranslateTransform.YProperty, dy, 400, begin, true);
-            Anim(s, ScaleTransform.ScaleXProperty, scale, 400, begin, true);
-            Anim(s, ScaleTransform.ScaleYProperty, scale, 400, begin, true);
-            Anim(e, UIElement.OpacityProperty, 0, 160, begin, false);
-        }
-
-        static void Anim(IAnimatable o, DependencyProperty p, double from, int ms, TimeSpan begin, bool spring)
-        {
-            double to = p == TranslateTransform.XProperty || p == TranslateTransform.YProperty ? 0 : 1;
-            var a = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(ms)) { BeginTime = begin, EasingFunction = spring ? new Spring() : null };
-            Timeline.SetDesiredFrameRate(a, 30);
-            o.BeginAnimation(p, a);
         }
 
         // ---------------------------------------------------------------- Explorer's own "Show desktop icons"

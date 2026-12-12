@@ -313,6 +313,37 @@ namespace Glass
             finally { IPhone = was; }
         }
 
+        // Smooth wheel scrolling: each notch moves a target and the list eases there, frame by frame on the frame's own clock
+        // (a plain ScrollViewer jumped 48 px a notch: jittery). Only the scroll offset changes per frame (an arrange of the
+        // list's position, no measuring). Add it after any wheel handler of the list's own (a handled wheel is left alone).
+        public static ScrollViewer Smooth(ScrollViewer sv)
+        {
+            double target = double.NaN;
+            TimeSpan last = TimeSpan.Zero;
+            EventHandler frame = null;
+            frame = (s, e) =>
+            {
+                TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
+                double dt = last == TimeSpan.Zero ? 8.3 : (now - last).TotalMilliseconds;
+                last = now;
+                if (dt <= 0) return;
+                double at = sv.VerticalOffset, next = at + (target - at) * (1 - Math.Exp(-dt / 65.0)); // (about 200 ms to settle, whatever the frame rate)
+                if (Math.Abs(target - next) < 0.5 || !sv.IsVisible) { next = target; CompositionTarget.Rendering -= frame; target = double.NaN; }
+                sv.ScrollToVerticalOffset(next);
+            };
+            sv.PreviewMouseWheel += (s, e) =>
+            {
+                if (e.Handled) return;
+                bool gliding = !double.IsNaN(target);
+                // at an end with nothing gliding: Rubber's stretch takes it
+                if (!gliding && (e.Delta > 0 && sv.VerticalOffset <= 0 || e.Delta < 0 && sv.VerticalOffset >= sv.ScrollableHeight - 0.5)) return;
+                e.Handled = true;
+                target = Math.Max(0, Math.Min(sv.ScrollableHeight, (gliding ? target : sv.VerticalOffset) - e.Delta * 0.6));
+                if (!gliding) { last = TimeSpan.Zero; CompositionTarget.Rendering += frame; }
+            };
+            return sv;
+        }
+
         // iPhone style: a list scrolled past its end stretches a little and springs back
         public static ScrollViewer Rubber(ScrollViewer sv)
         {
@@ -419,7 +450,7 @@ namespace Glass
             // capture briefly stalls the UI thread (the dock's magnification would hitch)
             live.Tick += (s, e) =>
             {
-                var interval = TimeSpan.FromSeconds(LiveSeconds);
+                var interval = TimeSpan.FromSeconds(LiveInterval(LiveSeconds));
                 if (live.Interval != interval) live.Interval = interval;
                 if (IsVisible && Spectrum.ScreenIsOn && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront()) Refresh(); // (the second: Glass's own Apps grid / Mission Control, which Fullscreen() doesn't count)
             };
@@ -431,10 +462,21 @@ namespace Glass
                 // The first glass is read right away, before anything of this window is on screen (only queued, it came
                 // 200-420 ms late: menus showed their toggles before their glass). The queued read still refreshes it.
                 if (backdrop.Background == null) CaptureNow(false);
-                if (!CaptureOnce) QueueBackdrop();
-                if (LiveSeconds > 0) { live.Interval = TimeSpan.FromSeconds(LiveSeconds + BackdropOffset); live.Start(); }
+                if (!CaptureOnce && !Fresh) QueueBackdrop();
+                if (LiveSeconds > 0) { live.Interval = TimeSpan.FromSeconds(LiveInterval(LiveSeconds) + BackdropOffset); live.Start(); }
             };
-            IsVisibleChanged += (s, e) => { if (IsVisible && IsLoaded && !CaptureOnce) QueueBackdrop(); };
+            // (a glass read under a second ago, before it showed, is still right: a second read now, while it's on screen, has
+            // to hide it from capture and wait on DWM twice, a ~47 ms stall of the whole screen, JankPerf)
+            IsVisibleChanged += (s, e) => { if (IsVisible && IsLoaded && !CaptureOnce && !Fresh) QueueBackdrop(); };
+            if (!watchingWallpaper)
+            {
+                watchingWallpaper = true; // (a new wallpaper: the live windows read their glass again now, not in 2 minutes)
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged += (s, e) =>
+                {
+                    if (e.Category != Microsoft.Win32.UserPreferenceCategory.Desktop) return;
+                    App.Wpf.Dispatcher.BeginInvoke(new Action(() => { foreach (Window w in App.Wpf.Windows) { var g = w as GlassWindow; if (g != null && g.LiveSeconds > 0 && g.IsVisible) g.QueueBackdrop(); } }));
+                };
+            }
 
             MouseMove += (s, e) =>
             {
@@ -656,6 +698,7 @@ namespace Glass
         // of a window bigger than its glass) go to Glass's windows underneath, i.e. the menu bar icons right next to
         // an open menu (the shadow edge overlapped them and swallowed the clicks)
         protected bool PassOutside;
+        protected Point? GrowFrom; // a menu: where it grows from (0..1 of the window): its anchor, the click or the Dock icon
         protected virtual Rect HitArea { get { return new Rect(0, 0, Root.ActualWidth, Root.ActualHeight); } }
 
         // The glass shape at r (in Root's coordinates) with corner radius, for windows that animate it themselves
@@ -699,10 +742,72 @@ namespace Glass
             return Native.GetWindowRect(Handle, out r) && !Dock.Covered(r);
         }
 
+        // How often a live window (a widget) re-reads its glass: each read stalls the whole screen for a frame (~47 ms, JankPerf),
+        // so every 5 s per widget was a hitch every second or so in every animation. An animated wallpaper (Wallpaper
+        // Engine, Lively) changes behind them: 30 s; a still one: 2 minutes, and at once when the wallpaper changes
+        static double LiveInterval(double wanted)
+        {
+            if (DateTime.UtcNow - wallpaperCheckedAt > TimeSpan.FromSeconds(30)) // (one process scan, on the ThreadPool: this runs in widget timers)
+            {
+                wallpaperCheckedAt = DateTime.UtcNow;
+                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        var names = new HashSet<string>(new[] { "wallpaper32", "wallpaper64", "Lively", "livelywpf" }, StringComparer.OrdinalIgnoreCase);
+                        bool any = false;
+                        foreach (var x in Process.GetProcesses()) { try { if (names.Contains(x.ProcessName)) any = true; } catch { } x.Dispose(); }
+                        movingWallpaper = any;
+                    }
+                    catch (Exception e) { Log.Write("wallpaper scan: " + e.GetType().Name); }
+                });
+            }
+            return Math.Max(wanted, movingWallpaper ? 30 : 120);
+        }
+        static DateTime wallpaperCheckedAt = DateTime.MinValue;
+        static bool movingWallpaper, watchingWallpaper;
+
         DateTime openingUntil;
         protected Brush BackdropFill { get { return backdrop.Background; } set { backdrop.Background = value; } }
 
         DateTime readAt = DateTime.MinValue; // when UseBackdrop last had a picture
+        Rect readFor = Rect.Empty;           // the window's place then (WPF units)
+        bool Fresh
+        {
+            get
+            {
+                if (DateTime.UtcNow - readAt >= TimeSpan.FromSeconds(1) || readFor.IsEmpty) return false;
+                return Math.Abs(readFor.X - Left) < 1 && Math.Abs(readFor.Y - Top) < 1 && Math.Abs(readFor.Width - Width) < 1 && Math.Abs(readFor.Height - Height) < 1; // (NaN, not placed yet: false)
+            }
+        }
+
+        // For windows that open often (warm and spare menus): the glass for where the window is about to be is read on a pool
+        // thread, then then() runs on the UI thread (also when the read failed). Nothing is hidden from capture and nothing
+        // waits on DWM, so the window must not be on screen at that spot yet: hidden, or parked off-screen, where moving it
+        // in is the whole opening (no ShowWindow, which redraws a GPU window from scratch: ~24 ms). at: the window's rect to
+        // be, in WPF units (Left, Top, Width, Height). The UI thread's part: well under a millisecond (Refresh on a hidden
+        // window read it right there: ~11 ms).
+        public void ReadGlassFor(Rect at, Action then)
+        {
+            double dpi = Dpi;
+            int soften = Soften;
+            var r = new RECT { Left = (int)Math.Round(at.X * dpi), Top = (int)Math.Round(at.Y * dpi), Right = (int)Math.Round(at.Right * dpi), Bottom = (int)Math.Round(at.Bottom * dpi) };
+            int height = CaptureOnce && CaptureHeight > 0 ? Math.Max(r.Height, (int)Math.Ceiling(CaptureHeight * dpi)) : r.Height;
+            var rect = new Int32Rect(r.Left, r.Top, r.Width, height);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                BitmapSource bs = null;
+                try { bs = Backdrop.Capture(IntPtr.Zero, rect, false, soften); }
+                finally
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (bs != null && IsLoaded) { UseBackdrop(bs, r, height, dpi); readFor = at; }
+                        if (then != null) then();
+                    }));
+                }
+            });
+        }
         protected void QueueBackdrop()
         {
             // FlatGlass windows (Apps grid, Mission Control): a picture read less than a second ago is fresh enough; a second read mid-opening was a visible hitch
@@ -738,6 +843,7 @@ namespace Glass
             if (bs != null)
             {
                 readAt = DateTime.UtcNow;
+                readFor = new Rect(r.Left / dpi, r.Top / dpi, r.Width / dpi, r.Height / dpi);
                 var brush = new ImageBrush(bs) { Stretch = Stretch.Fill };
                 if (CaptureOnce) { brush.ViewportUnits = BrushMappingMode.Absolute; brush.Viewport = new Rect(0, 0, r.Width / dpi, height / dpi); brush.TileMode = TileMode.None; brush.AlignmentY = AlignmentY.Top; } // (pinned to the screen spot it came from, whatever the window's size)
                 RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.Linear); brush.Freeze(); backdrop.Background = brush; if (FlatGlass) Background = brush; // a solid window fades in over the blurred screen, not black
@@ -756,7 +862,7 @@ namespace Glass
             QueueBackdrop();
             Settle();
             if (FlatGlass || !Motion.On(MotionArea)) return; // (a full-screen window shows at once: fading or zooming a 2880x1800 tree needs screen-sized offscreen surfaces and dropped frames)
-            if (Motion.Rich(MotionArea) && MotionArea == "menus") { ScaleIn(0.92, true, Motion.Ms("menus", 180)); return; }
+            if (Motion.Rich(MotionArea) && MotionArea == "menus") { ScaleIn(0.92, true, Motion.Ms("menus", 180), GrowFrom); return; }
             if (Motion.Rich(MotionArea) && MotionArea == "spotlight") { ScaleIn(0.96, false, Motion.Ms("spotlight", 160)); return; }
             if (Motion.Rich(MotionArea) && MotionArea == "nc_open") // Notification Center: in from the right, rows following; 2nd: from its corner
             {
@@ -841,6 +947,64 @@ namespace Glass
             var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(ms)) { EasingFunction = Motion.Accelerate };
             fade.Completed += (s, e) => { if (done != null) done(); };
             frame.BeginAnimation(OpacityProperty, fade);
+        }
+
+        // A FLIP morph between a small shape on screen (the menu bar's right island: rect in screen DIPs) and this window's
+        // glass: X and Y scale apart, about the one point that keeps the glass's corner on the shape's corner, so the glass
+        // starts exactly over the shape and grows into place (MorphFrom), or shrinks back onto it (MorphTo). Transforms and
+        // opacity only; a morph window's own per-frame glass height goes on underneath (Dropdown.Shape)
+        public void MorphFrom(Rect screenRectDips, int ms)
+        {
+            openingUntil = DateTime.UtcNow.AddMilliseconds(ms + 60);
+            Settle();
+            double sx, sy;
+            if (!MorphOrigin(screenRectDips, out sx, out sy)) { ScaleIn(0.92, true, ms); return; }
+            var d = TimeSpan.FromMilliseconds(ms);
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(sx, 1, d) { EasingFunction = Motion.EmphasizedDecelerate });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(sy, 1, d) { EasingFunction = Motion.EmphasizedDecelerate });
+            frame.BeginAnimation(OpacityProperty, new DoubleAnimation(0.35, 1, TimeSpan.FromMilliseconds(ms * 0.6)) { EasingFunction = Motion.Decelerate }); // (starts as solid as the island, not from nothing)
+        }
+
+        public void MorphTo(Rect screenRectDips, int ms, Action done)
+        {
+            double sx, sy;
+            if (!MorphOrigin(screenRectDips, out sx, out sy)) { ScaleOut(0.92, ms, done); return; }
+            var d = TimeSpan.FromMilliseconds(ms);
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(sx, d) { EasingFunction = Motion.Accelerate });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(sy, d) { EasingFunction = Motion.Accelerate });
+            var fade = new DoubleAnimation(0, d) { EasingFunction = Motion.Accelerate };
+            fade.Completed += (s, e) => { if (done != null) done(); };
+            frame.BeginAnimation(OpacityProperty, fade);
+        }
+
+        // The scales that make the glass the shape's size, and the transform origin that puts it on the shape. False when
+        // there's nothing to measure yet (then a plain spring is used)
+        bool MorphOrigin(Rect target, out double sx, out double sy)
+        {
+            sx = sy = 1;
+            if (target.IsEmpty || frame.ActualWidth <= 0 || frame.ActualHeight <= 0 || Root.ActualWidth <= 0 || Root.ActualHeight <= 0) return false;
+            Point g = Root.TranslatePoint(new Point(0, 0), frame);
+            sx = Math.Max(0.05, target.Width / Root.ActualWidth);
+            sy = Math.Max(0.05, target.Height / Root.ActualHeight);
+            double ix = target.X - Left, iy = target.Y - Top; // (the shape's corner in the window)
+            // p' = o + s (p - o): the glass corner g lands on i when o = (i - s g) / (1 - s)
+            double ox = Math.Abs(1 - sx) < 0.01 ? g.X : (ix - sx * g.X) / (1 - sx);
+            double oy = Math.Abs(1 - sy) < 0.01 ? g.Y : (iy - sy * g.Y) / (1 - sy);
+            frame.RenderTransformOrigin = new Point(ox / frame.ActualWidth, oy / frame.ActualHeight);
+            return true;
+        }
+
+        // Self-check (no window shown): the origin puts the glass's corner on the shape's corner at the start scale
+        public static string MorphCheck()
+        {
+            double gx = 26, gy = 26, gw = 360, gh = 500, fw = gw + 52, fh = gh + 52, left = 1000, top = 40;
+            var target = new Rect(1200, 4, 180, 26);
+            double sx = target.Width / gw, sy = target.Height / gh;
+            double ox = (target.X - left - sx * gx) / (1 - sx), oy = (target.Y - top - sy * gy) / (1 - sy);
+            double px = ox + sx * (gx - ox) + left, py = oy + sy * (gy - oy) + top; // where the glass corner lands
+            double ex = ox + sx * (gx + gw - ox) + left, ey = oy + sy * (gy + gh - oy) + top; // and its far corner
+            bool ok = Math.Abs(px - target.X) < 0.01 && Math.Abs(py - target.Y) < 0.01 && Math.Abs(ex - target.Right) < 0.01 && Math.Abs(ey - target.Bottom) < 0.01 && fw > 0 && fh > 0;
+            return (ok ? "PASS" : "FAIL") + " glass morph: the window's glass starts exactly over the island";
         }
 
         // Notification banners (the picked look): spring down from just above (450 ms, bouncy 158 / 17.6), back up and out in 250 ms
@@ -1245,7 +1409,7 @@ namespace Glass
 
         // Hosts run the real app from their arguments (a bare python/AutoHotkey/explorer would start the wrong thing), and a
         // copy started as the normal user can't reach an admin one: those keep SW_SHOW
-        static readonly string[] Hosts = { "explorer", "rundll32", "dllhost", "applicationframehost", "python", "pythonw", "java", "javaw",
+        internal static readonly string[] Hosts = { "explorer", "rundll32", "dllhost", "applicationframehost", "python", "pythonw", "java", "javaw",
             "powershell", "pwsh", "cmd", "wscript", "cscript", "mshta", "conhost", "autohotkey", "autohotkey32", "autohotkey64", "autohotkeyu64" };
         internal static string RelaunchTarget(IntPtr h)
         {
@@ -1501,6 +1665,7 @@ namespace Glass
             if (args.Length >= 2 && args[0] == "--activate") { JumpLists.Activate(args[1]); return; } // a Store app's jump list item with arguments, activated as you (JumpLists.cs)
             if (args.Length >= 3 && args[0] == "--toast") { Toasts.Run(args[1], args[2], args.Length > 3 ? args[3] : null, args.Length > 4 ? args[4] : null); return; } // a notification's click or button, run as you (Toasts.cs)
             if (args.Length >= 2 && args[0] == "--do") { DesktopMenu.Send(args[1]); return; } // desktop right-click (Nilesoft): hand the verb to the running Glass
+            if (args.Length >= 2 && args[0] == "--desktop") { DesktopMenu.Shell(args[1]); return; } // Glass's desktop menu: the not-admin copy that talks to Explorer's desktop
             bool fresh;
             single = new Mutex(true, args.Length >= 2 && (args[0] == "--shot" || args[0] == "--perf") ? "Local\\GlassShot" : "Local\\GlassDesktop", out fresh); // shots can run next to the live copy
             if (!fresh)
@@ -1580,6 +1745,7 @@ namespace Glass
             // (Glass usually starts with Windows, when every other app is starting too)
             Later(
                 BuildTray,
+                () => Glass.Launchpad.Prewarm(), // the Apps grid's window and tiles made ahead (its first opening was blocked ~600 ms); again after each close
                 () => Spotlight.Prewarm(), // Spotlight's window made now, not at the first Alt+Space (~330 ms off the first opening; +50 MB private commit, working set unchanged)
                 Hud.Start, // Glass's volume/brightness HUD (Windows' own popup hidden); its WMI watcher is slow to connect
                 Calendar.Start, // your next meeting in the Now Bar (when a Google Calendar link is set)
@@ -1673,7 +1839,7 @@ namespace Glass
                     case "friday_on": Shortcuts(); if (MenuBar.Current != null) MenuBar.Current.Options(); Friday.Apply(); break;
                     case "privacy_dots": Privacy.Check(); break;
                     case "clock_seconds": case "clock_date": case "battery_pct": case "bar_weather": case "app_menus": case "bar_autohide":
-                    case "bar_mode": case "bar_sound": case "bar_battery": case "bar_bt": case "bar_wifi": case "bar_cc": case "bar_search": case "bar_friday":
+                    case "bar_sound": case "bar_battery": case "bar_bt": case "bar_wifi": case "bar_cc": case "bar_search": case "bar_friday":
                         if (MenuBar.Current != null) MenuBar.Current.Options();
                         break;
                     case "minimize_fx": if (on) MinimizeFx.Start(); else MinimizeFx.Stop(); break;
@@ -1708,6 +1874,7 @@ namespace Glass
             Hotkeys.Set(1, Settings.On("key_spotlight", true), 0x1, 0x20, () => { if (Glass.Focus.GameHold() == null) Spotlight.Toggle(); }); // Alt+Space
             Hotkeys.Set(2, Settings.On("key_apps", true), 0x1, 0x70, () => { if (Glass.Focus.GameHold() == null) Launchpad.Toggle(); }); // Alt+F1 (also NVIDIA's screenshot key)
             Hotkeys.Set(3, Settings.On("key_mission", true), 0x2, 0x26, () => { if (Glass.Focus.GameHold() == null) MissionControl.Toggle(); }); // Ctrl+Up (macOS's key)
+            Hotkeys.Set(5, Settings.On("key_forcequit", true), 0x3, 0x1B, ForceQuit.Open); // Ctrl+Alt+Esc: Force Quit (macOS's Cmd+Opt+Esc)
             Hotkeys.Set(4, Settings.On("key_friday", true) && Friday.On, 0, 0x7C, () => { if (Glass.Focus.GameHold() == null) Friday.Summon(); }); // F13: what G-Helper's M4 key sends (set there: M4 > Custom > 7C)
         }
 

@@ -14,7 +14,7 @@ namespace Glass
         {
             new Item("battery", "Battery", "Green plugged in, yellow in Energy Saver or Max Battery, red at 20%"),
             new Item("bluetooth", "Bluetooth", "Blue while a device is connected"),
-            new Item("mode", "Power mode", "The menu bar icon and the Battery menu: Silent teal, Work blue, Gaming purple, Turbo red, Max Battery yellow"),
+            new Item("mode", "Power mode", "The Battery menu and Control Center: Silent teal, Work blue, Gaming purple, Turbo red, Max Battery yellow"),
             new Item("wifi", "Wi-Fi", "Amber when there's no internet, red when Wi-Fi is off"),
             new Item("sound", "Sound", "A red cross when muted"),
             new Item("weather_bar", "Weather in the menu bar", "The sun, cloud or rain in its own colour"),

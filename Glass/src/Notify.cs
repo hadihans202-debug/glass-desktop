@@ -39,6 +39,7 @@ namespace Glass
         public static void Start()
         {
             Toasts.Index();
+            Banner.WatchProgress();
             try
             {
                 listener = UserNotificationListener.Current;
@@ -737,11 +738,13 @@ namespace Glass
         static readonly Brush LayerLight = Freeze(new SolidColorBrush(Color.FromArgb(215, 222, 222, 228))), LayerRimLight = Freeze(new SolidColorBrush(Color.FromArgb(40, 0, 0, 0))); // (the dark layers looked like a shadow under light cards)
         static Brush Freeze(Brush b) { b.Freeze(); return b; }
 
-        Banner(Note x)
+        Banner(Note x, string job = null, string glyph = null)
         {
-            from = x.Aumid ?? x.App;
+            jobKey = job;
+            jobGlyph = glyph;
+            from = job != null ? "job:" + job : x.Aumid ?? x.App;
             latest = x;
-            info = Toasts.Read(x.Id);
+            info = job != null ? null : Toasts.Read(x.Id);
             KeepUp();
             CustomShape = true; // the glass covers the card only; the stack's layers below are plain see-through plates
             NoActivate = true;
@@ -759,7 +762,7 @@ namespace Glass
             centred = Theme.IPhone && (NowBar.Current == null || !NowBar.Current.CardOpen); // (not over the island's open card)
             Left = centred ? (SystemParameters.PrimaryScreenWidth - Width0) / 2 - Shadow : SystemParameters.PrimaryScreenWidth - 10 - Width0 - Shadow;
             Top = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 8 - Shadow;
-            life.Tick += (s, e) => { if (!typing && (!IsMouseOver || Glass.Focus.GameHold() != null)) Dismiss(); };
+            life.Tick += (s, e) => { if (!typing && !jobRunning && (!IsMouseOver || Glass.Focus.GameHold() != null)) Dismiss(); };
             MotionArea = "banner";
             Loaded += (s, e) => { PlaceCard(); if (Motion.Rich("banner")) SlideIn(-56); else if (centred) DropIn(); else SpringIn(0.9); life.Start(); };
             Swipe();
@@ -770,7 +773,8 @@ namespace Glass
         void Swipe()
         {
             POINT down = new POINT();
-            double startLeft = 0;
+            double startLeft = 0, lastDx = 0, speed = 0; // speed: px/ms over the last move (a flick)
+            long lastAt = 0;
             bool pressed = false, dragging = false;
             PreviewMouseLeftButtonDown += (s, e) => { if (typing) return; Native.GetCursorPos(out down); startLeft = Left; pressed = true; dragging = false; }; // (typing: a drag selects text)
             PreviewMouseMove += (s, e) =>
@@ -779,7 +783,9 @@ namespace Glass
                 POINT p; Native.GetCursorPos(out p);
                 double dx = (p.X - down.X) / Dpi;
                 if (!dragging && Math.Abs(dx) < 6) return;
-                if (!dragging) { dragging = true; CaptureMouse(); life.Stop(); BeginAnimation(LeftProperty, null); BeginAnimation(OpacityProperty, null); }
+                if (!dragging) { dragging = true; speed = 0; lastDx = dx; lastAt = Environment.TickCount; CaptureMouse(); life.Stop(); BeginAnimation(LeftProperty, null); BeginAnimation(OpacityProperty, null); }
+                long now = Environment.TickCount;
+                if (now > lastAt) { speed = 0.6 * speed + 0.4 * (dx - lastDx) / (now - lastAt); lastAt = now; lastDx = dx; }
                 Left = startLeft + (dx > 0 ? dx : dx * 0.25);
                 Opacity = Math.Max(0.15, 1 - Math.Max(0, dx) / 260);
             };
@@ -791,11 +797,13 @@ namespace Glass
                 ReleaseMouseCapture();
                 e.Handled = true; // (not a click)
                 var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-                if (Left - startLeft > 90)
+                if (Environment.TickCount - lastAt > 80) speed = 0; // (held still before letting go: not a flick)
+                if (Left - startLeft > 90 || speed > 0.5)
                 {
                     closing = true;
                     shown.Remove(this);
-                    var away = new DoubleAnimation(SystemParameters.PrimaryScreenWidth + 10, Motion.T("banner", 180)) { EasingFunction = ease };
+                    double rest = SystemParameters.PrimaryScreenWidth + 10 - Left; // flung: it keeps the hand's speed, then eases out
+                    var away = new DoubleAnimation(SystemParameters.PrimaryScreenWidth + 10, Motion.T("banner", Math.Max(120, Math.Min(260, 1.6 * rest / Math.Max(1, speed))))) { EasingFunction = ease };
                     away.Completed += (s2, e2) => { Close(); Restack(); };
                     BeginAnimation(LeftProperty, away);
                     BeginAnimation(OpacityProperty, new DoubleAnimation(0, Motion.T("banner", 180)));
@@ -823,14 +831,28 @@ namespace Glass
             Note x = latest;
             pile.Children.Clear();
             ToastInfo read = info;
-            Border card = Card(x, () => { Toasts.Open(x, read); Dismiss(); }, Dismiss, count, read);
+            Border card = jobKey != null ? JobCard() : Card(x, () => { Toasts.Open(x, read); Dismiss(); }, Dismiss, count, read, true);
             pile.Children.Add(card);
             card.Measure(new Size(Width0, double.PositiveInfinity));
             cardHeight = card.DesiredSize.Height;
-            for (int i = 1; i <= Math.Min(2, count - 1); i++) pile.Children.Add(StackLayer(i, 0));
+            if (count > 1) pile.Children.Add(MorePlate(count - 1));
             pile.Measure(new Size(Width0, double.PositiveInfinity));
             Root.Height = pile.DesiredSize.Height;
             Height = Root.Height + 2 * Shadow;
+        }
+
+        // Under a banner that took in more from its app: "+2 more from this app", a smaller faded plate (it isn't glass: the
+        // glass covers the card only)
+        static Border MorePlate(int more)
+        {
+            var label = Dropdown.Text("+" + more + " more from this app", 11.5, Theme.Secondary, false);
+            label.HorizontalAlignment = HorizontalAlignment.Center;
+            return new Border
+            {
+                Margin = new Thickness(10, 3, 10, 0), Padding = new Thickness(0, 5, 0, 6), CornerRadius = new CornerRadius(12), Child = label,
+                Background = Theme.Light ? LayerLight : Layer, BorderBrush = Theme.Light ? LayerRimLight : LayerRim, BorderThickness = new Thickness(0.5),
+                RenderTransform = new ScaleTransform(0.94, 0.94), RenderTransformOrigin = new Point(0.5, 0), Opacity = 0.8
+            };
         }
 
         // The i-th thin layer peeking out under a stack's card (inset: the card's own side margin)
@@ -854,6 +876,101 @@ namespace Glass
             Restack();
         }
 
+        // ---- Live progress: a download from a browser or FDM, an Explorer copy. One banner per job, updated in place (the bar
+        // grows with a transform, no layout); it stays up while the job runs (a swipe sends it away for good), then says
+        // "Done" and goes 3 s later. Game launchers' downloads (Steam, Epic, Store) don't pop up: they run for hours.
+        static readonly HashSet<string> jobsSeen = new HashSet<string>(); // popped (or swiped away) for this run of the job: cleared when it ends
+        readonly string jobKey;
+        bool jobRunning;
+        ScaleTransform jobBar;
+        TextBlock jobName, jobPct;
+        readonly string jobGlyph;
+
+        internal static void WatchProgress()
+        {
+            Downloads.Changed += () =>
+            {
+                foreach (Downloads.Item d in Downloads.List)
+                    if (d.Source == "Browser" || d.Source == "Firefox" || d.Source == "FDM") Job("dl:" + d.Key, d.Name, "\uE896", d.Frac, d.Finished);
+                // gone from the list while still running: cancelled (a finished one says Done first, then leaves a few seconds later)
+                foreach (Banner b in shown.ToArray())
+                    if (b.jobRunning && b.jobKey.StartsWith("dl:") && !Downloads.List.Any(d => "dl:" + d.Key == b.jobKey)) b.Stopped();
+                jobsSeen.RemoveWhere(k => k.StartsWith("dl:") && !Downloads.List.Any(d => "dl:" + d.Key == k)); // (a re-download of the same file pops again)
+            };
+            Copies.Changed += () => Job("copy", Copies.Count > 1 ? "Copying files (" + Copies.Count + ")" : "Copying files", "\uE8C8", Copies.Percent / 100.0, !Copies.Active);
+        }
+
+        static void Job(string key, string name, string glyph, double frac, bool done)
+        {
+            if (done) jobsSeen.Remove(key); // (the next copy, or the same download again, pops its own banner)
+            Banner b = shown.Find(y => y.jobKey == key && !y.closing);
+            if (b == null)
+            {
+                if (done || jobsSeen.Contains(key) || Notify.Dnd || Glass.Focus.GameHold() != null) return;
+                if (jobsSeen.Count > 200) jobsSeen.Clear();
+                jobsSeen.Add(key);
+                Banner oldest;
+                while (shown.Count >= 3 && (oldest = shown.Find(y => !y.typing)) != null) oldest.Dismiss();
+                b = new Banner(new Note { App = "Glass", Title = name, When = DateTime.Now }, key, glyph);
+                shown.Add(b);
+                b.Show();
+                Restack();
+            }
+            b.Progress(name, frac, done);
+        }
+
+        Border JobCard()
+        {
+            var glyph = Dropdown.Glyph(jobGlyph ?? "\uE896", 16, Brushes.White);
+            glyph.HorizontalAlignment = HorizontalAlignment.Center;
+            glyph.VerticalAlignment = VerticalAlignment.Center;
+            var icon = new Border { Width = 34, Height = 34, CornerRadius = new CornerRadius(8), Background = Theme.Accent, Child = glyph, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(icon, System.Windows.Controls.Dock.Left);
+            jobName = Dropdown.Text(latest.Title, 13.5, Theme.Primary, true);
+            jobName.TextTrimming = TextTrimming.CharacterEllipsis;
+            jobPct = Dropdown.Text("", 11.5, Theme.Secondary, false);
+            jobPct.Margin = new Thickness(8, 1, 0, 0);
+            DockPanel.SetDock(jobPct, System.Windows.Controls.Dock.Right);
+            var head = new DockPanel();
+            head.Children.Add(jobPct);
+            head.Children.Add(jobName);
+            jobBar = new ScaleTransform(0, 1);
+            var bar = new Grid { Height = 4, Margin = new Thickness(0, 9, 0, 2) };
+            bar.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Theme.Fill });
+            bar.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Theme.Accent, RenderTransform = jobBar });
+            var col = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            col.Children.Add(head);
+            col.Children.Add(bar);
+            var dp = new DockPanel();
+            dp.Children.Add(icon);
+            dp.Children.Add(col);
+            var card = new Border { Padding = new Thickness(14, 12, 14, 12), CornerRadius = new CornerRadius(16), Background = Brushes.Transparent, Child = dp, Cursor = Cursors.Hand };
+            card.MouseLeftButtonUp += (s, e) => { if (jobKey.StartsWith("dl:")) Catalog.Open(Stack.Folder); Dismiss(); };
+            return card;
+        }
+
+        void Progress(string name, double frac, bool done)
+        {
+            if (jobBar == null || closing) return;
+            if (name != null) jobName.Text = name;
+            double to = done ? 1 : frac >= 0 ? frac : 0;
+            jobPct.Text = done ? "Done" : frac >= 0 ? (int)Math.Round(frac * 100) + "%" : "";
+            // the bar grows to the new value (updates come every ~2 s: it glides instead of jumping)
+            var grow = new DoubleAnimation(to, TimeSpan.FromMilliseconds(Motion.On("banner") ? 600 : 0)) { EasingFunction = Motion.Decelerate };
+            jobBar.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+            jobRunning = !done;
+            if (done) { life.Interval = TimeSpan.FromSeconds(3); life.Stop(); life.Start(); }
+        }
+
+        // Cancelled: says so, the bar stays where it got to, gone 3 s later
+        void Stopped()
+        {
+            if (jobBar == null || closing) return;
+            jobPct.Text = "Stopped";
+            jobRunning = false;
+            life.Interval = TimeSpan.FromSeconds(3); life.Stop(); life.Start();
+        }
+
         // a call or alarm stays up (a minute at most: a missed call's banner isn't left forever); the rest 6 s
         void KeepUp() { life.Interval = TimeSpan.FromSeconds(info != null && info.Sticky ? 60 : Settings.Num("banner_secs", 6)); } // (Settings > Notifications: 4, 6 or 10 s)
 
@@ -869,22 +986,24 @@ namespace Glass
         }
 
         // The card's reply box: Enter sends it to the app (if the app won't take it, the chat opens with it copied), Esc closes
-        static FrameworkElement ReplyBox(Note x, ToastButton send, Action close)
+        static FrameworkElement ReplyBox(Note x, ToastButton send, Action close, bool focus = true)
         {
             var box = new TextBox { FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Primary, CaretBrush = Theme.Primary, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0, 1, 0, 2), MaxLength = 2000, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, MaxHeight = 80, VerticalAlignment = VerticalAlignment.Center };
-            var hint = Dropdown.Text("Reply to " + x.App + "…", 13, Theme.Secondary, false);
+            var hint = Dropdown.Text("Reply\u2026", 13, Theme.Secondary, false);
             hint.IsHitTestVisible = false;
             hint.VerticalAlignment = VerticalAlignment.Center;
             var field = new Grid();
             field.Children.Add(hint);
             field.Children.Add(box);
-            var sendLabel = Dropdown.Text("Send", 12.5, Theme.Primary, true);
-            var sendButton = Theme.Hover(new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(9, 3, 9, 4), Margin = new Thickness(8, 0, 0, 0), Child = sendLabel, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center }, Theme.Fill);
+            var arrow = Dropdown.Glyph("\uE724", 11, Brushes.White); // Send
+            arrow.HorizontalAlignment = HorizontalAlignment.Center;
+            arrow.VerticalAlignment = VerticalAlignment.Center;
+            var sendButton = new Border { Width = 26, Height = 26, CornerRadius = new CornerRadius(13), Background = Theme.Accent, Margin = new Thickness(8, 0, 0, 0), Child = arrow, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center, ToolTip = "Send" };
             DockPanel.SetDock(sendButton, System.Windows.Controls.Dock.Right);
             var row = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
             row.Children.Add(sendButton);
             row.Children.Add(field);
-            var frame = new Border { CornerRadius = new CornerRadius(9), Background = Theme.Fill, Padding = new Thickness(10, 5, 5, 5), Margin = new Thickness(0, 8, 0, 0), Child = row };
+            var frame = new Border { CornerRadius = new CornerRadius(17), Background = Theme.Fill, Padding = new Thickness(12, 4, 4, 4), Margin = new Thickness(0, 8, 0, 0), Child = row, Cursor = Cursors.IBeam };
             row.Margin = new Thickness(0);
             Action submit = () =>
             {
@@ -903,7 +1022,13 @@ namespace Glass
             };
             sendButton.MouseLeftButtonUp += (s, e) => { e.Handled = true; submit(); };
             frame.MouseLeftButtonUp += (s, e) => e.Handled = true; // (typing in it isn't a click on the card: that opens the app)
-            frame.Loaded += (s, e) => box.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => { box.Focus(); Keyboard.Focus(box); }));
+            Action take = () => box.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => { box.Focus(); Keyboard.Focus(box); }));
+            if (focus) frame.Loaded += (s, e) => take();
+            else frame.PreviewMouseLeftButtonDown += (s, e) => // a banner's field: the first click takes the keyboard (banners never do by themselves)
+            {
+                var banner = Window.GetWindow(frame) as Banner;
+                if (banner != null && !banner.typing) { banner.Typing(); take(); }
+            };
             return frame;
         }
 
@@ -933,9 +1058,11 @@ namespace Glass
         // The card inside a banner and in Notification Center. count > 1: a stack (several from this app in a row): "3 new"
         // next to the app name. toast: its buttons (Answer / Decline, Mark as read…) go under the message; each does what
         // Windows' own would
-        public static Border Card(Note x, Action open, Action close, int count = 1, ToastInfo toast = null)
+        // banner: the v2 banner look (the sender / title in bold with the time beside it, a 2-line preview, the reply field
+        // in the card, at most 2 buttons); Notification Center keeps the app name line above
+        public static Border Card(Note x, Action open, Action close, int count = 1, ToastInfo toast = null, bool banner = false)
         {
-            var app = new Image { Width = 34, Height = 34 };
+            var app = new Image { Width = 34, Height = 34, Clip = new RectangleGeometry(new Rect(0, 0, 34, 34), 8, 8) }; // (a rounded square)
             RenderOptions.SetBitmapScalingMode(app, BitmapScalingMode.HighQuality);
             app.Source = AppIcon(x);
             var icon = new Grid { Width = 34, Height = 34, Margin = new Thickness(0, 2, 12, 0), VerticalAlignment = VerticalAlignment.Top };
@@ -962,16 +1089,33 @@ namespace Glass
             right.Children.Add(actions);
             DockPanel.SetDock(right, System.Windows.Controls.Dock.Right);
             head.Children.Add(right);
-            head.Children.Add(Dropdown.Text(count > 1 ? x.App + "  ·  " + count + " new" : x.App, 11.5, Theme.Secondary, false));
             var text = new StackPanel();
             text.Children.Add(head);
-            // Long titles and messages wrap (title up to 2 lines, message up to 3) instead of running off as one line
             bool preview = Settings.Get("notify_preview", "always") != "never"; // (Settings > Notifications: off shows only the app)
-            text.Children.Add(Lines(Dropdown.Text(preview ? x.Title : "Notification", 13.5, Theme.Primary, true), 18, 2));
-            if (preview && !string.IsNullOrEmpty(x.Body)) text.Children.Add(Lines(Dropdown.Text(x.Body, 13, Theme.Primary, false), 17.5, 3));
+            if (banner)
+            {
+                // the sender (or title) in bold with "now" beside it, then a 2-line preview
+                actions.Visibility = Visibility.Collapsed;
+                time.Margin = new Thickness(8, 1, 0, 0);
+                var who = Dropdown.Text(preview && !string.IsNullOrEmpty(x.Title) ? x.Title : x.App, 13.5, Theme.Primary, true);
+                who.TextTrimming = TextTrimming.CharacterEllipsis;
+                head.Children.Add(who);
+                string line = preview ? x.Body : "Notification";
+                if (!string.IsNullOrEmpty(line)) text.Children.Add(Lines(Dropdown.Text(line, 13, Theme.Primary, false), 17.5, 2));
+            }
+            else
+            {
+                head.Children.Add(Dropdown.Text(count > 1 ? x.App + "  ·  " + count + " new" : x.App, 11.5, Theme.Secondary, false));
+                // Long titles and messages wrap (title up to 2 lines, message up to 3) instead of running off as one line
+                text.Children.Add(Lines(Dropdown.Text(preview ? x.Title : "Notification", 13.5, Theme.Primary, true), 18, 2));
+                if (preview && !string.IsNullOrEmpty(x.Body)) text.Children.Add(Lines(Dropdown.Text(x.Body, 13, Theme.Primary, false), 17.5, 3));
+            }
             var runnable = toast == null ? null : toast.Buttons.FindAll(b => Toasts.CanRun(x.Aumid, b.Args, b.Activation));
             ToastButton send = toast != null && toast.Reply != null && Toasts.CanRun(x.Aumid, toast.Reply.Args, toast.Reply.Activation) ? toast.Reply : null;
-            if (send != null || (runnable != null && runnable.Count > 0))
+            bool field = banner && send != null; // a banner shows the reply field itself (its first click takes the keyboard)
+            if (field) text.Children.Add(ReplyBox(x, send, close, false));
+            else if (banner && runnable != null && runnable.Count > 2) runnable = runnable.GetRange(0, 2);
+            if (!field && (send != null || (runnable != null && runnable.Count > 0)))
             {
                 var buttons = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1, Margin = new Thickness(0, 8, 0, 0) };
                 if (send != null) // Reply: a box in the card, under the message; the text goes to the app as if typed in Windows' own notification
@@ -984,8 +1128,8 @@ namespace Glass
                         e.Handled = true;
                         buttons.Visibility = Visibility.Collapsed;
                         text.Children.Add(ReplyBox(x, send, close));
-                        var banner = Window.GetWindow(button) as Banner;
-                        if (banner != null) banner.Typing(); else { Window w = Window.GetWindow(button); if (w != null) w.Activate(); }
+                        var up = Window.GetWindow(button) as Banner;
+                        if (up != null) up.Typing(); else { Window w = Window.GetWindow(button); if (w != null) w.Activate(); }
                     };
                     buttons.Children.Add(button);
                 }
@@ -1016,8 +1160,8 @@ namespace Glass
             x1.MouseLeftButtonUp += (s, e) => { close(); e.Handled = true; };
             grid.Children.Add(x1);
             var card = new Border { Padding = new Thickness(14, 12, 14, 12), CornerRadius = new CornerRadius(16), Background = Brushes.Transparent, Child = grid, Cursor = Cursors.Hand };
-            card.MouseEnter += (s, e) => { x1.Opacity = 1; actions.Visibility = Visibility.Visible; time.Visibility = Visibility.Hidden; };
-            card.MouseLeave += (s, e) => { x1.Opacity = 0; actions.Visibility = Visibility.Collapsed; time.Visibility = Visibility.Visible; };
+            card.MouseEnter += (s, e) => { x1.Opacity = 1; if (banner) return; actions.Visibility = Visibility.Visible; time.Visibility = Visibility.Hidden; };
+            card.MouseLeave += (s, e) => { x1.Opacity = 0; if (banner) return; actions.Visibility = Visibility.Collapsed; time.Visibility = Visibility.Visible; };
             card.MouseLeftButtonUp += (s, e) => open();
             return card;
         }

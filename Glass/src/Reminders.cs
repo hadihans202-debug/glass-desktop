@@ -10,6 +10,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
@@ -94,49 +95,96 @@ namespace Glass
         string Shown() { return string.Join("|", list.Select(r => r.Text + "~" + r.Told + "~" + (r.Due == DateTime.MinValue ? "" : When(r.Due) + (r.Due <= DateTime.Now)))); }
         void Relabel() { if (Shown() != shown) Build(); }
 
+        // v3: an orange header with the count, tick circles, "+ New". Rows keep their reminder as Tag, so a ticked one
+        // leaving lets the others glide up (FLIP, Flip.cs) instead of jumping
         void Build()
         {
             shown = Shown();
             Body.Children.Clear();
-            Body.Children.Add(Header("Reminders"));
+            var head = new DockPanel { Margin = new Thickness(0, -2, 0, 8), Tag = "head" };
+            var count = Text(list.Count.ToString(CultureInfo.CurrentCulture), 22, Orange, FontWeights.Bold);
+            count.Margin = new Thickness(0, -4, 0, -4);
+            DockPanel.SetDock(count, System.Windows.Controls.Dock.Right);
+            head.Children.Add(count);
+            head.Children.Add(Text("Reminders", 15, Orange, FontWeights.Bold));
+            Body.Children.Add(head);
             foreach (Reminder r in list.OrderBy(r => r.Due == DateTime.MinValue ? DateTime.MaxValue : r.Due).Take(8)) Body.Children.Add(Row(r));
-            if (list.Count > 8) Body.Children.Add(Text("+" + (list.Count - 8) + " more", 12, Theme.Secondary, FontWeights.Normal));
-            var add = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, list.Count > 0 ? 6 : 0, 0, 0), Background = Brushes.Transparent, Cursor = Cursors.Hand };
-            add.Children.Add(Glyph("", 13, Orange));
-            var t = Text("New Reminder", 13, Orange, FontWeights.SemiBold);
-            t.Margin = new Thickness(9, 0, 0, 0);
+            if (list.Count > 8) { var more = Text("+" + (list.Count - 8) + " more", 12, Theme.Secondary, FontWeights.Normal); more.Tag = "more"; Body.Children.Add(more); }
+            var add = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, list.Count > 0 ? 4 : 0, 0, 0), Background = Brushes.Transparent, Cursor = Cursors.Hand, HorizontalAlignment = HorizontalAlignment.Left, Tag = "add" };
+            add.Children.Add(Glyph("\uE710", 12, Orange));
+            var t = Text("New", 13, Orange, FontWeights.SemiBold);
+            t.Margin = new Thickness(7, 0, 0, 0);
             add.Children.Add(t);
             add.MouseLeftButtonDown += (s, e) => { e.Handled = true; Ask(); };
             Body.Children.Add(add);
         }
 
+        IEnumerable<FrameworkElement> Parts() { return Body.Children.OfType<FrameworkElement>().Where(x => x.Tag != null); }
+
+        // Gone from the list: the rest glide to their new places
+        void Drop(Reminder r)
+        {
+            var before = Flip.Places(Body, Parts());
+            list.Remove(r);
+            ReminderClock.Save();
+            Build();
+            if (Motion.On("widgets")) Flip.Glide(Body, Parts(), before, Motion.Ms("widgets", 300), false);
+        }
+
         FrameworkElement Row(Reminder r)
         {
-            var circle = new Ellipse { Width = 17, Height = 17, Stroke = Theme.Secondary, StrokeThickness = 1.5, Fill = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1, 10, 0), Cursor = Cursors.Hand };
+            // the tick circle: a ring; ticked, an orange disc grows in with a white tick
+            var circle = new Grid { Width = 18, Height = 18, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1, 10, 0), Cursor = Cursors.Hand, Background = Brushes.Transparent };
+            circle.Children.Add(new Ellipse { Stroke = Theme.Secondary, StrokeThickness = 1.5 });
+            var disc = new Grid { Opacity = 0, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new ScaleTransform(0.4, 0.4) };
+            disc.Children.Add(new Ellipse { Fill = Orange });
+            var tick = Glyph("\uE73E", 10, Brushes.White);
+            tick.HorizontalAlignment = HorizontalAlignment.Center;
+            disc.Children.Add(tick);
+            circle.Children.Add(disc);
             var text = new StackPanel();
             var title = Text(r.Text, 13.5, Theme.Primary, FontWeights.Normal);
             title.TextWrapping = TextWrapping.Wrap;
             title.MaxHeight = 38;
             text.Children.Add(title);
             if (r.Due != DateTime.MinValue) text.Children.Add(Text(When(r.Due), 11.5, r.Due <= DateTime.Now ? Late : Theme.Secondary, FontWeights.Normal));
-            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 8), Tag = r };
             DockPanel.SetDock(circle, System.Windows.Controls.Dock.Left);
             row.Children.Add(circle);
             row.Children.Add(text);
             // Tick it off: the circle fills, then it leaves the list
+            bool ticked = false;
             circle.MouseLeftButtonDown += (s, e) =>
             {
                 e.Handled = true;
-                circle.Fill = Orange; circle.Stroke = Orange;
+                if (ticked) return;
+                ticked = true;
                 title.Foreground = Theme.Secondary;
-                var later = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
-                later.Tick += (s2, e2) => { later.Stop(); list.Remove(r); ReminderClock.Save(); Build(); };
+                int ms = Motion.On("widgets") ? Motion.Ms("widgets", 260) : 0;
+                if (ms > 0)
+                {
+                    var grow = new DoubleAnimation(0.4, 1, TimeSpan.FromMilliseconds(ms)) { EasingFunction = new BackEase { Amplitude = 0.5, EasingMode = EasingMode.EaseOut } };
+                    ((ScaleTransform)disc.RenderTransform).BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+                    ((ScaleTransform)disc.RenderTransform).BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+                    disc.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(ms * 0.6)));
+                }
+                else { disc.Opacity = 1; disc.RenderTransform = null; }
+                // a moment to see it ticked, then the row fades and the rest glide up
+                var later = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
+                later.Tick += (s2, e2) =>
+                {
+                    later.Stop();
+                    if (ms <= 0) { Drop(r); return; }
+                    var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(160));
+                    fade.Completed += (s3, e3) => Drop(r);
+                    row.BeginAnimation(OpacityProperty, fade);
+                };
                 later.Start();
             };
             row.MouseRightButtonUp += (s, e) =>
             {
                 e.Handled = true;
-                MenuAtCursor(new List<GlassMenu.Row> { new GlassMenu.Row("Delete", () => { list.Remove(r); ReminderClock.Save(); Build(); }), new GlassMenu.Row("New Reminder…", Ask) });
+                MenuAtCursor(new List<GlassMenu.Row> { new GlassMenu.Row("Delete", () => Drop(r)), new GlassMenu.Row("New Reminder…", Ask) });
             };
             return row;
         }

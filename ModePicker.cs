@@ -3431,6 +3431,7 @@ class RogForm : Form
     string skinKey;
     int targetY;
     bool closing, sliding;
+    protected virtual int RiseDirection { get { return 1; } } // 1: rises in from below, -1: drops in from above
 
     public RogForm(bool takesFocus)
     {
@@ -3509,7 +3510,7 @@ class RogForm : Form
         targetY = Top;
         if (!Motion.On("popups")) { Opacity = 1; Show(); if (takesFocus) Activate(); return; }
         bool rich = Motion.Rich("popups");
-        int rise = Ui.S(rich ? 12 : 18);
+        int rise = Ui.S(rich ? 12 : 18) * RiseDirection;
         Top = targetY + rise;
         sliding = true;
         Show();
@@ -3628,9 +3629,42 @@ class HoverControl : Control
     }
 }
 
+// App icons read from the exe off the UI thread and kept (a null icon: not read yet, or it has none)
+static class AppIcons
+{
+    static readonly Dictionary<string, Bitmap> cache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, List<Control>> waiting = new Dictionary<string, List<Control>>(StringComparer.OrdinalIgnoreCase);
+
+    public static bool Done(string path) { lock (cache) return cache.ContainsKey(path); }
+
+    public static Bitmap Get(string path, Control owner)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        lock (cache)
+        {
+            Bitmap b;
+            if (cache.TryGetValue(path, out b)) return b;
+            List<Control> list;
+            if (waiting.TryGetValue(path, out list)) { list.Add(owner); return null; }
+            waiting[path] = new List<Control> { owner };
+        }
+        Bg.Run(() =>
+        {
+            Bitmap bmp = null;
+            try { using (Icon ic = Icon.ExtractAssociatedIcon(path)) if (ic != null) bmp = ic.ToBitmap(); } catch { }
+            List<Control> owners;
+            lock (cache) { cache[path] = bmp; owners = waiting[path]; waiting.Remove(path); }
+            Bg.Post(() => { foreach (Control c in owners) if (!c.IsDisposed) c.Invalidate(); });
+        });
+        return null;
+    }
+}
+
 class Choice
 {
     public string Glyph, Title, Desc;
+    public string Path;      // an app's exe: its real icon is shown instead of the glyph
+    public string Trail;     // a small round button glyph at the right end of the row
     public bool IsCurrent;   // the mode that is already active
     public string Estimate;  // battery time left in this mode, or null
     public Action Run;
@@ -3657,7 +3691,22 @@ class OptionRow : HoverControl
         Graphics g = e.Graphics;
         PaintCard(g, false, Ui.S(14));
         int c = Ui.S(36);
-        Ui.Circle(g, new Rectangle(Ui.S(12), (Height - c) / 2, c, c), choice.Glyph, Ui.Icon, choice.IsCurrent, Hover);
+        var circle = new Rectangle(Ui.S(12), (Height - c) / 2, c, c);
+        Bitmap app = choice.Path != null ? AppIcons.Get(choice.Path, this) : null;
+        if (app != null)
+        {
+            var old = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(app, Rectangle.Inflate(circle, -Ui.S(3), -Ui.S(3)));
+            g.InterpolationMode = old;
+        }
+        else Ui.Circle(g, circle, choice.Path != null && !AppIcons.Done(choice.Path) ? "" : choice.Glyph, Ui.Icon, choice.IsCurrent, Hover); // (while the icon loads: a plain circle)
+        if (choice.Trail != null)
+        {
+            var end = new Rectangle(Width - Ui.S(14) - Ui.S(26), (Height - Ui.S(26)) / 2, Ui.S(26), Ui.S(26));
+            Ui.FillRound(g, end, end.Height / 2, Hover ? Ui.CardOn : Ui.Card, true);
+            Ui.DrawText(g, choice.Trail, Ui.SmallIcon, Hover ? Ui.Text : Ui.Muted, end, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
 
         int tx = Ui.S(60), keyBox = Ui.S(22), keyLeft = Width - Ui.S(14) - keyBox, textRight = keyLeft - Ui.S(10);
         if (choice.Estimate != null)
@@ -3730,26 +3779,6 @@ class ModeRow : HoverControl
 }
 
 // Small icon-only button (USB-C charging in popups); its description shows in the footer on hover
-class ChipButton : HoverControl
-{
-    readonly Choice choice;
-    public event EventHandler HoverChanged;
-    public bool Hovered { get { return Hover; } }
-
-    public ChipButton(Choice choice) { this.choice = choice; }
-
-    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (HoverChanged != null) HoverChanged(this, EventArgs.Empty); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (HoverChanged != null) HoverChanged(this, EventArgs.Empty); }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        Graphics g = e.Graphics;
-        Ui.FillRound(g, ClientRectangle, Ui.S(8), Hover ? Ui.CardOn : Ui.Card, true);
-        Ui.DrawText(g, choice.Glyph, Ui.SmallIcon, Hover ? Ui.Text : Ui.Muted, new Rectangle(0, 0, Width, Height),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-    }
-}
-
 class IconButton : HoverControl
 {
     readonly string glyph;
@@ -3776,7 +3805,9 @@ class PlanHero : HoverControl
     int shown, prev = -1, hover = -1, statusHover = -1;
     double swap = 1, headX, tailX, headFrom, tailFrom, t, dur; // the blob: head leads, tail follows a moment later
     bool liquid;
-    bool placed, tag, picked; // tag: show "Active" (a plan is the current one, or one was just picked)
+    bool placed, tag;
+    string pendingTitle;   // the plan just picked, until G-Helper's config shows it (or 10 s): Sync must not bounce the card back to the old plan
+    DateTime pendingUntil; // tag: show "Active" (a plan is the current one, or one was just picked)
     Color from, to;
 
     public PlanHero(Choice[] choices)
@@ -3789,6 +3820,7 @@ class PlanHero : HoverControl
 
     bool running;
     public bool Busy { get { return running; } }
+    public int Shown { get { return shown; } }
 
     // --render self-check: with no plan current the shown one can be picked, and only one pick per card goes through
     public static string SelfCheck()
@@ -3801,7 +3833,18 @@ class PlanHero : HoverControl
             h.Select(0, true); // before the fix this returned early (shown == 0) and the next pick got through as "B"
             h.Select(1, true);
         }
-        return got == "A" ? "PASS Plan card (nothing current: the shown plan can be picked; a second quick pick is ignored)" : "FAIL Plan card: picked \"" + got + "\", expected \"A\"";
+        // a pick in the panel: the old plan still reads as current for a moment, the card must not bounce back; it lets go once the config shows the pick
+        string bounce = "";
+        using (var h = new PlanHero(new[] { new Choice("", "A", "", true, () => { }), new Choice("", "B", "", false, () => { }) }))
+        {
+            h.Picked += c => bounce += c.Title;
+            h.Select(1, true);
+            h.Sync(new[] { new Choice("", "A", "", true, () => { }), new Choice("", "B", "", false, () => { }) });
+            if (h.Shown != 1) bounce += "!bounced";
+            h.Sync(new[] { new Choice("", "A", "", false, () => { }), new Choice("", "B", "", true, () => { }) });
+            h.Select(0, true);
+        }
+        return got == "A" && bounce == "BA" ? "PASS Plan card (nothing current: the shown plan can be picked; a quick second pick is ignored; the card does not bounce back before the config catches up)" : "FAIL Plan card: picked \"" + got + "\" / \"" + bounce + "\"";
     }
 
     // G-Helper's name for a plan, for its colour
@@ -3817,7 +3860,7 @@ class PlanHero : HoverControl
         }
     }
 
-    static Color TintOf(Choice c) { return Ui.ModeColor(KeyOf(c)); }
+    internal static Color TintOf(Choice c) { return Ui.ModeColor(KeyOf(c)); }
 
     // The two short facts under a plan's name
     static string[] Facts(Choice c)
@@ -3842,6 +3885,9 @@ class PlanHero : HoverControl
         for (int i = 0; i < now.Length; i++) items[i].IsCurrent = now[i].IsCurrent;
         int cur = items.FindIndex(c => c.IsCurrent);
         if (cur >= 0) tag = true;
+        // the switch takes a moment to reach G-Helper's config: until it shows the picked plan the card stays on it
+        if (pendingTitle != null && (DateTime.UtcNow >= pendingUntil || (cur >= 0 && items[cur].Title == pendingTitle))) pendingTitle = null;
+        if (pendingTitle != null) return true;
         if (cur >= 0 && cur != shown && !Busy) Select(cur, false);
         return true;
     }
@@ -3883,7 +3929,12 @@ class PlanHero : HoverControl
     public void Select(int i, bool fire)
     {
         if ((i == shown && tag) || i < 0 || i >= items.Count) return; // tag is false only while no plan is current: then the shown one can still be picked
-        if (fire) { if (picked) return; picked = true; } // one switch per card: both callers close after a pick
+        if (fire)
+        {
+            if (pendingTitle != null && DateTime.UtcNow < pendingUntil) return; // one switch at a time
+            pendingTitle = items[i].Title;
+            pendingUntil = DateTime.UtcNow.AddSeconds(10);
+        }
         from = Tint();
         tag = true;
         prev = shown;
@@ -4039,102 +4090,401 @@ class PlanHero : HoverControl
     }
 }
 
+// The plug / unplug popup's plans: side-by-side tiles (coloured icon, name, estimated battery time with that plan, RTX state).
+// The current plan is a blue blob behind its tile; picking another slides it across with the same liquid motion as the plan card.
+class PlanTiles : HoverControl
+{
+    static readonly Color Blue = Color.FromArgb(255, 59, 130, 246);
+    readonly List<Choice> items;
+    public string Caption, LastTitle;   // the line above the tiles; the plan picked last time in this power state
+    public event Action<Choice> Picked;
+    int shown, hover = -1;
+    double headX, tailX, headFrom, tailFrom, t, dur;
+    bool running, liquid, tag, placed;
+
+    public PlanTiles(Choice[] choices)
+    {
+        items = new List<Choice>(choices);
+        shown = Math.Max(0, items.FindIndex(c => c.IsCurrent));
+        tag = items.Exists(c => c.IsCurrent);
+    }
+
+    public bool Busy { get { return running; } }
+
+    int Gap { get { return Ui.S(8); } }
+    int Head { get { return Ui.S(24); } }
+    int TileW { get { return (Width - (items.Count - 1) * Gap) / Math.Max(1, items.Count); } }
+    Rectangle Tile(int i) { return new Rectangle(i * (TileW + Gap), Head, TileW, Height - Head); }
+
+    int TileAt(Point p)
+    {
+        for (int i = 0; i < items.Count; i++) if (Tile(i).Contains(p)) return i;
+        return -1;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        int h = TileAt(e.Location);
+        if (h != hover) { hover = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { hover = -1; Invalidate(); base.OnMouseLeave(e); }
+
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        int i = e.Button == MouseButtons.Left ? TileAt(e.Location) : -1;
+        if (i >= 0) Select(i, true);
+        base.OnMouseClick(e);
+    }
+
+    public void Select(int i, bool fire)
+    {
+        if (i < 0 || i >= items.Count || (i == shown && tag)) return;
+        shown = i;
+        tag = true;
+        if (!Motion.On("plan")) { headX = tailX = Tile(i).X; Invalidate(); }
+        else
+        {
+            liquid = Motion.Rich("plan");
+            dur = Motion.Dur("plan", liquid ? 450 : 200);
+            headFrom = headX; tailFrom = tailX;
+            t = 0;
+            if (!running) { running = true; Motion.Add(dt => { if (IsDisposed) { running = false; return false; } Step(dt); return running; }); }
+        }
+        if (fire && Picked != null) Picked(items[i]);
+    }
+
+    // Same motion as the plan card: the head runs the Standard curve, the tail starts a fifth later
+    void Step(double dt)
+    {
+        t += dt;
+        double p = Math.Min(1, t / dur), target = Tile(shown).X;
+        if (liquid)
+        {
+            headX = headFrom + (target - headFrom) * Motion.Out(p);
+            tailX = tailFrom + (target - tailFrom) * Motion.Out(Math.Max(0, (p - 0.2) / 0.8));
+        }
+        else headX = tailX = target;
+        if (p >= 1) { headX = tailX = target; running = false; }
+        Invalidate();
+    }
+
+    static string Label(Choice c) { return c.Title == "Gaming on battery" ? "Gaming" : c.Title == "Low-power charging" ? "Low power" : c.Title; }
+
+    static string Rtx(Choice c)
+    {
+        switch (c.Title)
+        {
+            case "Silent": case "Max Battery": case "Low-power charging": return "RTX off";
+            case "Work": return "RTX idle";
+            default: return "RTX on";
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        if (!placed) { headX = tailX = Tile(shown).X; placed = true; }
+        if (Caption != null) Ui.DrawText(g, Caption, Ui.Overline, Ui.Muted, new Rectangle(Ui.S(4), 0, Width, Ui.S(18)), TextFormatFlags.Top);
+        for (int i = 0; i < items.Count; i++) Ui.FillRound(g, Tile(i), Ui.S(18), i == hover ? Ui.CardHover : Ui.Card, true);
+        int tw = TileW;
+        if (tag)
+        {
+            double left = Math.Min(headX, tailX), right = Math.Max(headX, tailX) + tw;
+            int full = Height - Head, bh = (int)(full * (1 - 0.06 * Math.Min(1, Math.Abs(headX - tailX) / tw)));
+            var blob = new Rectangle((int)left, Head + (full - bh) / 2, (int)(right - left), bh);
+            Ui.FillRound(g, blob, Ui.S(18), Blue, false);
+        }
+        for (int i = 0; i < items.Count; i++)
+        {
+            Choice c = items[i];
+            Rectangle r = Tile(i);
+            bool on = tag && Math.Abs(r.X - headX) < (tw + Gap) / 2.0;
+            int d = Ui.S(44);
+            var disc = new Rectangle(r.X + (r.Width - d) / 2, r.Y + Ui.S(12), d, d);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(PlanHero.TintOf(c))) g.FillEllipse(b, disc);
+            if (on) using (var ring = new Pen(Color.FromArgb(220, 255, 255, 255), Ui.S(2))) g.DrawEllipse(ring, Rectangle.Inflate(disc, Ui.S(3), Ui.S(3)));
+            g.SmoothingMode = SmoothingMode.None;
+            Ui.DrawText(g, c.Glyph, Ui.Icon, Color.White, disc, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            Ui.DrawText(g, Label(c), Ui.MenuBold, Color.White, new Rectangle(r.X, r.Y + Ui.S(64), r.Width, Ui.S(20)), TextFormatFlags.HorizontalCenter | TextFormatFlags.Top);
+            Ui.DrawText(g, c.Estimate ?? "–", Ui.RowTitle, Color.White, new Rectangle(r.X, r.Y + Ui.S(86), r.Width, Ui.S(22)), TextFormatFlags.HorizontalCenter | TextFormatFlags.Top);
+            Ui.DrawText(g, Rtx(c), Ui.TileSub, on ? Color.White : Ui.Muted, new Rectangle(r.X, r.Y + Ui.S(108), r.Width, Ui.S(16)), TextFormatFlags.HorizontalCenter | TextFormatFlags.Top);
+            if (!on && LastTitle == c.Title)
+            {
+                int pw = Ui.S(64);
+                var pill = new Rectangle(r.X + (r.Width - pw) / 2, r.Bottom - Ui.S(26), pw, Ui.S(18));
+                Ui.FillRound(g, pill, pill.Height / 2, Ui.CardOn, false);
+                Ui.DrawText(g, "Last time", Ui.TileSub, Ui.Text, pill, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+        }
+    }
+}
+
+// A small pill of text under the tiles (the one-off full charge)
+class TextChip : HoverControl
+{
+    readonly string text;
+    public TextChip(string text) { this.text = text; }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Ui.FillRound(e.Graphics, ClientRectangle, Height / 2, Hover ? Ui.CardHover : Ui.Card, true);
+        Ui.DrawText(e.Graphics, text, Ui.TileSub, Hover ? Ui.Text : Ui.Muted, ClientRectangle, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+    }
+}
+
+// What a popup is about: the colour and icon of its badge, picked from the overline so every popup gets one
+class PopupKind
+{
+    public string Glyph;   // a Segoe Fluent glyph, or "flame" (drawn: the font has none)
+    public Color Color;
+    public PopupKind(string glyph, Color color) { Glyph = glyph; Color = color; }
+
+    static Color C(int r, int g, int b) { return Color.FromArgb(255, r, g, b); }
+
+    public static PopupKind Of(string overline, bool warn)
+    {
+        string o = (overline ?? "").ToUpperInvariant();
+        if (o.StartsWith("BREAK")) return new PopupKind("\uE7B3", C(20, 184, 166));
+        if (o.StartsWith("BATTERY LOW") || o.Contains("BATTERY DRAINING")) return new PopupKind("\uE850", C(239, 68, 68));
+        if (o.StartsWith("RUNNING HOT")) return new PopupKind("flame", C(249, 115, 22));
+        if (o.StartsWith("MEMORY")) return new PopupKind("\uE950", C(139, 92, 246));
+        if (o.StartsWith("HEADPHONES")) return new PopupKind("\uE7F6", C(59, 130, 246));
+        if (o.StartsWith("RESTART")) return new PopupKind("\uE72C", C(34, 197, 94));
+        if (o.StartsWith("LOW DISK")) return new PopupKind("\uEDA2", C(245, 158, 11));
+        if (o.Contains("CALIBRATION") || o.StartsWith("FULL CHARGE")) return new PopupKind("\uE856", C(34, 197, 94));
+        if (o.StartsWith("PLUGGED IN")) return new PopupKind("\uE83E", C(34, 197, 94));
+        if (o.StartsWith("ON BATTERY")) return new PopupKind("\uE851", C(56, 160, 245));
+        return warn ? new PopupKind("\uE7BA", Ui.Amber) : new PopupKind("\uE946", Ui.Accent);
+    }
+
+    // The rounded icon badge
+    public void Draw(Graphics g, Rectangle r)
+    {
+        Ui.FillRound(g, r, Ui.S(14), Color, false);
+        if (Glyph != "flame") { Ui.DrawText(g, Glyph, Ui.Icon, Color.White, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter); return; }
+        SmoothingMode old = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath p = Flame(r, 0.27f, 0.46f, 0.18f, 0.64f)) using (var b = new SolidBrush(Color.White)) g.FillPath(b, p);
+        using (var b = new SolidBrush(Color)) g.FillEllipse(b, r.X + r.Width * 0.42f, r.Y + r.Height * 0.58f, r.Width * 0.16f, r.Height * 0.2f); // its core
+        g.SmoothingMode = old;
+    }
+
+    // A flame: x/y/w/h are the share of the badge it covers
+    static GraphicsPath Flame(Rectangle r, float x, float w, float y, float h)
+    {
+        Func<float, float, PointF> P = (px, py) => new PointF(r.X + r.Width * (x + w * px), r.Y + r.Height * (y + h * py));
+        var path = new GraphicsPath();
+        path.AddBezier(P(0.5f, 0), P(0.56f, 0.3f), P(1f, 0.4f), P(1f, 0.7f));
+        path.AddBezier(P(1f, 0.7f), P(1f, 0.9f), P(0.76f, 1), P(0.5f, 1));
+        path.AddBezier(P(0.5f, 1), P(0.24f, 1), P(0f, 0.9f), P(0f, 0.7f));
+        path.AddBezier(P(0f, 0.7f), P(0f, 0.5f), P(0.12f, 0.38f), P(0.22f, 0.3f));
+        path.AddBezier(P(0.22f, 0.3f), P(0.26f, 0.4f), P(0.3f, 0.44f), P(0.34f, 0.46f));
+        path.AddBezier(P(0.34f, 0.46f), P(0.3f, 0.2f), P(0.4f, 0.08f), P(0.5f, 0));
+        path.CloseFigure();
+        return path;
+    }
+}
+
+// A popup button: the main one filled in the popup's colour, the other plain glass
+class PopupButton : HoverControl
+{
+    readonly string text;
+    readonly Color? fill;
+    public PopupButton(string text, Color? fill) { this.text = text; this.fill = fill; }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        int r = Ui.S(14);
+        if (fill != null)
+        {
+            Color c = fill.Value;
+            if (Hover) c = Color.FromArgb(255, Math.Min(255, c.R + 24), Math.Min(255, c.G + 24), Math.Min(255, c.B + 24));
+            Ui.FillRound(g, ClientRectangle, r, c, false);
+        }
+        else Ui.FillRound(g, ClientRectangle, r, Hover ? Ui.CardOn : Ui.CardHover, true);
+        // grey-scale text: ClearType's colour fringes show on a coloured fill
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (var b = new SolidBrush(fill != null ? Color.White : Ui.Text))
+            g.DrawString(text, Ui.MenuBold, b, new RectangleF(Ui.S(10), 0, Width - Ui.S(20), Height), sf);
+    }
+}
+
+// The popup card: a coloured badge, the overline, a short title and ONE line of context; two buttons side by side (three or more
+// choices fall back to compact rows); a thin line along the bottom edge counts the time down (hovering pauses it).
+// Nothing is laid out while it counts: each tick repaints the few pixels the line moved.
 class PickerForm : RogForm
 {
     public int TimeoutMs = 15000;
-    public string IdleText;      // footer when no row is the active mode, e.g. "Closing" -> "Closing in 12s"
     public Choice TimeoutChoice; // what happens if the countdown runs out (default: nothing)
     public string Group;         // a new popup in the same group replaces this one (e.g. "Cleaning up…" -> "Done")
+    public int RingSeconds;      // > 0: the main button starts a ring countdown of this many seconds first (the break), then runs
     readonly string overline, heading;
     readonly Color? overlineColor; // amber for warnings; otherwise grey
     readonly Choice[] choices;
-    readonly Choice chipChoice;
-    readonly ChipButton chip;
-    readonly string[] stats; // value, label pairs shown in a band under the heading
-    readonly PlanHero hero;  // plan popups: the current plan as a card with every plan as an icon (no rows)
-    string switched;         // after a pick from the hero: what the footer says
-    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 1000 };
-    int elapsedMs;
+    readonly PopupKind kind;
+    readonly PlanTiles hero; // plan popups: every plan as a tile (no buttons)
+    string switched;         // after a pick from the tiles: what the footer says
+    string context;          // the one line under the title
+    Action<Graphics, Rectangle> extra; // a small live part between the text and the buttons (numbers, bars)
+    int extraH;
+    Rectangle extraRect, lineRect, ringRect, footerRect;
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 50 };
+    System.Windows.Forms.Timer closeTimer;
+    static readonly object switchLock = new object();
+    int elapsedMs, lastTick, lastPx = -1, lastSecs = -1, ringStart;
     bool done;
 
-    public PickerForm(string overline, string heading, Choice[] choices, Choice chipChoice) : this(overline, heading, choices, chipChoice, null, null) { }
+    public PickerForm(string overline, string heading, Choice[] choices) : this(overline, heading, choices, null) { }
 
-    public PickerForm(string overline, string heading, Choice[] choices, Choice chipChoice, Color? overlineColor, string[] stats) : base(false)
+    public PickerForm(string overline, string heading, Choice[] choices, Color? overlineColor) : base(false)
     {
         this.overline = overline;
         this.heading = heading;
         this.choices = choices;
-        this.chipChoice = chipChoice;
         this.overlineColor = overlineColor;
-        this.stats = stats;
-
-        int w = Ui.S(420), pad = Ui.S(14), rowH = Ui.S(64), gap = Ui.S(8), top = Ui.S(78) + (stats != null ? Ui.S(58) : 0);
-        int h = top + choices.Length * (rowH + gap) - gap + Ui.S(50);
-        SetShape(new Size(w, h));
-        Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-        Location = new Point(wa.Right - w - Ui.S(16), wa.Bottom - h - Ui.S(16));
-
-        for (int i = 0; i < choices.Length; i++)
-        {
-            Choice c = choices[i];
-            var row = new OptionRow(c, 0) { Bounds = new Rectangle(pad, top + i * (rowH + gap), w - 2 * pad, rowH) };
-            row.Click += (s, e) => Pick(c);
-            Controls.Add(row);
-        }
-        if (chipChoice != null)
-        {
-            chip = new ChipButton(chipChoice) { Bounds = new Rectangle(w - pad - Ui.S(8) - Ui.S(26), h - Ui.S(39), Ui.S(26), Ui.S(26)) };
-            chip.Click += (s, e) => Pick(chipChoice);
-            chip.HoverChanged += (s, e) => Invalidate(new Rectangle(0, h - Ui.S(46), w, Ui.S(46)));
-            Controls.Add(chip);
-        }
-        AddCloseButton();
+        kind = PopupKind.Of(overline, overlineColor != null);
+        BuildCard();
         tick.Tick += OnTick;
         FormClosed += (s, e) => { tick.Stop(); tick.Dispose(); };
     }
 
-    // A plan popup: the hero card instead of one row per plan; picking an icon switches (in the background, so the motion stays smooth)
+    // A plan popup: the tiles instead of buttons; picking a tile switches (in the background, so the motion stays smooth)
     // and the popup closes a moment after the animation
-    public PickerForm(string overline, string heading, Choice[] choices, PlanHero hero, string[] stats) : base(false)
+    public PickerForm(string overline, string heading, Choice[] choices, PlanTiles hero, string[] stats, Choice trip) : base(false)
     {
         this.overline = overline;
         this.heading = heading;
         this.choices = choices;
-        this.stats = stats;
         this.hero = hero;
-        int w = Ui.S(420), pad = Ui.S(14), top = Ui.S(78) + (stats != null ? Ui.S(58) : 0), heroH = Ui.S(160);
-        int h = top + heroH + Ui.S(58);
-        SetShape(new Size(w, h));
-        Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-        Location = new Point(wa.Right - w - Ui.S(16), wa.Bottom - h - Ui.S(16));
+        kind = PopupKind.Of(overline, false);
+        int w = Ui.S(480), pad = Ui.S(14), top = Ui.S(78), heroH = Ui.S(176);
+        if (stats != null) { extra = (g, r) => Ui.DrawStats(g, stats, r); extraH = Ui.S(48); top += Ui.S(58); }
+        SetShapeFor(w, top + heroH + (trip != null ? Ui.S(40) : 0) + Ui.S(52));
         hero.Bounds = new Rectangle(pad, top, w - 2 * pad, heroH);
         hero.Picked += c =>
         {
-            if (done) return;
             done = true;
             tick.Stop();
             switched = "Switched to " + c.Title;
-            Invalidate();
-            Bg.Run(c.Run, null);
-            var t = new System.Windows.Forms.Timer { Interval = 1300 };
-            t.Tick += (s, e) => { t.Stop(); t.Dispose(); CloseAnimated(); };
-            t.Start();
+            Invalidate(footerRect);
+            Bg.Run(() => { lock (switchLock) c.Run(); }); // one switch at a time, so the last pick is the one that sticks
+            if (closeTimer != null) { closeTimer.Stop(); closeTimer.Dispose(); }
+            closeTimer = new System.Windows.Forms.Timer { Interval = 1300 }; // closes 1.3 s after the last pick
+            closeTimer.Tick += (s, e) => { closeTimer.Stop(); CloseAnimated(); };
+            closeTimer.Start();
         };
         Controls.Add(hero);
+        if (trip != null)
+        {
+            var chip = new TextChip(trip.Title + " \u00b7 " + trip.Desc) { Bounds = new Rectangle(pad, top + heroH + Ui.S(8), w - 2 * pad, Ui.S(28)) };
+            chip.Click += (s, e) => Pick(trip);
+            Controls.Add(chip);
+        }
+        extraRect = new Rectangle(pad, Ui.S(76), w - 2 * pad, Ui.S(48));
+        footerRect = new Rectangle(Ui.S(20), Height - Ui.S(42), w - Ui.S(40), Ui.S(22));
         AddCloseButton();
         tick.Tick += OnTick;
-        FormClosed += (s, e) => { tick.Stop(); tick.Dispose(); };
+        FormClosed += (s, e) => { tick.Stop(); tick.Dispose(); if (closeTimer != null) { closeTimer.Stop(); closeTimer.Dispose(); } };
+    }
+
+    // The window at the top right, under the menu bar (the stack in ModePicker.Restack moves it from there)
+    void SetShapeFor(int w, int h)
+    {
+        SetShape(new Size(w, h));
+        Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+        Location = new Point(wa.Right - w - Ui.S(16), wa.Top + Ui.S(12));
+        lineRect = new Rectangle(Ui.S(24), h - Ui.S(10), w - Ui.S(48), Ui.S(3));
+    }
+
+    protected override int RiseDirection { get { return -1; } } // drops in from the top edge
+
+    // A small live part between the text and the buttons; set it after building, it lays the card out again
+    public void SetExtra(int height, Action<Graphics, Rectangle> paint)
+    {
+        extraH = height;
+        extra = paint;
+        if (hero == null) BuildCard();
+    }
+
+    public void SetStats(params string[] pairs) { SetExtra(Ui.S(48), (g, r) => Ui.DrawStats(g, pairs, r)); }
+
+    void BuildCard()
+    {
+        while (Controls.Count > 0) { Control old = Controls[0]; Controls.RemoveAt(0); old.Dispose(); }
+        int w = Ui.S(420), pad = Ui.S(16), textX = Ui.S(72), n = choices.Length;
+        bool buttons = n > 0 && n <= 2;
+        context = buttons ? choices[0].Desc : null;
+        int ctxH = 0;
+        if (!string.IsNullOrEmpty(context))
+        {
+            int one = TextRenderer.MeasureText("Ag", Ui.RowDesc).Height;
+            int need = TextRenderer.MeasureText(context, Ui.RowDesc, new Size(w - textX - pad, 0), TextFormatFlags.WordBreak).Height;
+            ctxH = (need > one * 3 / 2 ? one * 2 : one) + Ui.S(2);
+        }
+        int y = (ctxH > 0 ? Ui.S(68) + ctxH : Ui.S(66)) + Ui.S(10);
+        if (extra != null) { extraRect = new Rectangle(pad, y, w - 2 * pad, extraH); y += extraH + Ui.S(10); }
+        int bh = Ui.S(42), gap = Ui.S(10), rowH = Ui.S(60);
+        if (buttons)
+        {
+            int half = (w - 2 * pad - gap) / 2 - Ui.S(24);
+            bool stack = n == 2 && (TextRenderer.MeasureText(choices[0].Title, Ui.MenuBold).Width > half || TextRenderer.MeasureText(choices[1].Title, Ui.MenuBold).Width > half);
+            for (int i = 0; i < n; i++)
+            {
+                Choice c = choices[i];
+                var b = new PopupButton(c.Title, i == 0 ? (Color?)kind.Color : null);
+                if (n == 1 || stack) b.Bounds = new Rectangle(pad, y + i * (bh + gap), w - 2 * pad, bh);
+                else b.Bounds = new Rectangle(pad + i * ((w - 2 * pad - gap) / 2 + gap), y, (w - 2 * pad - gap) / 2, bh);
+                int idx = i;
+                b.Click += (s, e) => { if (idx == 0 && RingSeconds > 0 && ringStart == 0) StartRing(0); else Pick(c); };
+                Controls.Add(b);
+            }
+            ringRect = new Rectangle(pad, y, w - 2 * pad, bh);
+            y += stack ? 2 * bh + gap : bh;
+        }
+        else
+        {
+            for (int i = 0; i < n; i++)
+            {
+                Choice c = choices[i];
+                var row = new OptionRow(c, 0) { Bounds = new Rectangle(pad - Ui.S(2), y + i * (rowH + Ui.S(6)), w - 2 * pad + Ui.S(4), rowH) };
+                row.Click += (s, e) => Pick(c);
+                Controls.Add(row);
+            }
+            y += n * (rowH + Ui.S(6)) - Ui.S(6);
+        }
+        SetShapeFor(w, y + Ui.S(24));
+        AddCloseButton(); // (after the shape: it sits at the right edge)
     }
 
     // --render: the same snapshot, without showing the popup
     public void PreviewGlass() { CaptureGlass(Bounds); }
-    public PlanHero Hero { get { return hero; } }
+
+    // --render self-check: everything sits inside the card, controls don't overlap, the card is below the menu bar; null = fine
+    public string Fits()
+    {
+        Rectangle all = new Rectangle(Point.Empty, ClientSize);
+        var r = new List<Rectangle>();
+        foreach (Control c in Controls) { if (!all.Contains(c.Bounds)) return "a control is outside the card"; r.Add(c.Bounds); }
+        for (int i = 0; i < r.Count; i++) for (int j = i + 1; j < r.Count; j++) if (r[i].IntersectsWith(r[j])) return "two controls overlap";
+        if (extra != null && (!all.Contains(extraRect) || r.Exists(x => x.IntersectsWith(extraRect)))) return "the extra part collides";
+        if (!all.Contains(lineRect) || r.Exists(x => x.IntersectsWith(lineRect))) return "the countdown line collides";
+        if (Top < Screen.PrimaryScreen.WorkingArea.Top) return "above the work area";
+        return null;
+    }
+    public PlanTiles Hero { get { return hero; } }
 
     // Takes the snapshot for the glass where it will appear, then slides in
     public void Present()
     {
         CaptureGlass(Bounds);
         ShowAnimated();
+        lastTick = Environment.TickCount;
+        tick.Interval = Motion.On("popups") ? 50 : 1000; // (off, or paused for a game: no 20-a-second repaints)
         tick.Start();
     }
 
@@ -4146,12 +4496,32 @@ class PickerForm : RogForm
         return null;
     }
 
+    // The break's 20 seconds: the buttons give way to a ring
+    public void StartRing(int agoMs)
+    {
+        ringStart = Environment.TickCount - agoMs;
+        for (int i = Controls.Count - 1; i >= 0; i--)
+            if (Controls[i] is PopupButton) { Control b = Controls[i]; Controls.RemoveAt(i); b.Dispose(); }
+        Invalidate(ringRect);
+    }
+
     void OnTick(object sender, EventArgs e)
     {
+        int now = Environment.TickCount, dt = Math.Min(1000, now - lastTick);
+        lastTick = now;
+        if (ringStart != 0)
+        {
+            if (now - ringStart >= RingSeconds * 1000) { Pick(choices[0]); return; }
+            Invalidate(ringRect); // a small area, 20 times a second; the countdown below waits
+            return;
+        }
         // Countdown pauses while the mouse is over the popup
-        if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) elapsedMs += tick.Interval;
+        if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) elapsedMs += dt;
         if (elapsedMs >= TimeoutMs) { Pick(TimeoutChoice); return; }
-        Invalidate(new Rectangle(0, ClientSize.Height - Ui.S(60), ClientSize.Width, Ui.S(60)));
+        int px = (int)(lineRect.Width * (1 - elapsedMs / (double)TimeoutMs));
+        if (px != lastPx) { lastPx = px; Invalidate(Rectangle.Inflate(lineRect, 0, 2)); }
+        int secs = (int)Math.Ceiling((TimeoutMs - elapsedMs) / 1000.0);
+        if (hero != null && secs != lastSecs) { lastSecs = secs; Invalidate(footerRect); }
     }
 
     // null = change nothing
@@ -4169,34 +4539,48 @@ class PickerForm : RogForm
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        int w = ClientSize.Width, h = ClientSize.Height, pad = Ui.S(18);
+        int w = ClientSize.Width, h = ClientSize.Height, tx = Ui.S(72), tw = w - tx - Ui.S(50);
         PaintFrame(g);
-        PaintHeader(g, overline, overlineColor ?? Ui.Muted, heading, w);
-        if (stats != null) Ui.DrawStats(g, stats, new Rectangle(Ui.S(14), Ui.S(76), w - 2 * Ui.S(14), Ui.S(48)));
-
-        string footer;
-        Color footerColor = Ui.Muted;
-        if (chip != null && chip.Hovered) { footer = chipChoice.Desc; footerColor = Ui.Text; }
-        else
-        {
-            int secs = (int)Math.Ceiling((TimeoutMs - elapsedMs) / 1000.0);
-            Choice cur = Current();
-            footer = (cur != null ? "Keeping " + cur.Title : IdleText ?? "Keeping current mode") + " in " + secs + "s";
-        }
-        int footerRight = chip != null ? chip.Left - Ui.S(8) : w - pad;
+        kind.Draw(g, new Rectangle(Ui.S(16), Ui.S(16), Ui.S(44), Ui.S(44)));
+        Ui.DrawText(g, overline, Ui.Overline, overlineColor ?? Ui.Muted, new Rectangle(tx, Ui.S(16), tw, Ui.S(16)), TextFormatFlags.Top | TextFormatFlags.EndEllipsis);
+        Ui.DrawText(g, heading, Ui.Title, Ui.Text, new Rectangle(tx, Ui.S(33), tw, Ui.S(30)), TextFormatFlags.Top | TextFormatFlags.EndEllipsis);
+        if (!string.IsNullOrEmpty(context))
+            Ui.DrawText(g, context, Ui.RowDesc, Ui.Muted, new Rectangle(tx, Ui.S(68), w - tx - Ui.S(16), extraRect.Height > 0 ? Math.Max(Ui.S(18), extraRect.Top - Ui.S(78)) : Ui.S(40)),
+                TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
+        if (extra != null) extra(g, extraRect);
+        if (ringStart != 0) PaintRing(g);
         if (hero != null)
         {
-            // a thin countdown line under the text, in the plan's colour
-            if (switched != null) footer = switched;
-            else if (Current() == null) footer = "Pick a plan" + " in " + (int)Math.Ceiling((TimeoutMs - elapsedMs) / 1000.0) + "s";
-            Ui.DrawText(g, footer, Ui.Footer, Ui.Muted, new Rectangle(pad + Ui.S(4), h - Ui.S(50), w - 2 * pad, Ui.S(22)), TextFormatFlags.VerticalCenter);
-            int bx = pad + Ui.S(4), bw = w - 2 * pad - Ui.S(8), by = h - Ui.S(22);
-            Ui.FillRound(g, new Rectangle(bx, by, bw, Ui.S(4)), Ui.S(2), Ui.CardOn, false);
-            double left = switched != null ? 1 : Math.Max(0, 1 - elapsedMs / (double)TimeoutMs);
-            if (left > 0) Ui.FillRound(g, new Rectangle(bx, by, Math.Max(Ui.S(4), (int)(bw * left)), Ui.S(4)), Ui.S(2), Ui.Accent, false);
-            return;
+            string footer = switched;
+            if (footer == null)
+            {
+                Choice cur = Current();
+                footer = (cur != null ? "Keeping " + cur.Title : "Pick a plan") + " in " + (int)Math.Ceiling((TimeoutMs - elapsedMs) / 1000.0) + "s";
+            }
+            Ui.DrawText(g, footer, Ui.Footer, Ui.Muted, footerRect, TextFormatFlags.VerticalCenter);
         }
-        Ui.DrawText(g, footer, Ui.Footer, footerColor, new Rectangle(pad, h - Ui.S(38), footerRight - pad, Ui.S(24)), TextFormatFlags.VerticalCenter);
+        // the countdown line
+        Ui.FillRound(g, lineRect, lineRect.Height / 2, Color.FromArgb(34, 255, 255, 255), false);
+        double left = ringStart != 0 || switched != null ? 1 : Math.Max(0, 1 - elapsedMs / (double)TimeoutMs);
+        if (left > 0) Ui.FillRound(g, new Rectangle(lineRect.X, lineRect.Y, Math.Max(lineRect.Height, (int)(lineRect.Width * left)), lineRect.Height), lineRect.Height / 2, kind.Color, false);
+    }
+
+    void PaintRing(Graphics g)
+    {
+        int secs = Math.Max(0, RingSeconds - (Environment.TickCount - ringStart) / 1000), d = Ui.S(34);
+        double left = Math.Max(0, 1 - (Environment.TickCount - ringStart) / (RingSeconds * 1000.0));
+        var circle = new Rectangle(ringRect.X + Ui.S(4), ringRect.Y + (ringRect.Height - d) / 2, d, d);
+        SmoothingMode old = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var track = new Pen(Color.FromArgb(50, 255, 255, 255), Ui.S(4)))
+        using (var arc = new Pen(kind.Color, Ui.S(4)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            g.DrawEllipse(track, circle);
+            g.DrawArc(arc, circle, -90, (float)(360 * left));
+        }
+        g.SmoothingMode = old;
+        Ui.DrawText(g, secs.ToString(), Ui.MenuBold, Ui.Text, circle, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        Ui.DrawText(g, "Look at something far away", Ui.MenuBold, Ui.Text, new Rectangle(circle.Right + Ui.S(14), ringRect.Y, ringRect.Width - d - Ui.S(24), ringRect.Height), TextFormatFlags.VerticalCenter);
     }
 }
 
@@ -4650,13 +5034,7 @@ class ControlPanel : RogForm
             Choice usb = model.Chip();
             if (usb != null) all.Add(usb);
             hero = new PlanHero(all.ToArray()) { Status = model.Status(), Limit = model.Limit(), Bounds = new Rectangle(pad, y, inner, Ui.S(160)) };
-            hero.Picked += c =>
-            {
-                Bg.Run(c.Run, null);
-                var t = new System.Windows.Forms.Timer { Interval = 1300 };
-                t.Tick += (s2, e2) => { t.Stop(); t.Dispose(); if (!IsDisposed) CloseAnimated(); };
-                t.Start();
-            };
+            hero.Picked += c => Bg.Run(c.Run, null); // the panel stays open on the picked plan
             Controls.Add(hero);
             y += hero.Height + gap;
             var big = new List<Tile>();
@@ -6227,16 +6605,15 @@ static class ModePicker
         foreach (PickerForm p in new List<PickerForm>(popups)) Dismiss(p);
     }
 
-    // Newest in the corner, older ones above it
+    // Top right, under the menu bar (the work area starts below it): newest in the corner, older ones below it
     static void Restack()
     {
-        int y = Screen.PrimaryScreen.WorkingArea.Bottom - Ui.S(16);
+        int y = Screen.PrimaryScreen.WorkingArea.Top + Ui.S(12);
         for (int i = popups.Count - 1; i >= 0; i--)
         {
             PickerForm p = popups[i];
-            y -= p.Height;
             if (p.Visible) p.MoveTo(y); else p.Top = y;
-            y -= Ui.S(10);
+            y += p.Height + Ui.S(10);
         }
     }
 
@@ -6251,7 +6628,7 @@ static class ModePicker
 
     static PickerForm Info(string overline, string heading, params Choice[] choices)
     {
-        return new PickerForm(overline, heading, choices, null) { IdleText = "Closing", TimeoutMs = 30000 };
+        return new PickerForm(overline, heading, choices) { TimeoutMs = 30000 };
     }
 
     static Choice Ok(string desc) { return new Choice("", "Got it", desc, false, () => { }); }
@@ -6365,6 +6742,12 @@ static class ModePicker
             if (GHelper.ModeKey(mb) != 0)
                 list.Insert(1, new Choice(GHelper.ModeGlyph("Max Battery"), "Max Battery", "Longest battery life" + Dot + "RTX off", GHelper.ActiveMode() == mb, () => SwitchAndNote(mb)));
         }
+        double mwh = Native.Battery().RemainingCapacity;
+        foreach (Choice c in list)
+        {
+            int mode = c.Title == "Work" ? GHelper.FindMode("Plugged In") : c.Title == "Max Battery" ? GHelper.FindMode("Max Battery") : c.Title == "Turbo" ? 1 : c.Title == "Silent" || c.Title == "Low-power charging" ? 2 : 0;
+            if (c.Estimate == null) c.Estimate = BatteryStats.TimeLeft(mwh, mode, FallbackWatts(mode));
+        }
         return list.ToArray();
     }
 
@@ -6379,27 +6762,63 @@ static class ModePicker
         return l;
     }
 
-    static PlanHero MakeHero(Choice[] choices)
+    static double FallbackWatts(int mode)
     {
-        var hero = new PlanHero(choices) { Status = PlanStatus() };
-        if (Native.OnAc()) hero.Limit = "Limit " + Power.SavedLimit() + "%";
-        return hero;
+        return mode == 2 ? SilentWatts : mode == 0 ? GamingWatts : mode == 1 ? GamingWatts * 1.3 : mode == GHelper.FindMode("Max Battery") ? MaxBatteryWatts : 15;
     }
 
-    // Footer when neither choice is the active mode: "Keeping Turbo in 12s"
-    static string KeepingText() { return "Keeping " + FriendlyModeName(); }
+    static PlanTiles MakeTiles(Choice[] choices, bool ac)
+    {
+        string key = "last_pick_" + (ac ? "ac" : "battery");
+        var tiles = new PlanTiles(choices) { LastTitle = State.Get(key), Caption = ac ? "SWITCH PLAN · BATTERY TIME IF UNPLUGGED" : "SWITCH PLAN · BATTERY TIME LEFT" };
+        tiles.Picked += c => State.Set(key, c.Title);
+        return tiles;
+    }
+
+    // Minutes until the charge limit is reached: (limit% of full capacity - what's in the battery) / the charging rate; null when unknown
+    internal static string ChargeEta(double fullMwh, double nowMwh, int limitPct, double rateMw)
+    {
+        double togo = fullMwh * limitPct / 100.0 - nowMwh;
+        return togo > 0 && rateMw > 0 ? Session.Duration(togo / rateMw * 60) : null;
+    }
+
+    static string UnpluggedLine()
+    {
+        Native.BatteryState b = Native.Battery();
+        int mode = GHelper.ActiveMode();
+        string left = BatteryStats.TimeLeft(b.RemainingCapacity, mode, FallbackWatts(mode));
+        return ("ON BATTERY" + Dot + Native.Percent() + "%" + (left != null ? Dot + "about " + left : "")).ToUpperInvariant();
+    }
+
+    static string PluggedLine(bool limitBack)
+    {
+        Native.BatteryState b = Native.Battery();
+        int limit = Power.TripActive ? 100 : Power.SavedLimit();
+        var parts = new List<string> { "PLUGGED IN" };
+        if (limitBack) parts.Add("LIMIT BACK TO " + limit + "%");
+        if (Native.Percent() >= limit) parts.Add("AT THE " + limit + "% LIMIT");
+        else
+        {
+            parts.Add("CHARGING TO " + limit + "%");
+            string eta = ChargeEta(b.MaxCapacity, b.RemainingCapacity, limit, b.Rate);
+            if (eta != null) parts.Add(eta + " TO GO");
+        }
+        return string.Join(Dot, parts.ToArray()).ToUpperInvariant();
+    }
+
 
     static PickerForm Unplugged(string heading)
     {
         Choice[] plans = HeroChoices(false);
-        return new PickerForm("ON BATTERY" + Dot + Native.Percent() + "%", heading, plans, MakeHero(plans), null) { IdleText = KeepingText() };
+        return new PickerForm(UnpluggedLine(), heading, plans, MakeTiles(plans, false), null, null);
     }
 
     static PickerForm PluggedIn(string heading, string[] stats, bool limitBack)
     {
-        string overline = "PLUGGED IN" + (limitBack ? Dot + "CHARGE LIMIT BACK TO " + Power.SavedLimit() + "%" : "");
         Choice[] plans = HeroChoices(true);
-        return new PickerForm(overline, heading, plans, MakeHero(plans), stats) { IdleText = KeepingText() };
+        // one chip: the charge limit, and one tap for a single full charge (not while a trip charge or calibration already holds it)
+        Choice trip = Power.Held ? null : new Choice("", "Limit " + Power.SavedLimit() + "%", "tap to charge to 100% once", false, StartTrip);
+        return new PickerForm(PluggedLine(limitBack), heading, plans, MakeTiles(plans, true), stats, trip);
     }
 
     static PickerForm LowBattery(int percent, double remainingMwh)
@@ -6418,12 +6837,15 @@ static class ModePicker
             () => GHelper.ModeAndGpu(2, GHelper.GpuEco));
         silent.Estimate = BatteryStats.TimeLeft(remainingMwh, 2, SilentWatts);
         choices.Add(silent);
-        return new PickerForm("BATTERY LOW" + Dot + percent + "%", "Time to save power", choices.ToArray(), null, Ui.Amber, null) { Group = "battery" };
+        var f = new PickerForm("BATTERY LOW" + Dot + percent + "%", "Time to save power", choices.ToArray(), Ui.Amber) { Group = "battery" };
+        string now = BatteryStats.TimeLeft(remainingMwh, active, FallbackWatts(active));
+        if (now != null && choices[0].Estimate != null) f.SetStats(now, "LEFT NOW", choices[0].Estimate, "ON " + choices[0].Title.ToUpperInvariant());
+        return f;
     }
 
     static PickerForm WeakCharger(int percent)
     {
-        return new PickerForm("PLUGGED IN" + Dot + "BATTERY DRAINING" + Dot + percent + "%", "Charger can't keep up", new[] { UsbC() }, null, Ui.Amber, null) { Group = "battery" };
+        return new PickerForm("PLUGGED IN" + Dot + "BATTERY DRAINING" + Dot + percent + "%", "Charger can't keep up", new[] { UsbC() }, Ui.Amber) { Group = "battery" };
     }
 
     static PickerForm Hot(int temp, Hog hog)
@@ -6445,7 +6867,8 @@ static class ModePicker
             choices.Add(new Choice("", "Switch to Silent", "Cools it down fast" + Dot + "quieter, a bit slower", false,
                 () => GHelper.Hotkeys(GHelper.ModeKey(2))));
         var f = new PickerForm("RUNNING HOT" + Dot + temp + "°C", hog != null ? "Something's heating it up" : "Hot, but nothing's busy",
-            choices.ToArray(), null) { IdleText = "Closing", TimeoutMs = 20000 };
+            choices.ToArray()) { TimeoutMs = 20000 };
+        if (hog != null) f.SetStats(temp + "°C", "TEMPERATURE", Math.Round(hog.Cpu) + "%", hog.Label.ToUpperInvariant() + " CPU");
         return f;
     }
 
@@ -6461,8 +6884,26 @@ static class ModePicker
         }
         if (choices.Count == 0)
             choices.Add(new Choice("", "Restart when you can", "Nothing big to close" + Dot + "a restart frees it all", false, () => { }));
-        return new PickerForm("MEMORY ALMOST FULL" + Dot + load + "%", "Running low on memory", choices.ToArray(), null, Ui.Amber, null)
-            { IdleText = "Closing", TimeoutMs = 20000 };
+        var f = new PickerForm("MEMORY ALMOST FULL" + Dot + load + "%", "Running low on memory", choices.ToArray(), Ui.Amber) { TimeoutMs = 20000 };
+        if (hogs.Count > 0) f.SetExtra(hogs.Count * Ui.S(22) + Ui.S(6), (g, r) => MemoryBars(g, r, hogs));
+        return f;
+    }
+
+    // One bar per app, the biggest full width, its size at the right
+    static void MemoryBars(Graphics g, Rectangle r, List<Hog> hogs)
+    {
+        Ui.FillRound(g, r, Ui.S(14), Ui.Card, true);
+        double max = 1;
+        foreach (Hog h in hogs) max = Math.Max(max, h.Bytes);
+        for (int i = 0; i < hogs.Count; i++)
+        {
+            int y = r.Y + Ui.S(6) + i * Ui.S(22), nameW = Ui.S(120), sizeW = Ui.S(54);
+            Ui.DrawText(g, hogs[i].Label, Ui.RowDesc, Ui.Text, new Rectangle(r.X + Ui.S(12), y, nameW, Ui.S(20)), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            var track = new Rectangle(r.X + Ui.S(12) + nameW + Ui.S(8), y + Ui.S(6), r.Width - Ui.S(24) - nameW - sizeW - Ui.S(16), Ui.S(8));
+            Ui.FillRound(g, track, Ui.S(4), Color.FromArgb(40, 255, 255, 255), false);
+            Ui.FillRound(g, new Rectangle(track.X, track.Y, Math.Max(Ui.S(8), (int)(track.Width * hogs[i].Bytes / max)), track.Height), Ui.S(4), Color.FromArgb(255, 139, 92, 246), false);
+            Ui.DrawText(g, Gb(hogs[i].Bytes), Ui.RowDesc, Ui.Muted, new Rectangle(track.Right + Ui.S(8), y, sizeW, Ui.S(20)), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+        }
     }
 
     static PickerForm GpuAwake(Hog hog)
@@ -6472,7 +6913,7 @@ static class ModePicker
             new Choice("", "Always use integrated GPU", "Cooler, quieter, less drain" + Dot + "applies when you reopen it", false,
                 () => GpuWatch.UseIntegrated(path)),
             new Choice("", "Leave it on the RTX 4070", "Don't ask about this app again", false, () => GpuWatch.Ignore(name)) },
-            null, Ui.Amber, null) { IdleText = "Closing", TimeoutMs = 20000 };
+            Ui.Amber) { TimeoutMs = 20000 };
     }
 
     // ---- Control panel ----
@@ -6964,7 +7405,7 @@ static class ModePicker
             Hog app = h;
             string use = kind == "cpu" ? Math.Max(1, Math.Round(app.Cpu)) + "% of the CPU" : Sz(app.Bytes) + (kind == "gpu" ? " of RTX 4070 memory" : " of memory");
             rows.Add(new Choice(app.Endable ? "" : "", app.Label, use + Dot + (app.Endable ? "click to end it" : "can't be ended here"), false,
-                app.Endable ? (Action)(() => Show(ConfirmEnd(app))) : null));
+                app.Endable ? (Action)(() => Show(ConfirmEnd(app))) : null) { Path = app.Path, Trail = app.Endable ? "" : null });
         }
         if (scanned.Count == 0) rows.Add(new Choice("", kind == "gpu" ? "Nothing on the RTX 4070" : "Nothing busy", "All quiet right now", false, null));
     }
@@ -7969,8 +8410,8 @@ static class ModePicker
         var now = new Choice("", "Hibernate now", "Saves everything" + Dot + "uses no battery", false,
             () => Hibernate(true));
         return new PickerForm("DOWNLOADS FINISHED", "Going to hibernate", new[] {
-            now, new Choice("", "Stay awake", "Cancel" + Dot + "keep it on", false, () => { }) }, null)
-            { IdleText = "Hibernating", TimeoutMs = 60000, TimeoutChoice = new Choice("", "", "", false, () => Hibernate(false)) };
+            now, new Choice("", "Stay awake", "Cancel" + Dot + "keep it on", false, () => { }) })
+            { TimeoutMs = 60000, TimeoutChoice = new Choice("", "", "", false, () => Hibernate(false)) };
     }
 
     // Finished while you're using it: just stop holding it awake
@@ -8026,8 +8467,7 @@ static class ModePicker
         string overline = "SLEEP CHECK" + Dot + (drained ? "−" + lost + "% IN " + Session.Duration(gap.TotalMinutes).ToUpper() : temp + "°C ON WAKE");
         return new PickerForm(overline, drained ? "It didn't sleep well" : "It got hot while asleep", new[] {
             new Choice("", "See what kept it awake", "Opens Windows' sleep report", false, OpenSleepReport),
-            Ok(drained ? "Normal is about 1% an hour" : "Let it fully sleep before bagging it") }, null, Ui.Amber, null)
-            { IdleText = "Closing", TimeoutMs = 30000 };
+            Ok(drained ? "Normal is about 1% an hour" : "Let it fully sleep before bagging it") }, Ui.Amber) { TimeoutMs = 30000 };
     }
 
     static void OpenSleepReport()
@@ -8047,14 +8487,21 @@ static class ModePicker
         if (Native.IdleSeconds() >= 300) { activeSince = now; return; }
         if (!Feature.On("break") || now - activeSince < TimeSpan.FromHours(2) || now < breakSnoozedUntil || Busy() || Native.FullscreenApp()) return;
         breakSnoozedUntil = now.AddMinutes(30);
-        Show(BreakPopup(now - activeSince));
+        Show(BreakCard(now - activeSince));
     }
 
     static PickerForm BreakPopup(TimeSpan on)
     {
         return Info("BREAK TIME" + Dot + Session.Duration(on.TotalMinutes).ToUpper() + " ON SCREEN", "Rest your eyes a minute",
-            new Choice("", "Taking a break", "Look at something far away for 20 seconds", false, () => { activeSince = DateTime.UtcNow; }),
+            new Choice("", "Start 20 s", "Look at something far away for 20 seconds", false, () => { activeSince = DateTime.UtcNow; }),
             new Choice("", "Remind me in 30 min", "Keep going for now", false, () => { }));
+    }
+
+    static PickerForm BreakCard(TimeSpan on)
+    {
+        PickerForm f = BreakPopup(on);
+        f.RingSeconds = 20;
+        return f;
     }
 
     // ---- Low disk space ----
@@ -8100,10 +8547,30 @@ static class ModePicker
         Show(RestartReminder(UptimeDays()));
     }
 
+    // Windows has an update waiting for a restart
+    static bool UpdateStaged()
+    {
+        try
+        {
+            using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")) return k != null;
+        }
+        catch { return false; }
+    }
+
+    // The popup is the 30 s countdown: when the line runs out it restarts (no /f, so Windows still stops for unsaved work);
+    // Cancel, the X, or the popup being pushed out by newer ones all do nothing
+    static void UpdateAndRestart()
+    {
+        PickerForm f = Info("RESTARTING IN 30 S", "Finishing the update", new Choice("", "Cancel restart", "Save your work first" + Dot + "unsaved apps will stop it", false, () => { }));
+        f.TimeoutChoice = new Choice("", "", "", false, () => Bg.Run(() => { Bg.Tool("shutdown.exe", "/r /t 0", 5000); }));
+        Show(f);
+    }
+
     static PickerForm RestartReminder(double days)
     {
         return Info("RESTART REMINDER" + Dot + "ON FOR " + (int)days + " DAYS", "Time for a restart",
-            Ok("Use Restart" + Dot + "Shut down doesn't clear memory"),
+            UpdateStaged() ? new Choice("", "Update and restart", "An update is ready" + Dot + "restarting installs it (30 s to cancel)", false, UpdateAndRestart)
+                           : Ok("Use Restart" + Dot + "Shut down doesn't clear memory"),
             new Choice("", "Remind me in 2 days", "Keep going for now", false, () => { restartSnoozedUntil = DateTime.UtcNow.AddDays(2); }));
     }
 
@@ -8610,9 +9077,19 @@ static class ModePicker
         t.Start();
     }
 
+    static readonly List<string> cardBad = new List<string>();
+
+    static string CardCheck()
+    {
+        if (PopupKind.Of("BREAK TIME", false).Glyph != "\uE7B3" || PopupKind.Of("RUNNING HOT", true).Glyph != "flame" || PopupKind.Of("SOMETHING ELSE", true).Glyph != "\uE7BA") cardBad.Add("badge kinds");
+        return cardBad.Count == 0 ? "PASS Popup cards (badge kinds; every rendered card fits, nothing overlaps, below the menu bar)" : "FAIL " + string.Join(", ", cardBad.ToArray());
+    }
+
     static void Save(PickerForm f, string dir, string name)
     {
         f.PreviewGlass(); // the glass is normally captured when it slides in
+        string fit = f.Fits();
+        if (fit != null) cardBad.Add(name + ": " + fit);
         using (f) using (Bitmap b = f.Snapshot()) b.Save(Path.Combine(dir, name), ImageFormat.Png);
     }
 
@@ -8628,6 +9105,7 @@ static class ModePicker
         using (PickerForm f = PluggedIn("Charger connected", new[] { "2h 40m", "ON BATTERY", "52%", "BATTERY USED", "11 W", "AVG DRAW" }, true))
         {
             f.PreviewGlass();
+            f.Hero.LastTitle = "Gaming"; // (shows the "Last time" pill)
             f.Hero.Select(2, false);
             for (int t0 = Environment.TickCount; Environment.TickCount - t0 < 120; ) { Application.DoEvents(); Thread.Sleep(5); }
             using (Bitmap b = f.Snapshot()) b.Save(Path.Combine(dir, "plugged-switching.png"), ImageFormat.Png);
@@ -8647,6 +9125,9 @@ static class ModePicker
         Save(HibernateCountdown(), dir, "hibernate.png");
         Save(SleepReport(TimeSpan.FromMinutes(190), 14, 52, true), dir, "sleep.png");
         Save(BreakPopup(TimeSpan.FromMinutes(125)), dir, "break.png");
+        PickerForm ring = BreakCard(TimeSpan.FromMinutes(125));
+        ring.StartRing(7000);
+        Save(ring, dir, "break-ring.png");
         Save(LowDisk(18.4 * 1073741824), dir, "low-disk.png");
         Save(RestartReminder(4.3), dir, "restart.png");
         Save(ShaderOffer(Shaders.NvidiaDriver()), dir, "shaders.png");
@@ -8662,7 +9143,10 @@ static class ModePicker
         checkPick = checkResult.Findings[0];
         foreach (string view in new[] { "home", "alerts", "system", "anim", "cpu", "mem", "gpu", "limit", "tune", "perf", "batt", "plan", "gemini", "check", "finding", "snap" })
             using (var p = new ControlPanel(PanelContent(), view))
-            using (Bitmap b = p.Snapshot()) b.Save(Path.Combine(dir, "panel-" + view + ".png"), ImageFormat.Png);
+            {
+                if (view == "cpu" || view == "mem") { p.Snapshot().Dispose(); Thread.Sleep(600); Application.DoEvents(); } // (first paint starts the icon reads)
+                using (Bitmap b = p.Snapshot()) b.Save(Path.Combine(dir, "panel-" + view + ".png"), ImageFormat.Png);
+            }
         // The home page in each mode's colour
         foreach (string mode in new[] { "Silent", "Plugged In", "Turbo", "Max Battery" })
         {
@@ -8688,7 +9172,7 @@ static class ModePicker
         Save(Info("WI-FI FIX", "Back online", Ok("Connected to Home5G")), dir, "wifi.png");
         Save(Info("AUDIO FIX", "Sound is back", Ok("Playing through Speakers (Realtek(R) Audio)")), dir, "audio-fix.png");
         using (var n = new NoteForm()) using (Bitmap b = n.Snapshot()) b.Save(Path.Combine(dir, "note.png"), ImageFormat.Png);
-        File.WriteAllText(Path.Combine(dir, "ai-check.txt"), Gemini.Check() + "\n" + Scrub.Check() + "\n" + Check.SelfCheck() + "\n" + Optimizer.CleanTreeCheck() + "\n" + SwitchCheck() + "\n" + PlanHero.SelfCheck() + "\n" + Motion.SelfCheck());
+        File.WriteAllText(Path.Combine(dir, "ai-check.txt"), Gemini.Check() + "\n" + Scrub.Check() + "\n" + Check.SelfCheck() + "\n" + Optimizer.CleanTreeCheck() + "\n" + SwitchCheck() + "\n" + CardCheck() + "\n" + PlanHero.SelfCheck() + "\n" + Motion.SelfCheck());
         File.WriteAllText(Path.Combine(dir, "audio.txt"), "headphones=" + Audio.Headphones() + " muted=" + Audio.Muted +
             " playing=" + Audio.Playing() + " wifi=" + WifiName() + " driver=" + Shaders.NvidiaDriver() + " slash=" + Slash.Present() + " panel=" + GHelper.InternalPanel() + " rates=" + string.Join("/", GHelper.Rates(GHelper.InternalPanel()).ConvertAll(r => r.ToString()).ToArray()) + " screen_auto=" + GHelper.ConfigInt("screen_auto", -1) +
             " autohide=" + Tweaks.TaskbarAutoHide + " lockoff=" + Tweaks.ScreenOffAfterLock + " dark=" + Tweaks.DarkMode);
@@ -8763,6 +9247,17 @@ static class ModePicker
     static string SwitchCheck()
     {
         var bad = new List<string>();
+        if (ChargeEta(70000, 35000, 80, 42000) != "30m") bad.Add("charge eta " + ChargeEta(70000, 35000, 80, 42000)); // 21000 mWh to go at 42 W
+        if (ChargeEta(70000, 57000, 80, 42000) != null || ChargeEta(70000, 35000, 80, 0) != null) bad.Add("charge eta none");
+        int picks = 0;
+        using (var tt = new PlanTiles(new[] { new Choice("", "A", "", true, () => { }), new Choice("", "B", "", false, () => { }), new Choice("", "C", "", false, () => { }) }))
+        {
+            tt.Picked += c => picks++;
+            tt.Select(1, true);
+            tt.Select(1, true); // the same tile again: ignored
+            tt.Select(2, true); // a different one replaces it
+        }
+        if (picks != 2) bad.Add("tiles: " + picks + " picks");
         if (GpuAction(true, false, false, false, false) != 1) bad.Add("eco");
         if (GpuAction(true, false, false, false, true) != 2) bad.Add("eco+screen");
         if (GpuAction(false, true, false, false, true) != 1) bad.Add("standard+screen");

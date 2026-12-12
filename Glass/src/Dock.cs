@@ -31,7 +31,10 @@ namespace Glass
         public Grid Visual;
         public Image Icon;
         public Ellipse Dot;
-        public Ellipse Badge; // red dot: the app has notifications waiting
+        public Border Badge; // red pill with how many notifications the app has waiting
+        public TextBlock BadgeCount;
+        // The hover bubble: the name and, while open, how many windows ("Claude · 2 windows"); Previews can show it too
+        public string Bubble { get { return Kind == DockKind.App && Wins.Count > 0 ? Label + " · " + Wins.Count + (Wins.Count == 1 ? " window" : " windows") : Label; } }
         public double Scale = 1, X, Lift, Shift; // Shift: how far it still has to glide to its place
         public DateTime BounceUntil, BounceFrom;
         public bool Launch; // a launch bounce (the picked look: decaying hops); false = an attention bounce (Classic)
@@ -156,6 +159,7 @@ namespace Glass
             if (kept.Length > 0) { hiddenApps.Restore(kept); Settings.Set("dock_hidden", ""); }
             layer = new IconLayer(this);
             layer.Show();
+            GlassMenu.Arm(); // (the menus' window, made ahead off screen)
             refreshDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
             refreshDebounce.Tick += (s, e) => { refreshDebounce.Stop(); Refresh(); };
             Events.Raised += (ev, h) =>
@@ -166,9 +170,19 @@ namespace Glass
                 if ((ev == Native.EVENT_OBJECT_SHOW || ev == Native.EVENT_OBJECT_HIDE) && (Native.GetWindowLong(h, Native.GWL_EXSTYLE) & Native.WS_EX_TOOLWINDOW) != 0) return;
                 coverChecked = DateTime.MinValue; // check the dock's spot again
                 if (ev != Native.EVENT_OBJECT_LOCATIONCHANGE && !refreshDebounce.IsEnabled) refreshDebounce.Start();
+                // (once things settle: a window dragged or resized too, but not the mouse pointer, which has no window)
+                if (ev != Native.EVENT_OBJECT_LOCATIONCHANGE || h != IntPtr.Zero && Native.IsWindowVisible(h)) { glassSoon.Stop(); glassSoon.Start(); }
             };
-            // What's behind the dock changes (wallpaper animation, windows moving): re-read it now and then
-            var glassTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            // What's behind the dock changes: its glass is re-read once windows settle after opening, closing, hiding or a
+            // focus change, and every 30 s besides (an animated wallpaper). Each read stalls the whole screen for a frame
+            // (~47 ms, JankPerf: hidden from capture + 2 DWM flushes): every 3 s was a hitch in every animation on screen
+            glassSoon.Tick += (s, e) =>
+            {
+                glassSoon.Stop();
+                if (animating) { glassSoon.Start(); return; } // (not during the dock's own animation: once it ends, not never)
+                if (!hidden && Spectrum.ScreenIsOn) layer.Refresh();
+            };
+            var glassTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
             glassTimer.Tick += (s, e) => { if (!animating && !hidden && Spectrum.ScreenIsOn) layer.Refresh(); };
             glassTimer.Start();
             Catalog.Loaded += Refresh;
@@ -193,6 +207,7 @@ namespace Glass
             };
             if (!App.ShotMode) watch.Start();
             hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            altTimer.Tick += (s, e) => AltTick();
             hoverTimer.Tick += (s, e) =>
             {
                 hoverTimer.Stop();
@@ -304,6 +319,7 @@ namespace Glass
         // stay in the dock with their dot, as on a Mac, while that window still exists and the app shows no other;
         // clicking shows it again (Windows.Activate). Only windows that were up 4 s or more: not splash screens.
         readonly HiddenApps hiddenApps = new HiddenApps();
+        readonly DispatcherTimer glassSoon = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         List<AppWindow> KeepHidden(List<AppWindow> wins) { return hiddenApps.Keep(wins); }
         // Kept across a restart (App.Quit saves, Start reads once): a restart forgot every app hidden to the tray
         public void SaveHidden() { Settings.Set("dock_hidden", hiddenApps.Save()); }
@@ -414,7 +430,9 @@ namespace Glass
             foreach (DockItem i in items)
             {
                 if (i.Badge == null) continue;
-                bool want = Notify.Current.Any(n => n.Aumid != null && i.App.Matches(null, n.Aumid));
+                int count = Notify.Current.Count(n => n.Aumid != null && i.App.Matches(null, n.Aumid));
+                bool want = count > 0;
+                if (want) i.BadgeCount.Text = count > 99 ? "99+" : count.ToString();
                 bool came = want && i.Badge.Opacity == 0;
                 i.Badge.BeginAnimation(UIElement.OpacityProperty, null);
                 i.Badge.Opacity = want ? 1 : 0;
@@ -640,24 +658,7 @@ namespace Glass
         // Any app window on top of the dock's spot (maximized windows always are)
         public static bool Covered(RECT spot)
         {
-            bool hit = false;
-            int self = Native.Pid;
-            Native.EnumWindows((h, l) =>
-            {
-                if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
-                int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
-                if ((ex & Native.WS_EX_TOOLWINDOW) != 0 && (ex & Native.WS_EX_APPWINDOW) == 0) return true;
-                if (Native.Cloaked(h)) return true;
-                string cls = Native.ClassOf(h);
-                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
-                int pid; Native.GetWindowThreadProcessId(h, out pid);
-                if (pid == self) return true;
-                RECT r;
-                if (Native.DwmGetWindowAttribute(h, 9, out r, System.Runtime.InteropServices.Marshal.SizeOf(typeof(RECT))) != 0 && !Native.GetWindowRect(h, out r)) return true; // DWMWA_EXTENDED_FRAME_BOUNDS
-                if (r.Right > spot.Left && r.Left < spot.Right && r.Bottom > spot.Top && r.Top < spot.Bottom) { hit = true; return false; }
-                return true;
-            }, IntPtr.Zero);
-            return hit;
+            return Widgets.AppWindows().Any(r => r.Right > spot.Left && r.Left < spot.Right && r.Bottom > spot.Top && r.Top < spot.Bottom); // (the app-window filter is shared with the widgets' shading)
         }
 
         // ---------------------------------------------------------- magnification / bounce frame loop
@@ -672,8 +673,60 @@ namespace Glass
                 layer.HideLabel();
             }
             if (dragging) Drag(x);
+            if (dragging && pressed.Kind == DockKind.App && pressed.Visual != null) pressed.Visual.Opacity = OffDock() ? 0.35 : 1; // (let go now: it goes)
             Kick();
         }
+
+        // The mouse well away from the dock (past the room it keeps for magnifying), across from its screen edge
+        bool OffDock()
+        {
+            POINT p;
+            Native.GetCursorPos(out p);
+            RECT s = layer.Spot();
+            double far = (Dock.PillHeight + 40 * Unit) * layer.Dpi;
+            return Side == 0 ? p.Y < s.Bottom - far : Side < 0 ? p.X > s.Left + far : p.X < s.Right - far;
+        }
+
+        // A little cloud where an icon was dragged off the dock (macOS's "poof"), 360 ms
+        void Puff()
+        {
+            if (Theme.ReduceMotion) return;
+            POINT p;
+            Native.GetCursorPos(out p);
+            double dpi = layer.Dpi, size = 110;
+            if (puff == null) // (one window, made once and parked off screen between puffs)
+            {
+                puff = new Window { WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent, ShowInTaskbar = false, Topmost = true, ShowActivated = false, Focusable = false, IsHitTestVisible = false, ResizeMode = ResizeMode.NoResize, Width = size, Height = size, Left = -30000, Top = -30000, Content = new Canvas { Width = size, Height = size } };
+                puff.Show();
+            }
+            var w = puff;
+            var c = (Canvas)w.Content;
+            c.Children.Clear();
+            w.Left = p.X / dpi - size / 2; w.Top = p.Y / dpi - size / 2;
+            var rnd = new Random();
+            var t = TimeSpan.FromMilliseconds(360);
+            for (int n = 0; n < 7; n++)
+            {
+                double a = n * Math.PI * 2 / 7 + rnd.NextDouble() * 0.5, d = 16 + rnd.NextDouble() * 10, r = 13 + rnd.NextDouble() * 7;
+                var move = new TranslateTransform();
+                var grow = new ScaleTransform(0.4, 0.4);
+                var tg = new TransformGroup(); tg.Children.Add(grow); tg.Children.Add(move);
+                var e = new Ellipse { Width = 2 * r, Height = 2 * r, Fill = new SolidColorBrush(Color.FromArgb(215, 235, 235, 240)), RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = tg };
+                Canvas.SetLeft(e, size / 2 - r);
+                Canvas.SetTop(e, size / 2 - r);
+                c.Children.Add(e);
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                move.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, Math.Cos(a) * d, t) { EasingFunction = ease });
+                move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, Math.Sin(a) * d, t) { EasingFunction = ease });
+                grow.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.4, 1.2, t) { EasingFunction = ease });
+                grow.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.4, 1.2, t) { EasingFunction = ease });
+                e.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, 0, t) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn } });
+            }
+            var done = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
+            done.Tick += (s, e) => { done.Stop(); if (c.Children.Count > 0 && ((UIElement)c.Children[0]).Opacity <= 0.01) { w.Left = -30000; c.Children.Clear(); } };
+            done.Start();
+        }
+        Window puff;
 
         // ---------------------------------------------------------- drag to rearrange (pinned part only)
 
@@ -704,6 +757,8 @@ namespace Glass
             hoverTimer.Stop();
             Jump(it, 0); // read its jump list now, so a right-click finds it ready
             bool has = it.Kind == DockKind.App && it.Wins.Any(w => !w.Hidden) && pressed == null; // (a hidden window has no picture)
+            if (has) altTimer.Start();
+            if (has && AltDown() && !Previews.IsOpen) { Previews.Show(it, IconRect(it)); return true; }
             if (Previews.IsOpen)
             {
                 if (has) { Previews.Show(it, IconRect(it)); return true; }
@@ -713,7 +768,19 @@ namespace Glass
             return false;
         }
 
-        public void Unhover(DockItem it) { if (hoverItem == it) { hoverItem = null; hoverTimer.Stop(); } }
+        public void Unhover(DockItem it) { if (hoverItem == it) { hoverItem = null; hoverTimer.Stop(); altTimer.Stop(); } }
+
+        // Hold Alt over an open app's icon: all its windows show at once (no wait for the hover delay)
+        readonly DispatcherTimer altTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+        static bool AltDown() { return (Native.GetAsyncKeyState(0x12) & 0x8000) != 0; }
+        void AltTick()
+        {
+            if (hoverItem == null || hidden || pressed != null) { altTimer.Stop(); return; }
+            if (!AltDown() || Previews.IsOpen) return;
+            altTimer.Stop();
+            layer.HideLabel();
+            Previews.Show(hoverItem, IconRect(hoverItem));
+        }
 
         // A preview was clicked: that window comes forward (flying out of the dock if it was minimized)
         public void Open(DockItem it, AppWindow w)
@@ -731,7 +798,7 @@ namespace Glass
             it.Attention = true;
             it.Launch = false;
             it.BounceFrom = DateTime.UtcNow;
-            it.BounceUntil = it.BounceFrom.AddSeconds(8);
+            it.BounceUntil = it.BounceFrom.AddSeconds(0.62); // one soft hop (it was 8 s of hopping); the dot stays until you switch to it
             // Not while the dock is hidden (a game in front): an 8 s animation redrew the hidden dock every frame and
             // could knock the game out of fullscreen when Discord & co. flashed. It still shows the dot when the dock returns.
             if (!hidden) Kick();
@@ -765,7 +832,10 @@ namespace Glass
         // Let go: whatever is in front of the first line is pinned, in that order
         void Drop()
         {
-            if (pressed.Kind == DockKind.App) pressed.Pinned = true;
+            if (pressed.Visual != null) pressed.Visual.Opacity = 1;
+            bool off = pressed.Kind == DockKind.App && OffDock();
+            if (off) Puff(); // dragged off the dock: no longer kept there (an open app moves to the open part)
+            if (pressed.Kind == DockKind.App) pressed.Pinned = !off;
             dragging = false;
             pressed = null;
             relayout = true; // (the dropped icon glides from the mouse into its slot)
@@ -800,9 +870,10 @@ namespace Glass
             double dt = lastRender == TimeSpan.Zero ? 1 / 60.0 : Math.Min(0.05, (rt - lastRender).TotalSeconds);
             lastRender = rt;
             double k = 1 - Math.Exp(-dt * 20);
-            // magnify, the picked look: 1.3x at most, cosine falloff over ~2.5 icons, following in ~120 ms; off: it jumps
+            // magnify, the picked look: 1.32x at most, a raised-cosine falloff over ~3.5 icons (wider and gentler than b29's
+            // 2.5), following in ~120 ms; off: it jumps. Only transforms move (layer.Place), no layout
             bool richMag = Motion.Rich("dock_magnify"), richHop = Motion.Rich("dock_launch");
-            double maxScale = richMag ? 1.3 : MaxScale, radius = richMag ? 2.5 * Slot : Radius;
+            double maxScale = richMag ? 1.32 : MaxScale, radius = richMag ? 3.5 * Slot : Radius;
             double km = !Motion.On("dock_magnify") ? 1 : richMag ? 1 - Math.Exp(-dt * 25 * Motion.Speed("dock_magnify")) : k;
             bool moving = false;
 
@@ -821,7 +892,7 @@ namespace Glass
                 if (hovering && Magnify && !it.IsLine)
                 {
                     double d = Math.Abs(mouseRel - baseCenters[n]);
-                    if (d < radius) target = 1 + (maxScale - 1) * (richMag ? Math.Cos(d / radius * Math.PI / 2) : Math.Pow(Math.Cos(d / radius * Math.PI / 2), 2));
+                    if (d < radius) target = 1 + (maxScale - 1) * (richMag ? (1 + Math.Cos(d / radius * Math.PI)) / 2 : Math.Pow(Math.Cos(d / radius * Math.PI / 2), 2));
                 }
                 if (Theme.IPhone && it == held) target = 1.16; // (its menu is open: it lifts out, see Hold)
                 else if (Theme.IPhone && it == pressed && !dragging) target *= 0.9;
@@ -832,7 +903,7 @@ namespace Glass
                 if (it.BounceUntil > now && !Theme.ReduceMotion)
                 {
                     double t = (now - it.BounceFrom).TotalSeconds;
-                    lift = (it.Launch && richHop ? Motion.Hop(t) : Math.Abs(Math.Sin(t * Math.PI / 0.62))) * 20 * Unit;
+                    lift = (it.Launch && richHop ? Motion.Hop(t) : Math.Abs(Math.Sin(t * Math.PI / 0.62))) * (it.Attention ? 13 : 20) * Unit;
                     moving = true;
                 }
                 else if (it == held) { double up = 8 * Unit; lift = it.Lift + (up - it.Lift) * k; if (Math.Abs(up - lift) > 0.3) moving = true; else lift = up; }
@@ -909,51 +980,64 @@ namespace Glass
             }
             else if (it.Kind == DockKind.App)
             {
-                // Like the taskbar's jump list: the app's documents, then its tasks (read off the UI thread, see Jump)
+                // The app: its icon, name, "2 windows · 640 MB"
+                rows.Add(GlassMenu.Row.App(it.Icon != null ? it.Icon.Source : null, it.Label, it.Wins));
+                // Like the taskbar's jump list: the app's recent documents, then its tasks (read off the UI thread, see Jump)
                 List<JumpItem> jump = Jump(it, 100) ?? new List<JumpItem>();
                 foreach (bool task in new[] { false, true })
                 {
+                    if (!jump.Any(j => j.Task == task)) continue;
+                    rows.Add(GlassMenu.Row.Line);
+                    if (!task) rows.Add(GlassMenu.Row.Title("Recent"));
                     foreach (JumpItem j in jump.Where(j => j.Task == task))
                     {
                         JumpItem item = j;
                         rows.Add(new GlassMenu.Row(Short(j.Name), () => JumpLists.Run(item)) { Icon = j.Icon });
                     }
-                    if (jump.Any(j => j.Task == task)) rows.Add(GlassMenu.Row.Line);
                 }
                 if (it.Wins.Count > 1)
                 {
+                    rows.Add(GlassMenu.Row.Line);
+                    rows.Add(GlassMenu.Row.Title("Windows"));
                     foreach (AppWindow w in it.Wins.Take(8))
                     {
                         AppWindow win = w;
                         rows.Add(new GlassMenu.Row(Short(win.Title), () => Glass.Windows.Activate(win.Handle, win.Hidden)));
                     }
-                    rows.Add(GlassMenu.Row.Line);
                 }
                 bool listed = Catalog.ById(it.App.Id) != null; // not so for items made from a window (Chrome profiles): nothing to launch or pin
-                bool hasNew = it.Wins.Count > 0 && jump.Any(j => j.Task && j.Name.IndexOf("new window", StringComparison.OrdinalIgnoreCase) >= 0); // (Chrome's own)
-                if ((listed || it.App.Id == it.App.Exe) && !hasNew)
-                    rows.Add(new GlassMenu.Row(it.Wins.Count > 0 ? "New window" : "Open", () =>
-                    {
-                        if (it.App.Id == it.App.Exe) Catalog.Open(it.App.Exe); else Catalog.Launch(it.App);
-                    }));
-                if (listed)
-                {
-                    rows.Add(new GlassMenu.Row(it.Pinned ? "Remove from Dock" : "Keep in Dock", () =>
-                    {
-                        it.Pinned = !it.Pinned;
-                        SavePins();
-                        Refresh();
-                    }));
-                    AppMenu.DockRows(rows, it.App);
-                }
+                JumpItem ownNew = it.Wins.Count > 0 ? jump.FirstOrDefault(j => j.Task && j.Name.IndexOf("new window", StringComparison.OrdinalIgnoreCase) >= 0) : null; // (Chrome's own)
+                var chips = new List<GlassMenu.Row>();
+                if (ownNew != null) chips.Add(new GlassMenu.Row("New Window", () => JumpLists.Run(ownNew)));
+                else if (listed || it.App.Id == it.App.Exe)
+                    chips.Add(new GlassMenu.Row(it.Wins.Count > 0 ? "New Window" : "Open", () => { if (it.App.Id == it.App.Exe) Catalog.Open(it.App.Exe); else Catalog.Launch(it.App); }));
                 if (it.Wins.Count > 0)
                 {
-                    rows.Add(GlassMenu.Row.Line);
-                    rows.Add(new GlassMenu.Row(it.Wins.Count > 1 ? "Close all windows" : "Close window", () => { foreach (AppWindow w in it.Wins) Glass.Windows.Close(w.Handle); }));
-                    // Not File Explorer (the shell itself) or a suspended Store app (its process isn't known)
-                    var owners = it.Wins.Where(w => w.Pid > 0 && w.Exe != null && !w.Exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)).Select(w => w.Pid).ToList();
-                    if (owners.Count > 0) rows.Add(new GlassMenu.Row("End Task", () => Glass.Windows.EndTask(owners)));
+                    chips.Add(new GlassMenu.Row("Hide", () => { foreach (AppWindow w in it.Wins) Glass.Windows.Minimize(w.Handle); }));
+                    chips.Add(new GlassMenu.Row("Quit", () => { foreach (AppWindow w in it.Wins) Glass.Windows.Close(w.Handle); }) { Danger = true }); // (asks to save, like closing each)
                 }
+                rows.Add(GlassMenu.Row.Line);
+                rows.Add(GlassMenu.Row.Buttons(chips));
+                // Options ›: Keep in Dock, Open at Login, Show in Explorer, the rest; Force Quit for one that hangs
+                var options = new List<GlassMenu.Row>();
+                if (listed)
+                {
+                    options.Add(new GlassMenu.Row("Keep in Dock" + (it.Pinned ? "\t✓" : ""), () => { it.Pinned = !it.Pinned; SavePins(); Refresh(); }));
+                    string login = it.App == null || string.IsNullOrEmpty(it.App.Parsing) ? null : DesktopMenu.LoginShortcut(it.App.Name);
+                    if (login != null)
+                        options.Add(new GlassMenu.Row("Open at Login" + (System.IO.File.Exists(login) ? "\t✓" : ""), () =>
+                        {
+                            DesktopMenu.OpenAtLogin(it.App.Parsing, it.App.Name, !System.IO.File.Exists(login)); // (made as you, not as admin)
+                        }));
+                    var more = new List<GlassMenu.Row>();
+                    AppMenu.DockRows(more, it.App);
+                    foreach (GlassMenu.Row m in more) if (m.Text == "Open file location") m.Text = "Show in Explorer";
+                    options.AddRange(more.OrderBy(m => m.Text == "Show in Explorer" ? 0 : 1));
+                }
+                // Not File Explorer (the shell itself) or a suspended Store app (its process isn't known)
+                var owners = it.Wins.Where(w => w.Pid > 0 && w.Exe != null && !w.Exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)).Select(w => w.Pid).ToList();
+                if (owners.Count > 0) { options.Add(GlassMenu.Row.Line); options.Add(new GlassMenu.Row("Force Quit", () => Glass.Windows.EndTask(owners)) { Danger = true }); }
+                if (options.Count > 0) rows.Add(new GlassMenu.Row("Options", options));
             }
             if (rows.Count == 0) return;
             if (rows[rows.Count - 1] == GlassMenu.Row.Line) rows.RemoveAt(rows.Count - 1); // (a jump list with nothing under it)
@@ -964,6 +1048,23 @@ namespace Glass
             if (Side == 0) GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - off), true);
             else GlassMenu.Show(rows, new Point(Side < 0 ? r.Right / dpi + off : r.Left / dpi - off, (r.Top + r.Height / 2) / dpi), false, false, Side < 0 ? 1 : -1);
             if (Theme.IPhone) Hold(it);
+        }
+
+        // "2 windows · 640 MB" (memory: every process of its programs, as Task Manager's group adds them up, roughly:
+        // working sets, so shared pages count in each); "Not open"
+
+        // "2 windows · 410 MB": how many windows, and the memory of every process of the same programs (a menu's header)
+        // "N windows" at once; with the memory ("N windows · MB") from Usage, which scans processes: off the UI thread (Row.App)
+        public static string Count(ICollection<AppWindow> windows) { return windows.Count == 0 ? "Not open" : windows.Count == 1 ? "1 window" : windows.Count + " windows"; }
+
+        public static string Usage(ICollection<AppWindow> windows)
+        {
+            if (windows.Count == 0) return "Not open";
+            string wins = Count(windows);
+            long bytes = 0;
+            foreach (string name in windows.Where(w => w.Exe != null && w.Pid > 0).Select(w => System.IO.Path.GetFileNameWithoutExtension(w.Exe)).Distinct(StringComparer.OrdinalIgnoreCase))
+                foreach (var p in System.Diagnostics.Process.GetProcessesByName(name)) { try { bytes += p.WorkingSet64; } catch { } p.Dispose(); }
+            return bytes > 0 ? wins + " · " + Downloads.Size(bytes) : wins;
         }
 
         // iPhone style: while an icon's menu is open it lifts and grows, the other icons dim
@@ -992,7 +1093,7 @@ namespace Glass
             Kick();
         }
 
-        static string Short(string s) { return s.Length > 46 ? s.Substring(0, 45) + "…" : s; }
+        internal static string Short(string s) { return s.Length > 46 ? s.Substring(0, 45) + "…" : s; }
 
         // The item's jump list (JumpLists.cs), waiting at most waitMs; null if not read yet. Running: the window's own AppID
         // (Chrome profiles, apps that set one), else Start's
@@ -1320,7 +1421,7 @@ namespace Glass
         // The glass pill, w long, centred along the window's screen edge
         public void Pill(double w)
         {
-            glass.Place(ActualWidth, ActualHeight, Box((Length - w) / 2, w, Dock.Gap, Dock.PillHeight), 24 * Dock.Unit, true);
+            glass.Place(ActualWidth, ActualHeight, Box((Length - w) / 2, w, Dock.Gap, Dock.PillHeight), 22 * Dock.Unit, true);
         }
 
         public void Refresh()
@@ -1396,6 +1497,35 @@ namespace Glass
             g.Unloaded += (s, e) => { Downloads.Changed -= show; IconColors.Changed -= show; };
         }
 
+        // A blue bar along the bottom of a browser's icon while it downloads (Firefox: its .part files; Chromium browsers:
+        // .crdownload, which doesn't say which browser, so every open one shows it). Same switch as the Downloads ring
+        internal static readonly string[] Browsers = { "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "chromium", "thorium" };
+        void DownloadBar(DockItem it, Grid g, double k)
+        {
+            string exe = it.App == null || it.App.Exe == null ? null : System.IO.Path.GetFileNameWithoutExtension(it.App.Exe).ToLowerInvariant();
+            if (exe == null || !Browsers.Contains(exe)) return;
+            bool firefox = exe == "firefox";
+            double w = Dock.IconSize * 0.62, h = 4 * k;
+            var grow = new ScaleTransform(0, 1);
+            var fill = new Border { Width = w, Height = h, CornerRadius = new CornerRadius(h / 2), HorizontalAlignment = HorizontalAlignment.Left, RenderTransformOrigin = new Point(0, 0.5), RenderTransform = grow };
+            var track = new Border { Width = w, Height = h, CornerRadius = new CornerRadius(h / 2), Background = new SolidColorBrush(Color.FromArgb(120, 0, 0, 0)), Child = fill, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 7 * k) };
+            var holder = new Grid { Width = Dock.IconSize, Height = Dock.IconSize, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+            holder.Children.Add(track);
+            Far(holder, 0);
+            g.Children.Add(holder);
+            Action show = () =>
+            {
+                var live = Downloads.List.Where(d => !d.Finished && d.Frac >= 0 && d.Source == (firefox ? "Firefox" : "Browser")).ToList();
+                bool on = live.Count > 0 && it.Wins.Count > 0 && IconColors.On("dock_download");
+                holder.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                if (!on) { grow.BeginAnimation(ScaleTransform.ScaleXProperty, null); grow.ScaleX = 0; return; }
+                fill.Background = IconColors.Brush(IconColors.Blue);
+                grow.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(Math.Min(1, live.Average(d => d.Frac)), TimeSpan.FromMilliseconds(450)) { EasingFunction = Motion.Standard });
+            };
+            g.Loaded += (s, e) => { Downloads.Changed -= show; IconColors.Changed -= show; Downloads.Changed += show; IconColors.Changed += show; show(); };
+            g.Unloaded += (s, e) => { Downloads.Changed -= show; IconColors.Changed -= show; };
+        }
+
         public void Build(DockItem it)
         {
             // The icon on the far side of its cell, the running dot on the screen-edge side
@@ -1404,7 +1534,13 @@ namespace Glass
             if (it.IsLine)
             {
                 if (V) g.Height = 1; else g.Width = 1;
-                var line = new Rectangle { Fill = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255)) };
+                var soft = new LinearGradientBrush { StartPoint = V ? new Point(0, 0.5) : new Point(0.5, 0), EndPoint = V ? new Point(1, 0.5) : new Point(0.5, 1) };
+                soft.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 0));
+                soft.GradientStops.Add(new GradientStop(Color.FromArgb(80, 255, 255, 255), 0.3));
+                soft.GradientStops.Add(new GradientStop(Color.FromArgb(80, 255, 255, 255), 0.7));
+                soft.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1));
+                soft.Freeze();
+                var line = new Rectangle { Fill = soft };
                 if (V) { line.Height = 1; line.Width = Dock.IconSize - Dock.Foot; } else { line.Width = 1; line.Height = Dock.IconSize - Dock.Foot; }
                 Far(line, 5 * k);
                 g.Children.Add(line);
@@ -1424,8 +1560,10 @@ namespace Glass
             if (it.Kind == DockKind.App)
             {
                 // the icon's top right corner (on a right dock the cell's right side is the dot's)
-                it.Badge = new Ellipse { Width = 13 * k, Height = 13 * k, Fill = Badge, Stroke = BadgeRim, StrokeThickness = 1, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3 * k, side > 0 ? Dock.Foot - 3 * k : -3 * k, 0), Opacity = 0, IsHitTestVisible = false };
+                it.BadgeCount = new TextBlock { FontFamily = Theme.Text, FontSize = 10.5 * k, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, -1 * k, 0, 0) };
+                it.Badge = new Border { MinWidth = 17 * k, Height = 17 * k, CornerRadius = new CornerRadius(8.5 * k), Padding = new Thickness(4 * k, 0, 4 * k, 0), Background = Badge, BorderBrush = BadgeRim, BorderThickness = new Thickness(1), Child = it.BadgeCount, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -5 * k, side > 0 ? Dock.Foot - 5 * k : -5 * k, 0), Opacity = 0, IsHitTestVisible = false, RenderTransformOrigin = new Point(0.5, 0.5) };
                 g.Children.Add(it.Badge);
+                DownloadBar(it, g, k);
             }
             if (it.Kind == DockKind.Downloads) DownloadRing(g, k);
             Placed(g);
@@ -1533,7 +1671,7 @@ namespace Glass
         void ShowLabel(DockItem it)
         {
             if (it.IsLine) return;
-            labelText.Text = it.Label;
+            labelText.Text = it.Bubble;
             label.Tag = it;
             label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             PlaceLabel(it);
@@ -1663,14 +1801,35 @@ namespace Glass
             public string Text; public Action Run;
             public List<Row> Sub;        // a submenu: "›" on the right, opens beside the row on hover (macOS) or click
             public ImageSource Icon;     // optional, 16 units, left of the text
+            public string Detail;        // a header's grey line under the name
+            public Func<string> DetailLater; // (read on the ThreadPool, then replaces Detail)
+            public bool Head, Caption, Danger; // Head: big icon, name and Detail (not a button); Caption: a small grey section title; Danger: red
+            internal bool Chip;          // (set when shown in a Buttons row)
+            public List<Row> Chips;      // buttons side by side in one row (with icons: tiles, the icon over the text)
+            public List<IntPtr> Wins; public Action<IntPtr> Pick; // live pictures of these windows (DWM thumbnails); a click picks one
             public Row(string text, Action run) { Text = text; Run = run; }
+            public static Row Header(ImageSource icon, string name, string detail) { return new Row(name, (Action)null) { Icon = icon, Detail = detail, Head = true }; }
+            public static Row App(ImageSource icon, string name, ICollection<AppWindow> wins) // (its memory fills in when read)
+            {
+                var copy = wins.ToList();
+                return new Row(name, (Action)null) { Icon = icon, Detail = Dock.Count(copy), Head = true, DetailLater = copy.Count > 0 ? () => Dock.Usage(copy) : (Func<string>)null };
+            }
+            public static Row Title(string text) { return new Row(text, (Action)null) { Caption = true }; }
+            public static Row Pictures(IEnumerable<IntPtr> wins, Action<IntPtr> pick) { return new Row("", (Action)null) { Wins = wins.Take(6).ToList(), Pick = pick }; }
+            public static Row Buttons(IEnumerable<Row> chips) { return new Row("", (Action)null) { Chips = chips.Where(c => c != null).ToList() }; }
             public Row(string text, List<Row> sub) { Text = text; Sub = sub; }
             public static readonly Row Line = new Row(null, (Action)null);
         }
 
         static MenuWindow current;
+        internal static void PerfPress(Key k) { if (current != null) current.Press(k); } // (CcPerf's menu run)
+        public static string Check() { return MenuWindow.Check(); } // (self-check: submenu pages, breadcrumb, filter, keys)
         public static string NextApp; // the app the next menu belongs to (the Dock sets it): its glass takes the app's colour
         public static bool IsOpen { get { return current != null; } }
+
+        // The desktop menu's mouse hook: a click outside the open menu (and its submenu) closes it, whether or not the
+        // menu got the focus to see it go (Windows may not let Glass take the front after a click it kept from Explorer)
+        public static void CloseUnless(POINT p) { if (current != null && !current.Holds(p)) current.FoldAway(); }
         public static event Action MenuClosed;
 
         // anchor is in WPF units; above = open upwards from the anchor; left = the menu starts at anchor.X
@@ -1679,49 +1838,231 @@ namespace Glass
         {
             rows = rows.Where((r, i) => r != Row.Line || (i > 0 && rows[i - 1] != Row.Line)).ToList(); // (no doubled separators)
             while (rows.Count > 0 && rows[rows.Count - 1] == Row.Line) rows.RemoveAt(rows.Count - 1);
-            if (current != null) current.Close();
-            current = new MenuWindow(rows, anchor, above, left) { Beside = beside, ColourApp = NextApp }; // (Glass colour "Match each app")
+            if (current != null) current.Finish();
+            // One window kept for every menu (parked off screen between them): making a new window froze the screen ~61 ms
+            // on each opening. Only if it's somehow still busy does a menu get a window of its own
+            MenuWindow w = kept != null && kept.parked ? kept : null;
+            if (w == null && kept == null) w = kept = new MenuWindow { Kept = true };
+            if (w == null) w = new MenuWindow();
+            w.Beside = beside; w.ColourApp = NextApp; // (Glass colour "Match each app")
             NextApp = null;
-            current.Closed += (s, e) => { current = null; if (MenuClosed != null) MenuClosed(); };
-            current.Show();
-            current.Activate();
+            w.Load(rows, anchor, above, left);
+            current = w;
+            w.Ended += () => { if (current == w) current = null; if (MenuClosed != null) MenuClosed(); };
+            if (!w.IsVisible) { w.Show(); w.Activate(); }
+            else w.Reopen();
+        }
+        static MenuWindow kept;
+
+        // The kept window, made and drawn off screen a few seconds after Glass starts (not during a game), so the first
+        // menu opens as fast as the rest
+        public static void Arm()
+        {
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(9) };
+            t.Tick += (s, e) =>
+            {
+                t.Stop();
+                if (kept != null || Glass.Focus.GameHold() != null) return;
+                kept = new MenuWindow { Kept = true, ShowActivated = false };
+                kept.Load(new List<Row> { new Row(" ", () => { }) }, new Point(-30000, 0), false, true);
+                kept.parked = true; kept.closing = true;
+                kept.Show();
+            };
+            t.Start();
         }
 
+        // A menu. Round 5 (owner approved): a submenu slides in over its parent inside the same window (a back chevron and
+        // a breadcrumb on top) instead of opening a second window beside it. The window is as wide as its widest page and
+        // as tall as its tallest; the glass glides between page heights (its shape and clip move each frame, nothing is laid
+        // out again: FLIP). Resting on a submenu row for 150 ms (hover intent: the pointer stopped) or clicking it slides it
+        // in; the chevron, Left or Esc goes back. Typing in a submenu filters it; in the main menu a letter jumps to a row.
         class MenuWindow : GlassWindow
         {
-            readonly MenuWindow parent; // set on a submenu
-            bool closing;
-            MenuWindow sub;             // the open submenu, and the row it belongs to
-            Border subRow, rested;      // rested: the row the mouse rests on (opens its submenu, or closes the open one, after 200 ms)
-            readonly DispatcherTimer rest = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            internal bool closing;
+            readonly DispatcherTimer rest = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) }; // hover intent
+            Border rested;              // the submenu row the pointer rests on
             internal int Beside;        // see Show (read when it's loaded)
+            bool fromBottom;            // opened upwards (the Dock): the glass's bottom edge stays on the anchor
+            internal bool Kept;         // the window every menu reuses (Show): parked when a menu ends, not closed
+            internal bool parked;       // off screen, between menus
+            Point anchor; bool leftAligned; Page main; int loadRun;
+            readonly Grid pages = new Grid();
+            readonly RectangleGeometry clip = new RectangleGeometry();
+            readonly List<Page> open = new List<Page>(); // the main page first, the submenu showing last
+            readonly Dictionary<Row, Page> subs = new Dictionary<Row, Page>();
+            double W, H;                // the widest and the tallest page
+            double shown; int shapeRun, slideRun;
+            const double MaxWidth = 420;
 
-            public MenuWindow(List<Row> rows, Point anchor, bool above, bool left) : this(rows, anchor, above, left, null, Rect.Empty) { }
-
-            // beside: a submenu's row on screen (WPF units): it opens to the right of it, or to the left without room
-            MenuWindow(List<Row> rows, Point anchor, bool above, bool left, MenuWindow parent, Rect beside)
+            sealed class Page
             {
-                this.parent = parent;
+                public string Title, Crumbs;
+                public readonly StackPanel Rows = new StackPanel { Margin = new Thickness(5) };
+                public readonly DockPanel View = new DockPanel { Background = Brushes.Transparent, LastChildFill = true };
+                public readonly List<Border> Keys = new List<Border>();
+                public readonly TranslateTransform Move = new TranslateTransform();
+                public Border Marked;
+                public TextBlock FilterText, Empty;
+                public string Filter = "";
+                public double Height;
+            }
+
+            public MenuWindow(List<Row> rows, Point anchor, bool above, bool left) : this() { Load(rows, anchor, above, left); }
+
+            // The window itself, once
+            public MenuWindow()
+            {
                 PassOutside = true;
                 GpuSeeThrough = true;
                 Topmost = true;
-                Milk = -0.15;
+                CustomShape = true;
+                Milk = Dropdown.Look[1]; // (the same glass as Control Center)
+                Highlight = Dropdown.Look[2];
                 Radius = 14;
-                Soften = 8;
-                // A submenu never takes activation: the main menu stays active, so it doesn't see a Deactivated and close
-                if (parent != null)
+                Soften = (int)Dropdown.Look[0];
+                rest.Tick += (s, e) => { rest.Stop(); if (rested != null && rested.IsMouseOver) OpenSub(rested, false); };
+                pages.Clip = clip;
+                Root.Children.Add(pages);
+                Deactivated += (s, e) => Dismiss();
+                PreviewKeyDown += (s, e) => { e.Handled = Press(e.Key == Key.System ? e.SystemKey : e.Key); };
+                Closed += (s, e) => { rest.Stop(); shapeRun++; if (kept == this) kept = null; var end = Ended; Ended = null; if (end != null) end(); }; // (closed anyway, e.g. a reload: the next menu makes a new one)
+                // Placed before it's first drawn (Width / Height are exact already), so its first glass is read right here
+                SourceInitialized += (s, e) =>
                 {
-                    NoActivate = true;
-                    ShowActivated = false;
-                    MouseEnter += (s, e) => parent.rest.Stop(); // reached it across another row: keep it open
-                    Closed += (s, e) => { if (parent.sub == this) parent.sub = null; };
+                    if (parked) { Left = -30000; Top = 0; return; } // (the kept window, made ahead of its first menu)
+                    Point at = Place();
+                    Left = at.X; Top = at.Y;
+                    GrowFrom = GrowPoint();
+                };
+                Loaded += (s, e) =>
+                {
+                    if (parked) // (drawn once off screen: from now on it's shown and waiting)
+                    {
+                        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => ShowActivated = true));
+                        return;
+                    }
+                    Shape(main.Height); SpringIn(0.92);
+                };
+            }
+
+            // A menu's content: every page made and the window sized for the tallest (each menu, in the same window)
+            internal void Load(List<Row> rows, Point anchor, bool above, bool left)
+            {
+                loadRun++;
+                closing = false; parked = false;
+                Moving = null; Ended = null; // (the last menu's listeners)
+                rest.Stop(); rested = null; shapeRun++; slideRun++;
+                pages.Children.Clear(); open.Clear(); subs.Clear();
+                W = H = shown = 0;
+                fromBottom = above; this.anchor = anchor; leftAligned = left;
+
+                main = Build(rows, null, null);
+                // every submenu's page, made now: the window is sized once for all of them (no resize while it's open)
+                var all = new List<Page> { main };
+                Action<Page, List<Row>> addSubs = null;
+                addSubs = (pg, list) =>
+                {
+                    foreach (Row r in list.Where(x => x.Sub != null && !subs.ContainsKey(x)))
+                    {
+                        Page sp = Build(r.Sub, Plain(r.Text), string.IsNullOrEmpty(pg.Crumbs) ? (pg.Title ?? "") : pg.Crumbs + " › " + pg.Title);
+                        subs[r] = sp;
+                        all.Add(sp);
+                        addSubs(sp, r.Sub);
+                    }
+                };
+                addSubs(main, rows);
+                foreach (Page pg in all) pg.View.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                W = Math.Min(MaxWidth, all.Max(pg => pg.View.DesiredSize.Width));
+                double room = SystemParameters.PrimaryScreenHeight - 8;
+                foreach (Page pg in all) pg.Height = Math.Min(room, Measure(pg));
+                H = all.Max(pg => pg.Height);
+
+                pages.Width = W; pages.Height = H;
+                Add(main);
+                open.Add(main);
+                GlassWidth = W;
+                Root.Height = H;
+                Height = H + 2 * Shadow;
+            }
+
+            // Where the window goes for this menu (its top-left, WPF units)
+            Point Place()
+            {
+                double sw = SystemParameters.PrimaryScreenWidth, x, h0 = main.Height;
+                if (Beside != 0)
+                {
+                    x = Beside > 0 ? anchor.X - Shadow : anchor.X - Width + Shadow;
+                    return new Point(Math.Max(4 - Shadow, Math.Min(sw - Width + Shadow - 4, x)), Math.Max(4, Math.Min(SystemParameters.PrimaryScreenHeight - 4 - H, anchor.Y - h0 / 2)) - Shadow);
                 }
-                rest.Tick += (s, e) => { rest.Stop(); OpenSub(rested); };
+                x = leftAligned ? anchor.X - Shadow : anchor.X - Width / 2;
+                return new Point(Math.Max(4 - Shadow, Math.Min(sw - Width + Shadow - 4, x)), fromBottom ? anchor.Y - Height + Shadow : anchor.Y - Shadow);
+            }
+            // it pops out of the cursor / the Dock icon
+            Point GrowPoint() { return new Point(Math.Max(0, Math.Min(1, (anchor.X - Left) / Width)), Math.Max(0, Math.Min(1, (anchor.Y - Top) / Height))); }
+
+            // The kept window, already shown off screen: its glass is read where the menu goes, then it moves in and springs
+            internal void Reopen()
+            {
+                int run = loadRun;
+                Point at = Place();
+                ApplyColour(false);
+                UpdateLayout(); // (the new pages, laid out before it moves in)
+                ReadGlassFor(new Rect(at.X, at.Y, Width, Height), () =>
+                {
+                    if (run != loadRun || closing) return;
+                    Left = at.X; Top = at.Y;
+                    GrowFrom = GrowPoint();
+                    Shape(main.Height);
+                    SpringIn(0.92);
+                    Activate();
+                });
+            }
+
+            // A menu ends (folded, picked, or replaced by the next): its listeners hear once; the kept window parks
+            internal event Action Ended;
+            internal void Finish()
+            {
+                closing = true;
+                rest.Stop(); shapeRun++; slideRun++;
+                var end = Ended; Ended = null; Moving = null;
+                if (end != null) end();
+                if (!Kept) { Close(); return; }
+                parked = true;
+                Left = -30000;
+                pages.Children.Clear(); open.Clear(); subs.Clear(); // (its pictures and pages go with the menu)
+            }
+
+            static string Plain(string text) { int tab = text.IndexOf('\t'); return tab >= 0 ? text.Substring(0, tab) : text; }
+
+            double Measure(Page pg)
+            {
+                pg.View.Measure(new Size(W > 0 ? W : double.PositiveInfinity, double.PositiveInfinity));
+                return pg.View.DesiredSize.Height;
+            }
+
+            void Add(Page pg)
+            {
+                pg.View.Width = W;
+                pg.View.VerticalAlignment = fromBottom ? VerticalAlignment.Bottom : VerticalAlignment.Top;
+                pg.View.RenderTransform = pg.Move;
+                if (!pages.Children.Contains(pg.View)) pages.Children.Add(pg.View);
+            }
+
+            // ---- a page: (a submenu's header, then) its rows
+
+            Page Build(List<Row> rows, string title, string crumbs)
+            {
+                var pg = new Page { Title = title, Crumbs = crumbs };
+                if (title != null) pg.View.Children.Add(Header(pg));
+                rows = rows.Where((r, i) => r != Row.Line || (i > 0 && rows[i - 1] != Row.Line)).ToList(); // (no doubled separators)
                 bool icons = rows.Any(r => r.Icon != null);
-                var stack = new StackPanel { Margin = new Thickness(5) };
                 foreach (Row r in rows)
                 {
-                    if (r.Text == null) { stack.Children.Add(new Rectangle { Height = 1, Margin = new Thickness(10, 4, 10, 4), Fill = Theme.Faint }); continue; }
+                    if (r.Text == null) { pg.Rows.Children.Add(new Rectangle { Height = 1, Margin = new Thickness(10, 4, 10, 4), Fill = Theme.Faint }); continue; }
+                    if (r.Head) { pg.Rows.Children.Add(HeadView(r)); continue; }
+                    if (r.Caption) { pg.Rows.Children.Add(new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Secondary, Margin = new Thickness(12, 5, 12, 3) }); continue; }
+                    if (r.Chips != null) { if (r.Chips.Count > 0) pg.Rows.Children.Add(ChipsView(pg, r.Chips)); continue; }
+                    if (r.Wins != null) { if (r.Wins.Count > 0) pg.Rows.Children.Add(PicturesView(r)); continue; }
                     Row row = r;
                     var b = new Border { CornerRadius = new CornerRadius(5), Padding = new Thickness(12, 5, r.Sub != null ? 10 : 24, 6), Background = Brushes.Transparent, MinWidth = 170, Tag = r };
                     var line = new DockPanel { LastChildFill = true };
@@ -1735,9 +2076,9 @@ namespace Glass
                     int tab = text.IndexOf('\t'); // "Copy\tCtrl+C": the shortcut, right-aligned and grey (macOS)
                     if (tab >= 0)
                     {
-                        var keys = new TextBlock { Text = text.Substring(tab + 1), FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Secondary, Margin = new Thickness(28, 0, 0, 0) };
-                        DockPanel.SetDock(keys, System.Windows.Controls.Dock.Right);
-                        line.Children.Add(keys);
+                        var shortcut = new TextBlock { Text = text.Substring(tab + 1), FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Secondary, Margin = new Thickness(28, 0, 0, 0) };
+                        DockPanel.SetDock(shortcut, System.Windows.Controls.Dock.Right);
+                        line.Children.Add(shortcut);
                         text = text.Substring(0, tab);
                     }
                     if (icons) // (a column for them on every row, so the texts line up)
@@ -1746,91 +2087,407 @@ namespace Glass
                         RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                         line.Children.Add(img);
                     }
-                    line.Children.Add(new TextBlock { Text = text, FontFamily = Theme.Text, FontSize = 13.5, Foreground = Theme.Primary });
+                    line.Children.Add(new TextBlock { Text = text, FontFamily = Theme.Text, FontSize = 13.5, Foreground = r.Danger ? Red : Theme.Primary, TextTrimming = TextTrimming.CharacterEllipsis });
                     b.Child = line;
                     b.MouseEnter += (s, e) =>
                     {
-                        b.Background = Theme.FillHover;
-                        rested = row.Sub != null ? b : null;
+                        Mark(pg, b);
                         rest.Stop();
-                        if (rested != subRow) rest.Start();
+                        rested = row.Sub != null ? b : null;
+                        if (rested != null) rest.Start();
                     };
-                    b.MouseLeave += (s, e) => { if (b != subRow) b.Background = Brushes.Transparent; };
-                    b.MouseLeftButtonUp += (s, e) =>
-                    {
-                        if (row.Sub != null) { rest.Stop(); OpenSub(b); return; }
-                        Dismiss();
-                        try { row.Run(); } catch (Exception ex) { Log.Write("menu row: " + ex.GetType().Name + " in " + ex.TargetSite); } // (not the message: rows open files, it can hold their paths)
-                    };
-                    stack.Children.Add(b);
+                    b.MouseMove += (s, e) => { if (rested == b) { rest.Stop(); rest.Start(); } }; // (150 ms after the pointer stops on it)
+                    b.MouseLeave += (s, e) => { if (rested == b) { rest.Stop(); rested = null; } if (pg.Marked != b) b.Background = Brushes.Transparent; };
+                    b.MouseLeftButtonUp += (s, e) => Fire(pg, b);
+                    pg.Keys.Add(b);
+                    pg.Rows.Children.Add(b);
                 }
-                Root.Children.Add(stack);
-                // Exact size from the rows (letting WPF size these windows itself sometimes left them screen-wide)
-                stack.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                GlassWidth = stack.DesiredSize.Width;
-                Root.Height = stack.DesiredSize.Height;
-                Height = stack.DesiredSize.Height + 2 * Shadow;
-                Deactivated += (s, e) => Dismiss();
-                KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
-                Closed += (s, e) => { rest.Stop(); if (sub != null) sub.Close(); };
-                // Placed before it's first drawn (Width / Height are exact already), so its first glass is read right here
-                SourceInitialized += (s, e) =>
+                if (title != null)
                 {
-                    double sw = SystemParameters.PrimaryScreenWidth, x;
-                    if (parent != null)
+                    pg.Empty = new TextBlock { Text = "No matches", FontFamily = Theme.Text, FontSize = 12.5, Foreground = Theme.Secondary, Margin = new Thickness(12, 6, 12, 8), Visibility = Visibility.Collapsed };
+                    pg.Rows.Children.Add(pg.Empty);
+                }
+                pg.View.Children.Add(pg.Rows);
+                return pg;
+            }
+
+            // "‹  App › Recent": the chevron (and the whole header) goes back; the typed filter shows on the right
+            FrameworkElement Header(Page pg)
+            {
+                var head = new DockPanel { Height = 32, Margin = new Thickness(5, 5, 5, 0), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+                DockPanel.SetDock(head, System.Windows.Controls.Dock.Top);
+                var back = new TextBlock { Text = "", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 12, Foreground = Theme.Primary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(9, 0, 8, 0) };
+                head.Children.Add(back);
+                pg.FilterText = new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = IconColors.Brush(IconColors.Blue), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 10, 0) };
+                DockPanel.SetDock(pg.FilterText, System.Windows.Controls.Dock.Right);
+                head.Children.Add(pg.FilterText);
+                var crumbs = new TextBlock { FontFamily = Theme.Text, FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                if (!string.IsNullOrEmpty(pg.Crumbs)) crumbs.Inlines.Add(new System.Windows.Documents.Run(pg.Crumbs + " › ") { Foreground = Theme.Secondary });
+                crumbs.Inlines.Add(new System.Windows.Documents.Run(pg.Title) { Foreground = Theme.Primary, FontWeight = FontWeights.SemiBold });
+                head.Children.Add(crumbs);
+                head.MouseEnter += (s, e) => head.Background = Theme.FillHover;
+                head.MouseLeave += (s, e) => head.Background = Brushes.Transparent;
+                head.MouseLeftButtonUp += (s, e) => { e.Handled = true; Back(); };
+                var line = new Rectangle { Height = 1, Margin = new Thickness(10, 2, 10, 0), Fill = Theme.Faint };
+                DockPanel.SetDock(line, System.Windows.Controls.Dock.Top);
+                var top = new StackPanel();
+                DockPanel.SetDock(top, System.Windows.Controls.Dock.Top);
+                top.Children.Add(head);
+                top.Children.Add(line);
+                return top;
+            }
+
+            static readonly Brush Red = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
+            static Brush Freeze(Brush b) { b.Freeze(); return b; }
+
+            Page Front { get { return open[open.Count - 1]; } }
+
+            void Mark(Page pg, Border b)
+            {
+                if (pg.Marked != null && pg.Marked != b && !pg.Marked.IsMouseOver) pg.Marked.Background = ((Row)pg.Marked.Tag).Chip ? Theme.Fill : Brushes.Transparent;
+                pg.Marked = b;
+                if (b != null) b.Background = Theme.FillHover;
+            }
+
+            void Fire(Page pg, Border b)
+            {
+                var row = (Row)b.Tag;
+                if (row.Sub != null) { rest.Stop(); OpenSub(b, false); return; }
+                Dismiss();
+                try { if (row.Run != null) row.Run(); } catch (Exception ex) { Log.Write("menu row: " + ex.GetType().Name + " in " + ex.TargetSite); } // (not the message: rows open files, it can hold their paths)
+            }
+
+            // Keyboard: arrows move, Right / Enter open a submenu, Left / Esc go back, Enter picks; in the main menu a letter
+            // jumps to the next row starting with it, in a submenu letters filter it (Backspace takes one off)
+            internal bool Press(Key k)
+            {
+                Page pg = Front;
+                bool inSub = open.Count > 1;
+                var keys = pg.Keys.Where(b => b.Visibility == Visibility.Visible && ((UIElement)b.Parent).Visibility == Visibility.Visible).ToList(); // (a filter hides rows, and chips with their row)
+                int at = keys.IndexOf(pg.Marked), n = keys.Count;
+                if (k == Key.Escape)
+                {
+                    if (inSub && pg.Filter.Length > 0) SetFilter(pg, "");
+                    else if (inSub) Back();
+                    else Dismiss();
+                    return true;
+                }
+                if (k == Key.Left && inSub && (pg.Marked == null || !((Row)pg.Marked.Tag).Chip || at == 0)) { Back(); return true; }
+                if (k == Key.Back && inSub) { if (pg.Filter.Length > 0) SetFilter(pg, pg.Filter.Substring(0, pg.Filter.Length - 1)); else Back(); return true; }
+                if (n == 0) return false;
+                if (k == Key.Down || k == Key.Tab) { Mark(pg, keys[(at + 1) % n]); return true; }
+                if (k == Key.Up) { Mark(pg, keys[at <= 0 ? n - 1 : at - 1]); return true; }
+                if (k == Key.Right && pg.Marked != null && ((Row)pg.Marked.Tag).Sub != null) { OpenSub(pg.Marked, true); return true; }
+                if (k == Key.Right && pg.Marked != null && at < n - 1 && ((Row)pg.Marked.Tag).Chip) { Mark(pg, keys[at + 1]); return true; }
+                if (k == Key.Left && pg.Marked != null && at > 0 && ((Row)pg.Marked.Tag).Chip) { Mark(pg, keys[at - 1]); return true; }
+                if ((k == Key.Enter || k == Key.Space) && pg.Marked != null)
+                {
+                    if (((Row)pg.Marked.Tag).Sub != null) { OpenSub(pg.Marked, true); return true; }
+                    Fire(pg, pg.Marked);
+                    return true;
+                }
+                string letter = k >= Key.A && k <= Key.Z ? k.ToString().ToLowerInvariant() : k >= Key.D0 && k <= Key.D9 ? ((char)('0' + (k - Key.D0))).ToString() : null;
+                if (letter == null) return false;
+                if (inSub) { SetFilter(pg, pg.Filter + letter); return true; }
+                for (int i = 1; i <= n; i++)
+                {
+                    Border b = keys[(at + i + n) % n];
+                    if (((Row)b.Tag).Text.TrimStart().StartsWith(letter, StringComparison.OrdinalIgnoreCase)) { Mark(pg, b); return true; }
+                }
+                return true;
+            }
+
+            // Shows only the submenu's rows containing the filter (separators and titles hide while filtering); the glass
+            // glides to the new height
+            void SetFilter(Page pg, string filter)
+            {
+                pg.Filter = filter;
+                pg.FilterText.Text = filter.Length > 0 ? "“" + filter + "”" : "";
+                int shownRows = 0;
+                foreach (UIElement c in pg.Rows.Children)
+                {
+                    if (c == pg.Empty) continue;
+                    var b = c as Border;
+                    bool keep = filter.Length == 0 || (b != null && b.Tag is Row && !((Row)b.Tag).Chip && Plain(((Row)b.Tag).Text).IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0);
+                    c.Visibility = keep ? Visibility.Visible : Visibility.Collapsed;
+                    if (keep && b != null) shownRows++;
+                }
+                pg.Empty.Visibility = filter.Length > 0 && shownRows == 0 ? Visibility.Visible : Visibility.Collapsed;
+                Mark(pg, pg.Keys.FirstOrDefault(b => b.Visibility == Visibility.Visible));
+                pg.Height = Math.Min(H, Measure(pg));
+                ShapeTo(pg.Height);
+            }
+
+            // ---- sliding in place
+
+            void OpenSub(Border b, bool keyboard)
+            {
+                Page next;
+                if (closing || b == null || !subs.TryGetValue((Row)b.Tag, out next) || open.Contains(next)) return;
+                Page from = Front;
+                Add(next);
+                next.View.Visibility = Visibility.Visible;
+                open.Add(next);
+                if (next.Filter.Length > 0) SetFilter(next, "");
+                Mark(next, keyboard ? next.Keys.FirstOrDefault() : null);
+                Slide(from, next, true);
+            }
+
+            void Back()
+            {
+                if (open.Count < 2 || closing) return;
+                Page gone = Front, to = open[open.Count - 2];
+                open.RemoveAt(open.Count - 1);
+                to.View.Visibility = Visibility.Visible;
+                Slide(gone, to, false);
+            }
+
+            // forward: "to" comes in from the right, "from" moves a little left and fades; back: the reverse
+            void Slide(Page from, Page to, bool forward)
+            {
+                if (Moving != null) Moving(); // (live pictures step aside: DWM draws them where they were, not where the slide is)
+                int run = ++slideRun;
+                from.View.IsHitTestVisible = false;
+                to.View.IsHitTestVisible = true;
+                ShapeTo(to.Height);
+                if (!Motion.On("menus"))
+                {
+                    to.Move.BeginAnimation(TranslateTransform.XProperty, null); to.Move.X = 0; to.View.Opacity = 1;
+                    Done(from, forward);
+                    return;
+                }
+                var d = TimeSpan.FromMilliseconds(Motion.Ms("menus", 320));
+                if (forward) to.Move.X = W;
+                else { to.Move.X = -W * 0.3; to.View.Opacity = 0; }
+                to.Move.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, d) { EasingFunction = Motion.Standard });
+                to.View.BeginAnimation(OpacityProperty, new DoubleAnimation(1, d) { EasingFunction = Motion.Standard });
+                var leave = new DoubleAnimation(forward ? -W * 0.3 : W, d) { EasingFunction = Motion.Standard };
+                leave.Completed += (s, e) => { if (run == slideRun) Done(from, forward); };
+                from.Move.BeginAnimation(TranslateTransform.XProperty, leave);
+                if (forward) from.View.BeginAnimation(OpacityProperty, new DoubleAnimation(0, d) { EasingFunction = Motion.Standard });
+            }
+
+            // after a slide: a page left behind is hidden (kept for Back); one gone back from leaves the window
+            void Done(Page from, bool forward)
+            {
+                if (open.Contains(from) && from != Front) { from.View.Visibility = Visibility.Hidden; return; }
+                if (open.Contains(from)) return;
+                from.Move.BeginAnimation(TranslateTransform.XProperty, null); from.Move.X = 0;
+                from.View.BeginAnimation(OpacityProperty, null); from.View.Opacity = 1;
+                pages.Children.Remove(from.View);
+                if (from.Filter.Length > 0) SetFilterQuiet(from);
+            }
+            void SetFilterQuiet(Page pg) { pg.Filter = ""; pg.FilterText.Text = ""; foreach (UIElement c in pg.Rows.Children) c.Visibility = c == pg.Empty ? Visibility.Collapsed : Visibility.Visible; pg.Height = Math.Min(H, Measure(pg)); }
+
+            // ---- the glass's shape: h tall, at the top of the window (or the bottom when it opened upwards)
+
+            Rect ShapeRect(double h) { return fromBottom ? new Rect(0, H - h, W, h) : new Rect(0, 0, W, h); }
+            protected override Rect HitArea { get { return ShapeRect(shown); } }
+
+            void Shape(double h, bool cut = true)
+            {
+                shown = h;
+                clip.Rect = ShapeRect(h);
+                if (IsLoaded) PlaceGlassAt(ShapeRect(h), Radius, cut);
+            }
+
+            void ShapeTo(double h)
+            {
+                int run = ++shapeRun;
+                double from = shown;
+                if (!IsLoaded || closing || Math.Abs(h - from) < 0.5 || !Motion.On("menus")) { Shape(h); return; }
+                int ms = Motion.Ms("menus", 320);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                CutTo(fromBottom ? new Rect(0, H - Math.Max(from, h), W, Math.Max(from, h)) : new Rect(0, 0, W, Math.Max(from, h))); // (the window's shape once, for the whole glide)
+                EventHandler tick = null;
+                tick = (s, e) =>
+                {
+                    if (run != shapeRun) { CompositionTarget.Rendering -= tick; return; }
+                    double t = Math.Min(1, clock.Elapsed.TotalMilliseconds / ms);
+                    Shape(from + (h - from) * Motion.Standard.Ease(t), false);
+                    if (t >= 1) { CompositionTarget.Rendering -= tick; Shape(h); }
+                };
+                CompositionTarget.Rendering += tick;
+            }
+
+            // The Dock's header: the app's icon, its name, and a grey line (windows, memory)
+            static FrameworkElement HeadView(Row r)
+            {
+                var g = new DockPanel { Margin = new Thickness(10, 6, 14, 8) };
+                if (r.Icon != null)
+                {
+                    var img = new Image { Width = 32, Height = 32, Source = r.Icon, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
+                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                    g.Children.Add(img);
+                }
+                var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                text.Children.Add(new TextBlock { Text = r.Text, FontFamily = Theme.Text, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 220 });
+                if (!string.IsNullOrEmpty(r.Detail))
+                {
+                    var detail = new TextBlock { Text = r.Detail, FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 1, 0, 0) };
+                    text.Children.Add(detail);
+                    Func<string> later = r.DetailLater;
+                    if (later != null) System.Threading.ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        double w = Width - 2 * Shadow, h = Height - 2 * Shadow;
-                        x = beside.Right + 8; // the glass just right of the main menu's (its rows sit 5 in)
-                        if (x + w > sw - 4) x = beside.Left - 8 - w;
-                        Left = Math.Max(4, x) - Shadow;
-                        Top = Math.Min(beside.Top - 5, SystemParameters.PrimaryScreenHeight - 4 - h) - Shadow; // first row level with its row
-                    }
-                    else if (Beside != 0)
+                        string got = null;
+                        try { got = later(); } catch (Exception e) { Log.Write("menu header: " + e.GetType().Name); }
+                        if (got != null) detail.Dispatcher.BeginInvoke(new Action(() => detail.Text = got));
+                    });
+                }
+                g.Children.Add(text);
+                return g;
+            }
+
+            // Buttons side by side, equal widths; with icons they're tiles (icon over the text), else pills
+            event Action Moving; // a page slide or the fold starts
+
+            // Live pictures of an app's windows, three to a line; a click brings that window up. DWM draws each picture
+            // over its box in screen space, so it can't follow a scale or a slide: pictures go while the menu moves and come
+            // back once it has been still for 340 ms (its spring in is 180, a page slide 320); until then the box shows the
+            // app's icon. A minimized window has no picture: its icon stays.
+            FrameworkElement PicturesView(Row r)
+            {
+                const double W = 96, H = 60;
+                var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = Math.Min(3, r.Wins.Count), Margin = new Thickness(6, 4, 6, 6), HorizontalAlignment = HorizontalAlignment.Left };
+                var thumbs = new Dictionary<Border, IntPtr>();
+                var boxes = new List<KeyValuePair<Border, IntPtr>>();
+                foreach (IntPtr h in r.Wins)
+                {
+                    IntPtr win = h;
+                    var box = new Border { Width = W, Height = H, CornerRadius = new CornerRadius(6), Background = Theme.Faint };
+                    int pid; Native.GetWindowThreadProcessId(win, out pid);
+                    string exe = Native.ProcessPath(pid);
+                    if (exe != null) box.Child = new Image { Source = Icons.Get(exe, 32), Width = 24, Height = 24, Opacity = 0.7 };
+                    string title = Native.Title(win);
+                    var name = new TextBlock { Text = string.IsNullOrEmpty(title) ? "Window" : title, FontFamily = Theme.Text, FontSize = 11, Foreground = Theme.Secondary, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = W, Margin = new Thickness(0, 4, 0, 0) };
+                    var cell = new StackPanel { Margin = new Thickness(3), Background = Brushes.Transparent, Cursor = Cursors.Hand };
+                    cell.Children.Add(box); cell.Children.Add(name);
+                    cell.MouseEnter += (s, e) => name.Foreground = Theme.Primary;
+                    cell.MouseLeave += (s, e) => name.Foreground = Theme.Secondary;
+                    cell.MouseLeftButtonUp += (s, e) => { e.Handled = true; Dismiss(); try { if (r.Pick != null) r.Pick(win); } catch (Exception ex) { Log.Write("menu picture: " + ex.GetType().Name); } };
+                    grid.Children.Add(cell);
+                    boxes.Add(new KeyValuePair<Border, IntPtr>(box, win));
+                }
+                Action drop = () => { foreach (IntPtr t in thumbs.Values) Native.DwmUnregisterThumbnail(t); thumbs.Clear(); };
+                var still = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(340) };
+                still.Tick += (s, e) =>
+                {
+                    still.Stop();
+                    if (closing || !grid.IsVisible || !IsVisible) return;
+                    double dpi = Dpi;
+                    foreach (var kv in boxes)
                     {
-                        double h = Height - 2 * Shadow;
-                        x = Beside > 0 ? anchor.X - Shadow : anchor.X - Width + Shadow;
-                        Left = Math.Max(4 - Shadow, Math.Min(sw - Width + Shadow - 4, x));
-                        Top = Math.Max(4, Math.Min(SystemParameters.PrimaryScreenHeight - 4 - h, anchor.Y - h / 2)) - Shadow;
-                    }
-                    else
-                    {
-                        x = left ? anchor.X - Shadow : anchor.X - Width / 2;
-                        Left = Math.Max(4 - Shadow, Math.Min(sw - Width + Shadow - 4, x));
-                        Top = above ? anchor.Y - Height + Shadow : anchor.Y - Shadow;
+                        Border box = kv.Key;
+                        if (Native.IsIconic(kv.Value)) continue;
+                        IntPtr t;
+                        if (!thumbs.TryGetValue(box, out t))
+                        {
+                            if (Native.DwmRegisterThumbnail(Handle, kv.Value, out t) != 0) continue;
+                            thumbs[box] = t;
+                        }
+                        Rect b = box.TransformToAncestor(this).TransformBounds(new Rect(box.RenderSize));
+                        SIZE src;
+                        double sw = b.Width, sh = b.Height;
+                        if (Native.DwmQueryThumbnailSourceSize(t, out src) == 0 && src.cx > 0 && src.cy > 0)
+                        {
+                            double k = Math.Min(b.Width / src.cx, b.Height / src.cy);
+                            sw = src.cx * k; sh = src.cy * k;
+                        }
+                        double x = b.Left + (b.Width - sw) / 2, y = b.Top + (b.Height - sh) / 2;
+                        var props = new DWM_THUMBNAIL_PROPERTIES
+                        {
+                            dwFlags = 0x1 | 0x4 | 0x8 | 0x10, // destination, opacity, visible, client-area-only
+                            rcDestination = new RECT { Left = (int)(x * dpi), Top = (int)(y * dpi), Right = (int)((x + sw) * dpi), Bottom = (int)((y + sh) * dpi) },
+                            opacity = 255, fVisible = true, fSourceClientAreaOnly = false
+                        };
+                        Native.DwmUpdateThumbnailProperties(t, ref props);
+                        if (box.Child != null) box.Child.Visibility = Visibility.Hidden; // (the picture covers the box: no icon showing at its corners)
                     }
                 };
-                Loaded += (s, e) => SpringIn(0.92);
+                Action settle = () => { drop(); foreach (var kv in boxes) if (kv.Key.Child != null) kv.Key.Child.Visibility = Visibility.Visible; still.Stop(); if (!closing) still.Start(); };
+                grid.IsVisibleChanged += (s, e) => settle();
+                Moving += () => settle();
+                Ended += () => { still.Stop(); drop(); };
+                return grid;
             }
 
-            // b's submenu beside it (closing any other); null closes the open one
-            void OpenSub(Border b)
+            FrameworkElement ChipsView(Page pg, List<Row> chips)
             {
-                if (b == subRow || closing) return;
-                if (sub != null) { sub.Close(); sub = null; }
-                if (subRow != null && !subRow.IsMouseOver) subRow.Background = Brushes.Transparent;
-                subRow = b;
-                if (b == null) return;
-                b.Background = Theme.FillHover;
-                Point p = b.PointToScreen(new Point(0, 0));
-                double dpi = Dpi;
-                sub = new MenuWindow(((Row)b.Tag).Sub, new Point(), false, false, this, new Rect(p.X / dpi, p.Y / dpi, b.ActualWidth, b.ActualHeight));
-                sub.Show();
+                bool tiles = chips.Any(c => c.Icon != null);
+                var grid = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1, Columns = chips.Count, Margin = new Thickness(3, 3, 3, 4) };
+                foreach (Row c in chips)
+                {
+                    c.Chip = true;
+                    var face = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+                    if (c.Icon != null)
+                    {
+                        var img = new Image { Width = 20, Height = 20, Source = c.Icon, Margin = new Thickness(0, 0, 0, 4) };
+                        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                        face.Children.Add(img);
+                    }
+                    face.Children.Add(new TextBlock { Text = c.Text, FontFamily = Theme.Text, FontSize = tiles ? 11.5 : 12.5, Foreground = c.Danger ? Red : Theme.Primary, HorizontalAlignment = HorizontalAlignment.Center });
+                    var b = new Border { CornerRadius = new CornerRadius(8), Background = Theme.Fill, Margin = new Thickness(2), Padding = tiles ? new Thickness(10, 8, 10, 7) : new Thickness(12, 5, 12, 6), MinWidth = tiles ? 62 : 0, Child = face, Tag = c };
+                    b.MouseEnter += (s, e) => { Mark(pg, b); rested = null; rest.Stop(); };
+                    b.MouseLeave += (s, e) => b.Background = Theme.Fill;
+                    b.MouseLeftButtonUp += (s, e) => Fire(pg, b);
+                    pg.Keys.Add(b);
+                    grid.Children.Add(b);
+                }
+                return grid;
             }
 
-            // A click in a submenu closes the whole menu
-            void Dismiss()
+            internal bool Holds(POINT p)
             {
-                if (parent != null) { parent.Dismiss(); return; }
-                Fold();
+                RECT r;
+                IntPtr h = new WindowInteropHelper(this).Handle;
+                return h != IntPtr.Zero && Native.GetWindowRect(h, out r) && p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom;
             }
+            internal void FoldAway() { Fold(); }
+
+            void Dismiss() { Fold(); }
 
             void Fold()
             {
                 if (closing) return;
                 closing = true;
                 rest.Stop();
-                if (sub != null) sub.SpringOut(0.96, null); // (closed with this one, in Closed)
-                SpringOut(0.96, Close);
+                if (Moving != null) Moving();
+                int run = loadRun;
+                SpringOut(0.96, () => { if (run == loadRun) Finish(); }); // (not if the window already holds the next menu)
+            }
+
+            // Self-check (no window shown): pages for every submenu, the breadcrumb, the filter and the keys
+            internal static string Check()
+            {
+                var deep = new List<Row> { new Row("Deep one", () => { }) };
+                var recent = new List<Row> { new Row("Report.docx", () => { }), new Row("Notes.txt", () => { }), Row.Line, new Row("More", deep) };
+                var w = new MenuWindow(new List<Row> { new Row("Open", () => { }), new Row("Recent", recent), new Row("Quit\tAlt+F4", () => { }) }, new Point(100, 100), false, false);
+                try
+                {
+                    if (w.subs.Count != 2) return "menu: submenu pages (" + w.subs.Count + ")";
+                    Page rp = w.subs[w.subs.Keys.First(r => r.Text == "Recent")], dp = w.subs[w.subs.Keys.First(r => r.Text == "More")];
+                    if (rp.Crumbs != "" || dp.Crumbs != "Recent") return "menu: breadcrumb";
+                    if (w.W < 170 || w.H < rp.Height || w.H < w.open[0].Height) return "menu: size for every page";
+                    w.open.Add(rp);
+                    w.Press(Key.N);
+                    if (rp.Filter != "n" || rp.Keys.Count(b => b.Visibility == Visibility.Visible) != 1 || rp.Marked == null || ((Row)rp.Marked.Tag).Text != "Notes.txt") return "menu: filter";
+                    w.Press(Key.Q);
+                    if (rp.Empty.Visibility != Visibility.Visible) return "menu: no matches";
+                    w.Press(Key.Escape);
+                    if (rp.Filter != "" || rp.Keys.Count(b => b.Visibility == Visibility.Visible) != 3) return "menu: Esc clears the filter";
+                    w.Press(Key.Left);
+                    if (w.open.Count != 1) return "menu: Left goes back";
+                    // The same window, the next menu: nothing of the last one left; a menu's end is heard once, then it parks
+                    int ended = 0;
+                    w.Ended += () => ended++;
+                    w.Load(new List<Row> { new Row("Only", () => { }) }, new Point(0, 0), true, false);
+                    if (w.subs.Count != 0 || w.open.Count != 1 || w.pages.Children.Count != 1 || !w.fromBottom) return "menu: the reused window kept the last menu";
+                    w.Ended += () => ended++;
+                    w.Kept = true; w.Finish(); w.Finish();
+                    if (ended != 1 || !w.parked || w.pages.Children.Count != 0) return "menu: a reused window parks, its end heard once";
+                    return null;
+                }
+                finally { w.closing = true; w.Close(); }
             }
         }
     }

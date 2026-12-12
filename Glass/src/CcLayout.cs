@@ -16,6 +16,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 
 namespace Glass
@@ -69,7 +70,7 @@ namespace Glass
         }
 
         // For Shots' self-check list
-        public static string CheckLine() { string e = Check(); return e == null ? "PASS control center: layout parse/pack, Studio Effects bytes, Bluetooth address" : "FAIL control center: " + e; }
+        public static string CheckLine() { string e = Check(); return e == null ? "PASS control center: layout parse/pack, RTX labels, power rows show names, Studio Effects bytes, Bluetooth address" : "FAIL control center: " + e; }
 
         public static string Check()
         {
@@ -77,6 +78,18 @@ namespace Glass
             if (StatusMenus.Gpu(2, "Silent") != "RTX off" || StatusMenus.Gpu(0, "Gaming") != "RTX on" || StatusMenus.Gpu(1, "Turbo") != "RTX on"
                 || StatusMenus.Gpu(3, "Max Battery") != "RTX off" || StatusMenus.Gpu(4, "Work") != null || StatusMenus.ModeDetail(2, "Silent", true) != "RTX off  \u2713")
                 return "power modes: RTX labels";
+            // each plan row shows its icon and its name beside the RTX label, in the narrowest place it can be (a small column)
+            foreach (KeyValuePair<string, int> m in StatusMenus.PowerModes())
+                foreach (double w in new[] { 160.0, 324.0 })
+                {
+                    var row = Dropdown.Row(StatusMenus.ModeGlyph(m.Key), m.Key, StatusMenus.ModeDetail(m.Value, m.Key, true), true, null);
+                    row.Measure(new Size(w, double.PositiveInfinity)); row.Arrange(new Rect(0, 0, w, row.DesiredSize.Height));
+                    var panel = (Panel)row.Child;
+                    var name = panel.Children.OfType<TextBlock>().LastOrDefault(); // (the name fills what's left: it's added last)
+                    var ink = name == null ? null : name.Foreground as SolidColorBrush;
+                    if (name == null || name.Text != m.Key || name.ActualWidth < 20 || ink == null || ink.Color.A < 128 || !(panel.Children[0] is Grid))
+                        return "power modes: the " + m.Key + " row hides its name at " + w + " px";
+                }
             if (Text(Parse(Default)) != Default) return "cc layout: default doesn't round-trip";
             var rows = Pack(Parse(Default));
             if (rows.Count != 8 || rows[0].Wide || string.Join("+", rows[0].Left) != "conn" || string.Join("+", rows[0].Right) != "focus+power"
@@ -88,7 +101,7 @@ namespace Glass
             if (Text(odd) != "conn:s,media:w,captions:w") return "cc layout: sizes not clamped (" + Text(odd) + ")";
             rows = Pack(Parse("captions:s,display:w,camera:s"));
             if (rows.Count != 3 || rows[0].Right.Count != 0) return "cc layout: a wide tile must break the row";
-            return StudioEffects.Check() ?? BtConnect.Check();
+            return StudioEffects.Check() ?? BtConnect.Check() ?? StatusMenus.Check();
         }
     }
 
@@ -102,16 +115,22 @@ namespace Glass
         static readonly List<FrameworkElement> placed = new List<FrameworkElement>();   // this build's tiles (Tag = id)
         static readonly List<FrameworkElement> unfolded = new List<FrameworkElement>(); // this build's in-place views
 
-        public static void Toggle()
+        public static void Toggle() { OpenFrom(Rect.Empty); }
+
+        // Grows out of a shape on screen (screen DIPs: the menu bar's right island) and shrinks back into it on close;
+        // Rect.Empty: the usual opening. Clicking the island again closes it (the same toggle)
+        public static void OpenFrom(Rect from)
         {
             open = null; editing = false; studioRead = brightRead = false;
-            Dropdown.Toggle("cc", null, Width, Fill);
+            Dropdown.Toggle("cc", null, Width, Fill, from);
         }
 
         static void Fill(Dropdown d)
         {
             placed.Clear(); unfolded.Clear(); extras.Clear(); display = null; shownIn = d;
-            if (!keepReads) reads.Clear(); // (a fold, unfold or edit rebuild keeps them: the system didn't change; any other rebuild reads again)
+            // (an opening shows the last values at once and reads them again off the UI thread: Fresh. Reading them here held the UI
+            // thread ~40-110 ms on every opening and every refresh after a switch; a fold, unfold or edit rebuild doesn't read)
+            if (!keepReads) { int run = ++checks; openedAt = Stopwatch.StartNew(); d.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() => Fresh(d, run, 0))); }
             keepReads = false;
             Radios.Load();
             if (open != "wifi") StatusMenus.StopLive(null, null);
@@ -122,7 +141,7 @@ namespace Glass
             {
                 studioRead = true;
                 string was = StudioSnap();
-                StudioEffects.Refresh(() => { if (StudioSnap() != was && d.IsVisible) d.Rebuild(); });
+                StudioEffects.Refresh(() => { if (StudioSnap() != was && d.Showing) d.Rebuild(); });
             }
             if (!brightRead)
             {
@@ -217,27 +236,27 @@ namespace Glass
                 case "captions":
                 {
                     bool on = Read("captions", () => Toggles.Captions);
-                    return Switch(d, "", "Live Captions", on ? "On" : "Off", on, IconColors.Blue, wide, () => { Toggles.FlipCaptions(); StatusMenus.Later(d, 1500); }, null, null);
+                    return Switch(d, "", "Live Captions", on ? "On" : "Off", on, IconColors.Blue, wide, () => { Toggles.FlipCaptions(); Recheck(d, 1500); }, null, null);
                 }
                 case "camera":
                 {
-                    bool on = Toggles.CameraAllowed;
-                    return Switch(d, "", "Camera", on ? "Apps can use it" : "Blocked", on, IconColors.Green, wide, () => { Toggles.FlipCamera(); StatusMenus.Later(d, 400); }, null, null);
+                    bool on = Read("camera", () => Toggles.CameraAllowed);
+                    return Switch(d, "", "Camera", on ? "Apps can use it" : "Blocked", on, IconColors.Green, wide, () => { Toggles.FlipCamera(); Recheck(d, 400); }, null, null);
                 }
                 case "nightlight":
                 {
-                    bool on = Toggles.NightLight;
-                    return Switch(d, "", "Night Light", on ? "On" : "Off", on, IconColors.Orange, wide, () => { Toggles.FlipNightLight(); StatusMenus.Later(d, 1200); }, null, null);
+                    bool on = Read("night", () => Toggles.NightLight);
+                    return Switch(d, "", "Night Light", on ? "On" : "Off", on, IconColors.Orange, wide, () => { Toggles.FlipNightLight(); Recheck(d, 1200); }, null, null);
                 }
                 case "saver":
                 {
-                    bool on = Toggles.EnergySaver || Toggles.EnergySaverWanted;
-                    return Switch(d, "", "Energy Saver", Toggles.Plugged && on ? "On battery" : on ? "On" : "Off", on, IconColors.Yellow, wide, () => Toggles.FlipEnergySaver(() => StatusMenus.Later(d, 1200)), null, null);
+                    bool on = Read("saver", () => Toggles.EnergySaver) || Toggles.EnergySaverWanted;
+                    return Switch(d, "", "Energy Saver", Toggles.Plugged && on ? "On battery" : on ? "On" : "Off", on, IconColors.Yellow, wide, () => Toggles.FlipEnergySaver(() => Recheck(d, 1200)), null, null);
                 }
                 case "nearby":
                 {
-                    bool on = Toggles.NearbyShare;
-                    return Switch(d, "", "Nearby Share", on ? "My devices" : "Off", on, IconColors.Blue, wide, () => { Toggles.FlipNearbyShare(); StatusMenus.Later(d, 300); }, null, null);
+                    bool on = Read("nearby", () => Toggles.NearbyShare);
+                    return Switch(d, "", "Nearby Share", on ? "My devices" : "Off", on, IconColors.Blue, wide, () => { Toggles.FlipNearbyShare(); Recheck(d, 300); }, null, null);
                 }
                 case "battery":
                 {
@@ -304,14 +323,15 @@ namespace Glass
             int bars;
             var nb = Read("net", () => { int b; string n = Net.Name(out b); return Tuple.Create(n, b); });
             string net = nb.Item1; bars = nb.Item2;
-            bool wifi = Radios.On(Radios.Wifi), bt = Radios.On(Radios.Bt), plane = Read("plane", () => Toggles.Airplane), spot = Read("spot", () => Toggles.HotspotOn);
+            var radios = Read("radios", () => Tuple.Create(Radios.On(Radios.Wifi), Radios.On(Radios.Bt)));
+            bool wifi = radios.Item1, bt = radios.Item2, plane = Read("plane", () => Toggles.Airplane), spot = Read("spot", () => Toggles.HotspotOn);
             var g = new UniformGrid { Columns = 2, Rows = 2 };
             g.Children.Add(Round("", Radios.Wifi == null ? "No Wi-Fi" : !wifi ? "Wi-Fi" : net ?? "Wi-Fi", wifi, IconColors.Blue,
-                () => { Radios.Toggle(Radios.Wifi); StatusMenus.Later(d, 1200); }, Radios.Wifi == null ? (Action)null : () => Unfold(d, "wifi"), open == "wifi"));
+                () => { Radios.Toggle(Radios.Wifi); Recheck(d, 1200); }, Radios.Wifi == null ? (Action)null : () => Unfold(d, "wifi"), open == "wifi"));
             g.Children.Add(Round("", "Bluetooth", bt, IconColors.Blue,
-                () => { Radios.Toggle(Radios.Bt); StatusMenus.Later(d, 1200); }, Radios.Bt == null ? (Action)null : () => Unfold(d, "bt"), open == "bt"));
-            g.Children.Add(Round("", "Airplane", plane, IconColors.Orange, () => { Toggles.FlipAirplane(); StatusMenus.Later(d, 1200); }, null, false));
-            g.Children.Add(Round("", "Hotspot", spot, IconColors.Green, () => Toggles.FlipHotspot(() => StatusMenus.Later(d, 1200)),
+                () => { Radios.Toggle(Radios.Bt); Recheck(d, 1200); }, Radios.Bt == null ? (Action)null : () => Unfold(d, "bt"), open == "bt"));
+            g.Children.Add(Round("", "Airplane", plane, IconColors.Orange, () => { Toggles.FlipAirplane(); Recheck(d, 1200); }, null, false));
+            g.Children.Add(Round("", "Hotspot", spot, IconColors.Green, () => Toggles.FlipHotspot(() => Recheck(d, 1200)),
                 () => { Dropdown.CloseAll(); Catalog.Open("ms-settings:network-mobilehotspot"); }, false));
             var card = Card(g);
             card.Padding = new Thickness(4, 8, 4, 8);
@@ -324,10 +344,11 @@ namespace Glass
             circle.HorizontalAlignment = HorizontalAlignment.Center;
             bool now = on;
             circle.MouseLeftButtonUp += (s, e) => { e.Handled = true; now = !now; Flip(circle, now, tint, label == "Airplane" ? "turn" : "ring"); Run(flip); };
-            var t = Dropdown.Text(label + (more != null ? (unfolded ? " ⌄" : " ›") : ""), 10.5, Theme.Secondary, false);
-            t.HorizontalAlignment = HorizontalAlignment.Center;
-            t.MaxWidth = 72;
-            t.Margin = new Thickness(0, 4, 0, 0);
+            var name = Dropdown.Text(label, 10.5, Theme.Secondary, false);
+            name.MaxWidth = more != null ? 62 : 72;
+            var t = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
+            t.Children.Add(name);
+            if (more != null) { var c = Dropdown.Chevron("cc:b:" + label, unfolded, 10.5); c.Margin = new Thickness(3, 0, 0, 0); t.Children.Add(c); }
             var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             stack.Children.Add(circle);
             stack.Children.Add(t);
@@ -350,7 +371,7 @@ namespace Glass
             dp.Children.Add(circle);
             if (more != null)
             {
-                var chev = Dropdown.Text(unfoldId != null && open == unfoldId ? "⌄" : "›", 13, Theme.Secondary, false);
+                var chev = Dropdown.Chevron("cc:" + (unfoldId ?? name), unfoldId != null && open == unfoldId, 13);
                 DockPanel.SetDock(chev, System.Windows.Controls.Dock.Right);
                 dp.Children.Add(chev);
             }
@@ -383,7 +404,7 @@ namespace Glass
             int at = Array.IndexOf(Slots, active);
             string label = at >= 0 ? SlotNames[at] + " · " + StatusMenus.Gpu(Slots[at], SlotModes[at]) : mode ?? "Not found";
             var head = new DockPanel { Background = Brushes.Transparent, Cursor = Cursors.Hand };
-            var chev = Dropdown.Text(open == "power" ? "⌄" : "›", 13, Theme.Secondary, false);
+            var chev = Dropdown.Chevron("cc:power", open == "power", 13);
             DockPanel.SetDock(chev, System.Windows.Controls.Dock.Right);
             head.Children.Add(chev);
             var name = new StackPanel();
@@ -410,7 +431,7 @@ namespace Glass
                     if (exe == null || Slots[k] == Charge.GHelper("performance_mode")) return;
                     for (int j = 0; j < 3; j++) Seg(pills[j], j == k, IconColors.Mode(SlotModes[j])); // (lit at once; G-Helper confirms a moment later)
                     StatusMenus.SetPowerMode(exe, Slots[k]);
-                    StatusMenus.Later(d, 1500);
+                    Recheck(d, 1500);
                 };
                 segs.Children.Add(seg);
             }
@@ -453,13 +474,13 @@ namespace Glass
 
         static FrameworkElement StudioPills(Dropdown d)
         {
-            var wrap = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var wrap = new UniformGrid { Columns = 2, Margin = new Thickness(-3, 8, -3, 0) }; // (equal pills, two a row: a wrap left them ragged)
             for (int i = 0; i < 5; i++)
             {
                 int k = i;
                 bool on = k < 4 && StudioEffects.On(k);
                 var pill = Pill(StudioEffects.Names[k] + (k == 4 ? " ↗" : ""), on, null);
-                pill.Margin = new Thickness(0, 0, 6, 6);
+                pill.Margin = new Thickness(3, 0, 3, 6);
                 if (k == 4) pill.ToolTip = "A microphone effect: opens its Settings page";
                 pill.MouseLeftButtonUp += (s, e) =>
                 {
@@ -467,7 +488,7 @@ namespace Glass
                     if (k == 4) { Dropdown.CloseAll(); Catalog.Open("ms-settings:sound"); return; }
                     bool to = !StudioEffects.On(k);
                     Lit(pill, to);
-                    StudioEffects.Set(k, to, () => { if (d.IsVisible) d.Rebuild(); });
+                    StudioEffects.Set(k, to, () => { if (d.Showing) d.Rebuild(); });
                 };
                 wrap.Children.Add(pill);
             }
@@ -494,13 +515,14 @@ namespace Glass
 
         static FrameworkElement Sound(Dropdown d)
         {
-            var s = Slider(Volume.Level < 0.01 ? "" : "");
-            s.Set(Volume.Level, false);
-            s.Changed = v => { Volume.Level = v; s.Glyph = v < 0.01 ? "" : ""; };
+            double level = Read("vol", () => Volume.Level);
+            var s = soundSlider = Slider(level < 0.01 ? "" : "");
+            s.Set(level, false);
+            s.Changed = v => { Volume.SetSoon(v); reads["vol"] = v; s.Glyph = v < 0.01 ? "" : ""; };
             var outs = Read("outs", () => Volume.Devices(false));
             var now = outs.FirstOrDefault(o => o.Item2);
             var row = new DockPanel { Background = Brushes.Transparent, Cursor = Cursors.Hand, Margin = new Thickness(2, 7, 2, 0) };
-            var chev = Dropdown.Text(open == "sound" ? "⌄" : "›", 12, Theme.Secondary, false);
+            var chev = Dropdown.Chevron("cc:sound", open == "sound", 12);
             DockPanel.SetDock(chev, System.Windows.Controls.Dock.Right);
             row.Children.Add(chev);
             row.Children.Add(Dropdown.Text("Output: " + (now != null ? now.Item1 : "none"), 11.5, Theme.Secondary, false));
@@ -586,12 +608,7 @@ namespace Glass
                 case "focus":
                 {
                     var list = new StackPanel { Margin = new Thickness(-6, 6, -6, 0) };
-                    string now = Focus.Mode;
-                    foreach (string m in new[] { "", "dnd", "work", "gaming", "sleep" })
-                    {
-                        string mode = m;
-                        list.Children.Add(Dropdown.Row(null, Focus.Name(m), m == now ? "✓" : null, false, () => { Focus.Mode = mode; Change(d, null); }));
-                    }
+                    Focus.CcRows(list, () => Change(d, null)); // (the Focus menu's own modes, colours and states: the two agree)
                     list.Children.Add(Dropdown.Row(null, "Timers and allowed apps…", "›", false, Focus.Open));
                     return list;
                 }
@@ -605,7 +622,7 @@ namespace Glass
                     {
                         int slot = m.Value;
                         list.Children.Add(Dropdown.Row(StatusMenus.ModeGlyph(m.Key), slot == 0 ? "Balanced" : m.Key, StatusMenus.ModeDetail(slot, m.Key, slot == active), slot == active,
-                            exe == null || slot == active ? (Action)null : () => { StatusMenus.SetPowerMode(exe, slot); Fold(d); StatusMenus.Later(d, 1500); }));
+                            exe == null || slot == active ? (Action)null : () => { StatusMenus.SetPowerMode(exe, slot); Fold(d); Recheck(d, 1500); }));
                     }
                     if (picker != null) list.Children.Add(Dropdown.Row("", "More options…", null, false, () => { Dropdown.CloseAll(); POINT p; Native.GetCursorPos(out p); TrayService.Click(picker, false, p); }));
                     return list;
@@ -631,6 +648,7 @@ namespace Glass
                 int k = i;
                 var chip = Pill(names[i], i == on, () => pick(k));
                 chip.Margin = new Thickness(2, 0, 2, 0);
+                chip.Padding = new Thickness(4, 0, 4, 0); // (4 columns in a tile: 12 px a side left "Plugged" no room)
                 ((FrameworkElement)chip.Child).HorizontalAlignment = HorizontalAlignment.Center;
                 row.Children.Add(chip);
             }
@@ -685,7 +703,7 @@ namespace Glass
             {
                 if (!Media.Has)
                 {
-                    if (live && !editing && d.IsVisible) { d.Rebuild(); return; } // (the song ended: the card leaves)
+                    if (live && !editing && d.Showing) { d.Rebuild(); return; } // (the song ended: the card leaves)
                     title.Text = "Not playing"; artist.Text = ""; art.Background = Theme.FillHover;
                     scale.BeginAnimation(ScaleTransform.ScaleXProperty, null); scale.ScaleX = 0;
                     return;
@@ -835,7 +853,49 @@ namespace Glass
         // The slow system reads (network name, airplane, hotspot, Live Captions, outputs: ~45 ms a build) once per state, not per rebuild
         static readonly Dictionary<string, object> reads = new Dictionary<string, object>();
         static bool keepReads;
-        static T Read<T>(string key, Func<T> read) { object v; if (!reads.TryGetValue(key, out v)) reads[key] = v = read(); return (T)v; }
+        // A system value the panel shows: the last one read (read here only the first time; Fresh reads them all again off the UI thread)
+        static T Read<T>(string key, Func<T> read) { readers[key] = () => read(); object v; if (!reads.TryGetValue(key, out v)) reads[key] = v = read(); return (T)v; }
+        static readonly Dictionary<string, Func<object>> readers = new Dictionary<string, Func<object>>();
+        static int checks; static Stopwatch openedAt = new Stopwatch();
+
+        // After a switch: the system is read again in ms (off the UI thread); a change redraws the panel. Unchanged, it looks once
+        // more 1.8 s later and then redraws anyway, so a switch that didn't take shows its real state. Replaces a full rebuild that
+        // read everything on the UI thread (~160 ms) and could flip a just-pressed icon back while the system caught up
+        static void Recheck(Dropdown d, int ms) { int run = ++checks; Delay(ms, () => Fresh(d, run, 2)); }
+        static void Delay(int ms, Action a) { var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(1, ms)) }; t.Tick += (s, e) => { t.Stop(); a(); }; t.Start(); }
+        static void Fresh(Dropdown d, int run, int passes)
+        {
+            if (run != checks || shownIn != d || !d.Still(d.Opening)) return; // (Still, not Showing: a warm panel is still parked while its glass is read, and its values were left stale)
+            var jobs = readers.ToList();
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var got = new Dictionary<string, object>();
+                foreach (var j in jobs) { try { got[j.Key] = j.Value(); } catch (Exception e) { Log.Write(e); } }
+                d.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (run != checks || shownIn != d || !d.Still(d.Opening)) return; // (Still, not Showing: a warm panel is still parked while its glass is read, and its values were left stale)
+                    bool changed = got.Any(g => { object was; return !reads.TryGetValue(g.Key, out was) || !Same(was, g.Value); });
+                    foreach (var g in got) reads[g.Key] = g.Value;
+                    if (changed || passes == 1) Redraw(d, run);
+                    else if (passes > 1) Delay(1800, () => Fresh(d, run, passes - 1));
+                }));
+            });
+        }
+        static bool Same(object a, object b)
+        {
+            var x = a as System.Collections.IEnumerable; var y = b as System.Collections.IEnumerable;
+            if (x != null && y != null && !(a is string)) return x.Cast<object>().SequenceEqual(y.Cast<object>());
+            return Equals(a, b);
+        }
+        // Not over a running animation or a drag: after the opening's spring (420 ms), and once no slider holds the mouse
+        static void Redraw(Dropdown d, int run)
+        {
+            if (run != checks || shownIn != d || !d.Still(d.Opening)) return; // (Still, not Showing: a warm panel is still parked while its glass is read, and its values were left stale)
+            double wait = openedAt.IsRunning ? 450 - openedAt.Elapsed.TotalMilliseconds : 0;
+            var held = Mouse.Captured as DependencyObject;
+            if (wait > 0 || (held != null && d.IsAncestorOf(held))) { Delay(wait > 0 ? (int)wait + 1 : 250, () => Redraw(d, run)); return; }
+            Change(d, null);
+        }
 
         // Unfold one view, or fold it away again
         static void Unfold(Dropdown d, string id) { if (open == id) Fold(d); else Change(d, () => open = id); }
@@ -856,7 +916,7 @@ namespace Glass
             EventHandler tick = null;
             tick = (s, e) =>
             {
-                if (run != changes || !d.IsVisible) { CompositionTarget.Rendering -= tick; return; }
+                if (run != changes || !d.Showing) { CompositionTarget.Rendering -= tick; return; }
                 if (clock == null) { if (++ticks < 2) return; clock = Stopwatch.StartNew(); } // (from the 2nd frame: the 1st draws the new panel, 25-45 ms, and ate the start)
                 double t = Math.Min(1, clock.Elapsed.TotalMilliseconds / ms);
                 step(ease.Progress(t), t);
@@ -888,7 +948,7 @@ namespace Glass
             if (mutate != null) mutate();
             keepReads = true;
             d.Rebuild();
-            if (!Motion.On("menus") || !d.IsVisible) return;
+            if (!Motion.On("menus") || !d.Showing) return;
             d.UpdateLayout(); // (the one layout; every frame after it only moves things)
             var moves = new List<Tuple<TranslateTransform, Vector>>();
             var grows = new List<Tuple<FrameworkElement, Size, Size>>();
@@ -923,7 +983,7 @@ namespace Glass
         // not a snap followed by a slide
         static void Fold(Dropdown d)
         {
-            if (!Motion.On("menus") || !d.IsVisible || unfolded.Count == 0) { Change(d, () => open = null); return; }
+            if (!Motion.On("menus") || !d.Showing || unfolded.Count == 0) { Change(d, () => open = null); return; }
             d.UpdateLayout();
             var views = unfolded.Select(v => new { V = v, Top = v.TranslatePoint(new Point(0, -v.Margin.Top), d.Body).Y, H = v.ActualHeight + v.Margin.Top + v.Margin.Bottom }).ToList();
             double total = views.Sum(v => v.H);
@@ -965,6 +1025,24 @@ namespace Glass
             if (c != null) Flip(c, on, IconColors.Blue, fx);
         }
         internal static void PerfGlass(double v) { if (glassSlider != null) glassSlider.Set(v, true); }
+        static PillSlider soundSlider;
+        // The volume slider's drag as the owner does it, but its level written back unchanged (no system change): the slider's
+        // own frame plus the audio call each step costs
+        internal static void PerfVolume(double v, double keep) { if (soundSlider == null) return; soundSlider.Set(v, false); Volume.SetSoon(keep); }
+        // A refresh like the one 1.2 s after a switch is pressed (StatusMenus.Later): a full rebuild that reads again
+        internal static void PerfRefresh() { if (shownIn != null) shownIn.Rebuild(); }
+        // The panel as drawn now, to a PNG (its own visuals, not a screen capture)
+        internal static void PerfPicture(string file, Dropdown d = null)
+        {
+            if ((d ?? shownIn) == null) return;
+            var root = (d ?? shownIn).Body;
+            var r = new RenderTargetBitmap((int)Math.Ceiling(root.ActualWidth * 2), (int)Math.Ceiling(root.ActualHeight * 2), 192, 192, PixelFormats.Pbgra32);
+            var v = new DrawingVisual();
+            using (var c = v.RenderOpen()) { c.DrawRectangle(new SolidColorBrush(Color.FromRgb(40, 40, 46)), null, new Rect(0, 0, root.ActualWidth, root.ActualHeight)); c.DrawRectangle(new VisualBrush(root), null, new Rect(0, 0, root.ActualWidth, root.ActualHeight)); }
+            r.Render(v);
+            var e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(r));
+            using (var f = System.IO.File.Create(file)) e.Save(f);
+        }
 
         // ---------------------------------------------------------- pieces
 
@@ -1037,7 +1115,10 @@ namespace Glass
 
         static Border Pill(string text, bool on, Action click)
         {
-            var b = new Border { Height = 28, CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 0, 12, 0), Cursor = Cursors.Hand, Child = Dropdown.Text(text, 12, Theme.Primary, on) };
+            var label = Dropdown.Text(text, 12, Theme.Primary, on);
+            label.HorizontalAlignment = HorizontalAlignment.Center;
+            label.VerticalAlignment = VerticalAlignment.Center;
+            var b = new Border { Height = 28, CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 0, 12, 0), Cursor = Cursors.Hand, Child = label };
             Lit(b, on);
             b.MouseEnter += (s, e) => { if (b.Tag == null) b.Background = Theme.FillHover2; };
             b.MouseLeave += (s, e) => { if (b.Tag == null) b.Background = Theme.FillHover; };

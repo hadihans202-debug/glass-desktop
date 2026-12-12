@@ -81,7 +81,7 @@ namespace Glass
 
         // ---------------------------------------------------------------- Help > Search Menus
 
-        static void AskSearch(List<Menu> menus)
+        public static void AskSearch(List<Menu> menus) // (also the app-name menu's "Search Menus…")
         {
             new TextPrompt("Search Menus", "Type part of a menu item's name. Enter searches, Esc cancels.", text =>
                 App.Wpf.Dispatcher.BeginInvoke(new Action(() =>
@@ -322,7 +322,7 @@ namespace Glass
         }
 
         // arrows, Del and Win are extended keys: without the flag an app reading scan codes sees the number pad
-        static void Key(byte vk, int up)
+        internal static void Key(byte vk, int up) // (shared: Desktops switches desktops with it)
         {
             bool ext = (vk >= 0x21 && vk <= 0x2E) || vk == 0x5B;
             keybd_event(vk, (byte)MapVirtualKey(vk, 0), up | (ext ? 1 : 0), UIntPtr.Zero);

@@ -1,9 +1,12 @@
-// Synced lyrics for the song playing, from lrclib.net (free, no account). Only the title, artist and song length
-// are sent, once per song (also while paused, so the card has them when opened); answers (or "none") are kept for the session, so a song
-// is never looked up twice. Line(t) gives the line being sung at song time t.
+// Lyrics for the song playing: LRCLIB first, then the backup sources in LyricSources.cs (first synced answer wins, else the
+// first plain one, spread over the song). Only the title, artist and song length are sent, once per song (also while paused, so
+// the card has them when opened). Answers are kept on disk (%LOCALAPPDATA%\Glass\lyrics, file names hashed), "none" too for 7 days,
+// so a song is looked up once. Line(t) gives the line being sung at song time t.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -20,7 +23,7 @@ namespace Glass
         public static TimeSpan Offset; // this song's timing fix (right-click the lyrics): + shows lines sooner
         public static event Action Changed;
 
-        public static void Start() { Media.Changed += Check; }
+        public static void Start() { Media.Changed += Check; ThreadPool.QueueUserWorkItem(_ => Trim()); }
 
         public static void Check()
         {
@@ -37,7 +40,7 @@ namespace Glass
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 bool sure;
-                List<Line> lines = Fetch(title, artist, secs, out sure);
+                List<Line> lines = Parse(Stored(key, title, artist, secs, out sure));
                 App.Wpf.Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (!sure) { asked = null; return; } // offline or timed out: asked again next time this song plays/changes
@@ -66,26 +69,112 @@ namespace Glass
 
         static void Set(List<Line> lines) { if (lines == Current) return; Current = lines; if (Changed != null) Changed(); }
 
-        // sure = the answer is real (lyrics, or lrclib says it has none); false when offline / timed out
-        static List<Line> Fetch(string title, string artist, int secs, out bool sure)
+        static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Glass\lyrics");
+        static string File(string key)
         {
-            sure = false;
+            ulong h = 14695981039346656037;
+            foreach (char c in key) { h ^= c; h *= 1099511628211; }
+            return Path.Combine(Dir, h.ToString("x16") + ".lrc");
+        }
+
+        // A cache file ends with this line, so one cut short (Glass killed mid-write) is never trusted. Just the line = "none"
+        const string End = "[glass:end]";
+
+        // What the cache has for the song: true = an answer (lrc, or null for "none" less than 7 days old); false = ask the sources
+        internal static bool Cached(string file, out string lrc)
+        {
+            lrc = null;
             try
             {
-                string json = Http.Get("https://lrclib.net/api/get?track_name=" + Uri.EscapeDataString(title) +
-                    "&artist_name=" + Uri.EscapeDataString(artist) + "&duration=" + secs, 10000, "Glass desktop (lyrics in a menu bar widget)");
-                var d = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
-                object synced;
-                sure = true;
-                return d.TryGetValue("syncedLyrics", out synced) && synced is string ? Parse((string)synced) : null;
+                var f = new FileInfo(file);
+                if (!f.Exists) return false;
+                string s = System.IO.File.ReadAllText(file).TrimEnd();
+                if (!s.EndsWith(End, StringComparison.Ordinal)) return false; // (cut short)
+                s = s.Substring(0, s.Length - End.Length);
+                if (s.Trim().Length == 0) return DateTime.UtcNow - f.LastWriteTimeUtc < TimeSpan.FromDays(7);
+                lrc = s;
+                return true;
             }
-            catch (WebException e)
+            catch { return false; }
+        }
+
+        // Written whole or not at all: a .tmp next to it, then moved over the old one
+        internal static void Keep(string file, string lrc)
+        {
+            try
             {
-                var r = e.Response as HttpWebResponse;
-                sure = r != null && r.StatusCode == HttpStatusCode.NotFound; // lrclib has none for this song
-                return null;
+                Directory.CreateDirectory(Path.GetDirectoryName(file));
+                System.IO.File.WriteAllText(file + ".tmp", (lrc ?? "").TrimEnd() + "\n" + End + "\n");
+                if (System.IO.File.Exists(file)) System.IO.File.Delete(file);
+                System.IO.File.Move(file + ".tmp", file);
             }
-            catch { return null; }
+            catch { }
+        }
+
+        // Once at start (a pool thread): the cache keeps the 2500 newest songs once it passes 3000
+        static void Trim()
+        {
+            try
+            {
+                if (!Directory.Exists(Dir)) return;
+                var files = new DirectoryInfo(Dir).GetFiles("*.lrc");
+                if (files.Length > 3000) foreach (var f in files.OrderByDescending(f => f.LastWriteTimeUtc).Skip(2500)) f.Delete();
+                foreach (var t in new DirectoryInfo(Dir).GetFiles("*.tmp")) t.Delete(); // (left by a kill mid-write)
+            }
+            catch { }
+        }
+
+        // The song's LRC text (null = none), from the disk cache, else from the sources. sure = a real answer (kept for the session);
+        // false when a source failed (offline, timed out, an error): asked again when the song comes back
+        static string Stored(string key, string title, string artist, int secs, out bool sure)
+        {
+            string file = File(key), lrc;
+            if (Cached(file, out lrc)) { sure = true; return lrc; }
+            bool disk;
+            lrc = Fetch(title, artist, secs, out sure, out disk);
+            if (disk) Keep(file, lrc);
+            return lrc;
+        }
+
+        // Asks each source in turn (its Settings switch on, not on a day off) until one has synced lyrics; else the first plain answer.
+        // disk = keep it on disk: synced; "none" when every source asked answered; plain only when none failed or was on a day off
+        // (one of those may have it synced). A source that errors gets a day off, only if another one answered this time (else the PC
+        // or its network is the problem); a timeout or a TLS failure (slow Wi-Fi, a captive portal) never gives one
+        static string Fetch(string title, string artist, int secs, out bool sure, out bool disk)
+        {
+            bool failed = false, skipped = false, answered = false;
+            var benched = new List<string>();
+            string plain = null, found = null;
+            foreach (string id in LyricSources.All)
+            {
+                if (!Settings.On("lyrics_src_" + id, true)) continue;
+                if (Settings.Num("lyrics_off_" + id, 0) > DateTime.UtcNow.ToOADate()) { skipped = true; continue; } // (failing lately: a day off)
+                LyricSources.Hit h;
+                try { h = LyricSources.Ask(id, title, artist, secs); answered = true; }
+                catch (Exception e)
+                {
+                    failed = true;
+                    var we = e as WebException;
+                    var st = we != null ? we.Status : WebExceptionStatus.Success;
+                    if (st == WebExceptionStatus.NameResolutionFailure || st == WebExceptionStatus.ConnectFailure || st == WebExceptionStatus.Timeout
+                        || st == WebExceptionStatus.TrustFailure || st == WebExceptionStatus.SecureChannelFailure) continue;
+                    Log.Write(LyricSources.Name(id) + " lyrics failed: " + e.GetType().Name + " " + (we != null ? st.ToString() : "")); // (never the song)
+                    benched.Add(id);
+                    continue;
+                }
+                if (h == null) continue;
+                if (h.Lrc != null) { found = h.Lrc; break; }
+                if (plain == null) plain = LyricSources.Spread(h.Plain, secs);
+            }
+            if (answered && benched.Count > 0)
+            {
+                string until = DateTime.UtcNow.AddDays(1).ToOADate().ToString(CultureInfo.InvariantCulture);
+                App.Wpf.Dispatcher.BeginInvoke(new Action(() => { foreach (string id in benched) Settings.Set("lyrics_off_" + id, until); }));
+            }
+            if (found != null) { sure = disk = true; return found; } // (synced: the best there is, whatever else failed)
+            sure = plain != null || !failed;
+            disk = plain != null ? !failed && !skipped : !failed;
+            return plain;
         }
 
         // "[01:02.34] words" lines; empty lines (instrumental gaps) kept so the old line doesn't linger
@@ -114,7 +203,24 @@ namespace Glass
         {
             List<Line> l = Parse("[00:01.50] one\r\n[00:04.00] two\r\n[00:07.25]\r\n[01:00.00] four");
             bool ok = l != null && l.Count == 4 && At(l, TimeSpan.FromSeconds(1)) == -1 && At(l, TimeSpan.FromSeconds(5)) == 1 && l[2].Text == "" && At(l, TimeSpan.FromSeconds(61)) == 3;
-            return (ok ? "PASS" : "FAIL") + " lyrics parse check";
+            string k = "a|b|1";
+            ok &= File(k) == File(k) && File(k) != File("a|b|2") && File(k).EndsWith(".lrc") && !File(k).Contains("a|b");
+            // the cache: written whole, read back; one cut short (a kill mid-write) is asked again; "none" kept
+            string tmp = Path.Combine(Path.GetTempPath(), "glass-lyrics-check-" + Guid.NewGuid().ToString("N") + ".lrc"), got;
+            try
+            {
+                Keep(tmp, "[00:01.00] one\n[00:02.00] two");
+                ok &= Cached(tmp, out got) && Parse(got).Count == 2 && !System.IO.File.Exists(tmp + ".tmp");
+                string whole = System.IO.File.ReadAllText(tmp);
+                System.IO.File.WriteAllText(tmp, whole.Substring(0, whole.IndexOf("two")));
+                ok &= !Cached(tmp, out got);
+                Keep(tmp, null);
+                ok &= Cached(tmp, out got) && got == null;
+                System.IO.File.WriteAllText(tmp, "");
+                ok &= !Cached(tmp, out got);
+            }
+            finally { try { System.IO.File.Delete(tmp); } catch { } }
+            return (ok ? "PASS" : "FAIL") + " lyrics parse check (and the cache: hashed names, whole writes, a cut-short file asked again)";
         }
     }
 }

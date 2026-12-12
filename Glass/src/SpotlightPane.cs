@@ -1,6 +1,6 @@
 // Spotlight (Alt+Space): search box, filter chips (Tab cycles them), grouped results with a Top hit, a preview pane with
-// per-type actions, Recent when the box is empty, and instant answers (Answers.cs). Files come from Windows' own index (Search in Spotlight.cs).
-// Recents keeps what you opened lately (ids and times only, in the settings file) for the empty box and "opened 2 min ago".
+// per-type actions, and instant answers (Answers.cs). Files come from Windows' own index (Search in Spotlight.cs).
+// Recents keeps what you opened lately (ids and times only, in the settings file) for "opened 2 min ago".
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -99,9 +99,9 @@ namespace Glass
 
         readonly TextBox box = new TextBox();
         readonly StackPanel col = new StackPanel();
-        readonly Grid body = new Grid { Height = 372 }, chipHost = new Grid { Margin = new Thickness(18, 0, 18, 8) }, listHost = new Grid();
+        readonly Grid body = new Grid { Height = 410 }, chipHost = new Grid { Margin = new Thickness(18, 0, 18, 8) }, listHost = new Grid();
         readonly StackPanel results = new StackPanel { Margin = new Thickness(6, 2, 6, 6) };
-        readonly Border pane = new Border { Width = 220, Padding = new Thickness(14, 12, 14, 12), BorderBrush = Theme.Faint, BorderThickness = new Thickness(1, 0, 0, 0) };
+        readonly Border pane = new Border { Width = 250, ClipToBounds = true, Padding = new Thickness(14, 12, 14, 12), BorderBrush = Theme.Faint, BorderThickness = new Thickness(1, 0, 0, 0) };
         readonly Border hilite = new Border { Height = HiBase, CornerRadius = new CornerRadius(8), Background = Theme.Selected, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(6, 0, 6, 0), IsHitTestVisible = false, Opacity = 0, RenderTransformOrigin = new Point(0, 0) };
         readonly Border pill = new Border { Width = 100, Height = 22, CornerRadius = new CornerRadius(11), Background = Theme.Selected, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Opacity = 0, RenderTransformOrigin = new Point(0, 0.5) };
         readonly ScaleTransform hiScale = new ScaleTransform(1, 1), pillScale = new ScaleTransform(1, 1);
@@ -122,7 +122,7 @@ namespace Glass
         bool warmed;
         Detail detail;
         int selected, searchId, chip, shapeRun;
-        bool hiding, browsing, recent, noFilter, pending, chipChanged; // browsing: arrowed into the results (Space previews instead of typing); noFilter: clipboard history ignores the chips; pending: files are being looked for
+        bool hiding, browsing, noFilter, pending, chipChanged; // browsing: arrowed into the results (Space previews instead of typing); noFilter: clipboard history ignores the chips; pending: files are being looked for
 
         public Spotlight()
         {
@@ -131,7 +131,7 @@ namespace Glass
             CustomShape = true;
             Topmost = true;
             GlassWidth = GlassW;
-            Height = 600; // fixed, so typing never resizes (and re-captures) the window; the glass shape inside it grows and shrinks (GrowTo)
+            Height = 650; // fixed, so typing never resizes (and re-captures) the window; the glass shape inside it grows and shrinks (GrowTo)
             Radius = 24;
             Milk = -0.12;
             Soften = 8;
@@ -192,7 +192,7 @@ namespace Glass
                 browsing = false;
                 hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden;
                 typing.Stop();
-                if (box.Text.Length == 0) Run(""); else typing.Start(); // (an empty box shows Recent at once)
+                if (box.Text.Length == 0) Run(""); else typing.Start(); // (an empty box shrinks back to the search bar at once)
             };
             typing.Tick += (s, e) => { typing.Stop(); Run(box.Text); };
             paneTimer.Tick += (s, e) => { paneTimer.Stop(); if (paneFor != null) LoadDetail(paneFor); };
@@ -270,6 +270,7 @@ namespace Glass
         void HideAnimated()
         {
             if (hiding || !IsVisible) return;
+            QuickLook.Dismiss();
             hiding = true;
             SpringOut(0.97, () => { Hide(); hiding = false; Native.TrimMemory(); });
         }
@@ -327,7 +328,7 @@ namespace Glass
 
         // The window is always its full size; only the glass shape (and a clip on the content) follows the height, frame by frame,
         // as Control Center's does (a shader value, a clip and the window region: no layout, no window resize, no new glass picture)
-        double Want() { return hits.Count > 0 ? fullH : pending ? shown : headerH + 46; }
+        double Want() { return hits.Count > 0 ? fullH : pending ? shown : box.Text.Length == 0 ? headerH : headerH + 46; }
 
         // cut: the window's shape follows too (a new window region every frame made Windows redraw the window's frame each time:
         // a grow cuts once to the space it moves through, then only at its end, as the Now Bar's morph does)
@@ -376,9 +377,8 @@ namespace Glass
             else if (e.Key == Key.Up && hits.Count > 0) { browsing = true; Select((selected - 1 + hits.Count) % hits.Count, true, true); e.Handled = true; }
             else if (e.Key == Key.Space && (browsing || shift) && hits.Count > 0 && hits[selected].File != null)
             {
-                // Quick Look (the QuickLook app), started as you: Space on a result previews it, like Finder
-                string ql = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\QuickLook\QuickLook.exe");
-                if (File.Exists(ql)) Native.RunAsUser(ql, Native.Quote(hits[selected].File));
+                // Quick Look: Space on a result previews it, like Finder; the arrows then move through the results' files
+                QuickLook.Toggle(hits[selected].File, hits.Where(x => x.File != null).Select(x => x.File).ToList(), null);
                 e.Handled = true;
             }
             else if (e.Key == Key.Enter && (hits.Count > 0 || typing.IsEnabled)) // (typed fast: no search has run yet)
@@ -407,23 +407,6 @@ namespace Glass
             return Actions.Answer(q) ?? Actions.OnlineAnswer(q, false) ?? Actions.UrlHit(q);
         }
 
-        List<Hit> RecentHits()
-        {
-            var list = new List<Hit>();
-            foreach (var r in Recents.All())
-            {
-                AppEntry a = Catalog.Apps.FirstOrDefault(x => string.Equals(x.Id, r.Key, StringComparison.OrdinalIgnoreCase));
-                Hit h;
-                if (a != null) h = new Hit { Name = a.Name, App = a, Icon = a.Parsing, Kind = "app" };
-                else if (File.Exists(r.Key) || Directory.Exists(r.Key)) h = Search.FileHit(r.Key, null);
-                else continue;
-                h.Detail = Recents.Age(r.Value);
-                list.Add(h);
-                if (list.Count >= 8) break;
-            }
-            return list;
-        }
-
         void Run(string q)
         {
             long t0 = Perf.Now();
@@ -436,8 +419,7 @@ namespace Glass
             int id = ++searchId;
             noFilter = false;
             pending = false;
-            recent = q.Length == 0;
-            if (recent) { Set(RecentHits()); return; }
+            if (q.Length == 0) { Set(new List<Hit>()); return; } // (the bar alone: no list, no preview)
             if (Actions.WantsClipboard(q))
             {
                 Set(new List<Hit>());
@@ -522,7 +504,7 @@ namespace Glass
 
         void Set(List<Hit> list) { raw = list; Rebuild(); }
 
-        // The list on screen: the Top hit, then the rest under Apps / Files / Settings / More (Recent when the box is empty).
+        // The list on screen: the Top hit, then the rest under Apps / Files / Settings / More (nothing while the box is empty: the glass is just the search bar).
         // Built once at its final layout; what is new fades and rises in (all of it, staggered, when the chip changed or the list was empty);
         // the glass then grows or shrinks to fit (GrowTo)
         void Rebuild()
@@ -536,22 +518,22 @@ namespace Glass
             rows.Clear();
             results.Children.Clear();
             childKeys = new List<string>();
-            if (!recent && chip == 0 && !noFilter && list.Count > 0)
+            if (chip == 0 && !noFilter && list.Count > 0)
             {
                 Header("Top hit");
                 AddRow(list[0], true);
                 list.RemoveAt(0);
             }
-            foreach (string g in recent ? new[] { "Recent" } : noFilter ? new[] { "" } : Groups)
+            foreach (string g in noFilter ? new[] { "" } : Groups)
             {
-                List<Hit> members = recent || noFilter ? list : list.Where(h => GroupOf(h) == g).ToList();
+                List<Hit> members = noFilter ? list : list.Where(h => GroupOf(h) == g).ToList();
                 if (members.Count == 0) continue;
                 if (g.Length > 0) Header(g);
                 foreach (Hit h in members) AddRow(h, false);
             }
-            if (hits.Count == 0 && (recent || !pending))
+            if (hits.Count == 0 && !pending && box.Text.Length > 0)
             {
-                results.Children.Add(new TextBlock { Text = recent ? "Nothing opened lately" : "Nothing found", FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Faint, Margin = new Thickness(14, 16, 0, 0) });
+                results.Children.Add(new TextBlock { Text = "Nothing found", FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Faint, Margin = new Thickness(14, 16, 0, 0) });
                 childKeys.Add("empty");
             }
             selected = 0;
@@ -620,7 +602,7 @@ namespace Glass
                 }
                 DockPanel.SetDock(img, System.Windows.Controls.Dock.Left);
                 dp.Children.Add(img);
-                string right = h.Kind == "app" || h.Kind == "setting" || h.Kind == "web" ? (recent ? h.Detail : null) : h.Detail; // (an app's "App" and a Settings page's "Settings" say nothing the group doesn't)
+                string right = h.Kind == "app" || h.Kind == "setting" || h.Kind == "web" ? null : h.Detail; // (an app's "App" and a Settings page's "Settings" say nothing the group doesn't)
                 if (!string.IsNullOrEmpty(right) && !top)
                 {
                     var detailText = new TextBlock { Text = right, FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 140 };
@@ -680,6 +662,7 @@ namespace Glass
         void Select(int n, bool scrollTo, bool animate)
         {
             selected = n;
+            if (QuickLook.Open && n < hits.Count && hits[n].File != null) QuickLook.Go(hits[n].File); // (Quick Look follows the selection)
             if (scrollTo && n < rows.Count) rows[n].BringIntoView();
             MoveHilite(animate);
             SelectPane();
@@ -706,7 +689,7 @@ namespace Glass
             {
                 case "app":
                     l.Add(new Act { Text = "Open", Keys = "Enter", Run = () => Search.Open(h) });
-                    if (a.Aumid == null || AppMenu.AdminCached(a)) l.Add(new Act { Text = "Run as administrator", Keys = "Ctrl+Shift+Enter", Run = () => AppMenu.RunAsAdmin(a) });
+                    if (a.Aumid == null || AppMenu.AdminCached(a)) l.Add(new Act { Text = "Run as admin", Keys = "Ctrl+Shift+Enter", Run = () => AppMenu.RunAsAdmin(a) });
                     else if (d != null && adminAsked.Add(a.Id)) AppMenu.WhenReady(a, () => { if (paneFor == h) BuildPane(h, detail, false); }); // (a Store app: Windows says whether it has the verb)
                     if (a.Exe != null) l.Add(new Act { Text = "Open file location", Keys = "Ctrl+Enter", Run = () => Search.Reveal(new Hit { File = a.Exe }) });
                     if (d != null && d.Windows > 0) l.Add(new Act { Text = "New window", Run = () => Catalog.Launch(a) }); // (last: rows above never move when it appears; Start's entry, so a shortcut keeps its arguments, e.g. a Chrome profile)
@@ -828,7 +811,7 @@ namespace Glass
                     }
                 case "file":
                     meta = (h.Modified.HasValue ? "Modified " + Recents.Age(h.Modified.Value) : "") + (d != null ? " · " + Size(d.Len) : "") + "\n" + Short(Path.GetDirectoryName(h.File) ?? "");
-                    if (d != null && d.Thumb != null) view = new Image { MaxHeight = 140, MaxWidth = 190, Stretch = Stretch.Uniform, Source = d.Thumb, VerticalAlignment = VerticalAlignment.Center };
+                    if (d != null && d.Thumb != null) view = new Image { MaxHeight = 112, MaxWidth = 220, Stretch = Stretch.Uniform, Source = d.Thumb, VerticalAlignment = VerticalAlignment.Center };
                     else if (d != null && d.Text != null) view = Card(d.Text, "Cascadia Mono, Consolas", 10);
                     break;
                 case "folder":
@@ -845,33 +828,36 @@ namespace Glass
             bool picture = view != null;
             if (view == null)
             {
-                var gl = new TextBlock { Text = h.Glyph ?? Glyph(h), FontFamily = Glyphs, FontSize = 56, Foreground = Theme.Secondary, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                var gl = new TextBlock { Text = h.Glyph ?? Glyph(h), FontFamily = Glyphs, FontSize = 48, Foreground = Theme.Secondary, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
                 var g = new Grid();
                 g.Children.Add(gl);
                 if (!string.IsNullOrEmpty(h.Icon))
                 {
-                    var im = new Image { Width = 96, Height = 96, VerticalAlignment = VerticalAlignment.Center };
+                    var im = new Image { Width = 80, Height = 80, VerticalAlignment = VerticalAlignment.Center };
                     g.Children.Add(im);
                     IconWorker.Get(h.Icon, 128, src => { if (src != null) { im.Source = src; gl.Visibility = Visibility.Collapsed; } });
                 }
                 view = g;
             }
-            sp.Children.Add(new Border { Height = 150, ClipToBounds = true, Child = view });
+            sp.Children.Add(new Border { Height = 120, ClipToBounds = true, Child = view });
             sp.Children.Add(new TextBlock { Text = h.Kind == "answer" ? h.Ans.Big : h.Name, FontFamily = Theme.Display, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, Height = 40, Margin = new Thickness(0, 8, 0, 0) });
-            sp.Children.Add(new TextBlock { Text = meta ?? "", FontFamily = Theme.Text, FontSize = 11.5, Foreground = Theme.Secondary, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, Height = 48 });
-            var acts = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+            sp.Children.Add(new TextBlock { Text = meta ?? "", FontFamily = Theme.Text, FontSize = 11.5, Foreground = Theme.Secondary, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, Height = 40 });
+            var acts = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
             foreach (Act a in Acts(h, d))
             {
                 Act act = a;
-                var dp = new DockPanel();
+                // two columns: the label (never cut) and, in its own quiet column on the right, the shortcut
+                var dp = new Grid();
+                dp.ColumnDefinitions.Add(new ColumnDefinition());
+                dp.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                dp.Children.Add(new TextBlock { Text = act.Text, FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Primary, VerticalAlignment = VerticalAlignment.Center });
                 if (act.Keys != null)
                 {
-                    var k = new TextBlock { Text = act.Keys, FontFamily = Theme.Text, FontSize = 10.5, Foreground = Theme.Faint, VerticalAlignment = VerticalAlignment.Center };
-                    DockPanel.SetDock(k, System.Windows.Controls.Dock.Right);
+                    var k = new TextBlock { Text = act.Keys, FontFamily = Theme.Text, FontSize = 10.5, Foreground = Theme.Faint, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 0, 0) };
+                    Grid.SetColumn(k, 1);
                     dp.Children.Add(k);
                 }
-                dp.Children.Add(new TextBlock { Text = act.Text, FontFamily = Theme.Text, FontSize = 12.5, Foreground = Theme.Primary, TextTrimming = TextTrimming.CharacterEllipsis });
-                var r = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 4, 8, 4), Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = dp };
+                var r = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(10, 7, 10, 7), Margin = new Thickness(0, 0, 0, 2), Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = dp };
                 r.MouseEnter += (s, e) => r.Background = Theme.FillHover;
                 r.MouseLeave += (s, e) => r.Background = Brushes.Transparent;
                 r.MouseLeftButtonUp += (s, e) => { HideAnimated(); act.Run(); e.Handled = true; };
@@ -892,7 +878,7 @@ namespace Glass
 
         static Border Card(string text, string font, double size)
         {
-            return new Border { CornerRadius = new CornerRadius(6), Background = Theme.Fill, Padding = new Thickness(8, 6, 8, 6), VerticalAlignment = VerticalAlignment.Top, ClipToBounds = true, MaxHeight = 150,
+            return new Border { CornerRadius = new CornerRadius(6), Background = Theme.Fill, Padding = new Thickness(8, 6, 8, 6), VerticalAlignment = VerticalAlignment.Top, ClipToBounds = true, MaxHeight = 116,
                                 Child = new TextBlock { Text = text, FontFamily = new FontFamily(font), FontSize = size, Foreground = Theme.Secondary, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis } };
         }
     }

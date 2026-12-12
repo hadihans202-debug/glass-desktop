@@ -36,7 +36,13 @@ namespace Glass
                 var a = new HashSet<Guid>(Volume.BtAudio().Select(x => x.Container));
                 App.Wpf.Dispatcher.BeginInvoke(new Action(() => { Audio = a; Redraw(); }));
             });
-            watchers = new List<DeviceWatcher>();
+            var made = new List<DeviceWatcher>();
+            watchers = made;
+            ThreadPool.QueueUserWorkItem(_ => Watch(made)); // (making and starting the two watchers took ~10 ms of the menu's opening)
+        }
+
+        static void Watch(List<DeviceWatcher> made)
+        {
             try
             {
                 foreach (string aqs in new[] { BluetoothDevice.GetDeviceSelectorFromPairingState(false), BluetoothLEDevice.GetDeviceSelectorFromPairingState(false) })
@@ -53,8 +59,7 @@ namespace Glass
                         if (Named(i) != was) Soon();
                     };
                     w.Removed += (x, u) => { DeviceInformation i; lock (nearby) { nearby.TryGetValue(u.Id, out i); nearby.Remove(u.Id); } if (i != null && Named(i)) Soon(); };
-                    watchers.Add(w);
-                    w.Start();
+                    lock (made) { if (watchers != made) return; made.Add(w); w.Start(); } // (Stop came first: never started)
                 }
             }
             catch (Exception e) { Log.Write("bluetooth scan: " + e.Message); }
@@ -64,8 +69,9 @@ namespace Glass
         {
             menu = null;
             Bluetooth.Changed -= Redraw;
-            if (watchers != null) foreach (DeviceWatcher w in watchers) try { w.Stop(); } catch { } // (throws if it already stopped itself, e.g. radio off)
+            var ws = watchers;
             watchers = null;
+            if (ws != null) lock (ws) { foreach (DeviceWatcher w in ws) try { w.Stop(); } catch { } ws.Clear(); } // (throws if it already stopped itself, e.g. radio off)
             lock (nearby) { nearby.Clear(); heard.Clear(); }
             status.Clear();
         }
@@ -186,38 +192,81 @@ namespace Glass
             if (Address("Bluetooth#Bluetooth8c:17:59:aa:bb:cc-ac:80:0a:12:34:56") != 0xAC800A123456UL) return "bt address parse";
             if (Address("BluetoothLE#BluetoothLE8c:17:59:aa:bb:cc-ac:80:0a:12:34:56") != 0) return "bt LE has no address";
             if (!Hint("Xbox Wireless Controller", true).EndsWith(" to connect") || !Hint("x", false).EndsWith(" to disconnect")) return "bt hints";
+            if (PlainError("RejectedByHandler", true, "Pixel") != "Not paired: the codes didn't match." || !PlainError("AuthenticationTimeout", false, "Pixel").StartsWith("Pixel didn't answer")
+                || !PlainError("SomethingNew", false, "Pixel").StartsWith("Couldn't pair with Pixel")) return "bt pairing errors";
+            string wifi = StatusMenus.JoinCheck();
+            if (wifi != null) return wifi;
             return null;
         }
 
-        // Click on a nearby device: pair it, showing the PIN when Windows has one (type it on a keyboard). Devices that ask
-        // "do these numbers match?" (phones, PCs) aren't auto-accepted: they fail with a hint to pair in Settings
-        public static void Pair(DeviceInformation dev)
+        // Click on a nearby device: pair it. ask(pin, confirm, reply): the code to show (UI thread); confirm: a phone or PC asks
+        // "do these codes match?" and reply(true/false) answers it; not confirm: the code is to be typed on the device (reply
+        // null). done(ok, status): the result (UI thread). Without ask (older callers) a code is accepted at once and shown on
+        // the row. A device that wants a PIN typed here (ProvidePin) isn't offered: it fails and pairs in Settings.
+        public static void Pair(DeviceInformation dev) { Pair(dev, null, null); }
+        public static void Pair(DeviceInformation dev, Action<string, bool, Action<bool>> ask, Action<bool, string> done)
         {
             string id = dev.Id;
-            if (Busy(id)) return;
+            if (Busy(id) && ask == null) return;
             Say(id, "Pairing…");
             DeviceInformationCustomPairing custom = dev.Pairing.Custom;
             custom.PairingRequested += (s, a) =>
             {
                 string pin = a.Pin;
-                if (!string.IsNullOrEmpty(pin)) App.Wpf.Dispatcher.BeginInvoke(new Action(() => Say(id, "PIN " + pin + " · Pairing…")));
+                if (a.PairingKind == DevicePairingKinds.ConfirmPinMatch && ask != null)
+                {
+                    var wait = a.GetDeferral(); // (Windows waits for the answer)
+                    int answered = 0;
+                    App.Wpf.Dispatcher.BeginInvoke(new Action(() => ask(pin, true, yes =>
+                    {
+                        if (Interlocked.Exchange(ref answered, 1) == 1) return;
+                        try { if (yes) a.Accept(); } catch (Exception e) { Log.Write(e.Message); }
+                        wait.Complete();
+                    })));
+                    return;
+                }
+                if (!string.IsNullOrEmpty(pin)) App.Wpf.Dispatcher.BeginInvoke(new Action(() => { Say(id, "PIN " + pin + " · Pairing…"); if (ask != null) ask(pin, false, null); }));
                 a.Accept();
             };
-            // (a device that wants a PIN typed here, ProvidePin, isn't offered: it fails with a message and pairs in Settings)
-            WinRt.Then(custom.PairAsync(DevicePairingKinds.ConfirmOnly | DevicePairingKinds.DisplayPin), r =>
+            var kinds = DevicePairingKinds.ConfirmOnly | DevicePairingKinds.DisplayPin | (ask != null ? DevicePairingKinds.ConfirmPinMatch : DevicePairingKinds.None);
+            Action<bool, string> end = (ok, st) => { if (done != null) try { done(ok, st); } catch (Exception e) { Log.Write(e); } };
+            global::Windows.Foundation.IAsyncOperation<DevicePairingResult> op;
+            try { op = custom.PairAsync(kinds); }
+            catch (Exception e) { Log.Write(e.Message); Say(id, "Couldn't pair"); end(false, "Failed"); return; }
+            WinRt.Then(op, r =>
             {
                 bool ok = r.Status == DevicePairingResultStatus.Paired || r.Status == DevicePairingResultStatus.AlreadyPaired;
                 Say(id, ok ? "Paired" : "Couldn't pair: " + Regex.Replace(r.Status.ToString(), "(?<=[a-z])(?=[A-Z])", " ").ToLower());
+                end(ok, r.Status.ToString());
                 // Windows usually connects new headphones by itself; if not, connect them once their audio driver is in
                 if (ok) After(6000, () =>
                 {
                     var p = Bluetooth.Paired().FirstOrDefault(x => x.Item1 == id);
                     if (p != null && !p.Item4 && p.Item3 != Guid.Empty) ThreadPool.QueueUserWorkItem(_ => Volume.BtOneShot(p.Item3, true));
                 });
-            });
+            }, () => { Say(id, "Couldn't pair"); end(false, "Failed"); });
             GiveUp(id, 60, "Couldn't pair (put it in pairing mode and try again)");
         }
-    }
+
+        // A pairing result in plain words (by the status's name; refused: the owner pressed Not matching)
+        internal static string PlainError(string status, bool refused, string name)
+        {
+            if (refused && (status == "RejectedByHandler" || status == "PairingCanceled" || status == "AuthenticationFailure" || status == "Failed")) return "Not paired: the codes didn't match.";
+            switch (status)
+            {
+                case "AuthenticationTimeout": return name + " didn't answer in time. Put it in pairing mode and try again.";
+                case "AuthenticationFailure": return "The code wasn't accepted. Try again.";
+                case "PairingCanceled": case "RejectedByHandler": return "Pairing was cancelled on " + name + ".";
+                case "ConnectionRejected": case "NotReadyToPair": return name + " isn't ready to pair. Put it in pairing mode and try again.";
+                case "TooManyConnections": return name + " is paired with too many devices. Remove one from it and try again.";
+                case "HardwareFailure": return "Bluetooth isn't working right now. Turn it off and on in Control Center.";
+                case "NoSupportedProfiles": return "This PC can't use this kind of device.";
+                case "AccessDenied": case "AuthenticationNotAllowed": case "ProtectionLevelCouldNotBeMet": case "RequiredHandlerNotRegistered": return "Windows didn't allow this pairing here. Try Bluetooth Settings.";
+                case "OperationAlreadyInProgress": return "Already pairing. Wait a moment and try again.";
+                case "RemoteDeviceHasAssociation": return name + " is already paired. Remove it in Bluetooth Settings, then pair again.";
+                default: return "Couldn't pair with " + name + ". Try Bluetooth Settings.";
+            }
+        }    }
 
     public static partial class Volume
     {

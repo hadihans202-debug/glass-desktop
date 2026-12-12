@@ -18,7 +18,7 @@ namespace Glass
 {
     public static class Calendar
     {
-        public class Event { public string Uid, Title, Location, Link; public DateTime Start, End; } // local time
+        public class Event { public string Uid, Title, Location, Link; public DateTime Start, End; public int Cal = -1; } // local time; Cal: which of your calendars (-1: added from Glass)
 
         // Your calendars' private links (each Google calendar has its own; several are merged), space-separated
         public static List<string> Urls
@@ -87,6 +87,7 @@ namespace Glass
                                 continue;
                             }
                             got[url] = Events(body, DateTime.Today.AddDays(-40), DateTime.Today.AddDays(70)); // (the widget shows this month and its neighbours)
+                            foreach (Event ev in got[url]) ev.Cal = n; // (the colour bar in the calendar menu)
                         }
                         lock (lastStatus) lastStatus[url] = 200;
                     }
@@ -139,12 +140,15 @@ namespace Glass
         // Events overlapping [from, to), by start (only what was read: about 40 days back to 70 ahead)
         public static List<Event> Between(DateTime from, DateTime to) { return soon.Where(e => e.End > from && e.Start < to).ToList(); }
 
+        // The one "in N min" (rounded up) every countdown line uses
+        public static string InMin(double minutes) { return "in " + (int)Math.Ceiling(minutes) + " min"; }
+
         public static string Brief(Event e)
         {
             DateTime now = DateTime.Now;
             if (e.Start <= now) return "Now: " + e.Title + "  ·  until " + e.End.ToString("t", CultureInfo.CurrentCulture);
             double m = (e.Start - now).TotalMinutes;
-            return e.Title + "  ·  " + e.Start.ToString("t", CultureInfo.CurrentCulture) + (m < 60 ? "  (in " + (int)Math.Ceiling(m) + " min)" : "");
+            return e.Title + "  ·  " + e.Start.ToString("t", CultureInfo.CurrentCulture) + (m < 60 ? "  (" + InMin(m) + ")" : "");
         }
 
         static string Key(Event e) { return e.Uid + "@" + e.Start.Ticks; }
@@ -153,7 +157,7 @@ namespace Glass
         public static string When(Event e)
         {
             double m = (e.Start - DateTime.Now).TotalMinutes;
-            return m > 0.5 ? "in " + (int)Math.Ceiling(m) + " min" : "now";
+            return m > 0.5 ? InMin(m) : "now";
         }
 
         public static void Ask()

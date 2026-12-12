@@ -23,7 +23,7 @@ namespace Glass
         [DllImport("user32.dll")] static extern bool AddClipboardFormatListener(IntPtr h);
         [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
 
-        static readonly string[] Tools = { "lightshot.exe", "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe" };
+        static readonly string[] Tools = { "lightshot.exe", "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe", "sharex.exe" };
         static readonly HashSet<string> ours = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // files Glass saved itself
         static readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
         static HwndSource listener;
@@ -53,21 +53,49 @@ namespace Glass
                 if (!string.IsNullOrEmpty(light) && Directory.Exists(light) && !string.Equals(Path.GetFullPath(light).TrimEnd('\\'), Path.GetFullPath(shots).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
                     Watch(light, true);
                 Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND && current != null && Glass.Focus.GameHold() != null) current.Dismiss(); };
+                Hotkeys.Set(47, Settings.On("key_shot", true), 0x6, 0x35, () => { if (Glass.Focus.GameHold() == null) ShotBar.Toggle(); }); // Ctrl+Shift+5: the capture toolbar (macOS: Shift+Cmd+5)
+                string sx = ShareX.Installed ? ShareX.OutputFolder() : null; // (ShareX installed after Glass started: seen after the next start, like Lightshot's folder)
+                ShareX.Warm(); // (to the tray, so the first capture is quick)
+                if (sx != null) { Directory.CreateDirectory(sx); Watch(sx, false, true); } // (made here if ShareX has not saved anything yet: the watcher needs it)
+                // The laptop's screenshot key is the plain F6 (Fn Lock off; a key probe saw vk 0x75), Lightshot's old key: ShareX's region
+                // capture at once (Windows' Snipping Tool without ShareX). Fn+F6 sends Win+Shift+S, which Windows already answers.
+                // A global F6: other apps no longer get it (key_f6=0 gives it back); while Lightshot holds it Hotkeys retries every 2 s
+                // Let go of while a browser, Explorer or Office app is in front (their own F6: the address bar, the ribbon), taken back when you leave
+                F6Sync(Native.GetForegroundWindow());
+                Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) F6Sync(h); };
+                ShareX.RecordingChanged += on => { if (!on) Later(1500, OnRecordingEnded); };
             }
             catch (Exception e) { Log.Write(e); }
         }
 
+        // Apps whose own F6 matters (address bar, ribbon): the plain F6 is not Glass's while one of them is in front
+        static readonly string[] F6Apps = { "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "explorer", "winword", "excel", "powerpnt" };
+        public static bool F6Free(string exe)
+        {
+            string n = string.IsNullOrEmpty(exe) ? null : Path.GetFileNameWithoutExtension(exe);
+            return n == null || Array.IndexOf(F6Apps, n.ToLowerInvariant()) < 0;
+        }
+
+        static void F6Sync(IntPtr front)
+        {
+            Hotkeys.Set(49, Settings.On("key_f6", true) && F6Free(ExeOf(front)), 0, 0x75, () =>
+            {
+                if (Glass.Focus.GameHold() != null) return;
+                if (!ShareX.Usable(ShotMode.Area) || !ShareX.Run(ShareX.Args(ShotMode.Area))) Catalog.Open("ms-screenclip:");
+            });
+        }
+
         // Pictures\Screenshots (FOLDERID_Screenshots; it can be moved)
-        static string Folder()
+        internal static string Folder()
         {
             string f = null;
             try { f = Native.KnownFolder(new Guid("b7bede81-df94-4682-a7d8-57a52620b86f")); } catch { }
             return string.IsNullOrEmpty(f) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Screenshots") : f;
         }
 
-        static void Watch(string dir, bool lightshot)
+        static void Watch(string dir, bool lightshot, bool deep = false)
         {
-            var w = new FileSystemWatcher(dir) { NotifyFilter = NotifyFilters.FileName, IncludeSubdirectories = false };
+            var w = new FileSystemWatcher(dir) { NotifyFilter = NotifyFilters.FileName, IncludeSubdirectories = deep }; // (deep: ShareX keeps a sub-folder per month)
             FileSystemEventHandler seen = (s, e) => { if (Counts(e.Name, lightshot)) ui.BeginInvoke(new Action(() => OnFile(e.FullPath, 6))); };
             w.Created += seen;
             w.Renamed += (s, e) => seen(s, e);
@@ -80,8 +108,55 @@ namespace Glass
         public static bool Counts(string name, bool lightshotFolder)
         {
             string ext = (Path.GetExtension(name ?? "") ?? "").ToLowerInvariant();
-            if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp") return false;
+            if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp" && ext != ".gif") return false;
             return !lightshotFolder || Path.GetFileName(name).StartsWith("Screenshot", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ShareX's recordings: not a "new file" (it grows for minutes): seen once the recording has ended
+        public static bool IsVideo(string name)
+        {
+            string ext = (Path.GetExtension(name ?? "") ?? "").ToLowerInvariant();
+            return ext == ".mp4" || ext == ".webm" || ext == ".mkv";
+        }
+
+        static void OnRecordingEnded()
+        {
+            string dir = ShareX.OutputFolder();
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => // (the whole folder is walked: not on the UI thread)
+            {
+                try
+                {
+                    string best = null;
+                    if (!Directory.Exists(dir)) return;
+                    DateTime when = DateTime.MinValue;
+                    foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    {
+                        if (!IsVideo(f)) continue;
+                        DateTime w = File.GetLastWriteTimeUtc(f);
+                        if (w > when) { when = w; best = f; }
+                    }
+                    if (best != null && (DateTime.UtcNow - when).TotalSeconds < 60) ui.BeginInvoke(new Action(() => OnFile(best, 6)));
+                }
+                catch (Exception e) { Log.Write("recording folder: " + e.GetType().Name); }
+            });
+        }
+
+        // A video has no picture to show: a dark tile with a play button
+        static BitmapSource VideoTile()
+        {
+            var dv = new DrawingVisual();
+            using (DrawingContext c = dv.RenderOpen())
+            {
+                c.DrawRectangle(new LinearGradientBrush(Color.FromRgb(60, 64, 82), Color.FromRgb(26, 27, 34), 90), null, new Rect(0, 0, 400, 225));
+                c.DrawEllipse(new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)), null, new Point(200, 112), 40, 40);
+                var tri = new StreamGeometry();
+                using (StreamGeometryContext g = tri.Open()) { g.BeginFigure(new Point(188, 90), true, true); g.LineTo(new Point(188, 134), true, false); g.LineTo(new Point(222, 112), true, false); }
+                c.DrawGeometry(Brushes.Black, null, tri);
+            }
+            var bmp = new RenderTargetBitmap(400, 225, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(dv);
+            bmp.Freeze();
+            return bmp;
         }
 
         // The clipboard image came from a screenshot tool: it owns the clipboard, or it was in front when it changed
@@ -148,7 +223,7 @@ namespace Glass
             if (current != null && string.Equals(current.File, path, StringComparison.OrdinalIgnoreCase)) return; // (created, then renamed: same file)
             if (Recent && current.File == null) { current.File = path; return; } // the clipboard copy came first: same screenshot, now saved
             BitmapSource img = null;
-            try { using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) img = Decode(f); }
+            try { using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) img = IsVideo(path) ? VideoTile() : Decode(f); }
             catch { }
             if (img != null) Show(img, path, null);
             else if (tries > 1) Later(300, () => OnFile(path, tries - 1)); // still being written
@@ -191,6 +266,8 @@ namespace Glass
         // Snipping Tool's editor (as you, through Explorer); the default image app if Snipping Tool isn't there
         internal static void Edit(string path)
         {
+            if (IsVideo(path)) { Catalog.Open(path); return; }
+            if (ShareX.Installed && ShareX.Run(ShareX.EditorArgs(path))) return; // ShareX's own image editor
             bool snip = false;
             try { using (var k = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey("ms-screensketch")) snip = k != null; } catch { }
             Catalog.Open(snip ? "ms-screensketch:edit?source=Glass&isTemporary=false&filePath=" + Uri.EscapeDataString(path) : path);
@@ -206,7 +283,7 @@ namespace Glass
         public const double CardWidth = 200, Pad = 7, MaxPic = 140;
 
         // The card's content: the rounded picture and the x (shown on hover). Public for the off-screen look test.
-        public static Grid Card(BitmapSource img, Action close)
+        public static Grid Card(BitmapSource img, Action close, Action copy = null, Action upload = null, Action delete = null)
         {
             Size s = Fit(img.PixelWidth, img.PixelHeight, CardWidth - 2 * Pad, MaxPic);
             var brush = new ImageBrush(img) { Stretch = Stretch.Fill };
@@ -217,9 +294,39 @@ namespace Glass
             var g = new Grid();
             g.Children.Add(pic);
             g.Children.Add(x);
-            g.MouseEnter += (o, e) => GlassWindow.Fade(x, 1, 120);
-            g.MouseLeave += (o, e) => GlassWindow.Fade(x, 0, 200);
+            Border pill = null;
+            if (copy != null)
+            {
+                // Copy / Upload over the bottom of the picture, shown on hover (a fade: nothing is laid out again)
+                var row = new StackPanel { Orientation = Orientation.Horizontal };
+                row.Children.Add(PillButton("Copy", copy));
+                if (upload != null) row.Children.Add(PillButton("Upload", upload));
+                if (delete != null) row.Children.Add(PillButton("Delete", delete));
+                pill = new Border { CornerRadius = new CornerRadius(12), Background = Theme.Bar, BorderBrush = Theme.Faint, BorderThickness = new Thickness(0.5), Padding = new Thickness(2), Opacity = 0,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 13), Child = row };
+                g.Children.Add(pill);
+            }
+            g.MouseEnter += (o, e) => { GlassWindow.Fade(x, 1, 120); if (pill != null) GlassWindow.Fade(pill, 1, 120); };
+            g.MouseLeave += (o, e) => { GlassWindow.Fade(x, 0, 200); if (pill != null) GlassWindow.Fade(pill, 0, 200); };
             return g;
+        }
+
+        // To the Recycle Bin (it can be put back), no questions, no dialog
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct ShFileOp { public IntPtr hwnd; public uint func; public string from, to; public ushort flags; public bool aborted; public IntPtr names; public string title; }
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHFileOperation(ref ShFileOp op);
+        internal static bool Recycle(string path)
+        {
+            var op = new ShFileOp { func = 3, from = path + "\0\0", flags = 0x0040 | 0x0010 | 0x0004 | 0x0400 }; // FO_DELETE: allow undo, no confirmation, silent, no error box
+            return SHFileOperation(ref op) == 0 && !op.aborted;
+        }
+
+        static FrameworkElement PillButton(string text, Action run)
+        {
+            Border b = Theme.Hover(new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(9, 3, 9, 4), Cursor = Cursors.Hand, Background = Brushes.Transparent,
+                Child = new TextBlock { Text = text, FontFamily = Theme.Text, FontSize = 11.5, Foreground = Theme.Primary } }, Brushes.Transparent);
+            b.MouseLeftButtonUp += (o, e) => { e.Handled = true; run(); };
+            return b;
         }
 
         public static string Check()
@@ -228,9 +335,13 @@ namespace Glass
             bool tools = FromTool(@"C:\Program Files (x86)\Skillbrains\lightshot\5.5.0.7\Lightshot.exe", null) && FromTool(null, @"C:\Program Files\WindowsApps\Microsoft.ScreenSketch_11\SnippingTool\SnippingTool.exe")
                 && FromTool(@"C:\Windows\SystemApps\ScreenClippingHost.exe", @"C:\x\chrome.exe") && !FromTool(@"C:\x\chrome.exe", @"C:\x\Discord.exe") && !FromTool(null, null) && !FromTool("", "");
             bool folders = Counts("Screenshot 2026-12-05 190307.png", false) && Counts("x.JPG", false) && !Counts("x.tmp", false) && !Counts("x.png.part", false)
-                && Counts("Screenshot_3.png", true) && !Counts("photo.png", true) && !Counts(null, false);
+                && Counts("Screenshot_3.png", true) && !Counts("photo.png", true) && !Counts(null, false)
+                && Counts("x.gif", false) && !Counts("rec.mp4", false) && IsVideo("a.MP4") && IsVideo("b.webm") && !IsVideo("a.png") && !IsVideo(null);
             Size a = Fit(1920, 1080, 186, 140), b = Fit(400, 1600, 186, 140);
             bool fit = a.Width == 186 && a.Height == 105 && b.Height == 140 && b.Width == 35;
+            bool f6 = !F6Free(@"C:\Program Files\Google\Chrome\Application\chrome.exe") && !F6Free(@"C:\Windows\explorer.exe") && !F6Free(@"C:\x\EXCEL.EXE") && !F6Free(@"C:\x\msedge.exe")
+                && F6Free(@"C:\x\Discord.exe") && F6Free(@"C:\x\code.exe") && F6Free(null) && F6Free("");
+            folders &= f6;
             return (names && tools && folders && fit ? "PASS" : "FAIL") + " screenshot thumbnail: file names" + (names ? "" : "(x)") + ", tool owners" + (tools ? "" : "(x)") + ", watched names" + (folders ? "" : "(x)") + ", fit" + (fit ? "" : "(x)");
         }
     }
@@ -242,7 +353,7 @@ namespace Glass
         readonly byte[] png;     // the clipboard image, saved on first drag or click
         public bool Leaving;
         bool draggingOut;
-        readonly DispatcherTimer life = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
+        readonly DispatcherTimer life = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         readonly double width;
 
         public ShotThumb(BitmapSource img, string file, byte[] png)
@@ -257,7 +368,7 @@ namespace Glass
             Soften = (int)Dropdown.Look[0];
             Radius = 16;
             BackdropFill = Theme.Bar; // (no first read at the off-screen start of the slide; the glass is read once it has arrived)
-            Grid card = Screenshot.Card(img, Dismiss);
+            Grid card = Screenshot.Card(img, Dismiss, CopyOut, ShareX.Installed ? (Action)Upload : null, Remove);
             card.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             width = Math.Max(90, card.DesiredSize.Width);
             Root.Children.Add(card);
@@ -290,6 +401,39 @@ namespace Glass
         }
 
         double Rest { get { return SystemParameters.PrimaryScreenWidth - 12 - width - Shadow; } }
+
+        // The picture (and the file) on the clipboard, ready to paste into any app
+        void CopyOut()
+        {
+            string f = Saved();
+            if (f == null) return;
+            try
+            {
+                var data = new DataObject();
+                data.SetFileDropList(new System.Collections.Specialized.StringCollection { f });
+                if (!Screenshot.IsVideo(f))
+                {
+                    var b = new BitmapImage();
+                    b.BeginInit(); b.UriSource = new Uri(f); b.CacheOption = BitmapCacheOption.OnLoad; b.EndInit(); b.Freeze();
+                    data.SetImage(b);
+                }
+                System.Windows.Clipboard.SetDataObject(data, true);
+            }
+            catch (Exception e) { Log.Write("screenshot copy failed: " + e.GetType().Name); }
+            Dismiss();
+        }
+
+        // The screenshot isn't wanted: its file goes to the Recycle Bin (a clipboard-only one was never saved)
+        void Remove()
+        {
+            long since = DateTime.UtcNow.ToFileTimeUtc();
+            if (File != null && !Screenshot.Recycle(File)) Log.Write("screenshot delete failed");
+            else if (File != null) { string gone = File; Confirmations.Show("trash", "\uE74D", 1, n => n == 1 ? "Screenshot moved to the Trash" : "Moved " + Confirmations.Items(n) + " to the Trash", () => Confirmations.Restore(new[] { gone }, since)); }
+            Dismiss();
+        }
+
+        // ShareX's own upload (to wherever the owner set it up to send)
+        void Upload() { string f = Saved(); if (f != null) ShareX.Run(ShareX.UploadArgs(f)); Dismiss(); }
 
         string Saved()
         {
@@ -372,6 +516,170 @@ namespace Glass
             if (Leaving) return;
             Leaving = true;
             life.Stop();
+            SpringOut(0.95, Close);
+        }
+    }
+
+    // The capture toolbar (Ctrl+Shift+5): pick what to capture, a timer, then Capture. ShareX does the capturing when it is installed;
+    // without it only Area works (Windows' own Snipping Tool) and the winget command to get ShareX is shown. Never takes focus,
+    // so "Window" still means the window you were in
+    public class ShotBar : GlassWindow
+    {
+        static ShotBar current;
+        static readonly string[][] Modes =
+        {
+            new[] { "Area", "\u2B1A" }, new[] { "Window", "\u25AD" }, new[] { "Full screen", "\u25A3" }, new[] { "Record", "\u25CF" }, new[] { "Scrolling", "\u21E9" }, new[] { "Text", "Aa" }
+        };
+        static readonly Brush Blue = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
+        static readonly Brush RedDot = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
+        static Brush Freeze(Brush b) { b.Freeze(); return b; }
+        readonly Border[] tiles = new Border[6];
+        readonly TextBlock goText;
+        ShotMode mode;
+        bool leaving, busy;
+
+        public static void Toggle()
+        {
+            if (ShareX.Recording) { ShareX.StopRecording(); return; } // the shortcut again stops a recording
+            if (current != null && !current.leaving) { current.Dismiss(); return; }
+            current = new ShotBar();
+            current.Closed += (s, e) => { if (current == s) current = null; };
+            current.Show();
+        }
+
+        ShotBar()
+        {
+            NoActivate = true;
+            ShowActivated = false;
+            Topmost = true;
+            Milk = Dropdown.Look[1];
+            Highlight = Dropdown.Look[2];
+            Soften = (int)Dropdown.Look[0];
+            Radius = 26;
+            BackdropFill = Theme.Bar;
+            bool sx = ShareX.Installed;
+            ShotMode saved;
+            if (!Enum.TryParse(Settings.Get("shot_mode", "Area"), out saved)) saved = ShotMode.Area;
+            mode = sx ? saved : ShotMode.Area; // (the last mode is remembered; without ShareX only Area exists)
+            var col = new StackPanel { Margin = new Thickness(10, 8, 10, 8) };
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            for (int i = 0; i < Modes.Length; i++)
+            {
+                ShotMode m = (ShotMode)i;
+                bool on = sx || m == ShotMode.Area;
+                var t = new StackPanel { Margin = new Thickness(8, 4, 8, 4) };
+                t.Children.Add(new TextBlock { Text = Modes[i][1], FontFamily = Theme.Text, FontSize = 17, Foreground = m == ShotMode.Record ? RedDot : Theme.Primary, HorizontalAlignment = HorizontalAlignment.Center });
+                t.Children.Add(new TextBlock { Text = Modes[i][0], FontFamily = Theme.Text, FontSize = 11, Foreground = Theme.Secondary, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 0) });
+                var b = new Border { CornerRadius = new CornerRadius(12), Child = t, MinWidth = 62, Opacity = on ? 1 : 0.35, Background = Brushes.Transparent, Cursor = on ? Cursors.Hand : Cursors.Arrow };
+                tiles[i] = b;
+                if (on)
+                {
+                    b.MouseLeftButtonUp += (s, e) => Pick(m);
+                    b.MouseEnter += (s, e) => { if (m != mode) b.Background = Theme.Fill; };
+                    b.MouseLeave += (s, e) => { if (m != mode) b.Background = Brushes.Transparent; };
+                }
+                row.Children.Add(b);
+            }
+            row.Children.Add(new System.Windows.Shapes.Rectangle { Width = 1, Height = 30, Fill = Theme.Faint, Margin = new Thickness(8, 0, 8, 0) });
+            var opt = Theme.Hover(new Border { CornerRadius = new CornerRadius(15), Padding = new Thickness(12, 6, 12, 7), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center, Background = Brushes.Transparent,
+                Child = new TextBlock { Text = "Options \u25BE", FontFamily = Theme.Text, FontSize = 12.5, Foreground = Theme.Primary } }, Brushes.Transparent);
+            opt.MouseLeftButtonUp += (s, e) => Options();
+            row.Children.Add(opt);
+            goText = new TextBlock { FontFamily = Theme.Text, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
+            var go = new Border { CornerRadius = new CornerRadius(16), Padding = new Thickness(20, 7, 20, 8), Margin = new Thickness(8, 0, 4, 0), Background = Blue, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center, Child = goText };
+            go.MouseLeftButtonUp += (s, e) => Go();
+            row.Children.Add(go);
+            var x = Theme.Hover(new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(11), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 2, 0), Background = Brushes.Transparent,
+                Child = new TextBlock { Text = "\u2715", FontFamily = Theme.Text, FontSize = 10, Foreground = Theme.Secondary, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } }, Brushes.Transparent);
+            x.MouseLeftButtonUp += (s, e) => Dismiss();
+            row.Children.Add(x);
+            col.Children.Add(row);
+            if (!sx) col.Children.Add(InstallNote());
+            Pick(mode);
+            col.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double w = col.DesiredSize.Width;
+            Root.Children.Add(col);
+            GlassWidth = w;
+            Root.Height = col.DesiredSize.Height;
+            Height = Root.Height + 2 * Shadow;
+            Left = (SystemParameters.PrimaryScreenWidth - w) / 2 - Shadow;
+            Top = SystemParameters.PrimaryScreenHeight - (Dock.PillHeight + Dock.Gap + 18) - Root.Height - Shadow;
+            Loaded += (s, e) => SpringIn(0.94);
+        }
+
+        // No ShareX: say what it adds and give the exact command (the owner runs it; Glass never installs anything)
+        FrameworkElement InstallNote()
+        {
+            var note = new StackPanel { Margin = new Thickness(6, 2, 6, 4) };
+            note.Children.Add(new TextBlock { Text = "Install ShareX for recording, scrolling capture and text grab", FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, HorizontalAlignment = HorizontalAlignment.Center });
+            var cmd = new TextBlock { Text = ShareX.InstallCommand + "   (click to copy)", FontFamily = new FontFamily("Consolas"), FontSize = 12, Foreground = Theme.Primary };
+            var chip = Theme.Hover(new Border { CornerRadius = new CornerRadius(9), Padding = new Thickness(10, 4, 10, 5), Margin = new Thickness(0, 5, 0, 0), Cursor = Cursors.Hand, HorizontalAlignment = HorizontalAlignment.Center, Background = Theme.Fill, Child = cmd }, Theme.Fill);
+            chip.MouseLeftButtonUp += (s, e) =>
+            {
+                try { System.Windows.Clipboard.SetText(ShareX.InstallCommand); cmd.Text = ShareX.InstallCommand + "   (copied)"; } catch (Exception ex) { Log.Write("copy failed: " + ex.GetType().Name); }
+            };
+            note.Children.Add(chip);
+            return note;
+        }
+
+        void Pick(ShotMode m)
+        {
+            mode = m;
+            if (ShareX.Installed) Settings.Set("shot_mode", m.ToString());
+            for (int i = 0; i < tiles.Length; i++) tiles[i].Background = (ShotMode)i == mode ? Theme.FillHover : Brushes.Transparent;
+            goText.Text = m == ShotMode.Record ? "Record" : m == ShotMode.Text ? "Grab text" : "Capture";
+        }
+
+        static int Timer { get { int n; return int.TryParse(Settings.Get("shot_timer", "0"), out n) && (n == 3 || n == 5 || n == 10) ? n : 0; } }
+
+        // ShareX's own switches (cursor, where to save) live in ShareX's settings, not on its command line: set them there
+        void Options()
+        {
+            var rows = new List<GlassMenu.Row>();
+            foreach (int sec in new[] { 0, 3, 5, 10 })
+                rows.Add(new GlassMenu.Row((Timer == sec ? "\u2713 " : "") + (sec == 0 ? "No timer" : "Timer " + sec + " s"), () => Settings.Set("shot_timer", sec.ToString())));
+            rows.Add(GlassMenu.Row.Line);
+            rows.Add(new GlassMenu.Row("Open screenshots folder", () =>
+            {
+                string f = ShareX.Installed ? ShareX.OutputFolder() : Screenshot.Folder();
+                if (Directory.Exists(f)) Catalog.Open(f);
+            }));
+            if (ShareX.Installed) rows.Add(new GlassMenu.Row("Open ShareX", () => ShareX.Run("")));
+            POINT p;
+            Native.GetCursorPos(out p);
+            GlassMenu.Show(rows, new Point(p.X / App.SystemDpi, p.Y / App.SystemDpi), true, true);
+        }
+
+        void Go()
+        {
+            if (busy || leaving) return;
+            busy = true;
+            int n = Timer;
+            if (n <= 0) { Fire(); return; }
+            goText.Text = n + "\u2026";
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            t.Tick += (s, e) => { n--; if (n > 0) goText.Text = n + "\u2026"; else { t.Stop(); Fire(); } };
+            t.Start();
+        }
+
+        // The bar is gone before the capture starts (a full-screen grab must not show it)
+        void Fire()
+        {
+            ShotMode m = mode;
+            Dismiss();
+            var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(380) };
+            t.Tick += (s, e) =>
+            {
+                t.Stop();
+                if (ShareX.Usable(m)) ShareX.Capture(m); else Catalog.Open("ms-screenclip:");
+            };
+            t.Start();
+        }
+
+        public void Dismiss()
+        {
+            if (leaving) return;
+            leaving = true;
             SpringOut(0.95, Close);
         }
     }

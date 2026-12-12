@@ -57,9 +57,18 @@ namespace Glass
         // A better name for a process Glass runs itself (FRIDAY's voice helper is a Python program); null: its own name
         public static Func<int, string> Label;
 
-        public static List<AppAudio> Apps()
+        public static List<AppAudio> Apps() { ReleaseApps(); return Read(true); }
+
+        // The same list, owned by the caller (read on a pool thread; free it with Release once no row uses it)
+        public static List<AppAudio> ReadApps() { return Read(false); }
+        public static void Release(List<AppAudio> list)
         {
-            ReleaseApps();
+            if (list == null) return;
+            foreach (AppAudio a in list) foreach (ISimpleAudioVolume p in a.Parts) try { Marshal.ReleaseComObject(p); } catch { }
+        }
+
+        static List<AppAudio> Read(bool track)
+        {
             var apps = new Dictionary<string, AppAudio>(StringComparer.OrdinalIgnoreCase);
             var en = NewEnumerator();
             IMMDevice d = null; IAudioSessionManager2 mgr = null; IAudioSessionEnumerator list = null;
@@ -96,7 +105,7 @@ namespace Glass
                         keep = true;
                     }
                     catch (Exception e) { Log.Write(e); }
-                    finally { if (keep) held.Add(s); else if (s != null) Marshal.ReleaseComObject(s); }
+                    finally { if (keep) { if (track) held.Add(s); } else if (s != null) Marshal.ReleaseComObject(s); }
                 }
             }
             catch (Exception e) { Log.Write(e); }

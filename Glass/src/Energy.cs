@@ -124,7 +124,8 @@ namespace Glass
 
         public static void AddTo(Dropdown d)
         {
-            List<Use> uses = Top(() => { if (d.IsVisible) d.Rebuild(); });
+            int asked = d.Opening;
+            List<Use> uses = Top(() => { if (d.Still(asked)) d.Rebuild(); }); // (a reused menu window may show another menu by then)
             d.Add(Dropdown.Section("Energy Use · Last Hour"));
             if (uses == null) { d.Add(Dropdown.Info("Checking energy use…")); return; }
             List<AppWindow> open = Glass.Windows.List();

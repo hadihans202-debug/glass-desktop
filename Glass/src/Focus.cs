@@ -39,11 +39,21 @@ namespace Glass
         // auto: "" (you), "game", or the schedule window that turned it on ("work@202612140900")
         static void Set(string value, string auto)
         {
+            string was = Mode;
+            if (was == "" && value != "") HeldCount = 0; // (a new focus starts counting afresh)
             Notify.Dnd = value == "dnd";
             Settings.Set("focus", value == "dnd" ? "" : value);
             Settings.Set("focus_auto", auto);
             SetUntil(null);
+            if (was != value && Changed != null) Changed(); // (every change goes through here, on the UI thread)
         }
+
+        // Raised on the UI thread when the mode changes: on, off or switched (NowBar's island)
+        public static event Action Changed;
+
+        // Notifications this focus held back (no banner): kept after it ends, until the next focus starts. In memory only.
+        public static int HeldCount { get; private set; }
+        internal static void Count(IEnumerable<Note> fresh) { if (Mode != "") HeldCount += fresh.Count(x => !Allows(x)); }
 
         // ---------------------------------------------------------- Focus that ends on its own
         // The end is saved (UTC ticks) so a restart keeps it; a timer checks the clock (not a countdown: sleep doesn't stall it)

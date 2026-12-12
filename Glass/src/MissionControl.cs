@@ -23,6 +23,9 @@ namespace Glass
     public class MissionControl : GlassWindow
     {
         static MissionControl current;
+        static MissionControl kept;      // the window between openings: hidden, not closed (see Retire)
+        public static bool Showing { get { return current != null; } }
+        public static bool Quiet; // the self-check / bench only: opens far off screen and never takes the foreground
         static System.Diagnostics.Stopwatch opening;
         static bool logged;
         readonly Canvas canvas = new Canvas();
@@ -30,6 +33,7 @@ namespace Glass
         double dur = OpenMs, dpi = 1;
         IEasingFunction ease; // the picked glide (Emphasized in / out); null = Classic ease-out cubic
         bool closing;
+        readonly DispatcherTimer idle = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) }; // hidden this long: closed, its graphics memory goes
         IntPtr pick;
         Shot selected;
         string query = "";                 // typed to filter the windows
@@ -65,20 +69,28 @@ namespace Glass
             if (current != null) { current.Leave(IntPtr.Zero); return; }
             opening = System.Diagnostics.Stopwatch.StartNew();
             GpuMemory.Used = true; // (its GPU pool stays until Glass restarts: see GpuMemory)
-            current = new MissionControl();
+            MissionControl w = kept; kept = null;
+            if (w != null && w.Stale()) { w.Close(); w = null; } // (the screen's size or scale changed since: a kept window would keep the old one)
+            bool again = w != null;                     // the window kept from the last opening
+            if (!again) w = new MissionControl();
+            current = w;
+            w.idle.Stop();
+            if (again) w.Reset();
             // the screen is read before the window shows, so the picture is clean (not our own black window) and Loaded needn't read again
-            new System.Windows.Interop.WindowInteropHelper(current).EnsureHandle();
-            current.Refresh();
-            current.Show();
-            Native.TakeForeground(current.Handle); // Alt tap: lets Glass take the foreground (for Esc)
-            current.Activate();
+            new System.Windows.Interop.WindowInteropHelper(w).EnsureHandle();
+            w.Refresh();
+            w.Show();
+            if (again) w.Begin(); // (a new window starts from ContentRendered; a kept one has been rendered before, so that doesn't come again)
+            if (Quiet) return;
+            Native.TakeForeground(w.Handle); // Alt tap: lets Glass take the foreground (for Esc)
+            w.Activate();
         }
 
         MissionControl()
         {
             Topmost = true;
             RoundCorners = false;
-            FlatGlass = true; // (a plain tint over the blurred screen, drawn by the GPU; a new window per opening, Closed on leave so its graphics memory is let go)
+            FlatGlass = true; // (a plain tint over the blurred screen, drawn by the GPU; kept hidden between openings, Closed after 2 min unused so its graphics memory is let go)
             AllowsTransparency = false; // full screen: a see-through window this big would be copied by the CPU every frame
             Milk = -0.25;
             Soften = 14;
@@ -86,7 +98,7 @@ namespace Glass
             Sheet.BorderThickness = new Thickness(0);
             Sheet.CornerRadius = new CornerRadius(0);
             Sheet.Background = Brushes.Transparent; // clicks on empty space land here
-            Left = 0; Top = 0;
+            Left = Quiet ? -32000 : 0; Top = Quiet ? -32000 : 0; ShowActivated = !Quiet;
             Width = SystemParameters.PrimaryScreenWidth;
             Height = SystemParameters.PrimaryScreenHeight;
             Root.Children.Add(canvas);
@@ -94,20 +106,62 @@ namespace Glass
             PreviewKeyDown += OnKey;
             Deactivated += (s, e) => Leave(IntPtr.Zero);
             ContentRendered += (s, e) => Begin();
+            PreviewTextInput += (s, e) =>
+            {
+                if (closing || queryText == null || e.Text.Length == 0 || char.IsControl(e.Text[0])) return;
+                query += e.Text; Filter(); e.Handled = true;
+            };
+            idle.Tick += (s, e) => { idle.Stop(); if (current == this) return; Close(); Launchpad.TrimSoon(); };
             Closed += (s, e) =>
             {
+                idle.Stop();
                 CompositionTarget.Rendering -= Frame;
-                foreach (Shot x in shots) if (x.Thumb != IntPtr.Zero) Native.DwmUnregisterThumbnail(x.Thumb);
-                foreach (Mini m in minis) Native.DwmUnregisterThumbnail(m.Thumb);
+                Unregister();
+                if (kept == this) kept = null;
                 if (current == this) current = null;
-                if (afterClose != null) Dispatcher.BeginInvoke(DispatcherPriority.Background, afterClose);
-                if (pick != IntPtr.Zero && !Gone(pick)) Glass.Windows.Activate(pick); // (not one that hid itself to the tray meanwhile: Activate would show it again)
-                Native.TrimMemory();
             };
+        }
+
+        bool Stale() { return Width != SystemParameters.PrimaryScreenWidth || Height != SystemParameters.PrimaryScreenHeight || Math.Abs(Dpi - Launchpad.ScreenDpi()) > 0.01; }
+
+        // The kept window's state put back for the next opening (everything Begin builds is made again from the windows there are by then)
+        void Reset()
+        {
+            CompositionTarget.Rendering -= Frame;
+            Unregister();
+            shots.Clear(); canvas.Children.Clear();
+            stripHost = null; stripBlock = 0; lastAlpha = -1; deskIds = null;
+            selected = null; query = ""; queryPill = null; queryText = null; noMatch = null;
+            closing = false; settled = false; pick = IntPtr.Zero; afterClose = null; dur = OpenMs; ease = null;
+        }
+
+        void Unregister()
+        {
+            foreach (Shot x in shots) if (x.Thumb != IntPtr.Zero) { Native.DwmUnregisterThumbnail(x.Thumb); x.Thumb = IntPtr.Zero; }
+            foreach (Mini m in minis) Native.DwmUnregisterThumbnail(m.Thumb);
+            minis.Clear();
+        }
+
+        // Done leaving: the pictures are let go and the window is hidden, not closed. A new full-screen window for every opening cost
+        // 50-850 ms and left ~10 MB of the process's memory behind each time (10 openings off screen: 122 -> 252 MB private). Closed after
+        // 2 minutes unused (see the idle timer) so its graphics memory still goes.
+        void Retire()
+        {
+            CompositionTarget.Rendering -= Frame;
+            Unregister();
+            if (current == this) current = null;
+            kept = this;
+            Hide(); idle.Start();
+            Action after = afterClose; afterClose = null;
+            if (after != null) Dispatcher.BeginInvoke(DispatcherPriority.Background, after);
+            if (pick != IntPtr.Zero && !Gone(pick)) Glass.Windows.Activate(pick); // (not one that hid itself to the tray meanwhile: Activate would show it again)
+            pick = IntPtr.Zero;
+            Launchpad.TrimSoon(); // (the working set is trimmed a minute after the last close, not now: the next opening faulted it all back in)
         }
 
         void Begin()
         {
+            if (closing || queryPill != null) return; // (left before it was even drawn, or already made for this opening)
             dpi = Dpi;
             // (the list is in front-to-back order: the position is the recency)
             var ranked = Glass.Windows.List().Where(w => !w.Minimized).Select((w, i) => new KeyValuePair<AppWindow, int>(w, i)).ToList();
@@ -338,15 +392,11 @@ namespace Glass
             noMatch = new TextBlock { Text = "No window matches", FontFamily = Theme.Display, FontSize = 20, Foreground = Theme.Secondary, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
             Canvas.SetTop(noMatch, Height / 2 - 14);
             canvas.Children.Add(noMatch);
-            PreviewTextInput += (s, e) =>
-            {
-                if (closing || e.Text.Length == 0 || char.IsControl(e.Text[0])) return;
-                query += e.Text; Filter(); e.Handled = true;
-            };
         }
 
         void Filter()
         {
+            if (queryText == null) return; // (Begin hasn't run)
             string q = query.Trim();
             foreach (Shot x in shots)
             {
@@ -509,7 +559,36 @@ namespace Glass
                 ok = area.Contains(cells[i]) && Math.Abs(cells[i].Width / cells[i].Height - sizes[i].Width / sizes[i].Height) < 0.01;
                 for (int j = 0; ok && j < i; j++) ok = !cells[i].IntersectsWith(cells[j]) || Rect.Intersect(cells[i], cells[j]).Width * Rect.Intersect(cells[i], cells[j]).Height < 1;
             }
-            return (ok ? "PASS" : "FAIL") + " Mission Control layout check: " + sizes.Count + " windows fit without overlapping";
+            string why = ok && App.Wpf != null ? Cycles() : null; // (only where the app is running: the bench without one skips it)
+            return (ok && why == null ? "PASS" : "FAIL " + why) + " Mission Control layout check: " + sizes.Count + " windows fit without overlapping" + (App.Wpf != null ? ", five openings reuse one window" : "");
+        }
+
+        // Five openings and leavings, far off screen (the glide skipped: Retire straight away): the one window every time, its pictures made
+        // again each time and none left over, hidden when done. null = fine, otherwise what went wrong.
+        static string Cycles()
+        {
+            if (current != null) return "Mission Control is open: close it and run again";
+            if (kept != null) { kept.Close(); kept = null; } // (the real one, hidden: closed, it is made again at the next opening)
+            bool quiet = Quiet, used = GpuMemory.Used; Quiet = true;
+            MissionControl first = null;
+            try
+            {
+                for (int i = 0; i < 5; i++)
+                {
+                    Toggle();
+                    MissionControl w = current;
+                    if (w == null || !w.IsVisible) return "opening " + i + " didn't show";
+                    if (first == null) first = w; else if (w != first) return "a new window for opening " + i;
+                    if (i > 0 && w.canvas.Children.OfType<Grid>().Count() != w.shots.Count) return "the pictures weren't made again (" + w.canvas.Children.Count + " on the canvas for " + w.shots.Count + " windows)";
+                    if (i == 0) w.Leave(IntPtr.Zero); // (a new window left before Begin ran, as Esc or a double Alt can: straight to Retire)
+                    else { w.closing = true; w.Retire(); }
+                    if (w.IsVisible || kept != w || current != null || w.minis.Count != 0) return "leaving " + i + " didn't hide it";
+                }
+                int n = System.Windows.Application.Current.Windows.OfType<MissionControl>().Count();
+                return n == 1 ? null : "the window count is " + n;
+            }
+            catch (Exception e) { return e.GetType().Name; }
+            finally { Quiet = quiet; GpuMemory.Used = used; if (first != null) { try { first.Close(); } catch { } } kept = null; current = null; }
         }
 
         TimeSpan began; bool fresh; // frames are timed by their own clock (DateTime moves in 15.6 ms steps: the glide juddered)
@@ -540,7 +619,7 @@ namespace Glass
             if (t < 1) return;
             CompositionTarget.Rendering -= Frame;
             settled = !closing;
-            if (closing) Close();
+            if (closing) Retire();
         }
 
         // Back to the desktop: every picture glides back to its window, then this closes (and the picked window comes forward)
@@ -549,9 +628,9 @@ namespace Glass
             if (closing) return;
             closing = true;
             pick = window;
-            queryPill.Visibility = noMatch.Visibility = Visibility.Collapsed;
+            if (queryPill != null) queryPill.Visibility = noMatch.Visibility = Visibility.Collapsed; // (null: left before Begin ran, a new window's first moments)
             foreach (Shot x in shots) { x.Frame.Visibility = Visibility.Collapsed; x.Start = x.Now; x.Goal = x.From; }
-            if (shots.Count == 0 || !IsLoaded) { Close(); return; }
+            if (shots.Count == 0 || !IsLoaded || queryPill == null) { Retire(); return; }
             Glide(CloseMs);
             Pace(CloseMs, 280, Motion.EmphasizedAccelerate);
         }

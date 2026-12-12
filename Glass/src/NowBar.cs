@@ -42,6 +42,12 @@ namespace Glass
         readonly StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, RenderTransform = new TranslateTransform() };
         readonly TextBlock icon = new TextBlock { FontFamily = Dropdown.Icons, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
         readonly Grid iconBox = new Grid { VerticalAlignment = VerticalAlignment.Center }; // the icon, and a download's progress ring around it
+        // The islands' music note (the mock): a beamed double note in outline (Tabler's "music"), drawn in a 24 box shown at 14.5 px
+        readonly Viewbox note = new Viewbox { Width = 14.5, Height = 14.5, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed,
+            Child = new System.Windows.Shapes.Path { Width = 24, Height = 24, Stretch = Stretch.None, StrokeThickness = 2.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round, Data = Geometry.Parse("M3,17 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 M13,17 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 M9,17 V4 H19 V17 M9,8 H19") } };
+        const string NoteGlyph = "\u266A"; // (ShowFront draws the note above for this glyph)
+        bool songTint; // the islands' song pill in the album's main colour (Settings "Song pill colour", default on; the "album" look always)
         readonly Ellipse dlRing = new Ellipse { Width = 17, Height = 17, StrokeThickness = 1.6, Visibility = Visibility.Collapsed, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new RotateTransform(-90), IsHitTestVisible = false };
         string dlDone; // the download whose tick has popped
         readonly TextBlock text = new TextBlock { FontFamily = Theme.Text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 1), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 230 };
@@ -59,7 +65,7 @@ namespace Glass
         string alertGlyph, alertText; double alertLevel; bool alertRed; DateTime alertUntil;
         readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) }, settle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         readonly DispatcherTimer hoverWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) }, gestureEnd = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
-        const double PillH = 24;
+        static double PillH { get { return MenuBar.PillTall; } } // (the islands' height: the mock's pills are all one height; read when the pill is made)
         readonly List<string> order = new List<string>(); // what shows: the front one first, then the rest by rank
         readonly Dictionary<string, DateTime> since = new Dictionary<string, DateTime>(); // when each came on (or last had news)
         string pinned, moment; DateTime momentUntil; // a swipe's choice; a short "look at this" that covers it
@@ -79,11 +85,36 @@ namespace Glass
         NowCard card;
         public static NowBar Current;
 
+        // ---- Live activities v6 (owner, 2026-12-13): every activity but music sits on a near-black island with a 1.5 px ring in its
+        // colour, an outer glow and a tint of it in the fill (Settings > Live Activities "Activity style", Glow, Tint)
+        readonly Halo halo = new Halo { IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Top };
+        readonly SolidColorBrush ringBrush = new SolidColorBrush(Colors.Transparent), miniRingBrush = new SolidColorBrush(Colors.Transparent);
+        Color ringTo, miniRingTo;
+        bool urgent; // the glow breathes: timer done, battery at 5 % or less, a meeting starting now
+        readonly Border badge = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(3, 0, 3, 0), MinWidth = 12, Height = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3, -4, 0), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        readonly StackPanel fan = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed }; // the rest, fanned out from the bubble on hover
+        bool timerDone, wasTimer, plugSeen; // the countdown ran out: it stays (shaken once, breathing) until tapped
+        DateTime timerEnd = DateTime.MaxValue; // (when the running timer would end: told apart from Stop, which also ends it)
+        readonly TranslateTransform shake = new TranslateTransform();
+        readonly StackPanel timerKeys = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed, Margin = new Thickness(6, 0, 0, 0) };
+        bool bigDigits; // the timer's last 10 s: the digits large
+        DateTime chargeUntil, gameUntil, copiedUntil, savedUntil, backUntil, focusUntil;
+        string focusText, backTold;
+        // v6 (owner approved all of it): the call's waves, the mic / camera dot at the island's edge
+        readonly Waves waves = new Waves { Width = 17, Height = 12, Margin = new Thickness(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+        readonly StackPanel privacy = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(5, 0, 0, 0),
+                                                       Background = Brushes.Transparent, Visibility = Visibility.Collapsed };
+        readonly System.Windows.Shapes.Ellipse micDot = new System.Windows.Shapes.Ellipse { Width = 6, Height = 6, Margin = new Thickness(1, 0, 1, 0) },
+                                               camDot = new System.Windows.Shapes.Ellipse { Width = 6, Height = 6, Margin = new Thickness(1, 0, 1, 0) };
+        DateTime savingUntil; string savedText, copiedText; bool wasGame, clipHooked;
+        int lapsSeen;
+        readonly Dictionary<string, DateTime> snoozed = new Dictionary<string, DateTime>(); // meetings snoozed from the card (5 min)
+
         // Pills of their own beside the Now Bar (the assistant's), placed by the menu bar next to the capsule; in the islands
         // look each visible one is an island too. Shown whether or not the capsule has anything.
         public readonly StackPanel Side = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
 
-        static readonly string[] Kinds = { "call", "music", "scores", "timer", "stopwatch", "game", "calendar", "charging", "battery", "earbuds", "bluetooth", "rain", "shelf", "download", "copy", "vpn", "hotspot" };
+        static readonly string[] Kinds = { "call", "recording", "friday", "music", "scores", "timer", "stopwatch", "game", "focus", "calendar", "charging", "battery", "earbuds", "bluetooth", "rain", "shelf", "download", "copy", "copied", "vpn", "hotspot" };
 
         public NowBar()
         {
@@ -95,12 +126,25 @@ namespace Glass
             alertFill.RenderTransform = alertMove;
             alertTrack.Clip = new RectangleGeometry(new Rect(0, 0, AlertW, 5), 2.5, 2.5);
             alertFill.Background = frontTint;
-            iconBox.Children.Add(dlRing); iconBox.Children.Add(icon);
+            iconBox.Children.Add(dlRing); iconBox.Children.Add(icon); iconBox.Children.Add(note);
+            ((System.Windows.Shapes.Path)note.Child).Stroke = frontTint;
             iconBox.Margin = icon.Margin; icon.Margin = new Thickness(0);
             icon.HorizontalAlignment = HorizontalAlignment.Center;
             // a download (Settings > Animations "Downloads"): the arrow bobs while it runs
             Motion.Live("download", () => shownFront == "download" && Downloads.List.Count > 0 && !Downloads.List[0].Finished && pill.IsVisible && Motion.Style("download") == 0, Motion.Bob(icon, "download", 4, 700));
-            row.Children.Add(cover); row.Children.Add(iconBox); row.Children.Add(alertTrack); row.Children.Add(text); row.Children.Add(bars);
+            row.Children.Add(cover); row.Children.Add(iconBox); row.Children.Add(alertTrack); row.Children.Add(text); row.Children.Add(timerKeys); row.Children.Add(waves); row.Children.Add(bars);
+            // the timer's Pause and +1 right in the pill (a click on them doesn't open the card)
+            Func<string, bool, Action, TextBlock> key = (gl, glyphFont, act) =>
+            {
+                var k = new TextBlock { Text = gl, FontFamily = glyphFont ? Dropdown.Icons : Theme.Text, FontSize = glyphFont ? 10 : 11, FontWeight = FontWeights.SemiBold, Margin = new Thickness(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand, Background = Brushes.Transparent };
+                k.Foreground = frontTint;
+                k.MouseLeftButtonDown += (s, e) => e.Handled = true;
+                k.MouseLeftButtonUp += (s, e) => { e.Handled = true; act(); };
+                return k;
+            };
+            timerKeys.Children.Add(key("\uE769", true, () => Countdown.Pause(!Countdown.Paused)));
+            timerKeys.Children.Add(key("+1", false, () => Countdown.Add(TimeSpan.FromMinutes(1))));
+            stack.RenderTransform = shake;
             var g = new Grid();
             g.Children.Add(row);
             g.Children.Add(progress);
@@ -116,9 +160,17 @@ namespace Glass
                     Clip = new RectangleGeometry(new Rect(0, PillH - 1.5, 10000, 1.5)) };
                 stack.Children.Insert(0, layers[i]);
             }
+            halo.Height = PillH + 2 * Halo.Max; halo.Margin = new Thickness(-Halo.Max, -Halo.Max, -Halo.Max, -Halo.Max);
+            halo.RenderTransformOrigin = new Point(0.5, 0.5); halo.RenderTransform = pillScale; // (bounces with the pill)
+            stack.Children.Add(halo);
             stack.Children.Add(pill);
+            pill.BorderBrush = ringBrush; pill.BorderThickness = new Thickness(1.5); // (always 1.5: the ring fades in, nothing reflows)
+            mini.BorderBrush = miniRingBrush; mini.BorderThickness = new Thickness(1.5);
             stack.Height = PillH + 3; // (two 1.5 px slivers: fits the 30 px bar with the pill centred on the islands)
             miniFace.Children.Add(miniRing); miniFace.Children.Add(miniGlyph); miniFace.Children.Add(miniArt);
+            badge.Child = new TextBlock { FontFamily = Theme.Text, FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            badge.Background = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x3C));
+            miniFace.Children.Add(badge);
             mini.Child = miniFace;
             mini.Background = miniFill;
             var mt = new TransformGroup(); mt.Children.Add(miniScale); mt.Children.Add(miniMove);
@@ -126,17 +178,21 @@ namespace Glass
             Panel.SetZIndex(stack, 1); // (the small pill comes out from under the big one)
             miniGlyph.Foreground = miniTint; miniRing.Stroke = miniTint;
             var both = new StackPanel { Orientation = Orientation.Horizontal };
-            both.Children.Add(stack); both.Children.Add(mini);
+            both.Children.Add(stack); both.Children.Add(mini); both.Children.Add(fan); both.Children.Add(privacy);
+            privacy.Children.Add(micDot); privacy.Children.Add(camDot);
+            micDot.Fill = new SolidColorBrush(KOrange); camDot.Fill = new SolidColorBrush(KGreen);
+            ToolTipService.SetInitialShowDelay(privacy, 150);
             Capsule.Child = both;
             Restyle();
-            pill.MouseLeftButtonUp += (s, e) => { PressPill(false); e.Handled = true; if (DateTime.UtcNow >= alertUntil) Open(order.Count > 0 ? order[0] : null, false); }; // (an alert has no card)
+            pill.MouseLeftButtonUp += (s, e) => { PressPill(false); e.Handled = true; if (DateTime.UtcNow >= alertUntil && !(order.Count > 0 && Tap(order[0]))) Open(order.Count > 0 ? order[0] : null, false); }; // (an alert has no card)
             pill.MouseLeftButtonDown += (s, e) => PressPill(true);
             pill.MouseLeave += (s, e) => PressPill(false);
             mini.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (order.Count > 1) Pick(order[1]); };
             Capsule.MouseWheel += (s, e) => { e.Handled = true; if (order.Count > 0 && order[0] == "music" && !mini.IsMouseOver) WheelVolume(e.Delta); else Wheel(e.Delta); };
             // Rest the mouse on a pill and its card opens (a click keeps it open); moving away closes it
             pill.MouseEnter += (s, e) => { hoverKind = "front"; hoverWait.Stop(); hoverWait.Start(); };
-            mini.MouseEnter += (s, e) => { hoverKind = "mini"; hoverWait.Stop(); hoverWait.Start(); };
+            mini.MouseEnter += (s, e) => { hoverKind = "mini"; if (order.Count > 2 && Islands) Fan(true); else { hoverWait.Stop(); hoverWait.Start(); } };
+            Capsule.MouseLeave += (s, e) => Fan(false);
             pill.MouseLeave += (s, e) => hoverWait.Stop();
             mini.MouseLeave += (s, e) => hoverWait.Stop();
             hoverWait.Tick += (s, e) =>
@@ -158,14 +214,32 @@ namespace Glass
                 wasPlaying = Media.Playing;
                 Update();
                 // a new cover while the song is in front: the pill glows in the cover's colour for a moment
-                if (Media.Playing && Media.Art != null && Media.Art != lastArt && order.Count > 0 && order[0] == "music")
+                if (Media.Playing && Media.Art != null && Media.Art != lastArt && order.Count > 0 && order[0] == "music" && !songTint) // (a tinted pill glides to the new colour itself)
                 {
                     Color[] ac = ArtColors.Get();
                     if (ac != null) { Color f = PillColor(); Moment(Color.FromArgb(f.A, (byte)((ac[0].R + f.R) / 2), (byte)((ac[0].G + f.G) / 2), (byte)((ac[0].B + f.B) / 2))); }
                 }
                 lastArt = Media.Art;
             };
-            Countdown.Changed += () => { if (Countdown.Running && !since.ContainsKey("timer")) Event("timer"); else Update(); };
+            Countdown.Changed += () =>
+            {
+                // ran out (not stopped): "Timer done" stays, shaken once and breathing, until tapped
+                bool ranOut = wasTimer && !Countdown.Running && DateTime.UtcNow >= timerEnd.AddSeconds(-1.5);
+                wasTimer = Countdown.Running;
+                timerEnd = Countdown.Running && !Countdown.Paused ? DateTime.UtcNow + Countdown.Left : DateTime.MaxValue;
+                if (Countdown.Running) timerDone = false;
+                if (ranOut) { timerDone = true; if (Event("timer")) Shake(); return; }
+                if (Countdown.Running && !since.ContainsKey("timer")) Event("timer"); else Update();
+            };
+            ShareX.RecordingChanged += on =>
+            {
+                if (on) { savedText = null; savingUntil = DateTime.MinValue; Event("recording"); return; }
+                savingUntil = DateTime.UtcNow.AddSeconds(5); // ("Saving…" until ShareX has the file, at most 5 s)
+                Update();
+            };
+            ShareX.RecordingSaved += Saved;
+            Motion.Live("island", () => shownFront == "recording" && ShareX.Recording && pill.IsVisible, Motion.Breathe(iconBox, "island", 0.25, 1, 1200)); // (the red dot pulses)
+            Motion.Live("battery_charge", () => Islands && shownFront == "charging" && batt != null && batt.IsVisible && pill.IsVisible && Settings.Get("bar_charge_anim", "pulse") != "none", BattLoop);
             Downloads.Changed += () =>
             {
                 // A new download, or one that just finished: it comes up briefly ("Done" in green), then goes back under the music
@@ -182,8 +256,30 @@ namespace Glass
             Earbuds.Changed += () => { if (Earbuds.Low && !wasEarbudsLow) { if (Event("earbuds")) Moment(Amber); } wasEarbudsLow = Earbuds.Low; Update(); };
             LapWatch.Changed += () => { if (LapWatch.Running && !wasStopwatch) Event("stopwatch"); wasStopwatch = LapWatch.Running; Update(); };
             Scores.Changed += () => { if (Scores.LastEvent != null) { if (Event("scores")) Moment(Blue); } else Update(); };
-            GameSession.Changed += () => { if (!GameSession.Active && DateTime.UtcNow < GameSession.LastUntil) Event("game"); else Update(); };
+            GameSession.Changed += () =>
+            {
+                bool start = GameSession.Active && !wasGame;
+                if (start || GameSession.BackToPlan == null) backTold = null; // (each game gets its own "Back to")
+                wasGame = GameSession.Active;
+                if (start) { gameUntil = DateTime.UtcNow.AddSeconds(3); Event("game"); } // ("Game mode" for 3 s as it starts, then out of the way)
+                else if (!GameSession.Active && GameSession.BackToPlan != null && GameSession.BackToPlan != backTold) { backTold = GameSession.BackToPlan; backUntil = DateTime.UtcNow.AddSeconds(3); Event("game"); }
+                else if (!GameSession.Active && DateTime.UtcNow < GameSession.LastUntil) Event("game");
+                else Update();
+            };
+            Focus.Changed += () =>
+            {
+                if (!LiveOn("focus")) return;
+                if (Focus.Mode != "") { focusText = Focus.Name(Focus.Mode); focusUntil = DateTime.UtcNow.AddSeconds(2); }
+                else { int n = Focus.HeldCount; focusText = n > 0 ? n + (n == 1 ? " notification" : " notifications") + " held back" : "Focus off"; focusUntil = DateTime.UtcNow.AddSeconds(n > 0 ? 3 : 2); }
+                Event("focus");
+            };
+            Privacy.Changed += ShowPrivacy;
+            // the call's waves: its app's sound and your mic, sampled off the UI thread only while the call shows (paused when hidden or gaming)
+            Motion.Live("call_waves", () => shownFront == "call" && Calls.Active && pill.IsVisible,
+                Volume.CallMeter(() => Calls.Exe, () => Calls.MicMuted, (them, you) => waves.Set(them, you)));
+            plugSeen = Charging() != null; // (already on the charger when Glass starts: no "Charging" pop)
             Calls.Start(); Copies.Start(); NetStatus.Start(); Earbuds.Start(); Scores.Start(); GameSession.Start();
+            Motion.Live("island", () => urgent && pill.IsVisible && halo.Size > 0, Motion.Breathe(halo, "island", 0.35, 1, 1600));
             Update();
             tick.Start();
         }
@@ -197,10 +293,162 @@ namespace Glass
         void Restyle()
         {
             Color c = PillColor();
-            Glide(fill, ref fillTo, Washed(c, frontTo));
-            Glide(miniFill, ref miniFillTo, Washed(c, miniTo));
+            Color? tone = songTint && shownFront == "music" ? AlbumTone(ArtColors.Toned(MenuBar.Look == "light"), MenuBar.Look == "light") : null; // (glides ~400 ms on a new song)
+            // v6: an activity (not the song) on the near-black island, ringed, glowing and tinted in its colour
+            string style = Settings.Get("live_style", "glow_tint");
+            bool glowOn = style == "glow_tint" || style == "glow", tintOn = style == "glow_tint" || style == "tint";
+            double tintK = Math.Max(0, Math.Min(45, LiveNum("live_tint", 20))) / 100, glowPx = Math.Max(0, Math.Min(Halo.Max, LiveNum("live_glow", 14)));
+            Color dark = MenuBar.Look == "light" ? c : Color.FromArgb(c.A, 0x0B, 0x0B, 0x0E); // (the light look keeps its white pills under dark text)
+            bool act = Islands && Activity(shownFront), miniAct = Islands && Activity(shownMini);
+            Color k = act ? KindColour(shownFront) : Colors.Transparent, mk = miniAct ? KindColour(shownMini) : Colors.Transparent;
+            Glide(fill, ref fillTo, tone ?? (act ? (tintOn ? Mix(dark, k, tintK, c.A) : dark) : Islands ? c : Washed(c, frontTo))); // (the mock: no wash; a moment's colour still runs on top)
+            Glide(miniFill, ref miniFillTo, miniAct ? (tintOn ? Mix(dark, mk, tintK, c.A) : dark) : Washed(c, miniTo));
+            GlideRing(ringBrush, ref ringTo, act && glowOn ? k : Colors.Transparent);
+            GlideRing(miniRingBrush, ref miniRingTo, miniAct && glowOn ? mk : Colors.Transparent);
+            // The glow only where the bar keeps its own strip (else windows sit right under it: it would take their clicks), and only
+            // as far up and down as the window has room (mostly sideways): it fades out before any edge, never cut flat
+            bool strip = MenuBar.ReserveWanted(MenuBar.Style);
+            double side = act && glowOn && strip ? glowPx : 0, vert = 0;
+            var win = Window.GetWindow(pill);
+            if (side > 0 && win != null && pill.IsVisible)
+            {
+                double top = pill.TranslatePoint(new Point(0, 0), win).Y, below = win.ActualHeight - top - PillH;
+                vert = Math.Max(0, Math.Min(side, Math.Min(top, below) - 1));
+            }
+            halo.Set(k, side, vert, PillH / 2);
+            bool want = side > 0 && UrgentNow();
+            if (want != urgent) { urgent = want; Motion.Recheck(); }
             Color g = Theme.FillHover.Color; // (the plates: grey, so they read under a black island pill too)
             layerFill.Color = Islands ? g : Color.FromArgb((byte)(c.A * 0.8), c.R, c.G, c.B);
+        }
+
+        // Settings "Song pill icon" (islands): cover = the round cover, the title, the equaliser on the right (default; the older
+        // "art" too), eq = the equaliser in the cover's place, note = the green note and the title
+        internal static string SongIcon() { return SongIcon(Settings.Get("island_song_icon", "")); }
+        static string SongIcon(string v) { return v == "eq" || v == "note" ? v : "cover"; }
+        internal static string SongIconCheck()
+        {
+            bool ok = SongIcon("") == "cover" && SongIcon("art") == "cover" && SongIcon("cover") == "cover" && SongIcon("eq") == "eq" && SongIcon("note") == "note" && SongIcon("x") == "cover";
+            return (ok ? "PASS" : "FAIL") + " song pill icon setting (cover + equaliser by default; the older art value too)";
+        }
+
+        // The song pill's tint: the album's main colour darkened until the islands' soft white text reads on it (4.5:1), or on the
+        // "light" look a pale wash of it under dark text; null for no colours (a grey or missing cover: the charcoal)
+        internal static Color? AlbumTone(Color[] ac, bool light)
+        {
+            if (ac == null) return null;
+            Color a = ac[0], c = a;
+            if (light)
+                for (double k = 0.35; k >= 0 && ArtColors.Lum(c = Mix(Colors.White, a, k)) < 0.55; k -= 0.05) { }
+            else
+                for (double k = 0.55; k >= 0.1 && ArtColors.Lum(c = Color.FromRgb((byte)(a.R * k), (byte)(a.G * k), (byte)(a.B * k))) > 0.09; k -= 0.05) { }
+            return c;
+        }
+        static Color Mix(Color a, Color b, double k) { return Color.FromRgb((byte)(a.R + (b.R - a.R) * k), (byte)(a.G + (b.G - a.G) * k), (byte)(a.B + (b.B - a.B) * k)); }
+        static Color Mix(Color a, Color b, double k, byte alpha) { Color m = Mix(a, b, k); m.A = alpha; return m; }
+
+        // An activity in the v6 look: everything but the song, the idle date / weather, a level alert and the drop hint
+        static bool Activity(string kind) { return kind != null && kind != "music" && kind != "idle" && kind != "alert" && kind != "drop"; }
+
+        // The urgent states, where the glow breathes (a still glow everywhere else)
+        bool UrgentNow()
+        {
+            if (shownFront == "timer") return timerDone;
+            if (shownFront == "battery") { var low = LowBattery(); return low != null && low.Item1 <= 5; }
+            if (shownFront == "calendar") { var m = Meeting(); return m != null && m.Start <= DateTime.Now && DateTime.Now < m.Start.AddSeconds(30); } // ("Now": a breath at the start)
+            return false;
+        }
+
+        // v6 colours (owner's list). Light mode takes a deeper shade of each, so it reads on the pale pills.
+        static Color Rgb(int hex) { return Color.FromRgb((byte)(hex >> 16), (byte)(hex >> 8), (byte)hex); }
+        static readonly Color KGreen = Rgb(0x30D158), KRed = Rgb(0xFF453A), KBlue = Rgb(0x0A84FF), KCyan = Rgb(0x64D2FF), KYellow = Rgb(0xFFD60A), KRose = Rgb(0xFF375F),
+                              KPink = Rgb(0xFF2D55), KGrey = Rgb(0x8E8E93), KIndigo = Rgb(0x5E5CE6), KLilac = Rgb(0x7D7AFF), KTeal = Rgb(0x40C8E0), KOrange = Rgb(0xFF9F0A),
+                              KPurple = Rgb(0xBF5AF2);
+        internal static Color KindColour(string kind)
+        {
+            switch (kind)
+            {
+                case "call": case "charging": case "hotspot": return Deep(KGreen);
+                case "timer": return Current != null && Current.timerDone ? Deep(KRed) : Deep(TimerColour(Countdown.Running ? Countdown.Left.TotalSeconds : 999));
+                case "recording": return Deep(KRed);
+                case "download": case "copy": case "bluetooth": case "earbuds": case "vpn": return Deep(KBlue);
+                case "stopwatch": return Deep(KCyan);
+                case "battery": { var low = LowBattery(); return Deep(low != null && low.Item1 <= 10 ? KRed : KYellow); }
+                case "calendar": return Deep(KRose);
+                case "game": return Deep(KPink);
+                case "copied": return Deep(KGrey);
+                case "focus": return Deep(KIndigo);
+                case "friday": return Deep(KPurple);
+                case "shelf": return Deep(KLilac);
+                case "rain": case "scores": return Deep(KTeal);
+            }
+            return ((SolidColorBrush)Theme.Primary).Color;
+        }
+        static Color Deep(Color c) { return Theme.Light ? Color.FromRgb((byte)(c.R * 0.8), (byte)(c.G * 0.8), (byte)(c.B * 0.8)) : c; }
+
+        // The timer's colour: orange, turning red through its last minute
+        internal static Color TimerColour(double secondsLeft)
+        {
+            double k = secondsLeft >= 60 ? 0 : secondsLeft <= 0 ? 1 : (60 - secondsLeft) / 60;
+            return Mix(KOrange, KRed, k);
+        }
+
+        // ---- the order: Settings > Live Activities "Priority" (live_order), the owner's default below; the song (not in the
+        // owner's list) sits under the timer while it plays and at the end while paused; the older extras after the list
+        internal static readonly string[] DefaultPriority = { "call", "timer_done", "recording", "friday", "meeting", "battery", "timer", "music", "download", "lap", "charging", "bluetooth", "focus", "game", "copied" };
+        internal static List<string> Priority()
+        {
+            var list = (Settings.Get("live_order", "") ?? "").Split(',').Select(x => x.Trim()).Where(x => DefaultPriority.Contains(x)).Distinct().ToList();
+            foreach (string k in DefaultPriority) if (!list.Contains(k)) list.Add(k);
+            return list;
+        }
+        // An activity's name in that list
+        string PriorityKey(string kind) { return PriorityKey(kind, timerDone, Media.Playing); }
+        internal static string PriorityKey(string kind, bool timerDone, bool playing)
+        {
+            switch (kind)
+            {
+                case "timer": return timerDone ? "timer_done" : "timer";
+                case "stopwatch": return "lap";
+                case "calendar": return "meeting";
+                case "earbuds": return "bluetooth";
+                case "copy": return "download";
+                case "music": return playing ? "music" : null;
+                default: return kind;
+            }
+        }
+        // Ranked by the list, then the newest first; the rest (not in the list) after it, in Kinds order
+        internal static List<string> Rank(IEnumerable<string> on, IList<string> priority, Func<string, string> key, Func<string, DateTime> since)
+        {
+            Func<string, int> at = k => { string p = key(k); int i = p == null ? -1 : priority.IndexOf(p); return i < 0 ? priority.Count + Array.IndexOf(Kinds, k) : i; };
+            return on.OrderBy(at).ThenByDescending(since).ToList();
+        }
+        // Two on: the first keeps the big pill, the second is the bubble; more: the bubble says "+N" for the rest
+        internal static int Extra(int count) { return Math.Max(0, count - 2); }
+
+        internal static string PriorityCheck()
+        {
+            var pr = DefaultPriority.ToList();
+            var t0 = new DateTime(2026, 1, 1);
+            var when = new Dictionary<string, DateTime> { { "download", t0 }, { "timer", t0.AddMinutes(1) }, { "call", t0 }, { "copied", t0.AddMinutes(5) }, { "rain", t0.AddMinutes(9) }, { "music", t0 } };
+            Func<string, string> key = k => k == "music" ? "music" : k;
+            var r = Rank(new[] { "copied", "rain", "download", "timer", "call", "music" }, pr, key, k => when[k]);
+            bool ok = string.Join(",", r) == "call,timer,music,download,copied,rain";
+            // the timer done jumps above a recording; a paused song sinks below everything in the list
+            var r2 = Rank(new[] { "recording", "timer", "music" }, pr, k => PriorityKey(k, true, false), k => t0);
+            ok &= string.Join(",", r2) == "timer,recording,music";
+            // the real mapping: a running timer under a meeting, the stopwatch as "lap", earbuds as Bluetooth, a playing song above downloads
+            var r4 = Rank(new[] { "stopwatch", "earbuds", "download", "music", "timer", "calendar" }, pr, k => PriorityKey(k, false, true), k => t0);
+            ok &= string.Join(",", r4) == "calendar,timer,music,download,stopwatch,earbuds";
+            // the same rank: the newest first
+            var r3 = Rank(new[] { "download", "copy" }, pr, k => "download", k => k == "copy" ? t0.AddSeconds(1) : t0);
+            ok &= string.Join(",", r3) == "copy,download";
+            ok &= Extra(1) == 0 && Extra(2) == 0 && Extra(3) == 1 && Extra(6) == 4;
+            // the timer's colour: orange until the last minute, then towards red, all red at zero
+            Color a = TimerColour(300), b = TimerColour(60), m = TimerColour(30), z = TimerColour(0);
+            ok &= a == Color.FromRgb(0xFF, 0x9F, 0x0A) && b == a && z == Color.FromRgb(0xFF, 0x45, 0x3A) && m.G < a.G && m.G > z.G && TimerColour(-5) == z;
+            double last = 999; for (int sec = 60; sec >= 0; sec -= 5) { double g = TimerColour(sec).G; ok &= g <= last; last = g; }
+            return (ok ? "PASS" : "FAIL") + " live activities order (priority list, newest first, timer done first, +N bubble) and the timer's colour ramp";
         }
 
         static Color Washed(Color pill, Color tint)
@@ -213,7 +461,8 @@ namespace Glass
         // Islands look (MenuBar): the pills ARE the bar's black islands, each cut to its own shape, like the iPhone's;
         // on the plain bar they're grey on black
         public bool Islands;
-        Color PillColor() { return Islands ? Theme.Bar.Color : Theme.FillHover.Color; }
+        static readonly Color NoteGreen = Color.FromRgb(0x30, 0xD1, 0x58), NoteGreenDeep = Color.FromRgb(0x24, 0x8A, 0x3D); // (deep: on the white pills)
+        Color PillColor() { return Islands ? MenuBar.SongColour() : Theme.FillHover.Color; } // (islands: the same charcoal as the bar's other pills)
 
         // What the islands window is cut to: the pill, the small pill and the plates showing (the plates' full shapes:
         // the pill covers all but their slivers)
@@ -222,8 +471,11 @@ namespace Glass
             var parts = new List<FrameworkElement>();
             if (Side.Visibility == Visibility.Visible) foreach (FrameworkElement e in Side.Children) if (e.Visibility == Visibility.Visible) parts.Add(e);
             if (Capsule.Visibility != Visibility.Visible) return parts;
+            if (halo.Visibility == Visibility.Visible && halo.Size > 0) parts.Add(halo); // (the glow round the pill: the window is cut to it too)
             parts.Add(pill);
             if (mini.Visibility == Visibility.Visible) parts.Add(mini);
+            if (fan.Visibility == Visibility.Visible) foreach (FrameworkElement f in fan.Children) parts.Add(f);
+            if (privacy.Visibility == Visibility.Visible) parts.Add(privacy);
             for (int i = 0; i < Math.Max(0, shownLayers); i++) parts.Add(layers[i]);
             return parts;
         }
@@ -244,19 +496,73 @@ namespace Glass
             }
         }
 
+        // Settings' Glow / Tint sliders: the island follows while you drag; saved once the slider rests (not on every step)
+        static readonly Dictionary<string, double> dragging = new Dictionary<string, double>();
+        static DispatcherTimer saveDrag;
+        internal static double LiveNum(string key, double def) { double v; return dragging.TryGetValue(key, out v) ? v : Settings.Num(key, def); }
+        public static void Preview(string key, double v)
+        {
+            dragging[key] = v;
+            if (saveDrag == null)
+            {
+                saveDrag = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
+                saveDrag.Tick += (s, e) => { saveDrag.Stop(); foreach (var kv in dragging) Settings.Set(kv.Key, kv.Value); dragging.Clear(); };
+            }
+            saveDrag.Stop(); saveDrag.Start();
+            if (Current != null) Current.Restyle();
+        }
+
+        // v6: each activity has its own switch (live_<kind>); unset, it follows its older shared one (live_timer for the stopwatch...)
+        public static bool LiveOn(string kind) { return Settings.On("live_" + kind, Settings.On("live_" + LiveGroup(kind), true)); }
+
+        // Settings > Live Activities "Priority": one step up (-1) or down (+1)
+        public static void MovePriority(string key, int step)
+        {
+            List<string> l = Priority();
+            int i = l.IndexOf(key), j = i + step;
+            if (i < 0 || j < 0 || j >= l.Count) return;
+            l[i] = l[j]; l[j] = key;
+            Settings.Set("live_order", string.Join(",", l));
+            if (Current != null) Current.Update();
+        }
+        public static string PriorityName(string key)
+        {
+            switch (key)
+            {
+                case "call": return "Calls";
+                case "timer_done": return "Timer done";
+                case "recording": return "Screen recording";
+                case "friday": return "FRIDAY";
+                case "meeting": return "Meeting soon";
+                case "battery": return "Low battery";
+                case "timer": return "Timer";
+                case "music": return "Music (while playing)";
+                case "download": return "Downloads";
+                case "lap": return "Stopwatch";
+                case "charging": return "Charging";
+                case "bluetooth": return "Bluetooth";
+                case "game": return "Game mode";
+                case "copied": return "Copied";
+                case "focus": return "Focus";
+            }
+            return key;
+        }
+
         bool Active(string kind)
         {
-            if (kind != "shelf" && !Settings.On("live_" + LiveGroup(kind), true)) return false;
+            if (kind != "shelf" && !LiveOn(kind)) return false;
             switch (kind)
             {
                 case "music": return Media.Has;
-                case "timer": return Countdown.Running;
-                case "charging": return Charging() != null;
+                case "timer": return Countdown.Running || timerDone;
+                case "charging": return Charging() != null && DateTime.UtcNow < chargeUntil; // (plugging in: shown 4 s, then tucked away)
+                case "recording": return ShareX.Recording || DateTime.UtcNow < savingUntil || DateTime.UtcNow < savedUntil;
+                case "copied": return DateTime.UtcNow < copiedUntil;
                 case "shelf":
                     if (Shelf.Count > 0) Shelf.RemoveAll(f => { DateTime t; return shelvedAt.TryGetValue(f, out t) && DateTime.UtcNow - t > TimeSpan.FromDays(1); });
                     if (shelvedAt.Count > Shelf.Count) foreach (string f in shelvedAt.Keys.ToList()) if (!Shelf.Contains(f, StringComparer.OrdinalIgnoreCase)) shelvedAt.Remove(f); // (files that left the shelf)
                     return Shelf.Count > 0;
-                case "calendar": return Calendar.Next != null;
+                case "calendar": { var m = Meeting(); DateTime z; return m != null && !(snoozed.TryGetValue(m.Uid + m.Start.Ticks, out z) && DateTime.Now < z); }
                 case "bluetooth": return DateTime.UtcNow < btUntil;
                 case "rain": return DateTime.UtcNow < rainUntil;
                 case "download": return Downloads.List.Count > 0;
@@ -264,7 +570,9 @@ namespace Glass
                 case "copy": return Copies.Active;
                 case "stopwatch": return LapWatch.Running;
                 case "scores": return Scores.Active;
-                case "game": return GameSession.Active || DateTime.UtcNow < GameSession.LastUntil;
+                case "game": return GameSession.Active && DateTime.UtcNow < gameUntil || DateTime.UtcNow < backUntil || DateTime.UtcNow < GameSession.LastUntil;
+                case "focus": return DateTime.UtcNow < focusUntil;
+                case "friday": return FridayNow() != null;
                 case "earbuds": return Earbuds.Connected && Earbuds.Level >= 0;
                 case "battery": return LowBattery() != null;
                 case "vpn": return NetStatus.Vpn != null;
@@ -273,25 +581,26 @@ namespace Glass
             return false;
         }
 
-        // Live things on top (a call, music playing, a match), long jobs and steady states at the bottom: a 15 h
-        // download never pushes the song away; it only comes up for a moment when it starts or finishes
-        int Tier(string kind)
+        // Test pictures (MenuBar.Picture, IslandShots): off screen no animation ticks, so the grow-in and fades are settled first
+        internal void SettleForPicture()
         {
-            switch (kind)
+            foreach (var sc in new[] { pillScale, miniScale })
             {
-                case "call": return 0;
-                case "music": return Media.Playing ? 1 : 3;
-                case "scores": return Scores.Live ? 1 : 3;
-                case "timer": case "stopwatch": case "calendar": case "game": case "battery": return 2;
-                case "download": case "copy": return 4;
-                case "earbuds": case "vpn": case "hotspot": return 5;
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, null); sc.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                sc.ScaleX = sc.ScaleY = 1;
             }
-            return 3;
+            Capsule.BeginAnimation(UIElement.OpacityProperty, null); Capsule.Opacity = 1;
         }
+
+        // The island's off-screen pictures (IslandShots, with Media.Pretend): a low battery and a meeting to show; never set in use
+        internal static Tuple<int, TimeSpan?> PretendLow;
+        internal static Calendar.Event PretendMeeting;
+        internal static Calendar.Event Meeting() { return Media.Pretend ? PretendMeeting : Calendar.Next; }
 
         // Battery low on battery power: (percent, time left or null)
         static Tuple<int, TimeSpan?> LowBattery()
         {
+            if (Media.Pretend) return PretendLow;
             var ps = System.Windows.Forms.SystemInformation.PowerStatus;
             if (ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online || ps.BatteryLifePercent > 0.2f || ps.BatteryLifePercent <= 0) return null;
             int secs = ps.BatteryLifeRemaining;
@@ -304,7 +613,7 @@ namespace Glass
         static DateTime chargeRead;
         static Tuple<int, int, TimeSpan?> Charging()
         {
-            if ((DateTime.UtcNow - chargeRead).TotalSeconds < 20) return chargeInfo;
+            if ((DateTime.UtcNow - chargeRead).TotalSeconds < 5) return chargeInfo; // (plugging in shows within 5 s)
             chargeRead = DateTime.UtcNow;
             var ps = System.Windows.Forms.SystemInformation.PowerStatus;
             bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
@@ -318,7 +627,7 @@ namespace Glass
         // back to how it was. False (nothing shown) when that activity is switched off in Settings: no colour wash then
         public bool Event(string kind)
         {
-            if (kind != "shelf" && !Settings.On("live_" + LiveGroup(kind), true)) { Update(); return false; }
+            if (kind != "shelf" && !LiveOn(kind)) { Update(); return false; }
             since[kind] = DateTime.UtcNow;
             moment = kind;
             momentUntil = DateTime.UtcNow.AddSeconds(4);
@@ -431,13 +740,13 @@ namespace Glass
 
         List<string> Ranked()
         {
-            return Kinds.Where(k => since.ContainsKey(k)).OrderBy(k => Tier(k)).ThenByDescending(k => since[k]).ToList();
+            return Rank(Kinds.Where(k => since.ContainsKey(k)), Priority(), PriorityKey, k => since[k]);
         }
 
         // A device just connected (Bluetooth.Watch): its name and battery for a few seconds
         public void Connected(string name, int level)
         {
-            btName = name; btLevel = level; btUntil = DateTime.UtcNow.AddSeconds(6);
+            btName = name; btLevel = level; btUntil = DateTime.UtcNow.AddSeconds(5);
             Event("bluetooth");
         }
 
@@ -452,10 +761,15 @@ namespace Glass
         {
             // A meeting comes to the front 10 minutes before it starts, and again when it starts (with a glow)
             Restyle();
-            Calendar.Event meeting = Calendar.Next;
+            Calendar.Event meeting = Meeting();
             string ck = meeting != null ? meeting.Uid + meeting.Start.Ticks + (meeting.Start <= DateTime.Now ? "+" : "") : null;
-            if (ck != calShown) { calShown = ck; if (ck != null) { if (Event("calendar")) Moment(Blue); return; } }
+            if (ck != calShown) { calShown = ck; if (ck != null) { if (Event("calendar")) Moment(Islands ? KindColour("calendar") : Blue); return; } }
             DateTime now = DateTime.UtcNow;
+            bool plugged = Charging() != null;
+            if (plugged && !plugSeen) chargeUntil = now.AddSeconds(4);
+            plugSeen = plugged;
+            ShowPrivacy();
+            if (!clipHooked && MenuBar.Current != null && MenuBar.Current.Handle != IntPtr.Zero) { clipHooked = true; HookClipboard(MenuBar.Current.Handle); }
             foreach (string k in Kinds)
             {
                 bool on = Active(k);
@@ -467,7 +781,7 @@ namespace Glass
             bool lowNews = veryLow && !wasLowBattery;
             wasLowBattery = veryLow; // (before Event: Event runs Update again, which recursed until the stack overflowed)
             if (lowNews) { if (Event("battery")) Moment(Red); return; }
-            if (dropHint) { ShowFront("drop", "", "Drop to keep on the shelf", -1, false); ShowRest(new List<string>()); return; }
+            if (dropHint) { ShowFront("drop", "\uE7B8", "Drop to keep on the shelf", -1, false); ShowRest(new List<string>()); return; }
             if (now < alertUntil) { ShowFront("alert", alertGlyph, alertText, -1, false); ShowRest(new List<string>()); return; }
             List<string> ranked = Ranked();
             if (ranked.Count == 0)
@@ -497,38 +811,92 @@ namespace Glass
             {
                 case "music":
                     double frac = Media.Duration.TotalSeconds > 0 ? Media.Position.TotalSeconds / Media.Duration.TotalSeconds : -1;
-                    ShowFront(front, Media.Playing ? "" : "", peeking ? Media.Title + (Media.Artist != null ? "  " + Media.Artist : "") : "", frac, true, peeking ? Media.Title : null); // (idle: just the art and the bars, which lie flat while paused)
+                    // The islands' song pill: tinted with the album's main colour (unless "Song pill colour" is Charcoal; the "album" look
+                    // always); the round cover, the title and the equaliser in the album's colours ("Song pill details" Full, or the
+                    // "album" look: the artist and a progress line too). No cover: the green note, and the equaliser in green.
+                    bool coloured = Islands && ArtColors.Toned(MenuBar.Look == "light") != null;
+                    songTint = coloured && (MenuBar.Look == "album" || Settings.Get("island_song_colour", "album") != "charcoal");
+                    if (Islands && (MenuBar.Look == "album" || Settings.Get("island_song_details", "simple") == "full"))
+                    {
+                        string song = Short(Media.Title ?? "", 24);
+                        ShowFront(front, NoteGlyph, song + (string.IsNullOrEmpty(Media.Artist) ? "" : "  " + Short(Media.Artist, 18)), frac, true, song, true);
+                        break;
+                    }
+                    if (Islands && SongIcon() == "cover")
+                    {
+                        ShowFront(front, NoteGlyph, Short(Media.Title ?? "", 28), -1, true);
+                        break;
+                    }
+                    if (Islands) // "eq": the equaliser in the cover's place (the green note with no colours); "note": the green note
+                    {
+                        bool eq = SongIcon() == "eq" && coloured;
+                        ShowFront(front, eq ? "" : NoteGlyph, Short(Media.Title ?? "", 28), -1, eq, null, false, eq);
+                        break;
+                    }
+                    ShowFront(front, Media.Playing ? "\uE8D6" : "\uE769", peeking ? Media.Title + (Media.Artist != null ? "  " + Media.Artist : "") : "", frac, true, peeking ? Media.Title : null); // (idle: just the art and the bars, which lie flat while paused)
                     break;
-                case "timer":
-                    ShowFront(front, "", (Countdown.Paused ? "Paused  " : "") + Countdown.Text(Countdown.Left), 1 - Countdown.Left.TotalSeconds / Math.Max(1, Countdown.Total.TotalSeconds), false);
+                case "timer": // a ring drains round the icon, orange turning red through the last minute; the last 10 s in big digits
+                    if (timerDone) { ShowFront(front, "\uE916", "Timer done", -1, false); break; }
+                    bigDigits = timerEnding;
+                    ShowFront(front, "\uE916", (Countdown.Paused ? "Paused  " : "") + Countdown.Text(Countdown.Left), -1, false);
+                    Ring(Countdown.Left.TotalSeconds / Math.Max(1, Countdown.Total.TotalSeconds));
+                    ((TextBlock)timerKeys.Children[0]).Text = Countdown.Paused ? "\uE768" : "\uE769";
                     break;
                 case "charging":
                     var c = Charging();
                     if (c == null) break;
-                    string t = c.Item3 != null ? Charge.Short(c.Item3.Value) + " to " + c.Item2 + "%" : c.Item1 + "%";
-                    ShowFront(front, "", peeking ? t : c.Item1 + "%", Math.Min(1, c.Item1 / (double)c.Item2), false);
+                    ReadWatts();
+                    ShowFront(front, "\uE945", c.Item1 + "%" + (c.Item3 != null ? "  ·  " + Charge.Short(c.Item3.Value) + " to " + c.Item2 + "%" : "") + (milliwatts > 500 ? "  ·  " + Math.Round(milliwatts / 1000.0) + " W" : ""), Islands ? -1 : Math.Min(1, c.Item1 / (double)c.Item2), false); // (the islands' battery shows the level: no line too)
+                    Batt(c.Item1, true);
+                    break;
+                case "recording": // ShareX's recording: a pulsing red dot and the time (counted from when Glass saw it start); "Saved · N MB" after
+                    if (ShareX.Recording) ShowFront(front, "\u25CF", "Recording  ·  " + Countdown.Text(now - (ShareX.RecordingSince ?? now)), -1, false);
+                    else if (now < savingUntil) ShowFront(front, "\uE74E", "Saving\u2026", -1, false);
+                    else ShowFront(front, "\uE73E", savedText ?? "Saved", -1, false);
+                    break;
+                case "copied":
+                    ShowFront(front, "\uE8C8", copiedText ?? "Copied", -1, false);
+                    break;
+                case "focus":
+                    ShowFront(front, "\uE708", focusText ?? "Focus", -1, false);
                     break;
                 case "shelf":
-                    ShowFront(front, "", Shelf.Count + (Shelf.Count == 1 ? " file" : " files"), -1, false);
+                    ShowFront(front, "\uE7B8", Shelf.Count + (Shelf.Count == 1 ? " file" : " files"), -1, false);
                     break;
-                case "calendar":
+                case "calendar": // 10 min before: a ring drains to the start; then "Now" (one breath)
                     if (meeting == null) break;
-                    ShowFront(front, "", (peeking ? meeting.Title : Short(meeting.Title, 16)) + "  ·  " + Calendar.When(meeting), -1, false);
+                    bool begun = meeting.Start <= DateTime.Now;
+                    ShowFront(front, "\uE787", (peeking ? meeting.Title : Short(meeting.Title, 16)) + "  ·  " + (begun ? "Now" : Calendar.When(meeting)), -1, false);
+                    if (!begun) Ring(Math.Min(1, (meeting.Start - DateTime.Now).TotalMinutes / 10));
                     break;
                 case "bluetooth":
-                    ShowFront(front, btName == "Controller" ? "" : "", btName + (btLevel >= 0 ? "  ·  " + btLevel + "%" : ""), -1, false);
+                    ShowFront(front, btName == "Controller" ? "\uE7FC" : "\uE7F6", btName + (btLevel >= 0 ? "  ·  " + btLevel + "%" : ""), -1, false);
                     break;
                 case "rain":
                     ShowFront(front, "☔", rainText, -1, false);
                     break;
-                case "download": // the biggest (or the one just done), "+2" for the others
+                case "download": // one: name · % · speed · time left; several running: one combined ring, "3 files"
                     Downloads.Item d = Downloads.List[0];
-                    string more = Downloads.List.Count > 1 ? "  +" + (Downloads.List.Count - 1) : "";
+                    var running = Downloads.List.Where(x => !x.Finished).ToList();
+                    string more = Downloads.List.Count > 1 && (d.Finished || running.Count < 2) ? "  +" + (Downloads.List.Count - 1) : "";
                     // the picked look: a ring fills round the arrow (2nd: the line under it), then a green tick pops in
                     bool rich = Motion.Rich("download"), ringed = rich && Motion.Style("download") == 0;
-                    if (d.Finished) ShowFront(front, rich ? "\uE73E" : "", "Done  ·  " + (peeking ? d.Name : Short(d.Name, 18)) + more, -1, false);
-                    else ShowFront(front, "", (peeking ? d.Name : Short(d.Name, 18)) + "  ·  " + (d.Frac >= 0 ? (int)(d.Frac * 100) + "%" : d.Done > 0 ? Downloads.Size(d.Done) : d.Source) + more, ringed ? -1 : d.Frac, false);
-                    Ring(ringed && !d.Finished ? d.Frac : -1);
+                    double df = d.Frac, speed = d.Speed;
+                    TimeSpan? left = d.Left;
+                    string what = peeking ? d.Name : Short(d.Name, 18);
+                    if (!d.Finished && running.Count > 1)
+                    {
+                        long total = running.Sum(x => x.Total), done = running.Sum(x => x.Done);
+                        df = running.All(x => x.Total > 0) && total > 0 ? done / (double)total : -1;
+                        speed = running.Sum(x => x.Speed);
+                        left = running.All(x => x.Left != null) ? running.Max(x => x.Left) : null;
+                        what = running.Count + " files";
+                    }
+                    long doneAll = !d.Finished && running.Count > 1 ? running.Sum(x => x.Done) : d.Done;
+                    if (d.Finished) ShowFront(front, "\uE73E", "Done  ·  " + (peeking ? d.Name : Short(d.Name, 18)) + more, -1, false);
+                    else ShowFront(front, "\uE896", what + "  ·  " + (df >= 0 ? (int)(df * 100) + "%" : doneAll > 0 ? Downloads.Size(doneAll) : d.Source)
+                        + (speed > 0 ? "  ·  " + Downloads.Size(speed) + "/s" : "") + (left != null ? "  ·  " + Downloads.Eta(left.Value) : "") + more, ringed ? -1 : df, false);
+                    Ring(ringed && !d.Finished ? df : -1);
                     if (d.Finished && rich)
                     {
                         icon.Foreground = new SolidColorBrush(Green);
@@ -537,32 +905,47 @@ namespace Glass
                     Motion.Recheck();
                     break;
                 case "call":
-                    ShowFront(front, Calls.MicMuted ? "" : "", (peeking ? Calls.App + "  ·  " : Short(Calls.App, 14) + "  ·  ") + Countdown.Text(now - Calls.Since), -1, false);
+                    ShowFront(front, Calls.MicMuted ? "\uEC54" : "\uE717", (peeking ? Calls.App + "  ·  " : Short(Calls.App, 14) + "  ·  ") + Countdown.Text(now - Calls.Since) + (Calls.MicMuted ? "  ·  Muted" : ""), -1, false);
+                    break;
+                case "friday":
+                    { string st = FridayNow(); ShowFront(front, st == "Speaking" ? "\uE767" : st == "Thinking" ? "\uE9F5" : "\uE720", "FRIDAY  \u00B7  " + st, -1, false); }
                     break;
                 case "copy":
-                    ShowFront(front, "", (Copies.Count > 1 ? "Copying " + Copies.Count + " jobs" : "Copying") + (Copies.Percent >= 0 ? "  ·  " + Copies.Percent + "%" : ""), Copies.Percent / 100.0, false);
+                    ShowFront(front, "\uE8C8", (Copies.Count > 1 ? "Copying " + Copies.Count + " jobs" : "Copying") + (Copies.Percent >= 0 ? "  ·  " + Copies.Percent + "%" : ""), Copies.Percent / 100.0, false);
                     break;
-                case "stopwatch":
-                    ShowFront(front, "", (LapWatch.Paused ? "Paused  " : "") + Countdown.Text(LapWatch.Elapsed), -1, false);
+                case "stopwatch": // the time, the lap, and the last lap against the best (a green or red flash on a new lap)
+                    var laps = LapWatch.Laps;
+                    string lap = (LapWatch.Paused ? "Paused  " : "") + Countdown.Text(LapWatch.Elapsed) + "  ·  Lap " + (laps.Count + 1);
+                    double delta = 0;
+                    if (laps.Count >= 2)
+                    {
+                        delta = (laps[laps.Count - 1] - laps.Take(laps.Count - 1).Min()).TotalSeconds;
+                        lap += "  ·  " + (delta <= 0 ? "\u2212" : "+") + Math.Abs(delta).ToString("0.0", CultureInfo.InvariantCulture) + " s";
+                    }
+                    if (laps.Count != lapsSeen) { if (laps.Count > lapsSeen && laps.Count >= 2) Moment(delta <= 0 ? Green : Red); lapsSeen = laps.Count; }
+                    ShowFront(front, "\uE121", lap, -1, false);
                     break;
                 case "scores":
                     ShowFront(front, "⚽", Scores.Home + "  " + Scores.HomeScore + " – " + Scores.AwayScore + "  " + Scores.Away + "  ·  " + Scores.Clock, -1, false);
                     break;
                 case "game":
-                    if (GameSession.Active) ShowFront(front, "", (peeking ? GameSession.Name : Short(GameSession.Name, 16)) + "  ·  " + Countdown.Text(now - GameSession.Since) + (GameSession.Mode != null ? "  ·  " + GameSession.Mode : ""), -1, false);
-                    else ShowFront(front, "", "Played " + Charge.Short(GameSession.LastPlayed) + "  ·  " + Short(GameSession.LastName, 16), -1, false);
+                    if (GameSession.Active) { string plan = GameSession.PlanName ?? GameSession.Mode; ShowFront(front, "\uE7FC", "Game mode" + (plan != null ? "  ·  " + plan : ""), -1, false); }
+                    else if (now < backUntil) ShowFront(front, "\uE7FC", "Back to " + GameSession.BackToPlan, -1, false);
+                    else ShowFront(front, "\uE7FC", "Played " + Charge.Short(GameSession.LastPlayed) + "  ·  " + Short(GameSession.LastName, 16), -1, false);
                     break;
                 case "earbuds":
-                    ShowFront(front, "", Short(Earbuds.Name, 16) + "  ·  " + Earbuds.Level + "%", Earbuds.Level / 100.0, false);
+                    ShowFront(front, "\uE7F6", Short(Earbuds.Name, 16) + "  ·  " + Earbuds.Level + "%", Earbuds.Level / 100.0, false);
                     break;
                 case "battery":
-                    ShowFront(front, "", low.Item1 + "%" + (low.Item2 != null ? "  ·  " + Charge.Short(low.Item2.Value) + " left" : ""), low.Item1 / 100.0, false);
+                    ReadWatts();
+                    ShowFront(front, "\uE851", low.Item1 + "%" + (low.Item2 != null ? "  ·  " + Charge.Short(low.Item2.Value) + " left" : "") + (milliwatts < -500 ? "  ·  " + Math.Round(-milliwatts / 1000.0) + " W" : ""), Islands ? -1 : low.Item1 / 100.0, false);
+                    Batt(low.Item1, false);
                     break;
                 case "vpn":
-                    ShowFront(front, "", peeking ? "VPN  ·  " + NetStatus.Vpn : "VPN", -1, false);
+                    ShowFront(front, "\uE72E", peeking ? "VPN  ·  " + NetStatus.Vpn : "VPN", -1, false);
                     break;
                 case "hotspot":
-                    ShowFront(front, "", "Hotspot" + (NetStatus.HotspotClients > 0 ? "  ·  " + NetStatus.HotspotClients + (NetStatus.HotspotClients == 1 ? " device" : " devices") : ""), -1, false);
+                    ShowFront(front, "\uE88A", "Hotspot" + (NetStatus.HotspotClients > 0 ? "  ·  " + NetStatus.HotspotClients + (NetStatus.HotspotClients == 1 ? " device" : " devices") : ""), -1, false);
                     break;
             }
             ShowRest(order);
@@ -584,22 +967,47 @@ namespace Glass
         }
 
         // bold: the label's first part in bold, the rest dimmer (a new song's title, then its artist)
-        void ShowFront(string kind, string glyph, string label, double frac, bool music, string bold = null)
+        // eq: the equaliser in the icon's place (the islands' song pill), no cover
+        void ShowFront(string kind, string glyph, string label, double frac, bool music, string bold = null, bool album = false, bool eq = false)
         {
+            if (kind != "music") songTint = false;
+            // The islands' own ink (MenuBar sets it: dark on the "light" look's white pills, soft white on the others) and album
+            // colours toned for the pill, whatever the Windows theme
+            bars.LightBg = Islands ? (bool?)(MenuBar.Look == "light") : null;
+            Brush ink = Islands ? Theme.BarInk : Theme.Primary;
+            if (text.Foreground != ink) text.Foreground = ink;
+            if (eq != row.Children.IndexOf(bars) < row.Children.IndexOf(iconBox))
+            {
+                row.Children.Remove(bars);
+                row.Children.Insert(eq ? row.Children.IndexOf(iconBox) : row.Children.Count, bars);
+                bars.Margin = new Thickness(eq ? 6 : 7, 0, 0, 0);
+            }
             icon.Foreground = frontTint; // (a finished download's tick is green)
+            bool drawn = glyph == NoteGlyph;
+            note.Visibility = drawn ? Visibility.Visible : Visibility.Collapsed;
+            icon.Visibility = drawn ? Visibility.Collapsed : Visibility.Visible;
+            if (batt != null && kind != "battery" && kind != "charging") batt.Visibility = Visibility.Collapsed;
+            waves.Visibility = kind == "call" ? Visibility.Visible : Visibility.Collapsed;
+            if (kind == "call") TextElement.SetForeground(waves, frontTint);
+            if (kind != shownFront) Motion.Recheck(); // (the call's waves, the charging pulse: start or stop with what's in front)
+            double cs = Islands ? 20 : 18; // (the islands: a round 20 px cover, the bars 14 px tall)
+            if (cover.Width != cs) { cover.Width = cover.Height = cs; bars.Height = Islands ? 14 : 12; }
+            cover.CornerRadius = new CornerRadius(Islands ? cs / 2 : 4.5);
+            bars.Fallback = Islands && music && Media.Art == null ? (Color?)(MenuBar.Look == "light" ? NoteGreenDeep : NoteGreen) : null; // (no cover: green bars by the note)
+            progress.Background = album ? ink : frontTint; // (on the album's colour its own tint wouldn't show)
             if (kind != "download") Ring(-1);
             bool changed = kind != shownFront;
             if (changed && shownFront != null) SlideIn();
             shownFront = kind;
             icon.Text = glyph;
-            icon.FontFamily = glyph.Length > 0 && glyph[0] < '' ? Symbols : Dropdown.Icons; // the icon fonts have no umbrella or ball
-            Glide(frontTint, ref frontTo, TintColor(kind));
+            icon.FontFamily = glyph.Length > 0 && glyph[0] < '\uE000' ? Symbols : Dropdown.Icons; // the icon fonts have no umbrella or ball
+            Glide(frontTint, ref frontTo, kind == "music" && glyph == NoteGlyph && (!music || Media.Art == null) ? (Islands && MenuBar.Look == "light" ? NoteGreenDeep : NoteGreen) : album ? ((SolidColorBrush)ink).Color : TintColor(kind)); // (the islands' music note: green)
             Restyle();
             // Music: the album art instead of an icon (when the app gives one)
-            bool art = music && Media.Art != null;
+            bool art = music && Media.Art != null && !eq;
             if (art && shownCover != Media.Art) { shownCover = Media.Art; cover.Background = new ImageBrush(Media.Art) { Stretch = Stretch.UniformToFill }; }
             cover.Visibility = art ? Visibility.Visible : Visibility.Collapsed;
-            iconBox.Visibility = art ? Visibility.Collapsed : Visibility.Visible;
+            iconBox.Visibility = art || eq ? Visibility.Collapsed : Visibility.Visible;
             Visibility track = kind == "alert" && alertLevel >= 0 ? Visibility.Visible : Visibility.Collapsed;
             if (track == Visibility.Visible)
             {
@@ -609,9 +1017,13 @@ namespace Glass
                 alertMove.X = w - AlertW;
                 if (alertTrack.Visibility == Visibility.Visible) alertMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(was, w - AlertW, Motion.T("island", 120)) { FillBehavior = FillBehavior.Stop });
             }
-            if (text.Text != label || alertTrack.Visibility != track) GrowTo(() => { Label(label, bold); alertTrack.Visibility = track; });
-            bars.Visibility = music ? Visibility.Visible : Visibility.Collapsed;
-            bool line = frac >= 0.02 && !music; // (a line just begun was a stray dot)
+            Visibility kv = kind == "timer" && !timerDone && Countdown.Running ? Visibility.Visible : Visibility.Collapsed;
+            double fs = kind == "timer" && bigDigits ? 15 : 12;
+            bigDigits = false;
+            if (text.FontSize != fs) { text.FontSize = fs; text.FontWeight = fs > 12 ? FontWeights.SemiBold : FontWeights.Normal; }
+            if (text.Text != label || alertTrack.Visibility != track || timerKeys.Visibility != kv) GrowTo(() => { Label(label, bold); alertTrack.Visibility = track; timerKeys.Visibility = kv; });
+            bars.Visibility = music && (!album || Islands) ? Visibility.Visible : Visibility.Collapsed;
+            bool line = frac >= 0.02 && (!music || album); // (a line just begun was a stray dot)
             progress.Visibility = line ? Visibility.Visible : Visibility.Collapsed;
             if (line) progress.Width = Math.Max(2, (pill.ActualWidth - 16) * Math.Max(0, Math.Min(1, frac)));
             if (Capsule.Visibility != Visibility.Visible || hiding)
@@ -631,7 +1043,9 @@ namespace Glass
             {
                 text.Inlines.Clear();
                 text.Inlines.Add(new Run(bold) { FontWeight = FontWeights.Bold });
-                text.Inlines.Add(new Run(label.Substring(bold.Length)) { Foreground = Theme.Secondary });
+                Brush dim = Theme.Secondary;
+                if (Islands) { Color c = ((SolidColorBrush)Theme.BarInk).Color; dim = new SolidColorBrush(Color.FromArgb(150, c.R, c.G, c.B)); } // (the islands' ink, dimmer)
+                text.Inlines.Add(new Run(label.Substring(bold.Length)) { Foreground = dim });
             }
             text.Visibility = label.Length > 0 ? Visibility.Visible : Visibility.Collapsed; // (idle music: no gap for an empty label)
         }
@@ -649,6 +1063,7 @@ namespace Glass
         // The second activity in the small round pill, the rest as pancake layers under the main one
         void ShowRest(List<string> list)
         {
+            if (fanKey != null) Fan(true); // (open: rebuilt when its activities change, closed when fewer than 3 are left)
             string second = list.Count > 1 ? list[1] : null;
             if (second != shownMini)
             {
@@ -683,7 +1098,10 @@ namespace Glass
                 Restyle();
                 miniRing.Frac = MiniFrac(second);
             }
-            int n = Math.Min(2, Math.Max(0, list.Count - 2));
+            int extra = Extra(list.Count);
+            if (Islands && extra > 0) ((TextBlock)badge.Child).Text = "+" + extra;
+            badge.Visibility = Islands && extra > 0 ? Visibility.Visible : Visibility.Collapsed; // (v6: "+N" on the bubble, no plates)
+            int n = Islands ? 0 : Math.Min(2, Math.Max(0, list.Count - 2));
             if (n != shownLayers)
             {
                 shownLayers = n;
@@ -704,11 +1122,288 @@ namespace Glass
             miniGlyph.Visibility = art ? Visibility.Collapsed : Visibility.Visible;
             string g = MiniGlyph(kind);
             miniGlyph.Text = g;
-            miniGlyph.FontFamily = g.Length > 0 && g[0] < '' ? Symbols : Dropdown.Icons;
+            miniGlyph.FontFamily = g.Length > 0 && g[0] < '\uE000' ? Symbols : Dropdown.Icons;
             Glide(miniTint, ref miniTo, TintColor(kind));
             Restyle();
             miniRing.Frac = MiniFrac(kind);
         }
+
+        // Hovering the bubble with three or more on: all of them fan out as bubbles; a click makes that one the big pill
+        string fanKey; // the activities the fan shows (null: closed or closing)
+        void Fan(bool open)
+        {
+            if (open && (order.Count < 3 || !Islands)) open = false;
+            string key = string.Join(",", order.Skip(2).Take(6));
+            if (!open)
+            {
+                if (fan.Visibility != Visibility.Visible || fanKey == null) return;
+                fanKey = null;
+                var gone = new DoubleAnimation(0.4, Motion.T("island", 180)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+                var fade = new DoubleAnimation(0, Motion.T("island", 180));
+                fade.Completed += (s, e) => { if (fanKey != null) return; fan.Children.Clear(); fan.Visibility = Visibility.Collapsed; Moving(200); };
+                foreach (FrameworkElement b in fan.Children) { var sc = (ScaleTransform)b.RenderTransform; sc.BeginAnimation(ScaleTransform.ScaleXProperty, gone); sc.BeginAnimation(ScaleTransform.ScaleYProperty, gone); }
+                fan.BeginAnimation(UIElement.OpacityProperty, fade);
+                return;
+            }
+            if (fan.Visibility == Visibility.Visible && key == fanKey) return;
+            fanKey = key;
+            fan.BeginAnimation(UIElement.OpacityProperty, null); fan.Opacity = 1;
+            fan.Children.Clear();
+            Color c = PillColor(), dark = MenuBar.Look == "light" ? c : Color.FromArgb(c.A, 0x0B, 0x0B, 0x0E);
+            int i = 0;
+            foreach (string k in order.Skip(2).Take(6))
+            {
+                Color kc = KindColour(k);
+                var g = MiniGlyph(k);
+                var b = new Border { Width = PillH, Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Top, Cursor = Cursors.Hand,
+                    Background = new SolidColorBrush(Mix(dark, kc, 0.2, c.A)), BorderBrush = new SolidColorBrush(kc), BorderThickness = new Thickness(1.5), RenderTransformOrigin = new Point(0.5, 0.5),
+                    Child = new TextBlock { Text = g, FontFamily = g.Length > 0 && g[0] < '\uE000' ? Symbols : Dropdown.Icons, FontSize = 10.5, Foreground = new SolidColorBrush(kc), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
+                var sc = new ScaleTransform(0.4, 0.4); b.RenderTransform = sc;
+                var pop = new DoubleAnimation(0.4, 1, Motion.T("island", 480)) { EasingFunction = new Spring(), BeginTime = TimeSpan.FromMilliseconds(Motion.Ms("island", 40 * i++)) };
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, pop); sc.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+                string kind = k;
+                b.MouseLeftButtonUp += (s, e) => { e.Handled = true; Fan(false); Pick(kind); };
+                fan.Children.Add(b);
+            }
+            fan.Visibility = Visibility.Visible;
+            Moving(700);
+        }
+
+        // A tap that acts instead of opening the card: a finished timer goes away, "Copied" opens the clipboard history, a
+        // finished download opens
+        bool Tap(string kind)
+        {
+            if (kind == "timer" && timerDone) { timerDone = false; Update(); return true; }
+            if (kind == "copied") { copiedUntil = DateTime.MinValue; Update(); ClipboardHistory(); return true; }
+            if (kind == "friday") { Friday.Summon(); return true; } // (her own island)
+            if (kind == "download" && Downloads.List.Count == 1 && Downloads.List[0].Finished && Downloads.List[0].Path != null) { Catalog.Open(Downloads.List[0].Path); return true; }
+            return false;
+        }
+
+        // One shake of the island (the timer ran out)
+        void Shake()
+        {
+            if (!Motion.On("island")) return;
+            var a = new DoubleAnimationUsingKeyFrames { Duration = Motion.T("island", 520) };
+            double t = 0; foreach (double x in new[] { -5.0, 5, -4, 4, -2, 0 }) a.KeyFrames.Add(new EasingDoubleKeyFrame(x, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(t += Motion.Ms("island", 520) / 6.0))));
+            shake.BeginAnimation(TranslateTransform.XProperty, a);
+            Moving(560);
+        }
+
+        // Battery and charging in the islands: the menu bar's own Segments battery (MenuBar.BatteryIcon), in the activity's colour;
+        // made again only when the level or the plug changes
+        FrameworkElement batt; int battKey = -1;
+        void Batt(int pct, bool charging)
+        {
+            if (!Islands) { if (batt != null) batt.Visibility = Visibility.Collapsed; return; }
+            int key = pct * 2 + (charging ? 1 : 0);
+            if (batt == null || key != battKey)
+            {
+                if (batt != null) iconBox.Children.Remove(batt);
+                batt = MenuBar.BatteryIcon(pct, charging, frontTint);
+                batt.VerticalAlignment = VerticalAlignment.Center;
+                battKey = key;
+                iconBox.Children.Add(batt);
+                if (battOn) BattLoop(true); // (a new level: the loop moves to the new icon)
+            }
+            batt.Visibility = Visibility.Visible;
+            icon.Visibility = Visibility.Collapsed;
+        }
+
+        // Charging in the islands: the bar's own "Charging animation" (Settings > Menu Bar: Pulse / Shimmer / None) on the icon's
+        // level, a rested live loop (one cycle, then still; LiveFps, paused when hidden, covered or in a game: Motion.Live)
+        bool battOn; Action<bool> battRun;
+        void BattLoop(bool on)
+        {
+            if (battRun != null) battRun(false);
+            battRun = null; battOn = on;
+            Panel level = on ? Level(batt) : null;
+            if (level == null) return;
+            if (Settings.Get("bar_charge_anim", "pulse") == "shimmer")
+                battRun = Motion.Rested(e => Shimmer(level, e), () => (int)(Motion.Ms("battery_charge", 800) * 1.75), 2200);
+            else battRun = Motion.Rested(Motion.Pulse(level, true), () => 2 * Motion.Ms("battery_charge", 800), 3000);
+            battRun(true);
+        }
+        // MenuBar.BatteryIcon: row [bolt] [body Grid: outline, the five bars] [cap]; the bars
+        static Panel Level(FrameworkElement icon)
+        {
+            var row = icon as Panel;
+            if (row != null) foreach (UIElement c in row.Children) { var g = c as Grid; if (g != null) foreach (UIElement x in g.Children) if (x is StackPanel) return (Panel)x; }
+            return null;
+        }
+        // The lit segments light up left to right, once
+        static void Shimmer(Panel level, bool on)
+        {
+            foreach (UIElement e in level.Children) e.BeginAnimation(UIElement.OpacityProperty, null);
+            if (!on) return;
+            double step = Motion.Ms("battery_charge", 800) / 4.0;
+            int i = 0;
+            foreach (UIElement e in level.Children)
+            {
+                if (e.Visibility != Visibility.Visible) continue;
+                var a = Motion.Capped(new DoubleAnimationUsingKeyFrames { BeginTime = TimeSpan.FromMilliseconds(i++ * step) });
+                a.KeyFrames.Add(new LinearDoubleKeyFrame(0.3, TimeSpan.Zero));
+                a.KeyFrames.Add(new EasingDoubleKeyFrame(1, TimeSpan.FromMilliseconds(step * 2), new SineEase()));
+                e.BeginAnimation(UIElement.OpacityProperty, a);
+            }
+        }
+
+        // The mic / camera dot at the island's edge (Privacy reads which apps use them): orange = mic, green = camera; hover lists the apps
+        void ShowPrivacy()
+        {
+            bool on = Islands && LiveOn("privacy") && Capsule.Visibility == Visibility.Visible;
+            int m = on ? Privacy.MicApps.Count : 0, c = on ? Privacy.CamApps.Count : 0;
+            micDot.Visibility = m > 0 ? Visibility.Visible : Visibility.Collapsed;
+            camDot.Visibility = c > 0 ? Visibility.Visible : Visibility.Collapsed;
+            var lines = new List<string>();
+            if (m > 0) lines.Add("Microphone: " + string.Join(", ", Privacy.MicApps));
+            if (c > 0) lines.Add("Camera: " + string.Join(", ", Privacy.CamApps));
+            privacy.ToolTip = lines.Count > 0 ? string.Join("\n", lines) : null; // (shown, never logged)
+            var v = m + c > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (privacy.Visibility != v) { privacy.Visibility = v; Moving(200); }
+        }
+
+        // Watts in or out of the battery (Windows' battery report: + charging, - on battery), read off the UI thread every 5 s at most
+        static int milliwatts; static DateTime wattsRead; static bool wattsReading;
+        static void ReadWatts()
+        {
+            if (wattsReading || (DateTime.UtcNow - wattsRead).TotalSeconds < 5) return;
+            wattsReading = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                int mw = 0;
+                try { var r = global::Windows.Devices.Power.Battery.AggregateBattery.GetReport(); if (r.ChargeRateInMilliwatts != null) mw = r.ChargeRateInMilliwatts.Value; }
+                catch { }
+                App.Wpf.Dispatcher.BeginInvoke(new Action(() => { wattsReading = false; wattsRead = DateTime.UtcNow; bool news = mw != milliwatts; milliwatts = mw; if (news && Current != null) Current.Update(); }));
+            });
+        }
+
+        // FRIDAY's state from her own island (a part kept out of this repo), read by name so this file builds without it:
+        // "Listening", "Thinking" or "Speaking", else null. Her Changed event brings her to the front
+        static System.Reflection.MemberInfo fridayEngine; static System.Reflection.PropertyInfo fridayState; static bool fridayLooked;
+        object fridayHooked;
+        static object FridayEngine()
+        {
+            if (!fridayLooked)
+            {
+                fridayLooked = true;
+                Type t = typeof(NowBar).Assembly.GetType("Glass.FridayIsland"), i = typeof(NowBar).Assembly.GetType("Glass.IFridayEngine");
+                if (t != null && i != null)
+                {
+                    const System.Reflection.BindingFlags any = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+                    fridayEngine = (System.Reflection.MemberInfo)t.GetProperty("Engine", any) ?? t.GetField("Engine", any);
+                    fridayState = i.GetProperty("State");
+                }
+            }
+            if (fridayEngine == null || fridayState == null) return null;
+            var p = fridayEngine as System.Reflection.PropertyInfo;
+            return p != null ? p.GetValue(null, null) : ((System.Reflection.FieldInfo)fridayEngine).GetValue(null);
+        }
+        string FridayNow()
+        {
+            if (!Friday.On) return null;
+            object e;
+            try { e = FridayEngine(); } catch { return null; }
+            if (e == null) return null;
+            if (fridayHooked != e) // (her engine is made on the first summon: hooked once it exists)
+            {
+                fridayHooked = e;
+                try
+                {
+                    var ev = typeof(NowBar).Assembly.GetType("Glass.IFridayEngine").GetEvent("Changed");
+                    if (ev != null) ev.AddEventHandler(e, new Action(() => Capsule.Dispatcher.BeginInvoke(new Action(() => { if (FridayNow() != null) Event("friday"); else Update(); }))));
+                }
+                catch (Exception x) { Log.Write("friday state: " + x.GetType().Name); }
+            }
+            string st;
+            try { st = Convert.ToString(fridayState.GetValue(e, null)); } catch { return null; }
+            return st == "Listening" || st == "Thinking" || st == "Speaking" ? st : null;
+        }
+
+        // ShareX saved the video (ShareX.LastRecording, about 1.5 s after the stop): "Saved · N MB" for 3 s. Its name is never logged
+        void Saved()
+        {
+            string f = ShareX.LastRecording;
+            long len;
+            try { if (f == null || !File.Exists(f)) return; len = new FileInfo(f).Length; }
+            catch (Exception e) { Log.Write("recording saved: " + e.GetType().Name); return; }
+            savingUntil = DateTime.MinValue;
+            savedText = "Saved  \u00B7  " + Downloads.Size(len); savedUntil = DateTime.UtcNow.AddSeconds(3); Event("recording");
+        }
+
+        // "Copied": the menu bar's own window hears every clipboard change (no window of its own); a short preview for 1.5 s
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool AddClipboardFormatListener(IntPtr h);
+        void HookClipboard(IntPtr h)
+        {
+            try
+            {
+                var src = System.Windows.Interop.HwndSource.FromHwnd(h);
+                if (src == null) return;
+                src.AddHook((IntPtr w, int msg, IntPtr wp, IntPtr lp, ref bool handled) =>
+                {
+                    if (msg == 0x031D) Capsule.Dispatcher.BeginInvoke(new Action(Copied), DispatcherPriority.Background); // WM_CLIPBOARDUPDATE
+                    return IntPtr.Zero;
+                });
+                AddClipboardFormatListener(h);
+            }
+            catch (Exception e) { Log.Write("copied: " + e.GetType().Name); }
+        }
+        void Copied()
+        {
+            if (!LiveOn("copied")) return;
+            bool text, image, files;
+            try
+            {
+                // password managers mark what they copy: nothing shown (not even that something was copied)
+                if (Clipboard.ContainsData("ExcludeClipboardContentFromMonitorProcessing") || Clipboard.ContainsData("Clipboard Viewer Ignore")) return;
+                if (Clipboard.ContainsData("CanIncludeInClipboardHistory"))
+                {
+                    var flag = Clipboard.GetData("CanIncludeInClipboardHistory") as MemoryStream;
+                    if (flag == null || flag.Length < 4 || BitConverter.ToInt32(flag.ToArray(), 0) == 0) return;
+                }
+                text = Clipboard.ContainsText(); image = Clipboard.ContainsImage(); files = Clipboard.ContainsFileDropList();
+            }
+            catch { return; } // (another app holding the clipboard: nothing shown)
+            if (!text && !image && !files) return;
+            if (image) { ShowCopied("Image"); return; }
+            // the text or the file count on a short-lived thread of its own (a big copy from Excel can take a second)
+            var ui = Dispatcher.CurrentDispatcher;
+            var read = new System.Threading.Thread(() =>
+            {
+                string preview = null;
+                try
+                {
+                    if (text)
+                    {
+                        string t = Clipboard.GetText().Trim();
+                        int nl = t.IndexOfAny(new[] { '\r', '\n' });
+                        if (nl > 0) t = t.Substring(0, nl);
+                        preview = t.Length == 0 ? "Text" : "\u201C" + Short(t, 24) + "\u201D";
+                    }
+                    else { int n = Clipboard.GetFileDropList().Count; preview = n + (n == 1 ? " file" : " files"); }
+                }
+                catch { preview = text ? "Text" : null; }
+                if (preview != null) ui.BeginInvoke(new Action(() => ShowCopied(preview)));
+            }) { IsBackground = true };
+            read.SetApartmentState(System.Threading.ApartmentState.STA);
+            read.Start();
+        }
+        void ShowCopied(string preview)
+        {
+            copiedText = "Copied  \u00B7  " + preview; // (shown only, never logged)
+            copiedUntil = DateTime.UtcNow.AddSeconds(1.5);
+            Event("copied");
+        }
+        static void ClipboardHistory() // Win+V
+        {
+            Native.keybd_event(0x5B, 0, 0, UIntPtr.Zero); Native.keybd_event(0x56, 0, 0, UIntPtr.Zero);
+            Native.keybd_event(0x56, 0, 2, UIntPtr.Zero); Native.keybd_event(0x5B, 0, 2, UIntPtr.Zero);
+        }
+
+        internal DateTime RecordingSince(DateTime fallback) { return ShareX.RecordingSince ?? fallback; }
+
+        // The meeting card's Snooze: out of the island for 5 minutes (only here: nothing is changed in the calendar)
+        internal void Snooze(Calendar.Event m) { if (m != null) snoozed[m.Uid + m.Start.Ticks] = DateTime.Now.AddMinutes(5); Update(); }
 
         // A colour change fades over a moment (a new song, the front switching), never jumps
         static void Glide(SolidColorBrush b, ref Color now, Color to)
@@ -720,12 +1415,23 @@ namespace Glass
             b.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(to, Motion.T("island", 420)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
+        // The ring: in from clear (its own colour, alpha 0) and out to clear, always a glide (Glide snaps in from alpha 0)
+        static void GlideRing(SolidColorBrush b, ref Color now, Color to)
+        {
+            if (now == to || (now.A == 0 && to.A == 0)) return;
+            Color from = now.A == 0 ? Color.FromArgb(0, to.R, to.G, to.B) : now;
+            if (to.A == 0) to = Color.FromArgb(0, from.R, from.G, from.B);
+            now = to;
+            b.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(from, to, Motion.T("island", 320)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+        }
+
         // Each activity has its own colour on a neutral pill, like the iPhone's (icon, progress line, ring). Dynamic
         // where there's something to take it from: the song's cover, the call app (Discord blurple, WhatsApp green),
         // the game's icon. Light mode takes a deeper shade, so it reads on the pale pill.
         internal static Color TintColor(string kind)
         {
             Color ink = ((SolidColorBrush)Theme.Primary).Color;
+            if (Current != null && Current.Islands && Activity(kind)) return KindColour(kind); // (v6: one colour per activity)
             switch (kind)
             {
                 case "alert": return Current != null && Current.alertRed ? Fixed("battery") : ink;
@@ -810,24 +1516,28 @@ namespace Glass
         {
             switch (kind)
             {
-                case "music": return "";
-                case "timer": return "";
-                case "stopwatch": return "";
-                case "charging": return "";
-                case "battery": return "";
-                case "shelf": return "";
-                case "calendar": return "";
-                case "bluetooth": case "earbuds": return "";
+                case "music": return "\uE8D6";
+                case "timer": return "\uE916";
+                case "stopwatch": return "\uE121";
+                case "charging": return "\uE945";
+                case "battery": return "\uE851";
+                case "shelf": return "\uE7B8";
+                case "calendar": return "\uE787";
+                case "bluetooth": case "earbuds": return "\uE7F6";
                 case "rain": return "☔";
-                case "download": return "";
-                case "copy": return "";
-                case "call": return "";
+                case "download": return "\uE896";
+                case "copy": return "\uE8C8";
+                case "call": return "\uE717";
                 case "scores": return "⚽";
-                case "game": return "";
-                case "vpn": return "";
-                case "hotspot": return "";
+                case "game": return "\uE7FC";
+                case "vpn": return "\uE72E";
+                case "hotspot": return "\uE88A";
+                case "recording": return "\u25CF";
+                case "copied": return "\uE8C8";
+                case "friday": return "\uE720";
+                case "focus": return "\uE708";
             }
-            return "";
+            return "\uE946";
         }
 
         // The ring around the small pill: how far along it is (-1: no ring)
@@ -918,6 +1628,7 @@ namespace Glass
                 double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms), w = Math.Max(0, from + (to - from) * ease.Ease(t)), x = wide - w;
                 pillClip.Rect = new Rect(x, 0, w, PillH);
                 rowMove.X = x;
+                if (halo.Size > 0) halo.Span(x, w);
                 for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(x, PillH - 1.5, Math.Max(0, w - 14 * (i + 1)), 1.5); // (the plates under it follow)
                 if (t < 1) return;
                 CompositionTarget.Rendering -= frame;
@@ -933,6 +1644,7 @@ namespace Glass
             pill.Width = double.NaN;
             pill.Clip = null;
             rowMove.X = 0;
+            halo.Span(0, -1);
             for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(0, PillH - 1.5, 10000, 1.5);
         }
 
@@ -950,7 +1662,7 @@ namespace Glass
                 if (!hover) card.Collapse();
                 return;
             }
-            if (kind == null || !since.ContainsKey(kind)) return;
+            if (kind == null || !since.ContainsKey(kind) || kind == "copied" || kind == "focus" || kind == "friday" || (kind == "timer" && timerDone && hover)) return;
             Rect at = kind == shownMini && hover ? MiniRect() : Rect();
             long t0 = Perf.Now();
             card = new NowCard(this, at, kind, hover);
@@ -1007,6 +1719,88 @@ namespace Glass
             if (over == dropHint) return;
             dropHint = over;
             Update(); // (ShowFront fades the capsule in)
+        }
+    }
+
+    // v6: the soft glow round an activity's pill: rounded rings fading outwards, drawn once per change (no blur effect). Laid out
+    // Max px bigger than the pill on every side; Size is how far the glow reaches (0: none)
+    // The call's waves: two bars for you (the mic), two for them (the call app's sound), each easing to its peak; drawn, not
+    // controls. Fed by Volume.CallMeter at the live frame rate while the call shows
+    public class Waves : FrameworkElement
+    {
+        readonly double[] level = new double[4];
+        public void Set(float them, float you)
+        {
+            // (peaks are small: a square root lifts quiet speech; the inner bars a little taller than the outer)
+            double t = Math.Sqrt(Math.Max(0, Math.Min(1, them))), y = Math.Sqrt(Math.Max(0, Math.Min(1, you)));
+            double[] want = { y * 0.7, y, t, t * 0.7 };
+            bool moved = false;
+            for (int i = 0; i < 4; i++) { double v = level[i] + (want[i] - level[i]) * 0.5; moved |= Math.Abs(v - level[i]) > 0.01; level[i] = v; }
+            if (moved) InvalidateVisual();
+        }
+        protected override void OnRender(DrawingContext dc)
+        {
+            var ink = TextElement.GetForeground(this) as SolidColorBrush ?? Brushes.White;
+            double w = 2.6, gap = (ActualWidth - 4 * w) / 3, h = ActualHeight;
+            for (int i = 0; i < 4; i++)
+            {
+                double bh = Math.Max(w, h * level[i]);
+                dc.DrawRoundedRectangle(ink, null, new Rect(i * (w + gap), (h - bh) / 2, w, bh), w / 2, w / 2);
+            }
+        }
+    }
+
+    public class Halo : FrameworkElement
+    {
+        public const double Max = 28;
+        Color colour; double side, vert, radius, left, width = -1;
+        public double Size { get { return side; } }
+        // Fade (0-1): the glow comes and goes in ~240 ms instead of popping (its own property: the urgent breath uses Opacity)
+        public static readonly DependencyProperty FadeProperty = DependencyProperty.Register("Fade", typeof(double), typeof(Halo),
+            new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
+        double Fade { get { return (double)GetValue(FadeProperty); } }
+        // side: how far it reaches left and right; vert: up and down (only what the window has room for: never cut flat)
+        public void Set(Color c, double side, double vert, double r)
+        {
+            bool was = this.side > 0, now = side > 0;
+            if (now && c == colour && side == this.side && vert == this.vert && r == radius) return;
+            if (!now)
+            {
+                if (!was) return;
+                var outA = new DoubleAnimation(0, Motion.T("island", 240));
+                outA.Completed += (s, e) => { if (Fade == 0) { this.side = 0; InvalidateVisual(); } }; // (still the old glow while it fades)
+                BeginAnimation(FadeProperty, outA);
+                return;
+            }
+            colour = c; this.side = side; this.vert = vert; radius = r;
+            if (!was || Fade < 1) BeginAnimation(FadeProperty, new DoubleAnimation(1, Motion.T("island", 240)));
+            InvalidateVisual();
+        }
+        // While the pill's width glides (FLIP), the glow follows its clip: x and width inside the pill (width < 0: the whole pill)
+        public void Span(double x, double w) { left = x; width = w; InvalidateVisual(); }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            double fade = Fade;
+            if (side <= 0 || colour.A == 0 || fade <= 0) return;
+            double w = width < 0 ? ActualWidth - 2 * Max : width, h = ActualHeight - 2 * Max;
+            if (w <= 0 || h <= 0) return;
+            var inner = new Rect(Max + left, Max, w, h);
+            Rect outer = inner; outer.Inflate(side, vert);
+            // only outside the pill: an outlined (see-through) pill shows no colour blob inside
+            dc.PushClip(new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(outer), new RectangleGeometry(inner, radius, radius)));
+            int steps = Math.Max(2, (int)Math.Ceiling(side / 2));
+            // stacked fills, widest first: the alpha at a fraction t of the way out is about 0.5 * (1 - t)^2, 0 at its edge
+            Func<double, double> f = t => 0.5 * Math.Pow(Math.Max(0, 1 - t), 2);
+            for (int i = steps; i >= 1; i--)
+            {
+                double t = i / (double)steps, a = (f((i - 1) / (double)steps) - f(t)) * fade, dx = side * t, dy = vert * t;
+                Rect r = inner; r.Inflate(dx, dy);
+                var b = new SolidColorBrush(Color.FromArgb((byte)Math.Round(255 * Math.Min(1, a)), colour.R, colour.G, colour.B));
+                b.Freeze();
+                dc.DrawRoundedRectangle(b, null, r, radius + dx, radius + dy);
+            }
+            dc.Pop();
         }
     }
 
@@ -1196,6 +1990,7 @@ namespace Glass
                 case "rain": body = RainCard(); break;
                 case "download": body = DownloadsCard(); break;
                 case "call": body = CallCard(); break;
+                case "recording": body = RecordingCard(); break;
                 case "copy": body = CopyCard(); break;
                 case "stopwatch": body = StopwatchCard(); break;
                 case "scores": body = ScoresCard(); break;
@@ -1203,7 +1998,8 @@ namespace Glass
                 case "earbuds": body = EarbudsCard(); break;
                 case "battery": body = ChargeCard(); break;
                 case "vpn": case "hotspot": body = NetCard(kind); break;
-                default: body = ShelfCard(); break;
+                case "shelf": body = ShelfCard(); break;
+                default: Collapse(); return; // (copied, focus: a tap, not a card)
             }
             Perf.Span("card: content built", t1);
             bool music = kind == "music";
@@ -1352,22 +2148,22 @@ namespace Glass
             col.Children.Add(times);
             // shuffle, back, the big white play / pause, next, and the sleep timer's moon (the play button stays in the middle)
             var controls = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            var shuffle = Button("", 14, () => { if (Media.Shuffle != null) Media.SetShuffle(!Media.Shuffle.Value); });
+            var shuffle = Button("\uE8B1", 14, () => { if (Media.Shuffle != null) Media.SetShuffle(!Media.Shuffle.Value); });
             shuffle.ToolTip = "Shuffle";
             controls.Children.Add(shuffle);
-            controls.Children.Add(Button("", 17, Media.Previous));
-            var playGlyph = Dropdown.Glyph("", 18, Brushes.Black);
+            controls.Children.Add(Button("\uE892", 17, Media.Previous));
+            var playGlyph = Dropdown.Glyph("\uE768", 18, Brushes.Black);
             var play = new Border { Width = 46, Height = 46, CornerRadius = new CornerRadius(23), Background = Brushes.White, Child = playGlyph, Cursor = Cursors.Hand, Margin = new Thickness(6, 0, 6, 0) };
             play.MouseLeftButtonUp += (s, e) => { e.Handled = true; try { Media.Toggle(); } catch (Exception ex) { Log.Write(ex); } };
             Theme.Pressable(play);
             controls.Children.Add(play);
-            controls.Children.Add(Button("", 17, Media.Next));
+            controls.Children.Add(Button("\uE893", 17, Media.Next));
             // Sleep timer: the moon. A tap swaps the controls for the choices in the same row (the card doesn't grow); a
             // choice swaps them back. While it runs, the moon is lit with the minutes left.
             var playRow = new Grid { Margin = new Thickness(0, 2, 0, 0) };
             playRow.Children.Add(controls);
             var choices = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Opacity = 0, Visibility = Visibility.Collapsed };
-            var moonGlyph = Dropdown.Glyph("", 13, Theme.Secondary);
+            var moonGlyph = Dropdown.Glyph("\uE708", 13, Theme.Secondary);
             var moonLeft = Dropdown.Text("", 11, Theme.Secondary, false);
             moonLeft.VerticalAlignment = VerticalAlignment.Center;
             moonLeft.Margin = new Thickness(0, 0, 4, 1);
@@ -1402,11 +2198,46 @@ namespace Glass
                 TextTrimming = TextTrimming.CharacterEllipsis, Height = 42, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed, Background = Brushes.Transparent };
             lyric.MouseRightButtonUp += (s, e) => { e.Handled = true; LyricReel.Timing(lyric); };
             col.Children.Add(lyric);
+            // No source (nor your folder) has lyrics: said so, with a web search (the browser opens only when pressed) and "Add lyrics…"
+            var none = new StackPanel { Margin = new Thickness(0, 12, 0, 0), Visibility = Visibility.Collapsed };
+            none.Children.Add(new TextBlock { Text = "No lyrics found", FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Secondary, Margin = new Thickness(0, 0, 0, 7) });
+            var noneRow = new StackPanel { Orientation = Orientation.Horizontal };
+            noneRow.Children.Add(Pill("Search the web", () =>
+            {
+                if (Media.Title != null) Catalog.Open("https://www.google.com/search?q=" + Uri.EscapeDataString(((Media.Artist ?? "") + " " + LyricSources.Bare(Media.Title) + " lyrics").Trim()));
+            }));
+            noneRow.Children.Add(Pill("Add lyrics\u2026", () => { Collapse(); LyricsAdd.Ask(); }));
+            ((FrameworkElement)noneRow.Children[0]).Margin = new Thickness(0);
+            none.Children.Add(noneRow);
+            col.Children.Add(none);
             ImageSource shownArt = null;
             string shownApp = "", shownLine = null;
             Color[] shownColors = null;
             bool colorsRead = false;
             int lineAt = -2;
+            // Under the line: "Not synced" for plain words spread over the song (or the nudge in use), and on hover the nudge itself,
+            // kept per song and for any source: -0.5 s (lyrics are early), +0.5 s (late), Reset
+            var timing = new DockPanel { Margin = new Thickness(0, 4, 0, 0), Visibility = Visibility.Collapsed, Background = Brushes.Transparent };
+            var nudges = new StackPanel { Orientation = Orientation.Horizontal, Opacity = 0 };
+            Func<string, string, double, TextBlock> tiny = (label, tip, by) =>
+            {
+                var t = new TextBlock { Text = label, FontFamily = Theme.Text, FontSize = 11.5, Foreground = Theme.Secondary, Margin = new Thickness(12, 0, 0, 0), Cursor = Cursors.Hand, ToolTip = tip, Background = Brushes.Transparent };
+                t.MouseEnter += (s, e) => t.Foreground = Theme.Primary;
+                t.MouseLeave += (s, e) => t.Foreground = Theme.Secondary;
+                t.MouseLeftButtonUp += (s, e) => { e.Handled = true; Lyrics.Nudge(by); lineAt = -2; };
+                return t;
+            };
+            nudges.Children.Add(tiny("\u22120.5 s", "Lyrics are early: show them 0.5 s later", -0.5));
+            nudges.Children.Add(tiny("+0.5 s", "Lyrics are late: show them 0.5 s sooner", 0.5));
+            TextBlock reset = tiny("Reset", "Timing as published", 0);
+            nudges.Children.Add(reset);
+            DockPanel.SetDock(nudges, System.Windows.Controls.Dock.Right);
+            timing.Children.Add(nudges);
+            var syncNote = new TextBlock { FontFamily = Theme.Text, FontSize = 11.5, Foreground = Theme.Secondary, TextTrimming = TextTrimming.CharacterEllipsis };
+            timing.Children.Add(syncNote);
+            MouseEventHandler hover = (s, e) => GlassWindow.Fade(nudges, lyric.IsMouseOver || timing.IsMouseOver ? 1 : 0, 160);
+            lyric.MouseEnter += hover; lyric.MouseLeave += hover; timing.MouseEnter += hover; timing.MouseLeave += hover;
+            col.Children.Insert(col.Children.IndexOf(lyric) + 1, timing);
             refresh = () =>
             {
                 if (Media.App != shownApp)
@@ -1428,7 +2259,7 @@ namespace Glass
                     ArtColors.Tint(artWash, Corner, 1.6); // the card's gradient: the cover's two colours (none for a grey cover)
                     Motion.Tint(accent, cc != null ? cc[0] : ((SolidColorBrush)Theme.Accent).Color, "island", 500);
                 }
-                playGlyph.Text = Media.Playing ? "" : "";
+                playGlyph.Text = Media.Playing ? "\uE769" : "\uE768";
                 shuffle.Visibility = Media.Shuffle == null ? Visibility.Hidden : Visibility.Visible; // (hidden, not gone: the play button stays centred)
                 ((TextBlock)shuffle.Child).Foreground = Media.Shuffle == true ? accent : Theme.Secondary;
                 int sl = SleepTimer.MinutesLeft();
@@ -1444,7 +2275,15 @@ namespace Glass
                 List<Lyrics.Line> l = Lyrics.Current;
                 Visibility lv = l == null ? Visibility.Collapsed : Visibility.Visible;
                 if (lyric.Visibility != lv) lyric.Visibility = lv;
+                Visibility nv = l == null && Lyrics.Missing && Settings.On("lyrics", true) ? Visibility.Visible : Visibility.Collapsed;
+                if (none.Visibility != nv) none.Visibility = nv;
+                if (timing.Visibility != lv) timing.Visibility = lv;
                 if (l == null) { lineAt = -2; return; }
+                double off = Lyrics.Offset.TotalSeconds;
+                string note = l[0].Guessed ? "Not synced \u00B7 timing guessed" : off != 0 ? "Timing " + off.ToString("+0.0;-0.0", CultureInfo.InvariantCulture) + " s" : "";
+                if (syncNote.Text != note) syncNote.Text = note;
+                Visibility rv = off != 0 ? Visibility.Visible : Visibility.Collapsed;
+                if (reset.Visibility != rv) reset.Visibility = rv;
                 TimeSpan t = Media.Position + Lyrics.Offset + TimeSpan.FromMilliseconds(250); // a hair early reads better
                 int i = Lyrics.At(l, t);
                 string text = i >= 0 ? l[i].Text : "";
@@ -1457,7 +2296,7 @@ namespace Glass
                 if (text.Length > 0)
                 {
                     TimeSpan end = i + 1 < l.Count ? l[i + 1].At : l[i].At + TimeSpan.FromSeconds(5);
-                    LyricReel.Words(lyric, text, (t - l[i].At).TotalSeconds / Math.Max(0.3, Math.Min((end - l[i].At).TotalSeconds, 0.9 + 0.075 * text.Length)));
+                    LyricReel.Words(lyric, text, Lyrics.Frac(l[i], t, end)); // (its word stamps when the LRC has them)
                 }
             };
             return col;
@@ -1474,6 +2313,7 @@ namespace Glass
             var pause = Pill("", () => Countdown.Pause(!Countdown.Paused));
             row.Children.Add(pause);
             row.Children.Add(Pill("+1 min", () => Countdown.Add(TimeSpan.FromMinutes(1))));
+            row.Children.Add(Pill("+5 min", () => Countdown.Add(TimeSpan.FromMinutes(5))));
             row.Children.Add(Pill("Stop", () => { Countdown.Cancel(); Collapse(); }));
             col.Children.Add(row);
             refresh = () =>
@@ -1495,9 +2335,21 @@ namespace Glass
             var bar = Progress();
             col.Children.Add(bar.Item1);
             var link = Pill("Battery settings", () => { Collapse(); Catalog.Open("ms-settings:batterysaver"); });
-            link.HorizontalAlignment = HorizontalAlignment.Left;
-            link.Margin = new Thickness(-6, 8, 0, 0);
-            col.Children.Add(link);
+            var row = Buttons();
+            row.Children.Add(link);
+            // low battery: G-Helper's "Max Battery" mode, when it has one and it isn't on already (through ModePicker, like the menu)
+            if (kindShown == "battery")
+            {
+                int active;
+                string exe = StatusMenus.PowerTarget(out active);
+                foreach (KeyValuePair<string, int> m in StatusMenus.PowerModes())
+                    if (m.Key == "Max Battery" && m.Value != active && exe != null && File.Exists(exe))
+                    {
+                        int slot = m.Value;
+                        row.Children.Insert(0, Pill("Max Battery", () => { StatusMenus.SetPowerMode(exe, slot); Collapse(); }, Theme.Accent));
+                    }
+            }
+            col.Children.Add(row);
             refresh = () =>
             {
                 var ps = System.Windows.Forms.SystemInformation.PowerStatus;
@@ -1567,7 +2419,7 @@ namespace Glass
         UIElement CalendarCard()
         {
             var col = new StackPanel();
-            Calendar.Event ev = Calendar.Next;
+            Calendar.Event ev = NowBar.Meeting();
             var title = Dropdown.Text("", 15, Theme.Primary, true);
             title.TextWrapping = TextWrapping.Wrap;
             title.MaxHeight = 40;
@@ -1589,11 +2441,12 @@ namespace Glass
                 ((TextBlock)join.Child).Foreground = Brushes.White;
                 row.Children.Add(join);
             }
+            row.Children.Add(Pill("Snooze 5 min", () => { bar.Snooze(Calendar.Next); Collapse(); }));
             row.Children.Add(Pill("Dismiss", () => { Calendar.Event now = Calendar.Next; if (now != null) Calendar.Dismiss(now); bar.Update(); Collapse(); }));
             col.Children.Add(row);
             refresh = () =>
             {
-                Calendar.Event e = Calendar.Next;
+                Calendar.Event e = NowBar.Meeting();
                 if (e == null) return;
                 title.Text = e.Title;
                 when.Text = e.Start.ToString("t", CultureInfo.CurrentCulture) + " – " + e.End.ToString("t", CultureInfo.CurrentCulture) + "  ·  " + Calendar.When(e);
@@ -1710,6 +2563,22 @@ namespace Glass
                 string m = Calls.MicMuted ? "Unmute mic" : "Mute mic";
                 if (((TextBlock)mute.Child).Text != m) ((TextBlock)mute.Child).Text = m;
             };
+            return col;
+        }
+
+        // ShareX's recording: the time, Stop, its folder (file size, pause and the mic level: ShareX doesn't tell them)
+        UIElement RecordingCard()
+        {
+            var col = new StackPanel();
+            col.Children.Add(Dropdown.Text("Screen recording", 14, Theme.Primary, true));
+            var big = Big(36);
+            col.Children.Add(big);
+            var row = Buttons();
+            row.Children.Add(Pill("Stop", () => { ShareX.StopRecording(); Collapse(); }, Theme.Accent));
+            row.Children.Add(Pill("Open folder", () => { Collapse(); string d = ShareX.OutputFolder(); if (d != null) Catalog.Open(d); }));
+            col.Children.Add(row);
+            DateTime from = DateTime.UtcNow;
+            refresh = () => { big.Text = ShareX.Recording ? Countdown.Text(DateTime.UtcNow - bar.RecordingSince(from)) : "Saved"; };
             return col;
         }
 
@@ -1919,6 +2788,20 @@ namespace Glass
         readonly int maxFps; // (its own cap; Settings > Animations "Live animations" 15 / 30 caps it too)
         int ticks, rate;
         public bool OnDesktop; // a desktop widget: also rests while windows cover it
+        // Every bar's colour when there are no album colours (the islands with no cover: green), else null: the ink
+        public Color? Fallback { get { return fallback; } set { if (fallback != value) { fallback = value; InvalidateVisual(); } } }
+        Color? fallback;
+        public bool? LightBg; // on the islands: the album colours toned for their pill (true: the white pills), the bar's ink for a grey cover; null: the theme's
+        // The bar's off-screen pictures (Media.Pretend): each bar's height (0..1) instead of the sound, as the mock shows them
+        // Setting it redraws every Bars at once: off screen no frame ticks, so a drawing made before it was set would stay flat
+        internal static double[] PretendLevels
+        {
+            get { return pretendLevels; }
+            set { pretendLevels = value; foreach (WeakReference w in made) { var b = w.Target as Bars; if (b != null) b.InvalidateVisual(); } }
+        }
+        static double[] pretendLevels;
+        static readonly List<WeakReference> made = new List<WeakReference>(); // (every Bars, for that redraw; UI thread only)
+        Color[] Colours() { return LightBg == null ? ArtColors.Get() : ArtColors.Toned(LightBg.Value); }
 
         // fps: how often the bars redraw. Bars inside a see-through glass window (widget, card) cost far more per frame
         // than in the plain menu bar (Windows copies the whole window through the CPU each time), so those use fewer
@@ -1926,6 +2809,7 @@ namespace Glass
         {
             n = count;
             shown = new double[count];
+            made.RemoveAll(w => !w.IsAlive); made.Add(new WeakReference(this));
             maxFps = fps;
             Pace();
             frames.Interval = every;
@@ -1944,7 +2828,7 @@ namespace Glass
         void Watch()
         {
             Pace();
-            if (ArtColors.Get() != usedColors) InvalidateVisual(); // a new song's colours, even while the bars rest
+            if (Colours() != usedColors) InvalidateVisual(); // a new song's colours, even while the bars rest
             bool playing = IsVisible && Media.Playing;
             bool want = playing && Motion.On("now_bars") && (Spectrum.Allowed || Motion.Rich("now_bars")) && Spectrum.ScreenIsOn
                 && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront() && !Covered();
@@ -1994,8 +2878,8 @@ namespace Glass
 
         protected override void OnRender(DrawingContext dc)
         {
-            Color[] c = ArtColors.Get();
-            Color ink = ((SolidColorBrush)Theme.Primary).Color;
+            Color[] c = Colours();
+            Color ink = fallback ?? ((SolidColorBrush)(LightBg == null ? Theme.Primary : Theme.BarInk)).Color;
             if (fills == null || c != usedColors || (c == null && ink != usedInk))
             {
                 // each bar's own brush, faded to the new song's colours (white for a grey cover): a song change glides
@@ -2012,13 +2896,70 @@ namespace Glass
             double w = ActualWidth, h = ActualHeight, gap = Math.Max(1.5, w / n * 0.32), bw = (w - gap * (n - 1)) / n;
             for (int i = 0; i < n; i++)
             {
-                double bh = Math.Max(bw, h * (0.15 + 0.85 * Math.Sqrt(Math.Max(0, shown[i])))); // sqrt: quieter parts still visible
+                double lv = Media.Pretend && PretendLevels != null ? PretendLevels[i % PretendLevels.Length] : shown[i];
+                double bh = Math.Max(bw, h * (0.15 + 0.85 * Math.Sqrt(Math.Max(0, lv)))); // sqrt: quieter parts still visible
                 dc.DrawRoundedRectangle(fills[i], null, new Rect(i * (bw + gap), (h - bh) / 2, bw, bh), bw / 2, bw / 2);
             }
         }
     }
 
     // ---------------------------------------------------------------- lyrics (the player card, the Now Playing widget)
+
+    // "Add lyrics…" (the music card, when none were found): paste the words (or LRC) or pick a .lrc / .txt; saved as
+    // "Artist - Title" in your lyrics folder, then the song is looked up again (your folder comes first)
+    public class LyricsAdd : GlassWindow
+    {
+        public static void Ask()
+        {
+            if (!Media.Has || string.IsNullOrEmpty(Media.Title)) return;
+            new LyricsAdd(Media.Title, Media.Artist ?? "").Show();
+        }
+
+        LyricsAdd(string title, string artist)
+        {
+            Topmost = true;
+            GlassWidth = 440;
+            SizeToContent = SizeToContent.Height;
+            Milk = -0.12;
+            Soften = 8;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            var col = new StackPanel { Margin = new Thickness(20, 16, 20, 18) };
+            col.Children.Add(new TextBlock { Text = "Add lyrics", FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary });
+            col.Children.Add(new TextBlock { Text = (artist.Length > 0 ? artist + " \u2013 " : "") + title, FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary,
+                TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 10) });
+            var box = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 220, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                FontFamily = Theme.Text, FontSize = 13, Foreground = Theme.Primary, CaretBrush = Theme.Primary, Background = Theme.Fill, BorderBrush = Theme.Faint, Padding = new Thickness(8, 5, 8, 6) };
+            col.Children.Add(box);
+            var hint = new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 8, 0, 12), TextWrapping = TextWrapping.Wrap,
+                Text = "Paste the words, or LRC with [mm:ss.xx] times. Saved in your lyrics folder (" + LyricSources.Folder() + ")." };
+            col.Children.Add(hint);
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            buttons.Children.Add(Button("Choose a file\u2026", false, () =>
+            {
+                var pick = new Microsoft.Win32.OpenFileDialog { Filter = "Lyrics (*.lrc;*.txt)|*.lrc;*.txt", Title = "Lyrics for this song" };
+                if (pick.ShowDialog(this) == true) box.Text = File.ReadAllText(pick.FileName);
+            }));
+            buttons.Children.Add(Button("Cancel", false, Close));
+            buttons.Children.Add(Button("Save", true, () =>
+            {
+                if (box.Text.Trim().Length == 0) { hint.Text = "Paste the lyrics first (or choose a file)."; return; }
+                try { LyricSources.Save(title, artist, box.Text); Lyrics.Again(); Close(); }
+                catch (Exception e) { Log.Write("lyrics add: " + e.GetType().Name); hint.Text = "Couldn't save there: " + e.Message; } // (the message names the file: on screen only)
+            }));
+            col.Children.Add(buttons);
+            Root.Children.Add(col);
+            Loaded += (s, e) => { Native.TakeForeground(Handle); Activate(); Keyboard.Focus(box); SpringIn(0.95); };
+            PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
+        }
+
+        static Border Button(string label, bool main, Action run)
+        {
+            var b = Theme.Hover(new Border { Padding = new Thickness(14, 5, 14, 6), Margin = new Thickness(8, 0, 0, 0), CornerRadius = new CornerRadius(13), Cursor = Cursors.Hand,
+                Child = Dropdown.Text(label, 12.5, main ? Brushes.White : Theme.Primary, true) }, main ? Theme.Accent : Theme.Fill);
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; try { run(); } catch (Exception ex) { Log.Write("lyrics card: " + ex.GetType().Name); } }; // (never the file or song)
+            return b;
+        }
+    }
 
     public static class LyricReel
     {
@@ -2083,6 +3024,53 @@ namespace Glass
                 try { pair = From(b, forLight); } catch (Exception e) { Log.Write("album colours: " + e.Message); }
             return pair;
         }
+
+        // The pair toned for a dark background whatever the theme (the charcoal islands): every hue brought to full brightness,
+        // so a dark cover's colours still read. Media.Pretend (the bar's off-screen pictures) gives Pretend instead.
+        internal static Color[] Pretend;
+        static ImageSource darkFor;
+        static bool darkRead, darkLight;
+        static Color[] dark;
+        // (light: toned for a white pill instead, as Get does in the light theme)
+        public static Color[] Toned(bool light)
+        {
+            if (Media.Pretend) return Pretend;
+            if (light == Theme.Light) return Get();
+            if (darkRead && Media.Art == darkFor && light == darkLight) return dark;
+            darkRead = true; darkFor = Media.Art; darkLight = light; dark = null;
+            var b = darkFor as BitmapSource;
+            if (b != null && b.PixelWidth > 0)
+                try { dark = From(b, light); } catch (Exception e) { Log.Write("album colours: " + e.Message); }
+            return dark;
+        }
+
+        // Dark and grey covers: a navy cover gives colours that read on the islands' charcoal (3:1 or more), a grey one none
+        internal static string DarkCheck()
+        {
+            Func<byte, byte, byte, BitmapSource> plain = (r, g, b) =>
+            {
+                var px = new byte[24 * 24 * 4];
+                for (int i = 0; i < px.Length; i += 4) { px[i] = b; px[i + 1] = g; px[i + 2] = r; px[i + 3] = 255; }
+                return BitmapSource.Create(24, 24, 96, 96, PixelFormats.Bgra32, null, px, 24 * 4);
+            };
+            Func<Color, double> lum = c => 0.2126 * Lin(c.R) + 0.7152 * Lin(c.G) + 0.0722 * Lin(c.B);
+            double bg = lum(Color.FromRgb(0x1C, 0x1C, 0x1E));
+            Color[] navy = From(plain(0x10, 0x1C, 0x50), false), maroon = From(plain(0x40, 0x08, 0x10), false);
+            bool ok = navy != null && maroon != null && navy.Concat(maroon).All(c => (lum(c) + 0.05) / (bg + 0.05) >= 3) && From(plain(0x30, 0x30, 0x30), false) == null;
+            // and on the "light" look's white pills: the deeper tones
+            ok &= From(plain(0x10, 0x1C, 0x50), true).Concat(From(plain(0x40, 0x08, 0x10), true)).All(c => 1.05 / (lum(c) + 0.05) >= 3);
+            // the song pill's tint, every hue: the soft white title reads on it (4.5:1), and dark text on the "light" look's pale wash
+            double ink = Lum(Color.FromRgb(205, 205, 208)), dark = Lum(Color.FromRgb(28, 28, 30));
+            for (int hue = 0; hue < 360; hue += 15)
+            {
+                Color t = NowBar.AlbumTone(new[] { Tone(hue, false), Tone(hue, false) }, false).Value, l = NowBar.AlbumTone(new[] { Tone(hue, false), Tone(hue, false) }, true).Value;
+                ok &= (ink + 0.05) / (Lum(t) + 0.05) >= 4.5 && (Lum(l) + 0.05) / (dark + 0.05) >= 4.5 && Lum(t) > dark; // (and still a colour, not black)
+            }
+            ok &= NowBar.AlbumTone(null, false) == null;
+            return (ok ? "PASS" : "FAIL") + " album colours (a dark cover's colours read on the islands' charcoal and on the white pills, a grey cover gives none; the song pill's tint reads under its title)";
+        }
+        internal static double Lum(Color c) { return 0.2126 * Lin(c.R) + 0.7152 * Lin(c.G) + 0.0722 * Lin(c.B); }
+        static double Lin(byte v) { double c = v / 255.0; return c <= 0.03928 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4); }
 
         public static Color[] From(BitmapSource art, bool light)
         {

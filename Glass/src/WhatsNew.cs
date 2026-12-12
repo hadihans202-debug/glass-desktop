@@ -24,7 +24,7 @@ namespace Glass
     {
         // ---------------------------------------------------------- this build (filled in at install time)
 
-        public const string Build = "b30";
+        public const string Build = "b31";
 
         class Light { public string Glyph, Title, Text, Button; public Color Tint; public Action Run; }
 
@@ -32,32 +32,32 @@ namespace Glass
         {
             return new[]
             {
-                new Light { Glyph = "", Tint = Color.FromRgb(10, 132, 255), Title = "A calmer Dock", Button = "Show me",
-                    Text = "Softer magnify, badges with counts, Alt over an app shows its windows", Run = () => SettingsWindow.Open("Dock") },
-                new Light { Glyph = "", Tint = Color.FromRgb(191, 90, 242), Title = "Glass desktop menu", Button = "Try it",
-                    Text = "Right-click the empty desktop: New Folder, Paste, wallpaper", Run = DesktopMenu.Demo },
-                new Light { Glyph = "", Tint = Color.FromRgb(48, 209, 88), Title = "Undo, right there", Button = "Show me",
-                    Text = "Move something to the Trash and a small pill offers Undo", Run = () => Confirmations.Show("demo", "", 1, n => "Moved 1 item to the Trash (example)", () => { }) },
+                new Light { Glyph = "", Tint = Color.FromRgb(10, 132, 255), Title = "A new menu bar", Button = "Show me",
+                    Text = "Floating pills, six looks, your own icons and clock, a 5-bar battery", Run = () => SettingsWindow.Open("Menu Bar") },
+                new Light { Glyph = "", Tint = Color.FromRgb(255, 159, 10), Title = "Colourful live activities", Button = "Show me",
+                    Text = "Each activity glows in its own colour; two at once split into bubbles", Run = () => SettingsWindow.Open("Live Activities") },
+                new Light { Glyph = "", Tint = Color.FromRgb(48, 209, 88), Title = "Your own lyrics", Button = "Set up",
+                    Text = "Add a lyrics folder, script or server, synced to the song", Run = () => SettingsWindow.Open("Live Activities") },
             };
         }
 
         static readonly string[] New =
         {
-            "Dock: softer magnify, notification counts on icons, a puff when you drag an icon off",
-            "Dock: Alt over an open app shows its window previews",
-            "Right-click menus redesigned: a header, quick buttons, Options in a submenu",
-            "Glass desktop menu (Shift+right-click still gives Windows' menu)",
-            "Confirmation pills with Undo for the Trash; repeats merge into one",
-            "Open at Login is made as you, not as admin",
+            "Menu bar: floating pills like the mock, with Light, Outlined, Bubbles, Album and No-background looks",
+            "Menu bar: choose each icon's style and every part of the date and time",
+            "Song pill: album cover, title and an equaliser in the album's colours",
+            "Live activities: calls with voice levels, timers, recording, downloads, charging, meetings, mic/camera, Focus, game mode",
+            "Lyrics: your own folder, script or server, plus more free sources",
+            "Scroll over the sound icon to change the volume",
         };
 
         static readonly string[] Fixes =
         {
-            "Menus open without a freeze (38 ms of stall down to 7)",
-            "The Dock and widgets no longer stall the screen every few seconds",
-            "Settings: smooth hover and scrolling",
-            "Minimize and restore are quicker",
-            "New files and pasted files on the desktop are owned by you",
+            "Apps grid and Mission Control reopen in milliseconds and no longer pile up memory",
+            "Minimize and restore follow one smooth path, mirrored",
+            "F6 takes a screenshot everywhere again, Chrome included",
+            "The Games key box stays open until you save",
+            "Copied passwords never show on screen",
         };
 
         // ---------------------------------------------------------- when to show

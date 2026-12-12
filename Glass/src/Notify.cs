@@ -162,6 +162,7 @@ namespace Glass
             }
             retries = 0;
             WindowsBanners(false, fresh.Select(x => x.Aumid).Where(id => !string.IsNullOrEmpty(id)).Distinct(StringComparer.OrdinalIgnoreCase));
+            Focus.Count(fresh);
             if (Focus.Held() == null)
                 foreach (Note x in fresh.Where(x => Focus.Allows(x) && !SystemToast(x.Aumid)).Take(3).Reverse()) Banner.Pop(x); // Focus / Do Not Disturb decide; Windows shows its own prompts
         }

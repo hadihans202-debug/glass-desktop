@@ -84,11 +84,14 @@ namespace Glass
                 if (!unread && values.TryGetValue(key, out old) && old == value) return; // (unchanged: no write)
                 values[key] = value;
                 changed[key] = value;
-                if (unread) return;
+                if (unread || NoSave) return;
                 try { values = ReadSettings(FilePath, changed); } catch (Exception) { } // (file busy: what Glass knows)
                 Save(values);
             }
         }
+
+        // In memory only: test pictures change settings without writing the file (MenuBar.BarShots)
+        public static bool NoSave;
 
         // Forgets every setting whose name starts with prefix (back to the defaults)
         public static void Clear(string prefix)
@@ -98,6 +101,7 @@ namespace Glass
                 if (values == null) Reload(3);
                 else if (unread) Reload(1);
                 if (unread) return;
+                if (NoSave) { foreach (string k in values.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList()) { values.Remove(k); changed.Remove(k); } return; }
                 try { values = ReadSettings(FilePath, changed); } catch (Exception) { }
                 foreach (string k in values.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList()) { values.Remove(k); changed.Remove(k); }
                 Save(values);
@@ -655,7 +659,7 @@ namespace Glass
             if (FlatGlass)
             {
                 // Full-screen windows (Apps grid, Mission Control): drawn by the GPU like any window (the CPU drawing 2880x1800 pixels per
-                // scroll / glide frame ran at 6 fps), but they are Closed, not hidden, so the driver's memory for them is let go. No glass
+                // scroll / glide frame ran at 6 fps), but they are kept hidden between openings and Closed after 2 minutes unused, so the driver's memory for them is let go then. No glass
                 // shader and no mouse light over a whole screen: a plain tint over the blurred picture (macOS's Launchpad looks much the same)
                 backdrop.Effect = null;
                 sheen.Visibility = Visibility.Collapsed;
@@ -1655,7 +1659,7 @@ namespace Glass
 
         public static Spotlight Spotlight { get { if (spotlight == null) spotlight = new Spotlight(); return spotlight; } }
         public static Launchpad Launchpad { get { if (launchpad == null) launchpad = new Launchpad(); return launchpad; } }
-        public static void LaunchpadClosed(Launchpad l) { if (launchpad == l) launchpad = null; } // (the Apps grid is closed, not hidden, so its GPU memory goes; the next open makes a new one)
+        public static void LaunchpadClosed(Launchpad l) { if (launchpad == l) launchpad = null; } // (the Apps grid is hidden between openings and closed after 2 minutes unused (or for a game): the next open after that makes a new one)
 
         [STAThread]
         public static void Main(string[] args)

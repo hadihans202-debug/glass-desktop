@@ -153,6 +153,10 @@ namespace Glass
         // only from the start of a recording until it ends
         public static bool Recording { get; private set; }
         public static event Action<bool> RecordingChanged; // UI thread: the Now Bar's red recording activity listens
+        public static DateTime? RecordingSince; // UTC, when ffmpeg started (null when not recording)
+        public static string LastRecording;     // the saved video's full path once found (about 1.5 s after the stop); null while recording. Never log it
+        public static event Action RecordingSaved; // UI thread: LastRecording was just set
+        static DateTime? ffStart;
         static DispatcherTimer poll;
         static DateTime armed;
         static bool seen;
@@ -170,13 +174,20 @@ namespace Glass
 
         static bool Running()
         {
+            ffStart = null;
             try
             {
                 foreach (Process p in Process.GetProcessesByName("ffmpeg"))
-                    using (p) { string path = Native.ProcessPath(p.Id); if (path != null && path.IndexOf("ShareX", StringComparison.OrdinalIgnoreCase) >= 0) return true; }
+                    using (p)
+                    {
+                        string path = Native.ProcessPath(p.Id);
+                        if (path == null || path.IndexOf("ShareX", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        try { DateTime t = p.StartTime.ToUniversalTime(); if (ffStart == null || t < ffStart) ffStart = t; } catch { }
+                        if (ffStart == null) ffStart = DateTime.UtcNow;
+                    }
             }
             catch { }
-            return false;
+            return ffStart != null;
         }
 
         // One poll: ffmpeg seen -> recording; gone after that (or never seen within a minute and a half of the click) -> stop polling
@@ -192,7 +203,16 @@ namespace Glass
             if (!keep) poll.Stop();
             if (now == Recording) return;
             Recording = now;
+            RecordingSince = now ? (ffStart ?? DateTime.UtcNow) : (DateTime?)null;
+            if (now) LastRecording = null;
             if (RecordingChanged != null) RecordingChanged(now);
+        }
+
+        // Screenshot.OnRecordingEnded found the saved video
+        internal static void Saved(string file)
+        {
+            LastRecording = file;
+            if (RecordingSaved != null) RecordingSaved();
         }
 
         // ---- the capture: the toolbar is gone (a full screen or window grab must not show it) before ShareX starts
@@ -215,6 +235,8 @@ namespace Glass
                 || FolderFrom(@"C:\P", "{\"UseCustomScreenshotsPath\": true, \"CustomScreenshotsPath\": \"\"}") != @"C:\P\Screenshots") bad.Add("folder");
             bool keep;
             if (!Next(false, true, 3, out keep) || !keep || Next(true, false, 30, out keep) || keep || Next(false, false, 10, out keep) || !keep || Next(false, false, 100, out keep) || keep) bad.Add("recording polls");
+            int saved = 0; Action on = () => saved++; RecordingSaved += on; Saved("v.mp4"); RecordingSaved -= on; string was = LastRecording; LastRecording = null;
+            if (saved != 1 || was != "v.mp4") bad.Add("recording saved");
             if (InstallCommand != "winget install ShareX.ShareX") bad.Add("install command");
             if (UploadsEveryCapture("{\"AfterCaptureJob\": \"CopyImageToClipboard, SaveImageToFile\"}") || !UploadsEveryCapture("{\"AfterCaptureJob\": \"CopyImageToClipboard, UploadImageToHost\"}")
                 || !UploadsEveryCapture(null) || !UploadsEveryCapture("{}")) bad.Add("upload guard");

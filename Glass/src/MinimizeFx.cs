@@ -198,7 +198,8 @@ namespace Glass
             {
                 from = Turn(a, side); to = Turn(b, side); restoring = restore; done = after;
                 Ms = Motion.Rich("minimize") ? Motion.Ms("minimize", restore ? 270 : 300) : 240;
-                box = Rect.Union(a, b);
+                Rect u = Rect.Union(a, b); // (whole pixels: the host sits at these, and the picture is placed relative to them)
+                box = new Rect(Math.Floor(u.Left), Math.Floor(u.Top), Math.Ceiling(u.Right) - Math.Floor(u.Left), Math.Ceiling(u.Bottom) - Math.Floor(u.Top));
                 IntPtr h = Host();
                 if (h == IntPtr.Zero || Native.DwmRegisterThumbnail(h, source, out thumb) != 0) { End(); return; }
                 Step(0);
@@ -208,10 +209,12 @@ namespace Glass
 
             // Restoring: the picture lands exactly on the window, the window is restored under it, and the picture stays
             // a moment while the window draws (ending at once, or restoring earlier, showed a gap or a double image)
-            TimeSpan? began; // the first frame's time: frames are timed by their own clock (DateTime moves in 15.6 ms steps: the genie juddered)
+            TimeSpan? began; TimeSpan lastFrame = TimeSpan.MinValue; // the first frame's time: frames are timed by their own clock (DateTime moves in 15.6 ms steps: the genie juddered)
             void Frame(object s, EventArgs e)
             {
                 TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
+                if (now == lastFrame) return; // (Rendering can fire twice in one frame: the same picture, no second DWM call)
+                lastFrame = now;
                 if (!began.HasValue) began = now;
                 double t = Math.Min(1, (now - began.Value).TotalMilliseconds / Ms);
                 if (t < 1) { Step(t); return; }
@@ -225,19 +228,12 @@ namespace Glass
                 else if (DateTime.UtcNow >= holdUntil) End();
             }
 
-            // Genie-ish: the window narrows faster than it lowers and its bottom edge rushes to the icon
             void Step(double t)
             {
-                double p = t < 0.5 ? 4 * t * t * t : 1 - Math.Pow(-2 * t + 2, 3) / 2; // ease in-out
-                double pw = restoring ? 1 - Math.Pow(1 - t, 2.2) : Math.Pow(t, 0.7);
-                double ph = restoring ? 1 - Math.Pow(1 - t, 1.6) : Math.Pow(t, 1.25);
-                double w = Lerp(from.Width, to.Width, pw), h = Lerp(from.Height, to.Height, ph);
-                double cx = Lerp(from.Left + from.Width / 2, to.Left + to.Width / 2, p);
-                double bottom = Lerp(from.Bottom, to.Bottom, restoring ? p : Math.Pow(t, 0.8));
-                Rect s = Back(new Rect(cx - w / 2, bottom - h, w, h), side);
-                var r = new RECT { Left = (int)(s.Left - box.Left), Right = (int)(s.Right - box.Left), Top = (int)(s.Top - box.Top), Bottom = (int)(s.Bottom - box.Top) };
-                byte alpha = (byte)(restoring ? Lerp(150, 255, p) : Lerp(255, 110, p));
-                var props = new DWM_THUMBNAIL_PROPERTIES { dwFlags = 0x1 | 0x4 | 0x8 | 0x10, rcDestination = r, opacity = alpha, fVisible = true, fSourceClientAreaOnly = false };
+                // Restoring is the minimize played backwards (as macOS): the same path, from the icon
+                double a; Rect s = Back(Genie(restoring ? to : from, restoring ? from : to, restoring ? 1 - t : t, out a), side);
+                var r = new RECT { Left = (int)Math.Round(s.Left - box.Left), Right = (int)Math.Round(s.Right - box.Left), Top = (int)Math.Round(s.Top - box.Top), Bottom = (int)Math.Round(s.Bottom - box.Top) };
+                var props = new DWM_THUMBNAIL_PROPERTIES { dwFlags = 0x1 | 0x4 | 0x8 | 0x10, rcDestination = r, opacity = (byte)a, fVisible = true, fSourceClientAreaOnly = false };
                 Native.DwmUpdateThumbnailProperties(thumb, ref props);
             }
 
@@ -252,7 +248,47 @@ namespace Glass
                 if (flight == this) flight = null;
             }
 
-            static double Lerp(double a, double b, double t) { return a + (b - a) * t; }
+        }
+
+        // Genie-ish, s = 0 the window .. 1 the icon (dock edge down): it narrows first, then its bottom heads for the
+        // icon, then it flattens, in overlapping stages. Every stage eases in and out, so nothing starts or stops
+        // with a jolt (the old power curves started at full speed: a jump on the first frame); a fade only at the end.
+        internal static Rect Genie(Rect win, Rect icon, double s, out double alpha)
+        {
+            double w = Lerp(win.Width, icon.Width, Stage(s, 0, 0.7)), h = Lerp(win.Height, icon.Height, Stage(s, 0.25, 1));
+            double cx = Lerp(win.Left + win.Width / 2, icon.Left + icon.Width / 2, Stage(s, 0, 0.85));
+            double bottom = Lerp(win.Bottom, icon.Bottom, Stage(s, 0.1, 1));
+            alpha = Lerp(255, 130, Stage(s, 0.55, 1));
+            return new Rect(cx - w / 2, bottom - h, w, h);
+        }
+
+        static double Stage(double s, double a, double b)
+        {
+            double x = Math.Max(0, Math.Min(1, (s - a) / (b - a)));
+            return x < 0.5 ? 4 * x * x * x : 1 - Math.Pow(-2 * x + 2, 3) / 2; // ease in-out
+        }
+
+        static double Lerp(double a, double b, double t) { return a + (b - a) * t; }
+
+        // --desktop check: the path starts on the window, ends on the icon, and no edge moves more between two close
+        // moments than the steepest stage allows (no jumps), for a full-screen window into a dock icon
+        internal static string Check()
+        {
+            Rect win = new Rect(0, 84, 2880, 1716), icon = new Rect(1400, 1700, 96, 96);
+            double a0, a1; Rect r0 = Genie(win, icon, 0, out a0), r1 = Genie(win, icon, 1, out a1);
+            bool ends = r0 == win && r1 == icon && a0 == 255 && Math.Abs(a1 - 130) < 1e-9;
+            double worst = 0, ds = 0.001; Rect prev = r0;
+            for (double s = ds; s <= 1 + 1e-9; s += ds)
+            {
+                double al; Rect r = Genie(win, icon, Math.Min(1, s), out al);
+                worst = Math.Max(worst, Math.Max(Math.Max(Math.Abs(r.Left - prev.Left), Math.Abs(r.Right - prev.Right)), Math.Max(Math.Abs(r.Top - prev.Top), Math.Abs(r.Bottom - prev.Bottom))));
+                prev = r;
+            }
+            // Ease in-out cubic peaks at 3x its stage's average speed; an edge moves with at most two stages at once
+            double side = (win.Width - icon.Width) / 2 / 0.7 + Math.Abs(win.Left + win.Width / 2 - icon.Left - icon.Width / 2) / 0.85;
+            double top = (win.Height - icon.Height) / 0.75 + Math.Abs(win.Bottom - icon.Bottom) / 0.9;
+            double limit = 3 * Math.Max(side, top) * ds * 1.02;
+            return (ends && worst <= limit ? "PASS" : "FAIL") + " minimize genie: starts on the window, ends on the icon, smooth (largest step " + worst.ToString("0.0") + " px per 0.1%, limit " + limit.ToString("0.0") + ")";
         }
     }
 }

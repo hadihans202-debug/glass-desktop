@@ -45,6 +45,10 @@ namespace Glass
             Check();
         }
 
+        // The apps using the mic and the camera now (friendly names, for the Now Bar's dot; shown, never logged), and when that changes
+        public static List<string> MicApps = new List<string>(), CamApps = new List<string>();
+        public static event Action Changed;
+
         static bool again;
         public static void Check()
         {
@@ -62,6 +66,9 @@ namespace Glass
                     if (again) { again = false; Check(); }
                     Show(mic, m, "Microphone");
                     Show(cam, c, "Camera");
+                    bool news = string.Join("|", m) != string.Join("|", MicApps) || string.Join("|", c) != string.Join("|", CamApps);
+                    MicApps = m; CamApps = c;
+                    if (news && Changed != null) Changed();
                     Dots.Visibility = m.Count + c.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
                     Motion.Recheck();
                 }));

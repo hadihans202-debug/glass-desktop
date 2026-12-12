@@ -46,6 +46,8 @@ namespace Glass
         readonly TextBlock empty = new TextBlock { Text = "Nothing here yet", FontFamily = Theme.Text, FontSize = 16, Foreground = Theme.Secondary, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 90, 0, 0), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
         readonly Canvas over = new Canvas { Visibility = Visibility.Collapsed }; // the folder in place, and the picture that follows the mouse in a drag
         readonly DispatcherTimer typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
+        readonly DispatcherTimer idle = new DispatcherTimer { Interval = TimeSpan.FromMinutes(IdleMinutes) }; // hidden this long: closed (see HideAnimated)
+        const int IdleMinutes = 2;
         readonly List<Cell> cells = new List<Cell>();
         readonly Dictionary<string, Cell> byId = new Dictionary<string, Cell>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<Folder, Cell> folderCell = new Dictionary<Folder, Cell>();
@@ -58,13 +60,14 @@ namespace Glass
         string query = "", builtFor;
         bool hiding;
         static bool logged;
+        public static bool Quiet; // the self-check / bench only: opens far off screen and never takes the foreground
 
         public Launchpad()
         {
-            Closed += (s, e) => App.LaunchpadClosed(this);
+            Closed += (s, e) => { idle.Stop(); App.LaunchpadClosed(this); };
             Topmost = true;
             RoundCorners = false;
-            FlatGlass = true; // (a plain tint over the blurred screen, drawn by the GPU; Closed on hide so its graphics memory is let go)
+            FlatGlass = true; // (a plain tint over the blurred screen, drawn by the GPU; Hidden between openings, Closed after IdleMinutes unused so its graphics memory is let go)
             MotionArea = "apps_open";
             AllowsTransparency = false; // full screen anyway; a see-through window this big is copied by the CPU every frame (the lag)
             Milk = -0.18;
@@ -73,7 +76,7 @@ namespace Glass
             Sheet.BorderThickness = new Thickness(0);
             Sheet.CornerRadius = new CornerRadius(0);
             Sheet.Background = Brushes.Transparent; // hit-testing everywhere, so clicking empty space closes
-            Left = 0; Top = 0;
+            Left = Quiet ? -32000 : 0; Top = Quiet ? -32000 : 0; ShowActivated = !Quiet;
             Width = SystemParameters.PrimaryScreenWidth;
             Height = SystemParameters.PrimaryScreenHeight;
             stride = Width;
@@ -97,6 +100,7 @@ namespace Glass
 
             box.TextChanged += (s, e) => { typing.Stop(); typing.Start(); };
             typing.Tick += (s, e) => { typing.Stop(); query = box.Text.Trim(); page = 0; GoTo(0, false); Relayout(true); };
+            idle.Tick += (s, e) => { idle.Stop(); if (IsVisible) return; Close(); TrimSoon(); Rearm(); };
             SetupSwipe();
             PreviewMouseWheel += (s, e) => { Wheel(e.Delta); e.Handled = true; };
             PreviewKeyDown += OnKey;
@@ -164,12 +168,16 @@ namespace Glass
         {
             if (IsVisible && !hiding) { HideAnimated(); return; }
             var clock = System.Diagnostics.Stopwatch.StartNew();
+            idle.Stop();
+            if (!IsVisible && hiding && Stale()) { Close(); App.Launchpad.Toggle(); return; } // (the screen's size or scale changed since: a kept window would keep the old one)
+            if (!IsVisible && hiding) Settle(); // (a window kept from the last opening: what that left half-done is put back)
             hiding = false;
+            Shown = true;
             Catalog.Freshen();
             long t0 = clock.ElapsedMilliseconds, t1, t2, t3, t4;
             if (AppsKey() != builtFor) Build();
             t1 = clock.ElapsedMilliseconds;
-            chip = 0; query = ""; box.Text = ""; page = 0;
+            chip = 0; query = ""; box.Text = ""; typing.Stop(); page = 0; // (typing.Stop: clearing the box starts its pause, and a stale search would lay out again mid-opening)
             GoTo(0, false);
             Relayout(false);
             t2 = clock.ElapsedMilliseconds;
@@ -179,9 +187,7 @@ namespace Glass
             t3 = clock.ElapsedMilliseconds;
             Show();
             long s1 = clock.ElapsedMilliseconds;
-            Native.TakeForeground(Handle);
-            Activate();
-            Keyboard.Focus(box);
+            if (!Quiet) { Native.TakeForeground(Handle); Activate(); Keyboard.Focus(box); }
             t4 = clock.ElapsedMilliseconds;
             SpringIn(1.06);
             if (Motion.Rich("apps_open")) Stagger();
@@ -192,10 +198,10 @@ namespace Glass
         // The picked opening: icons grow 0.6 -> 1 and fade in, 220 ms each, row after row (~30 ms apart), all within 350 ms.
         // Only the first page; a row shares one scale and one fade clock, and lets go of them when done. The fade goes on
         // the pictures, not the tile: a single picture fades as is, a whole tile needed a layer of its own each.
-        int staggerGen;
+        int staggerGen; bool staggerLive;
         void Stagger()
         {
-            int gen = ++staggerGen;
+            int gen = ++staggerGen; staggerLive = true;
             var tiles = shown.Take(perPage).Select(c => c.Body).ToList();
             int rows = (tiles.Count + Cols - 1) / Cols;
             int each = Motion.Ms("apps_open", 220), total = Motion.Ms("apps_open", 350);
@@ -203,6 +209,7 @@ namespace Glass
             for (int r = 0; r < rows; r++)
             {
                 var row = tiles.Skip(r * Cols).Take(Cols).ToList();
+                bool last = r == rows - 1;
                 var begin = TimeSpan.FromMilliseconds(r * gap);
                 var st = new ScaleTransform(0.6, 0.6); // (the base values hold the row back until its turn)
                 var grow = new DoubleAnimation(0.6, 1, TimeSpan.FromMilliseconds(each)) { BeginTime = begin, EasingFunction = Motion.Decelerate };
@@ -215,6 +222,7 @@ namespace Glass
                 fade.Completed += (s, e) =>
                 {
                     if (gen != staggerGen) return; // (opened again meanwhile: the new opening owns the tiles)
+                    if (last) staggerLive = false;
                     foreach (Panel t in row)
                     {
                         t.RenderTransform = null;
@@ -226,12 +234,54 @@ namespace Glass
             }
         }
 
+        // Hidden, not closed, between openings: a new full-screen window for every opening cost 100-1000 ms (its graphics surfaces made
+        // again) and left ~7 MB of the process's memory behind each time (measured over 10 openings); the UI thread also sat in the
+        // driver while one was torn down and the next made. Unused for IdleMinutes it is closed after all (a hidden full-screen window
+        // keeps tens of MB of graphics memory). The working set is trimmed then, not at every close: that made the next opening fault it all back in.
         void HideAnimated()
         {
             if (hiding || !IsVisible) return;
             hiding = true;
-            SpringOut(1.04, () => { Close(); Native.TrimMemory(); Rearm(); }); // (closed, not hidden: a hidden full-screen window kept tens of MB of graphics memory)
+            Shown = false;
+            SpringOut(1.04, () => { Hide(); idle.Start(); TrimSoon(); });
         }
+
+        bool Stale() { return Width != SystemParameters.PrimaryScreenWidth || Height != SystemParameters.PrimaryScreenHeight || Math.Abs(Dpi - ScreenDpi()) > 0.01; }
+        public static double ScreenDpi() { using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96.0; }
+
+        // What a hidden window may have been left in the middle of: a folder, a drag, a swipe, a menu ask, the opening's grow and fade
+        void Settle()
+        {
+            CloseFolder(true);
+            if (dragging) { dragging = false; over.Children.Clear(); over.Visibility = Visibility.Collapsed; ghost = null; }
+            if (pressed != null) { pressed.Plate.Opacity = 1; pressed.Tile.ReleaseMouseCapture(); pressed = null; }
+            Swell(dropOn, false); dropOn = null; swiping = false; swiped = false; menuAsk++; wheelAcc = 0; typing.Stop();
+            if (staggerLive)
+            {
+                staggerGen++; staggerLive = false;
+                foreach (Cell c in cells)
+                {
+                    c.Body.RenderTransform = null;
+                    foreach (UIElement u in c.Body.Children) { u.ApplyAnimationClock(OpacityProperty, null); u.Opacity = 1; }
+                }
+            }
+        }
+
+        // The working set is trimmed once nothing has opened for a while (the Apps grid and Mission Control share this one timer)
+        public static bool Shown; // the Apps grid is on screen
+        static readonly DispatcherTimer trim = MakeTrim();
+        static DispatcherTimer MakeTrim()
+        {
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+            t.Tick += (s, e) =>
+            {
+                t.Stop();
+                if (Shown || MissionControl.Showing || System.Windows.Application.Current.Windows.Cast<Window>().Any(w => w.IsActive)) { t.Start(); return; } // (something of Glass's is in use: a trim now would make it stall; try again in a minute)
+                Native.TrimMemory();
+            };
+            return t;
+        }
+        public static void TrimSoon() { trim.Stop(); trim.Start(); }
 
         // The next opening's window made ahead, when nothing else is going on (the tiles built and the window handle, no graphics
         // memory yet): the first opening was blocked ~600 ms. Once after start, and again a few seconds after each close.
@@ -593,8 +643,15 @@ namespace Glass
         void Click(Cell c)
         {
             if (c.Folder != null) { OpenFolder(c); return; }
+            Launch(c.App);
+        }
+
+        // Launching: the grid goes; for a game it is closed at once, not kept hidden (its graphics memory would stay into the game)
+        void Launch(AppEntry app)
+        {
             HideAnimated();
-            Catalog.Launch(c.App);
+            Catalog.Launch(app);
+            if (!IsVisible && gameIds.Contains(app.Id)) { idle.Stop(); Close(); TrimSoon(); Rearm(); }
         }
 
         void BeginDrag(Cell c)
@@ -706,7 +763,7 @@ namespace Glass
                 t.Children.Add(im);
                 var name = Label(app.Name); name.Margin = new Thickness(6, 72, 6, 0);
                 t.Children.Add(name);
-                t.MouseLeftButtonUp += (s, e) => { e.Handled = true; HideAnimated(); Catalog.Launch(app); };
+                t.MouseLeftButtonUp += (s, e) => { e.Handled = true; Launch(app); };
                 t.MouseRightButtonUp += (s, e) => { e.Handled = true; AppMenuFor(app, t, c.Folder); };
                 wrap.Children.Add(t);
             }
@@ -834,7 +891,45 @@ namespace Glass
             var seen = new Dictionary<string, int> { { IdHash("new"), Today - 2 }, { IdHash("old"), Today - 9 }, { IdHash("first"), 0 } };
             bool ok = f.Count == 2 && f[0].Name == "Office" && f[0].Apps.Count == 2 && f[1].Name == "Adobe" && f[1].Apps.Count == 3
                 && IsNew(app("new"), seen) && !IsNew(app("old"), seen) && !IsNew(app("first"), seen) && !IsNew(app("never seen"), seen);
-            return (ok ? "PASS" : "FAIL") + " Apps grid check (Office and shared-name folders, new-app dot)";
+            string why = ok && App.Wpf != null ? Cycles() : null; // (only where the app is running: the bench without one skips it)
+            return (ok && why == null ? "PASS" : "FAIL " + why) + " Apps grid check (Office and shared-name folders, new-app dot, ten openings reuse one window)";
+        }
+
+        // Ten openings and closings, far off screen: still the one window (no new one per opening, none left behind), the same tiles, and
+        // nothing left open. null = fine, otherwise what went wrong. (Before the window was kept: a new one every opening, ~7 MB of memory each.)
+        static string Cycles()
+        {
+            bool quiet = Quiet, used = GpuMemory.Used; Quiet = true;
+            Launchpad w = null;
+            int before = System.Windows.Application.Current.Windows.OfType<Launchpad>().Count(); // (all of them, the real one included)
+            try
+            {
+                w = new Launchpad();
+                int tiles = -1;
+                for (int i = 0; i < 10; i++)
+                {
+                    w.Toggle();
+                    if (!w.IsVisible || !Shown) return "opening " + i + " didn't show";
+                    if (w.folderOpen || w.box.Text.Length > 0 || w.query.Length > 0 || w.typing.IsEnabled) return "opening " + i + " came back with the last one's folder or search";
+                    if (tiles < 0) tiles = w.cells.Count; else if (w.cells.Count != tiles) return "the tiles were built again";
+                    if (i % 3 == 1) // (left half done: a folder open, something typed)
+                    {
+                        Cell f = w.cells.FirstOrDefault(c => c.Folder != null);
+                        if (f != null) w.OpenFolder(f);
+                        w.box.Text = "zz";
+                    }
+                    w.HideAnimated();
+                    if (w.IsVisible || Shown || !w.idle.IsEnabled) return "closing " + i + " didn't hide it";
+                }
+                int n = System.Windows.Application.Current.Windows.OfType<Launchpad>().Count();
+                return n == before + 1 ? null : "the window count went " + before + " -> " + n + " (one expected)";
+            }
+            catch (Exception e) { return e.GetType().Name; }
+            finally
+            {
+                Quiet = quiet; GpuMemory.Used = used; Shown = false;
+                if (w != null) { try { w.Close(); } catch { } }
+            }
         }
 
         static bool IsNew(AppEntry a, Dictionary<string, int> seen)

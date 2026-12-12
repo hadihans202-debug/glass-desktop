@@ -1612,9 +1612,11 @@ namespace Glass
             return null;
         }
 
-        public static string PowerMode()
+        public static string PowerMode() { return ModeName(Charge.GHelper("performance_mode")); }
+
+        public static string ModeName(int mode)
         {
-            switch (Charge.GHelper("performance_mode"))
+            switch (mode)
             {
                 case -1: return null;
                 case 0: return "Gaming";

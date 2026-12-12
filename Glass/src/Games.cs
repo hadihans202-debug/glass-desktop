@@ -725,6 +725,7 @@ namespace Glass
                 && !ParseRestore("", out rk, out rr, out rp) && !ParseRestore("a,x,1", out rk, out rr, out rp) && !ParseRestore("a,-1,1", out rk, out rr, out rp) && !ParseRestore("a,1,2|b,1,2", out rk, out rr, out rp);
             ok &= RestoreStep(-1, 0, false) == "wait" && RestoreStep(0, 0, true) == "wait" && RestoreStep(0, 0, false) == "restore" && RestoreStep(2, 0, false) == "stop" && RestoreStep(2, 0, true) == "stop";
             ok &= PlanReady(0, 1, 0) && !PlanReady(0, 0, 0) && PlanReady(2, 0, 2) && !PlanReady(1, 1, 0);
+            ok &= KeyBox.Check();
             ok &= SteamRun("12", "-windowed -w 1") == "steam://run/12//-windowed%20-w%201/";
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), win = Environment.GetFolderPath(Environment.SpecialFolder.Windows), dl = DownloadsDir();
             ok &= TooBroad(dl) && TooBroad(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)) && TooBroad(Path.Combine(win, "System32")) && TooBroad(home) && TooBroad(Path.GetPathRoot(win)) && !TooBroad(Path.Combine(dl, "SomeGame"));
@@ -860,6 +861,7 @@ namespace Glass
                     {
                         StatusMenus.SetPowerMode(exe, plan);
                         restore = now;
+                        GameSession.PlanSwitched(StatusMenus.ModeName(plan));
                         SaveRestore(g.Key, restore, plan); // (GpuMemory restarts Glass when a fullscreen game starts: the way back must outlive the watcher)
                         for (int i = 0; i < 32 && !PlanReady(Charge.GHelper("performance_mode"), Charge.GHelper("gpu_mode"), plan); i++) Thread.Sleep(250); // (the game starts on the new plan, not before it)
                     }
@@ -905,7 +907,8 @@ namespace Glass
             for (int i = 0; i < 1080; i++)
             {
                 string step = RestoreStep(Charge.GHelper("performance_mode"), plan, Glass.Focus.GameInSession());
-                if (step == "restore") StatusMenus.SetPowerMode(exe, restore);
+                if (step == "restore") { StatusMenus.SetPowerMode(exe, restore); GameSession.PlanRestored(StatusMenus.ModeName(restore)); }
+                if (step == "stop") GameSession.PlanRestored(null); // (the owner chose another mode: no "Game mode" left on the Now Bar, and no "Back to")
                 if (step != "wait") { ClearRestore(key); return; }
                 Thread.Sleep(10000);
             }
@@ -1486,12 +1489,14 @@ namespace Glass
         // The owner's own free key from steamgriddb.com (Preferences > API): kept in Windows Credential Manager, never in the settings file or the log
         void AskKey()
         {
-            var ask = new TextPrompt("SteamGridDB key",
-                "Free: steamgriddb.com → Preferences → API. Games with no cover get one from there; only the game's name goes out. The key is kept in Windows Credential Manager. Enter saves, Esc cancels.",
+            // Its own window, not a TextPrompt: that one closes the moment it loses focus, and getting the key means going to steamgriddb.com in a browser and coming back
+            var ask = new KeyBox("SteamGridDB key",
+                "Free: steamgriddb.com → Preferences → API. Games with no cover get one from there; only the game's name goes out. The key is kept in Windows Credential Manager, not in Glass's settings.",
                 key =>
                 {
-                    if (!GameLib.SaveCoverKey(key.Trim())) Log.Write("game cover key: Windows refused to keep it");
-                    else Rescan(false, true);
+                    if (!GameLib.SaveCoverKey(key)) { Log.Write("game cover key: Windows refused to keep it"); return "Windows refused to keep the key. It is not saved."; }
+                    Rescan(false, true); // (the covers start coming at once)
+                    return null;
                 });
             ask.Closed += (s, e) => { dialog = false; if (IsVisible && !hiding) { Native.TakeForeground(Handle); Activate(); } };
             ask.Show();
@@ -1728,6 +1733,117 @@ namespace Glass
             if (full && n == "") n = GameLib.GuessName(p);
             save(p, n, c, args.Text.Trim());
             Close();
+        }
+    }
+    // A box for one secret line (the SteamGridDB key): takes the keyboard and stays until Save (or Enter) or Cancel (or Esc). Nothing closes it when the focus moves,
+    // because getting the key means a trip to a browser. save returns null when it kept the key, else a message that is shown and the box stays
+    public class KeyBox : GlassWindow
+    {
+        readonly TextBox box = new TextBox();
+        readonly TextBlock note = new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = Brushes.IndianRed, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
+        readonly Func<string, string> save;
+        internal bool Done;
+
+        public KeyBox(string title, string hint, Func<string, string> save)
+        {
+            this.save = save;
+            Topmost = true;
+            GlassWidth = 400;
+            SizeToContent = SizeToContent.Height;
+            Milk = -0.12;
+            Soften = 8;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            var col = new StackPanel { Margin = new Thickness(20, 16, 20, 18) };
+            col.Children.Add(new TextBlock { Text = title, FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, Margin = new Thickness(0, 0, 0, 10) });
+            box.FontFamily = Theme.Text; box.FontSize = 15; box.Foreground = Theme.Primary; box.CaretBrush = Theme.Primary;
+            box.Background = Theme.Fill; box.BorderBrush = Theme.Faint; box.Padding = new Thickness(8, 5, 8, 6);
+            box.TextChanged += (s, e) => note.Visibility = Visibility.Collapsed;
+            col.Children.Add(box);
+            col.Children.Add(new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 8, 0, 0), TextWrapping = TextWrapping.Wrap, Text = hint });
+            col.Children.Add(note);
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
+            buttons.Children.Add(Btn("Cancel", false, Cancel));
+            buttons.Children.Add(Btn("Save", true, Submit));
+            col.Children.Add(buttons);
+            Root.Children.Add(col);
+            Loaded += (s, e) =>
+            {
+                Native.TakeForeground(Handle); // Alt tap: a click on a widget (or a menu closing) doesn't make Glass the front app
+                Activate();
+                Keyboard.Focus(box);
+                SpringIn(0.95);
+                int tries = 0; // (the menu that opened this hands the focus back as it closes: asked again a few times until it sticks)
+                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+                t.Tick += (s2, e2) => { if (Done || IsActive || ++tries > 4) { t.Stop(); return; } Native.TakeForeground(Handle); Activate(); Keyboard.Focus(box); };
+                t.Start();
+            };
+            PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape) { e.Handled = true; Cancel(); }
+                else if (e.Key == Key.Enter) { e.Handled = true; Submit(); }
+            };
+        }
+
+        static Border Btn(string text, bool primary, Action click)
+        {
+            var b = new Border
+            {
+                CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 5, 16, 6), Margin = new Thickness(8, 0, 0, 0), Cursor = Cursors.Hand,
+                Background = primary ? Theme.Accent : Theme.Fill,
+                Child = new TextBlock { Text = text, FontFamily = Theme.Text, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = primary ? Brushes.White : Theme.Primary }
+            };
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; click(); };
+            return b;
+        }
+
+        internal string Text { get { return box.Text; } set { box.Text = value; } }
+
+        internal void Cancel() { if (Done) return; Done = true; Close(); }
+
+        // Save: nothing typed does nothing (the box stays); a key Windows wouldn't keep shows why and stays
+        internal void Submit()
+        {
+            if (Done) return;
+            string key = box.Text.Trim();
+            if (key.Length == 0) return;
+            string err = save(key);
+            if (err != null) { note.Text = err; note.Visibility = Visibility.Visible; return; }
+            Done = true;
+            Close();
+        }
+
+        // Headless (no window is shown): losing the focus must not close it; Save and Cancel do
+        // On the calling thread when it is a UI (STA) thread: Theme's brushes belong to the UI thread. Only a bare MTA harness gets its own thread
+        public static bool Check()
+        {
+            bool ok = false;
+            Action body = () =>
+            {
+                try
+                {
+                    string kept = null; bool refuse = false;
+                    var a = new KeyBox("t", "h", k => { if (refuse) return "no"; kept = k; return null; });
+                    a.OnDeactivated(EventArgs.Empty); // (what moving to a browser does)
+                    bool survived = !a.Done;
+                    a.Submit(); // (nothing typed)
+                    bool emptyStays = !a.Done && kept == null;
+                    refuse = true; a.Text = "  k1  "; a.Submit();
+                    bool refusedStays = !a.Done && kept == null && a.note.Visibility == Visibility.Visible;
+                    refuse = false; a.Submit();
+                    bool saved = a.Done && kept == "k1"; // (trimmed)
+                    string kept2 = null;
+                    var b = new KeyBox("t", "h", k => { kept2 = k; return null; });
+                    b.Text = "x"; b.OnDeactivated(EventArgs.Empty); b.Cancel();
+                    ok = survived && emptyStays && refusedStays && saved && b.Done && kept2 == null;
+                }
+                catch (Exception e) { Log.Write("key box check: " + e.GetType().Name); }
+            };
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA) { body(); return ok; }
+            var t = new Thread(() => body());
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            t.Join(10000);
+            return ok;
         }
     }
 }

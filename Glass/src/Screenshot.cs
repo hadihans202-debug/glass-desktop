@@ -60,29 +60,20 @@ namespace Glass
                 // The laptop's screenshot key is the plain F6 (Fn Lock off; a key probe saw vk 0x75), Lightshot's old key: ShareX's region
                 // capture at once (Windows' Snipping Tool without ShareX). Fn+F6 sends Win+Shift+S, which Windows already answers.
                 // A global F6: other apps no longer get it (key_f6=0 gives it back); while Lightshot holds it Hotkeys retries every 2 s
-                // Let go of while a browser, Explorer or Office app is in front (their own F6: the address bar, the ribbon), taken back when you leave
-                F6Sync(Native.GetForegroundWindow());
-                Events.Raised += (ev, h) => { if (ev == Native.EVENT_SYSTEM_FOREGROUND) F6Sync(h); };
+                Hotkeys.Set(49, Settings.On("key_f6", true), 0, 0x75, F6Capture);
                 ShareX.RecordingChanged += on => { if (!on) Later(1500, OnRecordingEnded); };
             }
             catch (Exception e) { Log.Write(e); }
         }
 
-        // Apps whose own F6 matters (address bar, ribbon): the plain F6 is not Glass's while one of them is in front
-        static readonly string[] F6Apps = { "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "explorer", "winword", "excel", "powerpnt" };
-        public static bool F6Free(string exe)
+        // The F6 press (every app, Chrome, Explorer and Claude included: the owner's Lightshot worked there, and a released key was missed). Only a game in front lets it go.
+        // The outcome is logged by type, never a title or path, so a press that did nothing can be told from one that never came
+        static void F6Capture()
         {
-            string n = string.IsNullOrEmpty(exe) ? null : Path.GetFileNameWithoutExtension(exe);
-            return n == null || Array.IndexOf(F6Apps, n.ToLowerInvariant()) < 0;
-        }
-
-        static void F6Sync(IntPtr front)
-        {
-            Hotkeys.Set(49, Settings.On("key_f6", true) && F6Free(ExeOf(front)), 0, 0x75, () =>
-            {
-                if (Glass.Focus.GameHold() != null) return;
-                if (!ShareX.Usable(ShotMode.Area) || !ShareX.Run(ShareX.Args(ShotMode.Area))) Catalog.Open("ms-screenclip:");
-            });
+            if (Glass.Focus.GameHold() != null) { Log.Write("F6: a game is in front, left alone"); return; }
+            if (!ShareX.Usable(ShotMode.Area)) { Log.Write("F6: Snipping Tool (" + (ShareX.Installed ? "ShareX would upload every capture" : "ShareX not installed") + ")"); Catalog.Open("ms-screenclip:"); return; }
+            if (ShareX.Run(ShareX.Args(ShotMode.Area))) Log.Write("F6: ShareX region capture started");
+            else { Log.Write("F6: ShareX did not start, Snipping Tool"); Catalog.Open("ms-screenclip:"); }
         }
 
         // Pictures\Screenshots (FOLDERID_Screenshots; it can be moved)
@@ -135,7 +126,7 @@ namespace Glass
                         DateTime w = File.GetLastWriteTimeUtc(f);
                         if (w > when) { when = w; best = f; }
                     }
-                    if (best != null && (DateTime.UtcNow - when).TotalSeconds < 60) ui.BeginInvoke(new Action(() => OnFile(best, 6)));
+                    if (best != null && (DateTime.UtcNow - when).TotalSeconds < 60) ui.BeginInvoke(new Action(() => { ShareX.Saved(best); OnFile(best, 6); }));
                 }
                 catch (Exception e) { Log.Write("recording folder: " + e.GetType().Name); }
             });
@@ -339,9 +330,6 @@ namespace Glass
                 && Counts("x.gif", false) && !Counts("rec.mp4", false) && IsVideo("a.MP4") && IsVideo("b.webm") && !IsVideo("a.png") && !IsVideo(null);
             Size a = Fit(1920, 1080, 186, 140), b = Fit(400, 1600, 186, 140);
             bool fit = a.Width == 186 && a.Height == 105 && b.Height == 140 && b.Width == 35;
-            bool f6 = !F6Free(@"C:\Program Files\Google\Chrome\Application\chrome.exe") && !F6Free(@"C:\Windows\explorer.exe") && !F6Free(@"C:\x\EXCEL.EXE") && !F6Free(@"C:\x\msedge.exe")
-                && F6Free(@"C:\x\Discord.exe") && F6Free(@"C:\x\code.exe") && F6Free(null) && F6Free("");
-            folders &= f6;
             return (names && tools && folders && fit ? "PASS" : "FAIL") + " screenshot thumbnail: file names" + (names ? "" : "(x)") + ", tool owners" + (tools ? "" : "(x)") + ", watched names" + (folders ? "" : "(x)") + ", fit" + (fit ? "" : "(x)");
         }
     }

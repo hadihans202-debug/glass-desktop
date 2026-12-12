@@ -696,6 +696,7 @@ namespace Glass
                     Action mbApply = () => { if (MenuBar.Current != null) MenuBar.Current.Options(); mbRedraw(); };
                     Func<string, string, string[], string[], double, FrameworkElement> mbPick = (key, current, names, values, w) =>
                         Chips(names, Math.Max(0, Array.IndexOf(values, current)), i => { Settings.Set(key, values[i]); mbApply(); }, w);
+                    Func<string, bool, FrameworkElement> mbSwitch = (key, def) => Switch(Settings.On(key, def), v => { Settings.Set(key, v ? "1" : "0"); mbApply(); });
                     DateTime mbNow = DateTime.Now;
                     string mbTime = mbNow.ToString(System.Globalization.CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, System.Globalization.CultureInfo.CurrentCulture);
                     int mbStatus = !Settings.On("bar_sound", true) ? 0 : Settings.On("bar_focus", true) && Settings.On("privacy_dots", true) ? 2 : 1;
@@ -703,36 +704,63 @@ namespace Glass
                     Group(Row("Menu bar", null, Toggle("menubar")),
                         Row("Style", "Automatic: islands on the desktop, a full bar when an app is maximised. Minimal: a clock until the mouse touches the top edge",
                             mbPick("bar_style", MenuBar.Style, new[] { "Islands", "Automatic", "Full bar", "Minimal" }, new[] { "islands", "auto", "full", "minimal" }, 330)),
+                        Row("Look", "Mock: the charcoal pills. Album: the song's pill takes its cover's colour", mbPick("bar_island_look", Settings.Get("bar_island_look", "mock"),
+                            new[] { "Mock", "Light", "Outlined", "Bubbles", "Album", "None" }, new[] { "mock", "light", "outlined", "bubbles", "album", "bare" }, 420)),
+                        Row("Light look follows light / dark mode", "The mock's charcoal pills in dark mode", mbSwitch("bar_light_follow", false)),
                         Row("When an app is maximised", "With the Islands style", mbPick("bar_maximised", Settings.Get("bar_maximised", "stay"), new[] { "Stay islands", "Melt into a bar" }, new[] { "stay", "melt" }, 260)),
                         Row("Middle island when nothing plays", "Music, timers, calls and downloads take it while they're on",
                             mbPick("bar_idle", Settings.Get("bar_idle", "hide"), new[] { "Hide", "Date", "Weather" }, new[] { "hide", "date", "weather" }, 230)),
+                        Row("Window spacing", "How far below the screen's top maximised windows start. Float over: the right pill can cover a maximised window's Close button", mbPick("bar_spacing", Settings.Get("bar_spacing", "flush"), new[] { "Flush", "Small gap", "Tight", "Float over" }, new[] { "flush", "gap", "tight", "float" }, 360)),
                         Row("Size", null, mbPick("bar_size", Settings.Get("bar_size", "regular"), new[] { "Regular", "Compact" }, new[] { "regular", "compact" }, 200)),
-                        Row("Colour", null, mbPick("bar_colour", Settings.Get("bar_colour", "glass"), new[] { "Dark glass", "Glass colour", "Wallpaper" }, new[] { "dark", "glass", "wallpaper" }, 300)),
+                        Row("Colour", null, mbPick("bar_colour", Settings.Get("bar_colour", "dark"), new[] { "Dark glass", "Glass colour", "Wallpaper" }, new[] { "dark", "glass", "wallpaper" }, 300)),
                         Row("Full-screen video and games", "Games always hide it; over video the mouse at the top edge brings the bar back",
                             mbPick("bar_fullscreen", Settings.Get("bar_fullscreen", "pill"), new[] { "Clock pill", "Hide" }, new[] { "pill", "hide" }, 200)),
                         Row("Music bars move with the sound", "Off: Glass stops listening to the sound and the bars stay still", Switch(Spectrum.Allowed, on => { Settings.Set("music_bars_sound", on ? "1" : "0"); Spectrum.Check(); })),
                         Row("Hide the menu bar automatically", "It slides away and comes back when the mouse touches the top edge", Opt("bar_autohide", false)),
                         Row("App menus", "File, Edit, View... of the app in front, listed when you click its name", Opt("app_menus", true)));
                     Header("Clock and Status", null);
-                    Group(Row("Clock", null, mbPick("bar_clock", Settings.Get("bar_clock", Settings.On("clock_date", true) ? "full" : "time"),
-                            new[] { mbNow.ToString("ddd d MMM") + " " + mbTime, mbNow.ToString("ddd") + " " + mbTime, mbTime }, new[] { "full", "day", "time" }, 330)),
-                        Row("Show seconds", null, Opt("clock_seconds", false)),
-                        Row("Battery", "Yellow under 20%, red under 10% (with icon colours on)", mbPick("bar_battery_text", Settings.Get("bar_battery_text", Settings.On("battery_pct", true) ? "both" : "icon"),
-                            new[] { "Icon and %", "Icon only", "% when low" }, new[] { "both", "icon", "low" }, 300)),
+                    // Date and time, part by part (the defaults: the mock's "Sat 12 Dec 9:41"; an old Clock preset gives its own)
+                    string mbCs = Settings.Get("bar_clock", Settings.On("clock_date", true) ? "full" : "time");
+                    Group(Row("Weekday", null, mbPick("bar_weekday", Settings.Get("bar_weekday", mbCs == "time" ? "off" : "short"), new[] { mbNow.ToString("ddd"), mbNow.ToString("dddd"), "Off" }, new[] { "short", "long", "off" }, 300)),
+                        Row("Day of the month", null, mbSwitch("bar_day", mbCs == "full")),
+                        Row("Month", null, mbPick("bar_month", Settings.Get("bar_month", mbCs == "full" ? "short" : "off"), new[] { mbNow.ToString("MMM"), mbNow.ToString("MMMM"), "Off" }, new[] { "short", "long", "off" }, 300)),
+                        Row("Year", null, mbSwitch("bar_year", false)),
+                        Row("24-hour clock", null, mbSwitch("bar_24h", System.Globalization.CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H"))),
+                        Row("Show seconds", null, mbSwitch("clock_seconds", false)),
+                        Row("Date", null, mbPick("bar_date_first", Settings.On("bar_date_first", true) ? "1" : "0", new[] { "Before the time", "After the time" }, new[] { "1", "0" }, 280)),
+                        Row("Show AM/PM", "With the 12-hour clock", mbSwitch("bar_ampm", false)),
+                        Row("Battery", "Segments: the mock's (five bars in a rounded outline, all in the level's colour)", mbPick("bar_battery_style", Settings.Get("bar_battery_style", "segments"), new[] { "Segments", "Outline", "Solid", "Slim" }, new[] { "segments", "outline", "solid", "slim" }, 340)),
+                        Row("Charging animation", "A small bolt shows beside the battery while it's plugged in", mbPick("bar_charge_anim", Settings.Get("bar_charge_anim", "pulse"), new[] { "Pulse", "Shimmer", "None" }, new[] { "pulse", "shimmer", "none" }, 280)),
+                        Row("Battery percentage", "Inside: with the Outline battery", mbPick("bar_battery_text", Settings.Get("bar_battery_text", Settings.On("battery_pct", true) ? "both" : "icon"),
+                            new[] { "Shown", "Off", "When low" }, new[] { "both", "icon", "low" }, 280)),
+                        Row("Percentage place", null, mbPick("bar_battery_pct_at", Settings.Get("bar_battery_pct_at", "beside"), new[] { "Beside", "Inside" }, new[] { "beside", "inside" }, 220)),
+                        Row("Low battery colours", "Green, then orange at 40% and red at 20% (with Icon Colours on in General)", mbSwitch("bar_battery_low", true)),
                         Row("Status icons", "Wi-Fi, Bluetooth and battery; then volume; then Focus and the mic dot (each can be switched below)",
                             Chips(new[] { "Basic", "+ Volume", "+ Focus, mic" }, mbStatus, i => { Settings.Set("bar_sound", i >= 1 ? "1" : "0"); Settings.Set("bar_focus", i == 2 ? "1" : "0"); App.Apply("privacy_dots", i == 2); mbApply(); }, 300)),
-                        Row("Left island", null, mbPick("bar_left", Settings.Get("bar_left", "name"), new[] { "Logo, name, menus", "Logo and name" }, new[] { "menus", "name" }, 300)),
+                        Row("Left island", null, mbPick("bar_left", Settings.Get("bar_left", "menus"), new[] { "Name and menus", "Name only" }, new[] { "menus", "name" }, 300)),
                         Row("Weather", Settings.Get("weather_city", "").Length > 0 ? "Temperature next to the date" : "Set a weather city first (Desktop and Widgets)", Opt("bar_weather", false)));
+                    Header("Icon Styles", "The first of each is the mock's; colours follow Settings > General \"Icon Colours\"");
+                    Group(Row("Wi-Fi", null, mbPick("bar_icon_wifi", BarIcons.Style("wifi", "fan"), new[] { "Fan", "Bars" }, new[] { "fan", "bars" }, 200)),
+                        Row("Bluetooth", null, mbPick("bar_icon_bt", BarIcons.Style("bt", "line"), new[] { "Line", "Badge" }, new[] { "line", "badge" }, 200)),
+                        Row("Sound", null, mbPick("bar_icon_sound", BarIcons.Style("sound", "waves"), new[] { "Waves", "Bars" }, new[] { "waves", "bars" }, 200)),
+                        Row("Control Center", null, mbPick("bar_icon_cc", BarIcons.Style("cc", "switches"), new[] { "Switches", "Grid" }, new[] { "switches", "grid" }, 200)),
+                        Row("Focus", null, mbPick("bar_icon_focus", BarIcons.Style("focus", "line"), new[] { "Line", "Solid" }, new[] { "line", "solid" }, 200)),
+                        Row("Song pill icon", "In the middle pill while a song plays", mbPick("island_song_icon", Settings.Get("island_song_icon", "cover") == "art" ? "cover" : Settings.Get("island_song_icon", "cover"), new[] { "Cover + equaliser", "Equaliser only", "Green note" }, new[] { "cover", "eq", "note" }, 400)),
+                        Row("Song pill colour", null, mbPick("island_song_colour", Settings.Get("island_song_colour", "album"), new[] { "Album tint", "Charcoal" }, new[] { "album", "charcoal" }, 240)),
+                        Row("Song pill details", "Full: the round cover, the artist and a progress line", mbPick("island_song_details", Settings.Get("island_song_details", "simple"), new[] { "Simple", "Full" }, new[] { "simple", "full" }, 200)),
+                        Row("App icon", "Beside the app's name", mbPick("bar_app_icon", Settings.Get("bar_app_icon", "mono"), new[] { "One colour", "Full colour" }, new[] { "mono", "colour" }, 240)),
+                        Row("Tray icons", "Other apps' icons, in a small pill left of the status icons", mbPick("bar_tray", Settings.Get("bar_tray", "hover"), new[] { "On hover", "Always", "Off" }, new[] { "hover", "always", "off" }, 280)));
                     Header("Shown in the Bar", null);
-                    Group(Row("Spotlight search", null, Opt("bar_search", true)),
+                    Group(Row("Glass logo", "The logo menu (sleep, restart, shut down) at the far left", Switch(Settings.On("bar_logo", false), v => { Settings.Set("bar_logo", v ? "1" : "0"); mbApply(); })),
+                        Row("Spotlight search", null, Opt("bar_search", false)),
                         Row("Mic and camera dots", "Orange / green while an app uses the mic or camera", Opt("privacy_dots", true)),
-                        Row("Sound", null, Opt("bar_sound", true)),
+                        Row("Sound", "Scroll over it to change the volume", Opt("bar_sound", true)),
                         Row("Battery", null, Opt("bar_battery", true)),
                         Row("Bluetooth", null, Opt("bar_bt", true)),
                         Row("Wi-Fi", null, Opt("bar_wifi", true)),
                         Row("Focus", "A moon while a Focus is on", Switch(Settings.On("bar_focus", true), v => { Settings.Set("bar_focus", v ? "1" : "0"); mbApply(); })),
-                        Row("Control Center", null, Opt("bar_cc", true)),
-                        Row(Friday.Name, "Your assistant (not set up yet)", Opt("bar_friday", true)));
+                        Row("Control Center", "Its icon; a click on the status icons opens it too", Opt("bar_cc", false)),
+                        Row(Friday.Name, "Your assistant (not set up yet)", Opt("bar_friday", false)));
                     Header("Menu Bar Icons", "Switched on: always shown in the bar; off: in the ›› grid (or drag icons between the two)");
                     var icons = TrayService.Shown.Where(t => !string.IsNullOrEmpty(t.Exe)).GroupBy(t => t.Exe, StringComparer.OrdinalIgnoreCase).OrderBy(g => System.IO.Path.GetFileNameWithoutExtension(g.Key))
                         .Select(g => { string exe = g.Key; bool on = MenuBar.TrayKept(exe); return Row(AppName(exe), null, Switch(on, v => MenuBar.PinTray(exe, v))); }).ToArray();
@@ -795,12 +823,65 @@ namespace Glass
                     break;
 
                 case "Live Activities":
-                    Group(new[] { new[] { "music", "Music" }, new[] { "timer", "Timers and stopwatch" }, new[] { "call", "Calls" }, new[] { "download", "Downloads and copies" },
-                                  new[] { "charging", "Charging and low battery" }, new[] { "calendar", "Next meeting" }, new[] { "game", "Game sessions" },
-                                  new[] { "earbuds", "Earbuds and Bluetooth" }, new[] { "rain", "Rain coming" }, new[] { "scores", "Live scores" }, new[] { "vpn", "VPN and hotspot" } }
-                        .Select(k => Row(k[1], null, Opt("live_" + k[0], true))).Concat(new[] { Row("Lyrics", "Synced lyrics in the music card", Opt("lyrics", true)) }).ToArray());
-                    Header("Lyrics sources", "Asked in this order until one has synced lyrics; each sees only the song's title, artist and length");
-                    Group(LyricSources.All.Select(id => Row(LyricSources.Name(id), LyricSources.About(id), Opt("lyrics_src_" + id, true))).ToArray());
+                    // v6 (owner, 2026-12-13): every activity but the song on a near-black island, ringed, glowing and tinted in its colour
+                    Header("Look", "Every activity but music: a 1.5 px ring in its colour, a glow round the island and a tint in it. The glow breathes only when something needs you");
+                    {
+                        string[] styles = { "glow_tint", "glow", "tint", "plain" };
+                        int on = Math.Max(0, Array.IndexOf(styles, Settings.Get("live_style", "glow_tint")));
+                        Action redo = () => { if (NowBar.Current != null) NowBar.Current.Update(); };
+                        var glow = new PillSlider("") { Width = 210 };
+                        glow.Set(Math.Max(0, Math.Min(28, Settings.Num("live_glow", 14))) / 28, false);
+                        glow.Changed = v => NowBar.Preview("live_glow", Math.Round(v * 28)); // (saved once it rests)
+                        var tint = new PillSlider("") { Width = 210 };
+                        tint.Set(Math.Max(0, Math.Min(45, Settings.Num("live_tint", 20))) / 45, false);
+                        tint.Changed = v => NowBar.Preview("live_tint", Math.Round(v * 45));
+                        Group(Row("Activity style", null, Chips(new[] { "Glow + tint", "Glow only", "Tint only", "Plain dark" }, on, k => { Settings.Set("live_style", styles[k]); redo(); Build(); }, 380)),
+                              Row("Glow", "How far the glow reaches (0 to 28 px)", glow),
+                              Row("Tint", "How much of the colour is in the island (0 to 45%)", tint));
+                    }
+                    Header("Priority", "Which one keeps the big island when several are on; the next is the bubble beside it (\u201C+N\u201D for the rest). Scroll over the island to cycle");
+                    {
+                        System.Collections.Generic.List<string> pr = NowBar.Priority();
+                        Group(pr.Select((key, n) =>
+                        {
+                            var parts = new System.Collections.Generic.List<FrameworkElement>();
+                            if (n > 0) parts.Add(Button("\u2191", () => { NowBar.MovePriority(key, -1); Build(); }));
+                            if (n < pr.Count - 1) parts.Add(Button("\u2193", () => { NowBar.MovePriority(key, 1); Build(); }));
+                            return Row((n + 1) + ".  " + NowBar.PriorityName(key), null, Buttons(parts.ToArray()));
+                        }).ToArray());
+                    }
+                    Header("Activities", "Each one on or off");
+                    Group(new[] { new[] { "music", "Music" }, new[] { "call", "Calls" }, new[] { "recording", "Screen recording (ShareX)" }, new[] { "friday", "FRIDAY listening, thinking, speaking" }, new[] { "privacy", "Mic and camera dot" }, new[] { "timer", "Timers" }, new[] { "stopwatch", "Stopwatch" },
+                                  new[] { "download", "Downloads" }, new[] { "copy", "File copies" }, new[] { "charging", "Charging" }, new[] { "battery", "Low battery" }, new[] { "calendar", "Next meeting" },
+                                  new[] { "bluetooth", "Bluetooth device connected" }, new[] { "earbuds", "Earbuds battery" }, new[] { "focus", "Focus on and off" }, new[] { "game", "Game mode" }, new[] { "copied", "Copied to clipboard" },
+                                  new[] { "rain", "Rain coming" }, new[] { "scores", "Live scores" }, new[] { "vpn", "VPN" }, new[] { "hotspot", "Hotspot" } }
+                        .Select(k => Row(k[1], null, Opt("live_" + k[0], NowBar.LiveOn(k[0])))).Concat(new[] { Row("Lyrics", "Synced lyrics in the music card", Opt("lyrics", true)) }).ToArray());
+                    Header("Lyrics sources", "Asked top to bottom until one has synced lyrics (your folder always first). Each gets only the song's title, artist and length (your script also the album). Test: the song playing, through just that one");
+                    System.Collections.Generic.List<string> lyricOrder = LyricSources.OrderAll();
+                    Group(lyricOrder.Select((id, n) => LyricRow(id, n, lyricOrder.Count)).ToArray());
+                    string lyricsDir = LyricSources.Folder(), lyricsUrl = LyricSources.CustomUrl(), lyricsScript = LyricScript.Path();
+                    Header("Your own lyrics", "Your folder comes before every source; \"Add lyrics\u2026\" in the music card saves there");
+                    Group(Row("Lyrics folder", lyricsDir + "  (\"Artist - Title\" .lrc or .txt files)", Buttons(LyricTest("folder"),
+                              Button("Open", () => { Directory.CreateDirectory(lyricsDir); Catalog.Open(lyricsDir); }),
+                              Button("Browse\u2026", () =>
+                              {
+                                  using (var pick = new System.Windows.Forms.FolderBrowserDialog { Description = "Folder with your .lrc and .txt lyrics", SelectedPath = lyricsDir })
+                                      if (pick.ShowDialog() == System.Windows.Forms.DialogResult.OK) { Settings.Set("lyrics_folder", pick.SelectedPath); Lyrics.Again(); Build(); }
+                              }))),
+                          Row("Your script", lyricsScript.Length == 0 ? "Not set: an .exe, .ps1, .py, .bat or .cmd" : lyricsScript,
+                              Buttons(new[] { Button("Browse\u2026", () =>
+                                  {
+                                      var pick = new Microsoft.Win32.OpenFileDialog { Title = "Your lyrics script", Filter = "Scripts and programs (*.exe;*.ps1;*.py;*.bat;*.cmd)|*.exe;*.ps1;*.py;*.bat;*.cmd" };
+                                      if (pick.ShowDialog(this) == true) { Settings.Set("lyrics_script", pick.FileName); Settings.Set("lyrics_off_script", "0"); Lyrics.Forget(); Build(); }
+                                  }) }.Concat(lyricsScript.Length == 0 ? new FrameworkElement[0] : new FrameworkElement[] { Button("Remove", () => { Settings.Set("lyrics_script", ""); Lyrics.Forget(); Build(); }) }).ToArray())),
+                          Row("Your lyrics server", lyricsUrlRefused ?? (lyricsUrl.Length == 0 ? "Not set. Any web address (a self-hosted Lyrica\u2026) answering LRC, text or LRCLIB-style JSON" : lyricsUrl),
+                              Buttons(new[] { Button(lyricsUrl.Length == 0 ? "Set\u2026" : "Change\u2026", () => new TextPrompt("Your lyrics server",
+                                      "e.g. http://localhost:8080/lyrics?artist={artist}&title={title}&duration={duration}. Only these are sent; add {key} for a key (Key\u2026). Enter saves.",
+                                      u => { u = u.Trim(); lyricsUrlRefused = LyricSources.UrlProblem(u); if (lyricsUrlRefused != null) lyricsUrlRefused = "Not saved: " + lyricsUrlRefused; else { Settings.Set("lyrics_custom_url", u); Settings.Set("lyrics_off_custom", "0"); Lyrics.Forget(); } Build(); }).Show()),
+                                  Button("Key\u2026", () => new TextPrompt("Key for your lyrics server", "Kept in Windows Credential Manager (Glass/lyrics-key), never in Glass's settings. Put {key} where it goes in the address. Enter saves; - removes it.",
+                                      k => { Creds.Set("lyrics-key", k.Trim() == "-" ? "" : k.Trim()); Lyrics.Forget(); }).Show()) }
+                                  .Concat(lyricsUrl.Length == 0 ? new FrameworkElement[0] : new FrameworkElement[] { Button("Remove", () => { Settings.Set("lyrics_custom_url", ""); lyricsUrlRefused = null; Lyrics.Forget(); Build(); }) }).ToArray())));
+                    Note("Your script runs as you (not as admin, so not with UAC off), at most 8 s, and gets GLASS_ARTIST, GLASS_TITLE, GLASS_DURATION (seconds) and GLASS_ALBUM; an .exe or .py also gets them as arguments in that order. It prints LRC, plain text or LRCLIB-style JSON in UTF-8 and exits 0 when found (anything else = none). A .bat or .cmd: start with setlocal EnableDelayedExpansion and use !GLASS_TITLE! (a web page can set the title; Glass also takes \" & | < > ^ % ! out of it there) and Glass runs chcp 65001 first. A .ps1: set [Console]::OutputEncoding = [Text.Encoding]::UTF8.");
                     break;
 
                 case "Calendar":
@@ -1048,6 +1129,38 @@ namespace Glass
             tint.Set(GlassWindow.Tint, false);
             tint.Changed = t => { GlassWindow.SetTint(t); DrawLook(); }; // live while you drag, saved once it rests (as in Control Center); the preview follows
             return tint;
+        }
+
+        // One lyric source in the order list: its place, Test, up / down, on / off
+        string lyricsUrlRefused; // why the last address typed for your lyrics server wasn't saved (shown on its row)
+
+        FrameworkElement LyricRow(string id, int n, int count)
+        {
+            var parts = new System.Collections.Generic.List<FrameworkElement> { LyricTest(id) };
+            if (n > 0) parts.Add(Button("\u2191", () => { LyricSources.Move(id, -1); Lyrics.Forget(); Build(); }));
+            if (n < count - 1) parts.Add(Button("\u2193", () => { LyricSources.Move(id, 1); Lyrics.Forget(); Build(); }));
+            parts.Add(Opt("lyrics_src_" + id, true));
+            string about = id == "script" ? (LyricScript.Path().Length > 0 ? "Yours (below)" : "Not set (below)") : id == "custom" ? (LyricSources.CustomUrl().Length > 0 ? "Yours (below)" : "Not set (below)") : LyricSources.About(id);
+            return Row((n + 1) + ".  " + LyricSources.Name(id), about, Buttons(parts.ToArray()));
+        }
+
+        // Test: the song playing through just this source; the answer (kind, lines, time) shows beside the button, never logged
+        FrameworkElement LyricTest(string id)
+        {
+            var result = new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 200, TextTrimming = TextTrimming.CharacterEllipsis };
+            var b = Button("Test", () =>
+            {
+                if (!Media.Has || string.IsNullOrEmpty(Media.Title)) { result.Text = "Play a song first"; return; }
+                string t = Media.Title, a = Media.Artist ?? "", al = Media.Album;
+                int secs = (int)Math.Round(Media.Duration.TotalSeconds);
+                result.Text = "Asking\u2026";
+                System.Threading.ThreadPool.QueueUserWorkItem(_ => { string r = LyricSources.Test(id, t, a, secs, al); Dispatcher.BeginInvoke(new Action(() => { result.Text = r; result.ToolTip = r; })); });
+            });
+            b.Margin = new Thickness(8, 0, 0, 0);
+            var p = new StackPanel { Orientation = Orientation.Horizontal };
+            p.Children.Add(result);
+            p.Children.Add(b);
+            return p;
         }
 
         // Title (and grey caption) on the left, a control on the right

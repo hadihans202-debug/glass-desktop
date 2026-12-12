@@ -23,7 +23,8 @@ namespace Glass
         static string lastTrack, artFor; // artFor: the song whose cover is loading or loaded
         public static event Action Changed;
 
-        public static bool Has { get { return session != null && !string.IsNullOrEmpty(Title); } }
+        internal static bool Pretend; // (the bar's off-screen pictures: a song without a player)
+        public static bool Has { get { return (session != null || Pretend) && !string.IsNullOrEmpty(Title); } }
 
         // The song position now: Windows reports it only now and then, so it's moved on by the time since
         public static TimeSpan Position

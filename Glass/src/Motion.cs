@@ -143,7 +143,7 @@ namespace Glass
         }
 
         // The owner's picked look; false = Classic (on battery with "simple animations on battery")
-        public static bool Rich(string id) { return On(id) && !(Settings.On("anim_battery_simple", true) && OnBattery); }
+        public static bool Rich(string id) { return On(id) && !(id != "battery_low" && Settings.On("anim_battery_simple", true) && OnBattery); } // (the ≤ 5% pulse is a warning, not decoration: it runs on battery, where it is only ever needed)
 
         public static readonly double[] Speeds = { 0.75, 1, 1.35 };
         public static readonly string[] SpeedNames = { "Slower", "Normal", "Faster" };

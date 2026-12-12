@@ -348,6 +348,9 @@ namespace Glass
         public static string LastName;  // the game just closed: "Played 2 h 10 m" until LastUntil (UTC)
         public static TimeSpan LastPlayed;
         public static DateTime LastUntil;
+        // The plan Games switched to when it launched this game (null: not launched with a plan), and the one it gave back afterwards.
+        // Changed is raised (UI thread) when either is set. BackToPlan is set some seconds after the game quit (Active is false by then)
+        public static string PlanName, BackToPlan;
 
         static Dispatcher ui;
         static DispatcherTimer tick, after;
@@ -437,6 +440,11 @@ namespace Glass
         }
 
         static void Tell() { if (Changed != null) Changed(); }
+
+        // From any thread (Games' launch and restore threads, GpuMemory)
+        static void Post(Action a) { if (ui != null) ui.BeginInvoke(a); }
+        internal static void PlanSwitched(string name) { Post(() => { PlanName = name; BackToPlan = null; Tell(); }); }
+        internal static void PlanRestored(string name) { Post(() => { PlanName = null; BackToPlan = name; Tell(); }); }
     }
 
     // ---------------------------------------------------------------- Spotlight rows for the above (from Actions.Answer)

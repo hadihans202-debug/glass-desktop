@@ -85,7 +85,7 @@ namespace Glass
         public RemindersWidget()
         {
             ReminderClock.Start(); // (already running from Glass's start; here too so the widget never depends on it)
-            ReminderClock.Checked += Relabel; // labels ("Today", "Tomorrow") and overdue colours move on
+            ReminderClock.Checked += Relabel; Unhook(() => ReminderClock.Checked -= Relabel); // labels ("Today", "Tomorrow") and overdue colours move on
             Build();
         }
 

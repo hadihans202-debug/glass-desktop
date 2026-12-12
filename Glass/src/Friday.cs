@@ -17,6 +17,10 @@ namespace Glass
         public static bool Summon() { if (!On) return true; bool done = false; Island(ref done); return done; }
         static partial void Island(ref bool done);
 
+        // Spotlight's "Ask FRIDAY about ...": her island takes the text as if typed (without her island: the panel opens, as for Summon)
+        public static bool Ask(string text) { if (!On) return false; bool done = false; AskText(text, ref done); if (!done) Summon(); return true; }
+        static partial void AskText(string text, ref bool done);
+
         // Settings > FRIDAY > "FRIDAY" (friday_on): off = no menu bar icon, no M4 key, and nothing of hers running
         public static bool On { get { return Settings.On("friday_on", true); } }
 

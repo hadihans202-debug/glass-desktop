@@ -23,3 +23,4 @@ shots*/
 
 # Private parts built into Glass on this PC only (FRIDAY): never committed
 Glass/src/*.private.cs
+node_modules/

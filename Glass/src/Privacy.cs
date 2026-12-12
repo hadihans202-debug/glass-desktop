@@ -25,8 +25,19 @@ namespace Glass
 
         public static void Start()
         {
-            Dots.Children.Add(cam);
-            Dots.Children.Add(mic);
+            // each dot in its own little box, for its glow ring (or breathing) while in use: Settings > Animations
+            foreach (Ellipse dot in new[] { cam, mic })
+            {
+                Ellipse d = dot;
+                var box = new Grid { VerticalAlignment = VerticalAlignment.Center };
+                box.Children.Add(d);
+                Dots.Children.Add(box);
+                // (one cycle, then 3 s with no clock running: the dot stays up the whole call)
+                Action<bool> glow = Motion.Rested(Motion.Rings(box, d.Fill, "privacy", 7, 0.7, 1.8, 1300, 1, true), () => Motion.Ms("privacy", 1300), 3000),
+                    breathe = Motion.Rested(Motion.Breathe(d, "privacy", 0.55, 1.4, 1400, true), () => Motion.Ms("privacy", 1400), 3000);
+                Motion.Live("privacy", () => d.Visibility == Visibility.Visible && Dots.IsVisible && (MenuBar.Current == null || MenuBar.Current.Up),
+                    on => { if (!on) { glow(false); breathe(false); } else if (Motion.Style("privacy") == 0) glow(true); else breathe(true); });
+            }
             var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             t.Tick += (s, e) => Check();
             t.Start();
@@ -52,6 +63,7 @@ namespace Glass
                     Show(mic, m, "Microphone");
                     Show(cam, c, "Camera");
                     Dots.Visibility = m.Count + c.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                    Motion.Recheck();
                 }));
             });
         }

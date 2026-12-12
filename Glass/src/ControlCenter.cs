@@ -82,6 +82,8 @@ namespace Glass
     public static class Net
     {
         // Network name (Wi-Fi SSID or the wired connection's name) and Wi-Fi signal bars (0-5, -1 = not Wi-Fi)
+        public static bool Online = true; // the last Name(): it reaches the internet (not "No internet" or a sign-in page)
+
         public static string Name(out int bars)
         {
             bars = -1;
@@ -89,6 +91,7 @@ namespace Glass
             {
                 ConnectionProfile p = NetworkInformation.GetInternetConnectionProfile();
                 if (p == null) return null;
+                Online = p.GetNetworkConnectivityLevel() == NetworkConnectivityLevel.InternetAccess;
                 if (!p.IsWlanConnectionProfile) return p.ProfileName;
                 byte? b = p.GetSignalBars();
                 bars = b.HasValue ? b.Value : 0;
@@ -443,10 +446,14 @@ namespace Glass
 
     }
 
-    // Big rounded slider: white fill grows from the left, icon on top. Drag, click or scroll.
+    // Rounded slider: white fill grows from the left, icon on top. Drag, click or scroll. The fill is the full width and
+    // slides (a transform, clipped by the rounded track): dragging never lays anything out again.
     public class PillSlider : Grid
     {
-        readonly Border fill = new Border { CornerRadius = new CornerRadius(15), HorizontalAlignment = HorizontalAlignment.Left, Background = new SolidColorBrush(Color.FromArgb(238, 255, 255, 255)) };
+        readonly Border track = new Border { Background = Theme.FillHover };
+        readonly Border fill = new Border { Background = new SolidColorBrush(Color.FromArgb(238, 255, 255, 255)) };
+        readonly TranslateTransform shift = new TranslateTransform();
+        readonly RectangleGeometry round = new RectangleGeometry();
         readonly TextBlock icon;
         double level;
         public Action<double> Changed;
@@ -455,7 +462,9 @@ namespace Glass
         {
             Height = 30;
             Background = Brushes.Transparent;
-            Children.Add(new Border { CornerRadius = new CornerRadius(15), Background = Theme.FillHover });
+            fill.RenderTransform = shift;
+            Clip = round;
+            Children.Add(track);
             Children.Add(fill);
             icon = new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 13, Foreground = new SolidColorBrush(Color.FromRgb(28, 28, 34)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0), IsHitTestVisible = false };
             Children.Add(icon);
@@ -464,7 +473,15 @@ namespace Glass
             MouseMove += (s, e) => { if (IsMouseCaptured) FromX(e.GetPosition(this).X); };
             MouseLeftButtonUp += (s, e) => ReleaseMouseCapture();
             MouseWheel += (s, e) => Set(level + Math.Sign(e.Delta) * 0.05, true);
-            SizeChanged += (s, e) => Layout();
+            SizeChanged += (s, e) =>
+            {
+                double r = ActualHeight / 2;
+                track.CornerRadius = fill.CornerRadius = new CornerRadius(r);
+                round.Rect = new Rect(RenderSize); round.RadiusX = round.RadiusY = r;
+                icon.FontSize = Math.Min(13, ActualHeight * 0.52);
+                icon.Margin = new Thickness(r * 0.62, 0, 0, 0);
+                Layout();
+            };
         }
 
         public string Glyph { set { icon.Text = value; } }
@@ -479,7 +496,7 @@ namespace Glass
             if (notify && Changed != null) Changed(level);
         }
 
-        void Layout() { fill.Width = Math.Max(Height, ActualWidth * level); }
+        void Layout() { double w = ActualWidth; shift.X = -(w - Math.Max(ActualHeight, w * level)); }
     }
 
 }

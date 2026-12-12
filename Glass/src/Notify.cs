@@ -363,23 +363,26 @@ namespace Glass
 
         // ---- the clock's menu: Notification Center
 
-        // Grouped by app like macOS: one app's several notifications are a stack (the newest card, thin layers under it,
-        // "3 more"); a click opens the stack in place under a header with "Show less" and x (clears that app's).
+        // Grouped by app like macOS, under "Today" and "Earlier": one app's several notifications are a deck (the newest
+        // card, two thin slivers under it, "3 more from Mail"); a click fans the deck out in place (the cards slide out of
+        // it one after another) under a header with "Show less" and x (clears that app's). Each card's x dismisses just it.
         // Only ~30 cards are built at first (lists of 200+ opened slowly); "Show more" builds the next ones.
         const int Page = 30;
         static object centerFor; // the open menu the state below belongs to (forgotten when another one opens)
-        static readonly Dictionary<string, int> opened = new Dictionary<string, int>(); // open stacks: app -> cards shown
+        static readonly Dictionary<string, int> opened = new Dictionary<string, int>(); // open decks: deck -> cards shown
         static int budget;
 
         static string GroupKey(Note x) { return x.Aumid ?? x.App; }
+        static bool Today(Note x) { return x.When.Date == DateTime.Today; }
+        static string DeckKey(Note x) { return GroupKey(x) + (Today(x) ? "|today" : "|earlier"); } // (an app can have a deck in both)
 
-        // Per app, the app with the newest notification first, newest first inside each
+        // Per app and day bucket (Today first), the deck with the newest notification first, newest first inside each
         public static List<List<Note>> Groups(IEnumerable<Note> notes)
         {
-            return notes.OrderByDescending(x => x.When).GroupBy(GroupKey).Select(g => g.ToList()).ToList();
+            return notes.OrderByDescending(x => x.When).GroupBy(DeckKey).Select(g => g.ToList()).ToList();
         }
 
-        // How many groups from start fit in budget cards (a closed stack is one card); at least one
+        // How many groups from start fit in budget cards (a closed deck is one card); at least one
         static int Fitting(List<List<Note>> groups, int start, int budget, Func<List<Note>, int> cards)
         {
             int n = 0;
@@ -390,88 +393,207 @@ namespace Glass
         static int Cards(List<Note> g)
         {
             int shown;
-            return g.Count > 1 && opened.TryGetValue(GroupKey(g[0]), out shown) ? Math.Min(g.Count, shown) : 1;
+            return g.Count > 1 && opened.TryGetValue(DeckKey(g[0]), out shown) ? Math.Min(g.Count, shown) : 1;
         }
 
-        public static void Center(Dropdown d) { Center(d, d.Body, d.Rebuild, d.Fit); }
+        internal static long BuildMs; // (perf check: how long the last fill took)
+        public static void Center(Dropdown d)
+        {
+            var t = System.Diagnostics.Stopwatch.StartNew();
+            Center(d, d.Body, d.Rebuild, d.Fit);
+            BuildMs = t.ElapsedMilliseconds;
+            if (hookedCenter == d) return; // (once per opening: Closed forgets its handlers when it fires)
+            hookedCenter = d;
+            d.Closed += (s, e) =>
+            {
+                if (hookedCenter == d) hookedCenter = null;
+                if (centerFor == d) { centerBody = null; centerFor = null; } // (closed or hidden warm: let go of its rows; a newer panel's are kept)
+            };
+        }
+        static Dropdown hookedCenter;
 
         // (the panel, refill and resize apart from Dropdown so a test can render it off-screen)
-        public static void Center(object menu, Panel body, Action rebuild, Action fit)
+        public static void Center(object menu, Panel body, Action refill, Action fit)
         {
             if (centerFor != menu) { centerFor = menu; opened.Clear(); budget = Page; }
-            body.Children.Add(Dropdown.Header("Notifications", Current.Count > 0 ? (UIElement)Dropdown.Row(null, "Clear All", null, false, () => { ClearAll(); rebuild(); }) : null));
-            if (Current.Count == 0) body.Children.Add(Dropdown.Info("No notifications"));
-            string held = Focus.Held();
-            if (held != null) body.Children.Add(Dropdown.Info("Banners paused: " + held));
-            var groups = Groups(Current);
+            centerBody = body;
+            Action rebuild = () => { var before = Places(); refill(); Glide(before); }; // (FLIP: rows slide from where they were)
+            var chips = new StackPanel { Orientation = Orientation.Horizontal };
+            chips.Children.Add(Chip("\uE708", "Focus", Dnd, () => { Focus.Mode = Dnd ? "" : "dnd"; rebuild(); })); // Do Not Disturb (through Focus: any Focus timer is cleared)
             var list = new StackPanel();
+            if (Current.Count > 0) chips.Children.Add(Chip(null, "Clear all", false, () => Out(list, ClearAll, rebuild)));
+            body.Children.Add(Keyed(Dropdown.Header("Notifications", chips), "head"));
+            if (Current.Count == 0) body.Children.Add(Keyed(Dropdown.Info("No notifications"), "empty"));
+            string held = Focus.Held();
+            if (held != null) body.Children.Add(Keyed(Dropdown.Info("Banners paused: " + held), "held"));
+            var groups = Groups(Current);
             body.Children.Add(list);
             Action<int> page = null;
             page = start =>
             {
                 int n = Fitting(groups, start, start == 0 ? budget : Page, Cards);
-                for (int i = start; i < start + n; i++) list.Children.Add(Group(groups[i], rebuild, fit));
+                for (int i = start; i < start + n; i++)
+                {
+                    bool today = Today(groups[i][0]);
+                    if (i == 0 || today != Today(groups[i - 1][0])) list.Children.Add(Keyed(Dropdown.Section(today ? "Today" : "Earlier"), today ? "today" : "earlier"));
+                    list.Children.Add(Group(groups[i], rebuild, fit));
+                }
                 int rest = groups.Skip(start + n).Sum(g => g.Count);
                 if (rest == 0) return;
                 Border more = null;
-                more = Dropdown.Row(null, "Show more", rest + " more", false, () => { list.Children.Remove(more); budget += Page; page(start + n); fit(); });
-                list.Children.Add(more);
+                more = Dropdown.Row(null, "Show more", rest + " more", false, () => { var before = Places(); list.Children.Remove(more); budget += Page; page(start + n); Relayout(); fit(); Glide(before); });
+                list.Children.Add(Keyed(more, "more"));
             };
             if (groups.Count > 0) page(0);
-            body.Children.Add(Dropdown.Line());
-            body.Children.Add(Dropdown.Row(null, (Dnd ? "Turn off" : "Turn on") + " Do Not Disturb", null, false, () => { Focus.Mode = Dnd ? "" : "dnd"; rebuild(); })); // (through Focus: any Focus timer is cleared)
-            body.Children.Add(Dropdown.Link("Notification Settings…", "ms-settings:notifications"));
+            body.Children.Add(Keyed(Dropdown.Line(), "line"));
+            body.Children.Add(Keyed(Dropdown.Link("Notification Settings\u2026", "ms-settings:notifications"), "link"));
         }
 
-        // One app's notifications. Opening/closing a stack refills only its own panel (no full rebuild, the scroll stays)
+        // ---- FLIP for the panel's rows (decks, section titles, the bottom links), keyed by their Tag: the change is laid out
+        // once, then each row slides from where it was to its new place with a transform (no layout per frame), new rows fade
+        // in, a deck that grew is revealed by a clip. Same spring and length as the glass's own height change.
+        static Panel centerBody;
+
+        static T Keyed<T>(T e, object key) where T : FrameworkElement { e.Tag = key; return e; }
+
+        static IEnumerable<FrameworkElement> Rows()
+        {
+            if (centerBody == null) yield break;
+            foreach (UIElement c in centerBody.Children)
+            {
+                var f = c as FrameworkElement;
+                if (f == null) continue;
+                if (f.Tag != null) { yield return f; continue; }
+                var list = f as Panel;
+                if (list != null) foreach (UIElement r in list.Children) { var g = r as FrameworkElement; if (g != null && g.Tag != null) yield return g; }
+            }
+        }
+
+        static Dictionary<object, Point> Places() { return Flip.Places(centerBody, Rows()); }
+
+        static int FlipMs { get { return Motion.Ms("menus", 420); } }
+
+        // The change laid out before the menu reads its height: WPF re-measures a changed deck only, not the panel around
+        // it, until its next layout pass, so the glass kept the old height (the empty space under a folded deck)
+        static void Relayout() { if (centerBody != null) centerBody.UpdateLayout(); }
+
+        static void Glide(Dictionary<object, Point> before)
+        {
+            if (centerBody == null || before.Count == 0 || !Motion.On("nc_open")) return;
+            Flip.Glide(centerBody, Rows(), before, FlipMs, false);
+        }
+
+        // A deck that grew: a clip opens from its old height to the new one while the rows under it slide down
+        static void Reveal(FrameworkElement box, double from)
+        {
+            double to = box.ActualHeight, w = box.ActualWidth;
+            if (to <= from + 0.5 || !Motion.On("nc_open")) return;
+            int ms = FlipMs;
+            var clip = new RectangleGeometry(new Rect(-12, 0, w + 24, from)); // (wider: the cards' x sits outside them)
+            box.Clip = clip;
+            var a = new RectAnimation(new Rect(-12, 0, w + 24, from), new Rect(-12, 0, w + 24, to), TimeSpan.FromMilliseconds(ms)) { EasingFunction = Motion.Smooth(ms) };
+            a.Completed += (s, e) => { if (box.Clip == clip) box.Clip = null; };
+            Flip.SecondTick(() => clip.BeginAnimation(RectangleGeometry.RectProperty, a));
+        }
+
+        // Going away (one card, an app's deck, everything): slides right and fades, then `remove` (the data) and `rebuild`
+        // (the FLIP), the rebuild only if the panel is still on screen (Esc right after a x: the menu is gone or hidden)
+        static void Out(UIElement e, Action remove, Action rebuild)
+        {
+            Action then = () => { remove(); if (PresentationSource.FromVisual(e) != null) rebuild(); };
+            if (!Motion.On("nc_open")) { then(); return; }
+            int ms = Motion.Ms("nc_open", 180);
+            var move = new TranslateTransform();
+            e.RenderTransform = move;
+            e.IsHitTestVisible = false;
+            var a = new DoubleAnimation(0, 48, TimeSpan.FromMilliseconds(ms)) { EasingFunction = Motion.Accelerate };
+            a.Completed += (s, x) => { try { then(); } catch (Exception ex) { Log.Write(ex); } };
+            move.BeginAnimation(TranslateTransform.XProperty, a);
+            e.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(ms)) { EasingFunction = Motion.Accelerate });
+        }
+
+        // One app's deck. Opening/closing it refills only its own panel (no full rebuild, the scroll stays)
         static FrameworkElement Group(List<Note> g, Action rebuild, Action fit)
         {
-            string key = GroupKey(g[0]);
-            var box = new StackPanel { Background = Brushes.Transparent };
-            Border hoverClear = null; // a closed stack's "Clear", shown while the mouse is on the stack
+            string key = DeckKey(g[0]);
+            var box = Keyed(new StackPanel { Background = Brushes.Transparent }, key);
+            Border hoverClear = null; // a closed deck's x (clears the app's), shown while the mouse is on the deck
             box.MouseEnter += (s, e) => { if (hoverClear != null) hoverClear.Opacity = 1; };
             box.MouseLeave += (s, e) => { if (hoverClear != null) hoverClear.Opacity = 0; };
-            Action clear = () => { RemoveAll(g); rebuild(); };
+            Action clear = () => Out(box, () => RemoveAll(g), rebuild);
             Action fill = null;
-            Action<int> show = shown => { if (shown > 0) opened[key] = shown; else opened.Remove(key); fill(); fit(); };
+            Action<int> apply = shown =>
+            {
+                var before = Places();
+                double was = box.ActualHeight;
+                int had; // cards already out ("Show more" staggers only the new ones)
+                if (!opened.TryGetValue(key, out had)) had = 0;
+                if (shown > 0) opened[key] = shown; else opened.Remove(key);
+                fill();
+                Relayout();
+                fit();
+                Glide(before);
+                Reveal(box, was);
+                // Fanning out: the cards slide out of the deck one after another (Settings > Animations > Notification Center)
+                if (shown > 0 && Motion.Rich("nc_open")) Motion.Stagger(box.Children.Cast<UIElement>().Skip(1 + had), "nc_open", -16, 300, 45, 0);
+            };
+            // Closing: the fanned cards fold up and fade first, then the deck re-forms and the rows under it slide up
+            Action<int> show = shown =>
+            {
+                if (shown > 0 || !Motion.On("nc_open") || box.Children.Count < 2) { apply(shown); return; }
+                int ms = Motion.Ms("nc_open", 160), k = 0;
+                DoubleAnimation last = null;
+                foreach (UIElement c in box.Children.Cast<UIElement>().Skip(1).Reverse())
+                {
+                    var move = new TranslateTransform();
+                    c.RenderTransform = move;
+                    last = new DoubleAnimation(0, -12, TimeSpan.FromMilliseconds(ms)) { BeginTime = TimeSpan.FromMilliseconds(Math.Min(k++, 6) * 20), EasingFunction = Motion.Accelerate };
+                    move.BeginAnimation(TranslateTransform.YProperty, last);
+                    c.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(ms)) { BeginTime = last.BeginTime, EasingFunction = Motion.Accelerate });
+                }
+                box.IsHitTestVisible = false;
+                var done = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms + Math.Min(k - 1, 6) * 20) };
+                done.Tick += (s, e) => { done.Stop(); if (PresentationSource.FromVisual(box) == null) return; box.IsHitTestVisible = true; apply(0); }; // (the menu closed meanwhile: a new deck owns opened[key])
+                done.Start();
+            };
             fill = () =>
             {
                 box.Children.Clear();
                 box.Margin = new Thickness(0);
                 hoverClear = null;
                 int shown;
-                if (g.Count == 1) { box.Children.Add(CenterCard(g[0], null, () => { Remove(g[0]); rebuild(); })); return; }
+                Func<Note, Action> dismiss = n => () => { Border c = null; c = box.Children.OfType<Border>().FirstOrDefault(x => x.Tag == n); Out(c ?? (UIElement)box, () => Remove(n), rebuild); };
+                if (g.Count == 1) { box.Children.Add(CenterCard(g[0], null, dismiss(g[0]))); return; }
                 if (!opened.TryGetValue(key, out shown))
                 {
-                    // Closed stack: a click anywhere on it opens it; the card's x (and "Clear" on hover) clears the app's
-                    var card = CenterCard(g[0], () => show(Page), clear);
+                    // Closed deck: a click anywhere on it fans it out; the card's x dismisses the top one, the small x the app's
+                    var card = CenterCard(g[0], () => show(Page), dismiss(g[0]));
                     card.Margin = new Thickness(4, 2, 4, 0);
                     box.Children.Add(card);
                     for (int i = 1; i <= Math.Min(2, g.Count - 1); i++)
                     {
                         var layer = Banner.StackLayer(i, 4);
+                        layer.Height = 6; // (thinner glass slivers than the banner's)
                         layer.Background = Theme.Fill; // (the banner's dark plates looked like holes on the menu's glass)
                         box.Children.Add(layer);
                     }
                     var foot = new DockPanel { Margin = new Thickness(14, 3, 8, 4), Background = Brushes.Transparent, Cursor = Cursors.Hand };
-                    var x = Pill("Clear", clear);
+                    var x = Close(18, "Clear " + g[0].App, clear);
                     x.Opacity = 0;
                     DockPanel.SetDock(x, System.Windows.Controls.Dock.Right);
                     foot.Children.Add(x);
-                    foot.Children.Add(Dropdown.Text((g.Count - 1) + " more", 11.5, Theme.Secondary, false));
+                    foot.Children.Add(Dropdown.Text((g.Count - 1) + " more from " + g[0].App, 11.5, Theme.Secondary, false));
                     foot.MouseLeftButtonUp += (s, e) => show(Page);
                     box.Children.Add(foot);
                     hoverClear = x;
                     return;
                 }
-                // Open stack: header (app icon and name, "Show less", x), then its cards, a gap before the next app
+                // Fanned out: header (app icon and name, "Show less", x), then its cards, a gap before the next app
                 box.Margin = new Thickness(0, 0, 0, 8);
                 var head = new DockPanel { Margin = new Thickness(10, 6, 6, 4), Background = Brushes.Transparent, Cursor = Cursors.Hand };
                 var buttons = new StackPanel { Orientation = Orientation.Horizontal };
-                buttons.Children.Add(Pill("Show less", () => show(0)));
-                var x2 = Theme.Hover(new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(11), Margin = new Thickness(6, 0, 0, 0), Child = Dropdown.Glyph("", 9, Theme.Primary), Cursor = Cursors.Hand, ToolTip = "Clear" }, Theme.Fill);
-                x2.MouseLeftButtonUp += (s, e) => { clear(); e.Handled = true; };
-                buttons.Children.Add(x2);
+                buttons.Children.Add(Chip(null, "Show less", false, () => show(0)));
+                buttons.Children.Add(Close(22, "Clear", clear));
                 DockPanel.SetDock(buttons, System.Windows.Controls.Dock.Right);
                 head.Children.Add(buttons);
                 var icon = new Image { Source = Banner.AppIcon(g[0]), Width = 18, Height = 18, Margin = new Thickness(0, 0, 8, 0) };
@@ -481,12 +603,8 @@ namespace Glass
                 head.Children.Add(Dropdown.Text(g[0].App, 13, Theme.Primary, true));
                 head.MouseLeftButtonUp += (s, e) => show(0);
                 box.Children.Add(head);
-                foreach (Note n in g.Take(shown))
-                {
-                    Note note = n;
-                    box.Children.Add(CenterCard(note, null, () => { Remove(note); rebuild(); }));
-                }
-                if (g.Count > shown) box.Children.Add(Dropdown.Row(null, "Show more", (g.Count - shown) + " more", false, () => show(shown + Page)));
+                foreach (Note n in g.Take(shown)) box.Children.Add(CenterCard(n, null, dismiss(n)));
+                if (g.Count > shown) box.Children.Add(Dropdown.Row(null, "Show more", (g.Count - shown) + " more", false, () => apply(shown + Page)));
             };
             fill();
             return box;
@@ -497,15 +615,29 @@ namespace Glass
         {
             var card = Banner.Card(x, open ?? (() => { Dropdown.CloseAll(); Open(x); }), close);
             card.Margin = new Thickness(4, 2, 4, 4);
+            card.Tag = x; // (its x slides this card out: see Group)
             card.Background = Theme.Fill;
             return card;
         }
 
-        // A small rounded text button ("Show less", "Clear")
-        static Border Pill(string text, Action click)
+        // A small rounded chip ("Focus", "Clear all", "Show less"); lit: switched on (Focus while Do Not Disturb is on)
+        static Border Chip(string glyph, string text, bool lit, Action click)
         {
-            var b = Theme.Hover(new Border { CornerRadius = new CornerRadius(11), Padding = new Thickness(9, 2, 9, 3), Child = Dropdown.Text(text, 11.5, Theme.Primary, false), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center }, Theme.Fill);
-            b.MouseLeftButtonUp += (s, e) => { click(); e.Handled = true; };
+            Brush ink = lit ? Theme.OnInk : Theme.Primary;
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            if (glyph != null) { var gl = Dropdown.Glyph(glyph, 10.5, ink); gl.Margin = new Thickness(0, 1, 5, 0); row.Children.Add(gl); }
+            row.Children.Add(Dropdown.Text(text, 11.5, ink, lit));
+            var b = new Border { CornerRadius = new CornerRadius(11), Padding = new Thickness(9, 2, 9, 3), Margin = new Thickness(6, 0, 0, 0), Child = row, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center };
+            if (lit) b.Background = Theme.OnFill; else Theme.Hover(b, Theme.Fill);
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; try { click(); } catch (Exception ex) { Log.Write(ex); } };
+            return b;
+        }
+
+        // A round x button (a deck's "clear this app")
+        static Border Close(double size, string tip, Action click)
+        {
+            var b = Theme.Hover(new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size / 2), Margin = new Thickness(6, 0, 0, 0), Child = Dropdown.Glyph("\uE711", size * 0.4, Theme.Primary), Cursor = Cursors.Hand, ToolTip = tip, VerticalAlignment = VerticalAlignment.Center }, Theme.Fill);
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; click(); };
             return b;
         }
 
@@ -524,7 +656,11 @@ namespace Glass
             bool paging = big.Count == 40 && big.All(g => g.Count >= 5) && big[0][0] == many[0] &&
                 Fitting(big, 0, Page, closed) == 30 && Fitting(big, 30, Page, closed) == 10 &&
                 Fitting(big, 0, 3, open) == 1 && Fitting(big, 0, 0, closed) == 1 && Fitting(big, 40, Page, closed) == 0;
-            return (order && paging ? "PASS" : "FAIL") + " notification groups: per app newest first, ~30 cards per page";
+            DateTime now = DateTime.Now;
+            Note t1 = new Note { App = "Mail", Aumid = "mail!App", When = now }, t2 = new Note { App = "Mail", Aumid = "mail!App", When = now.AddSeconds(-1) }, y1 = new Note { App = "Mail", Aumid = "mail!App", When = now.AddDays(-1) };
+            var days = Groups(new[] { y1, t2, t1 });
+            bool split = days.Count == 2 && days[0].SequenceEqual(new[] { t1, t2 }) && days[1].SequenceEqual(new[] { y1 }) && Today(days[0][0]) && !Today(days[1][0]); // Today's deck, then Earlier's
+            return (order && paging && split ? "PASS" : "FAIL") + " notification groups: per app newest first, Today / Earlier decks, ~30 cards per page";
         }
     }
 
@@ -624,7 +760,8 @@ namespace Glass
             Left = centred ? (SystemParameters.PrimaryScreenWidth - Width0) / 2 - Shadow : SystemParameters.PrimaryScreenWidth - 10 - Width0 - Shadow;
             Top = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 8 - Shadow;
             life.Tick += (s, e) => { if (!typing && (!IsMouseOver || Glass.Focus.GameHold() != null)) Dismiss(); };
-            Loaded += (s, e) => { PlaceCard(); if (centred) DropIn(); else SpringIn(0.9); life.Start(); };
+            MotionArea = "banner";
+            Loaded += (s, e) => { PlaceCard(); if (Motion.Rich("banner")) SlideIn(-56); else if (centred) DropIn(); else SpringIn(0.9); life.Start(); };
             Swipe();
         }
 
@@ -658,10 +795,10 @@ namespace Glass
                 {
                     closing = true;
                     shown.Remove(this);
-                    var away = new DoubleAnimation(SystemParameters.PrimaryScreenWidth + 10, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease };
+                    var away = new DoubleAnimation(SystemParameters.PrimaryScreenWidth + 10, Motion.T("banner", 180)) { EasingFunction = ease };
                     away.Completed += (s2, e2) => { Close(); Restack(); };
                     BeginAnimation(LeftProperty, away);
-                    BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(180)));
+                    BeginAnimation(OpacityProperty, new DoubleAnimation(0, Motion.T("banner", 180)));
                     return;
                 }
                 SnapBack(startLeft);
@@ -671,10 +808,10 @@ namespace Glass
 
         void SnapBack(double to)
         {
-            var back = new DoubleAnimation(to, TimeSpan.FromMilliseconds(260)) { EasingFunction = new Spring() };
+            var back = new DoubleAnimation(to, Motion.T("banner", 260)) { EasingFunction = new Spring() };
             back.Completed += (s2, e2) => { BeginAnimation(LeftProperty, null); Left = to; };
             BeginAnimation(LeftProperty, back);
-            BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(200)));
+            BeginAnimation(OpacityProperty, new DoubleAnimation(1, Motion.T("banner", 200)));
             life.Start();
         }
 
@@ -726,7 +863,8 @@ namespace Glass
             closing = true;
             life.Stop();
             shown.Remove(this);
-            if (centred) LiftOut(() => { Close(); Restack(); }); // (back up into the island)
+            if (Motion.Rich("banner")) SlideOut(-56, () => { Close(); Restack(); });
+            else if (centred) LiftOut(() => { Close(); Restack(); }); // (back up into the island)
             else SpringOut(0.95, () => { Close(); Restack(); });
         }
 

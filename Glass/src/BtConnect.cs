@@ -1,4 +1,4 @@
-// The Bluetooth menu's actions: connect/disconnect paired headphones and speakers, and pair nearby devices.
+﻿// The Bluetooth menu's actions: connect/disconnect paired headphones and speakers, and pair nearby devices.
 // Classic Bluetooth audio connects through its audio driver: asking the driver's filter for a "one-shot reconnect"
 // (or disconnect) is what Windows Settings and ToothTray do; there is no public WinRT call for it. Other devices
 // (controllers, mice) connect from their own side, so for those the menu only says to switch them on.
@@ -76,18 +76,29 @@ namespace Glass
         static readonly List<string> heard = new List<string>(); // ids in the order first heard: new devices go to the end, rows never jump under the mouse
         public static List<DeviceInformation> Nearby() { lock (nearby) return heard.Where(nearby.ContainsKey).Select(id => nearby[id]).Where(Named).ToList(); }
 
-        // The row's state text, or null; a finished connect/disconnect drops its "…"
+        // The row's state text, or null. A finished connect/disconnect says so for 3 s ("Connected ✓", "Disconnected"); a hint
+        // or an error that the device's state has since answered goes away
         public static string Status(string id, bool connected)
         {
             string s;
             if (!status.TryGetValue(id, out s)) return null;
-            if (connected ? s == "Connecting…" || s == "Paired" : s == "Disconnecting…") { status.Remove(id); return null; }
+            string done = connected ? (s == "Connecting…" || s == "Paired" ? "Connected ✓" : null) : (s == "Disconnecting…" ? "Disconnected" : null);
+            if (done != null)
+            {
+                status[id] = done;
+                After(3000, () => { string now; if (status.TryGetValue(id, out now) && now == done) { status.Remove(id); Redraw(); } });
+                return done;
+            }
+            if (connected ? s.EndsWith(" to connect") || s.StartsWith("Couldn't connect") : s.EndsWith(" to disconnect") || s == "Couldn't disconnect") { status.Remove(id); return null; }
             return s;
         }
 
         static bool Busy(string id) { string s; return status.TryGetValue(id, out s) && s.EndsWith("…"); }
 
-        static void Say(string id, string text) { if (menu == null) return; status[id] = text; Redraw(); }
+        static void Say(string id, string text) { if (menu == null) return; status[id] = text; Redraw(); Motion.Recheck(); }
+
+        // A device is connecting from the menu (the bar's Bluetooth icon ripples: Settings > Animations)
+        public static bool Connecting { get { return menu != null && status.Values.Any(v => v == "Connecting…"); } }
 
         // If the row still says it's working after that long, it didn't work
         static void GiveUp(string id, int seconds, string text) { After(seconds * 1000, () => { if (Busy(id)) Say(id, text); }); }
@@ -109,20 +120,73 @@ namespace Glass
             After(500, () => { queued = false; if (menu != null && menu.IsVisible) menu.Rebuild(); });
         }
 
-        // Click on a paired device: headphones/speakers connect or disconnect; anything else only connects from its own side
+        // Click on a paired device. Disconnect: any classic Bluetooth device's link is dropped by the Bluetooth stack (headphones,
+        // a car, a classic mouse); Bluetooth LE ones (an Xbox controller) can't be, so the row says how. Connect: headphones and
+        // speakers through their audio driver (also Windows' audio offload, e.g. AMD's); others connect from their own side.
+        // The row then says what happened: "Connecting…" -> "Connected ✓", or why not.
         public static void Click(string id, Guid box, bool connected)
         {
             if (Busy(id)) return;
+            var p = Bluetooth.Paired().FirstOrDefault(x => x.Item1 == id);
+            string name = p != null ? p.Item2 : "";
+            ulong addr = Address(id);
+            if (connected && addr == 0) { Say(id, Hint(name, false)); return; }
             Say(id, connected ? "Disconnecting…" : "Connecting…");
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                bool audio = box != Guid.Empty && Volume.BtOneShot(box, !connected);
+                bool sent = connected ? Drop(addr) : box != Guid.Empty && Volume.BtOneShot(box, true);
                 App.Wpf.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (!audio) Say(id, connected ? "Turn the device off to disconnect" : "Turn the device on to connect");
-                    else GiveUp(id, 15, connected ? "Couldn't disconnect" : "Couldn't connect (is it on and nearby?)"); // the paired watcher's change clears the "…"
+                    if (!sent) Say(id, connected ? "Couldn't disconnect" : Hint(name, true));
+                    else GiveUp(id, connected ? 10 : 15, connected ? "Couldn't disconnect" : "Couldn't connect: is it on and nearby?"); // the paired watcher's change ends the "…"
                 }));
             });
+        }
+
+        // What to do on the device itself (rows end "to connect" / "to disconnect": Status drops them once it happened)
+        static string Hint(string name, bool connect)
+        {
+            if (Regex.IsMatch(name ?? "", "xbox", RegexOptions.IgnoreCase)) return connect ? "Press its Xbox button to connect" : "Hold its Xbox button to disconnect";
+            return connect ? "Switch it on to connect" : "Switch it off to disconnect";
+        }
+
+        // The device's Bluetooth address from its paired-device id ("Bluetooth#Bluetooth<radio>-<device>"); 0 for Bluetooth LE
+        internal static ulong Address(string id)
+        {
+            Match m = Regex.Match(id ?? "", @"^Bluetooth#Bluetooth[0-9a-f:]{17}-([0-9a-f:]{17})$", RegexOptions.IgnoreCase);
+            return m.Success ? Convert.ToUInt64(m.Groups[1].Value.Replace(":", ""), 16) : 0;
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct FindParams { public int Size; }
+        [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstRadio(ref FindParams p, out IntPtr radio);
+        [DllImport("bthprops.cpl")] static extern bool BluetoothFindRadioClose(IntPtr find);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(IntPtr h, uint code, ref ulong addr, int inSize, IntPtr outBuf, int outSize, out int got, IntPtr overlapped);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+        // IOCTL_BTH_DISCONNECT_DEVICE on the radio: the whole link goes (every profile), the device stays paired
+        static bool Drop(ulong addr)
+        {
+            var fp = new FindParams { Size = 4 };
+            IntPtr radio, find = BluetoothFindFirstRadio(ref fp, out radio);
+            if (find == IntPtr.Zero) { Log.Write("bt disconnect: no radio, error " + Marshal.GetLastWin32Error()); return false; }
+            BluetoothFindRadioClose(find);
+            try
+            {
+                int got;
+                if (DeviceIoControl(radio, 0x41000C, ref addr, 8, IntPtr.Zero, 0, out got, IntPtr.Zero)) return true;
+                Log.Write("bt disconnect: error " + Marshal.GetLastWin32Error());
+                return false;
+            }
+            finally { CloseHandle(radio); }
+        }
+
+        // Self-check (CcLayout.Check): the address parse
+        internal static string Check()
+        {
+            if (Address("Bluetooth#Bluetooth8c:17:59:aa:bb:cc-ac:80:0a:12:34:56") != 0xAC800A123456UL) return "bt address parse";
+            if (Address("BluetoothLE#BluetoothLE8c:17:59:aa:bb:cc-ac:80:0a:12:34:56") != 0) return "bt LE has no address";
+            if (!Hint("Xbox Wireless Controller", true).EndsWith(" to connect") || !Hint("x", false).EndsWith(" to disconnect")) return "bt hints";
+            return null;
         }
 
         // Click on a nearby device: pair it, showing the PIN when Windows has one (type it on a keyboard). Devices that ask
@@ -173,7 +237,7 @@ namespace Glass
             try
             {
                 IMMDeviceCollection all;
-                en.EnumAudioEndpoints(0, 0xF, out all); // outputs in every state: a switched-off headset's are "unplugged"
+                en.EnumAudioEndpoints(2, 0xF, out all); // outputs and inputs (the hands-free mic has a filter of its own), in every state: a switched-off headset's are "unplugged"
                 int n;
                 all.GetCount(out n);
                 for (int i = 0; i < n; i++)
@@ -196,7 +260,8 @@ namespace Glass
                             topo.GetConnector(k, out con);
                             bool linked = con.GetDeviceIdConnectedTo(out peer) == 0;
                             Marshal.ReleaseComObject(con);
-                            if (!linked || !Regex.IsMatch(peer, "bthenum|bthhfenum", RegexOptions.IgnoreCase)) continue;
+                            // (Windows' Bluetooth audio offload, e.g. AMD's coprocessor, routes the device through "...\topologybt..." filters)
+                            if (!linked || !Regex.IsMatch(peer, @"bthenum|bthhfenum|\\topologybt", RegexOptions.IgnoreCase)) continue;
                             BtAudioDevice b;
                             if (!found.TryGetValue(box, out b)) found[box] = b = new BtAudioDevice { Container = box };
                             if (b.Filters.Contains(peer)) continue;
@@ -225,7 +290,8 @@ namespace Glass
             IMMDevice f;
             en.GetDevice(filter, out f);
             object o; Guid iid = typeof(IKsControl).GUID;
-            f.Activate(ref iid, 23, IntPtr.Zero, out o);
+            try { f.Activate(ref iid, 23, IntPtr.Zero, out o); }
+            catch (COMException e) { Marshal.ReleaseComObject(f); return e.ErrorCode; } // (a stale filter of an older driver path: not found, not an error)
             var p = new KsIdentifier { Set = new Guid("7FA06C40-B8F6-4C7E-8556-E8C33A12E54D"), Id = property, Flags = 1 }; // KSPROPERTY_TYPE_GET
             int got, hr = ((IKsControl)o).KsProperty(ref p, Marshal.SizeOf(typeof(KsIdentifier)), IntPtr.Zero, 0, out got);
             if (hr != 0) Log.Write("bt one-shot " + property + " hr=0x" + hr.ToString("X8") + " " + filter);

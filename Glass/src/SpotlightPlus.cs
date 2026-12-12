@@ -1,6 +1,5 @@
-// Spotlight's online answers and extra rows, like macOS: currency ("100 usd to pkr", "$20", "1000 pkr"),
-// definitions ("define serendipity", "meaning of X"), "Open github.com" and the last row "Search the web".
-// Network calls run on Spotlight's background thread with short timeouts; rates and definitions are cached.
+// Spotlight's online answers and extra rows, like macOS: definitions ("define serendipity", "meaning of X"), "Open github.com" and the last row "Search the web".
+// Network calls run on Spotlight's background thread with short timeouts; definitions are cached.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -14,75 +13,7 @@ namespace Glass
 {
     public static partial class Actions
     {
-        // ---------------------------------------------------------- currency
-
-        static readonly Dictionary<string, string> MoneyNames = MoneyMap();
-
-        static Dictionary<string, string> MoneyMap()
-        {
-            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            // shortcut: common ISO codes only (no "all", "try", "cup": English words); add codes here if one is missing
-            foreach (string c in "usd eur gbp pkr aed sar inr cny jpy cad aud chf nzd sek nok dkk sgd hkd krw myr thb idr php bdt lkr npr afn irr iqd kwd qar omr bhd jod egp zar ngn kes brl mxn rub uah pln czk huf ron ils".Split(' '))
-                d[c] = c.ToUpperInvariant();
-            foreach (string pair in "$:USD dollar:USD dollars:USD bucks:USD €:EUR euro:EUR euros:EUR £:GBP ¥:JPY yen:JPY yuan:CNY ₹:INR ₨:PKR rs:PKR rupee:PKR rupees:PKR dirham:AED dirhams:AED riyal:SAR riyals:SAR".Split(' '))
-            {
-                int i = pair.LastIndexOf(':');
-                d[pair.Substring(0, i)] = pair.Substring(i + 1);
-            }
-            return d;
-        }
-
-        // "100 usd to pkr", "50 eur in aed", "$20", "20k rupees", "usd 5": without a target, USD goes to PKR and the rest to USD
-        public static bool ParseMoney(string q, out double amount, out string from, out string to)
-        {
-            amount = 0; from = to = null;
-            Match m = Regex.Match(q.Trim().ToLowerInvariant(), @"^([^\d\s.,+\-]+)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:(k|m)\b)?\s*([^\d\s]+)?(?:\s+(?:to|in|into|as)\s+(\S+))?$");
-            if (!m.Success) return false;
-            string pre = m.Groups[1].Value, post = m.Groups[4].Value, target = m.Groups[5].Value;
-            if ((pre.Length > 0) == (post.Length > 0) || !MoneyNames.TryGetValue(pre + post, out from)) return false;
-            if (target.Length > 0) { if (!MoneyNames.TryGetValue(target, out to)) return false; }
-            else to = from == "USD" ? "PKR" : "USD";
-            if (to == from || !double.TryParse(m.Groups[2].Value.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out amount)) return false;
-            if (m.Groups[3].Value == "k") amount *= 1e3; else if (m.Groups[3].Value == "m") amount *= 1e6;
-            return true;
-        }
-
-        static volatile Tuple<DateTime, Dictionary<string, object>> rates; // when fetched, units per 1 USD
-        static DateTime ratesTried, defineFailed;
-        static readonly object fetching = new object();
-
-        // fetch false: only what's cached (the UI thread); true: may wait on the network (~2.5 s; longer if the DNS lookup hangs)
-        static Dictionary<string, object> Rates(bool fetch)
-        {
-            var r = rates;
-            if (r != null && DateTime.UtcNow - r.Item1 < TimeSpan.FromHours(6)) return r.Item2;
-            if (!fetch) return null;
-            lock (fetching)
-            {
-                if (rates != r) return Rates(false); // another search just fetched them
-                if (DateTime.UtcNow - ratesTried < TimeSpan.FromMinutes(1)) return null; // offline: don't wait again on every key
-                ratesTried = DateTime.UtcNow;
-                try
-                {
-                    var d = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(Get("https://open.er-api.com/v6/latest/USD"));
-                    if ((string)d["result"] == "success") rates = Tuple.Create(DateTime.UtcNow, (Dictionary<string, object>)d["rates"]);
-                }
-                catch { }
-                return Rates(false);
-            }
-        }
-
-        static Hit MoneyAnswer(string q, bool fetch)
-        {
-            double amount; string from, to;
-            if (!ParseMoney(q, out amount, out from, out to)) return null;
-            Dictionary<string, object> r = Rates(fetch);
-            object a, b;
-            if (r == null || !r.TryGetValue(from, out a) || !r.TryGetValue(to, out b)) return null;
-            double v = amount / System.Convert.ToDouble(a, CultureInfo.InvariantCulture) * System.Convert.ToDouble(b, CultureInfo.InvariantCulture);
-            string result = Math.Round(v, v < 1 ? 4 : 2).ToString("#,0.####", CultureInfo.CurrentCulture) + " " + to;
-            return new Hit { Name = "= " + result, Detail = amount.ToString("#,0.##", CultureInfo.CurrentCulture) + " " + from + " · Enter copies it", Glyph = "", Score = 1000, Run = () => System.Windows.Clipboard.SetText(result) };
-        }
+        static DateTime defineFailed;
 
         // ---------------------------------------------------------- definitions
 
@@ -123,14 +54,10 @@ namespace Glass
 
         // ---------------------------------------------------------- online answers, URL and web rows
 
-        public static bool WantsOnline(string q)
-        {
-            double a; string f, t;
-            return ParseMoney(q, out a, out f, out t) || ParseDefine(q) != null;
-        }
+        public static bool WantsOnline(string q) { return ParseDefine(q) != null; }
 
         // fetch false: cached answers only (safe on the UI thread); true: off the UI thread only
-        public static Hit OnlineAnswer(string q, bool fetch) { return MoneyAnswer(q, fetch) ?? DefineAnswer(q, fetch); }
+        public static Hit OnlineAnswer(string q, bool fetch) { return DefineAnswer(q, fetch); }
 
         static readonly HashSet<string> Tlds = new HashSet<string>("com net org io dev ai app co pk ae uk us me info edu gov tv gg xyz in de fr ca au jp eu ru ch nl se it es br ly so to fm cc site online store tech news blog page cloud".Split(' '));
 
@@ -172,20 +99,8 @@ namespace Glass
         public static string PlusCheck()
         {
             var fails = new List<string>();
-            double a; string f, t;
-            Func<string, double, string, string, bool> money = (q, amt, from, to) => ParseMoney(q, out a, out f, out t) && a == amt && f == from && t == to;
-            Func<string, bool> notMoney = q => !ParseMoney(q, out a, out f, out t);
             foreach (var c in new[]
             {
-                Tuple.Create(money("100 usd to pkr", 100, "USD", "PKR"), "100 usd to pkr"),
-                Tuple.Create(money("50 EUR in aed", 50, "EUR", "AED"), "50 eur in aed"),
-                Tuple.Create(money("$20", 20, "USD", "PKR"), "$20"),
-                Tuple.Create(money("20$ to eur", 20, "USD", "EUR"), "20$ to eur"),
-                Tuple.Create(money("1,000 pkr", 1000, "PKR", "USD"), "1000 pkr"),
-                Tuple.Create(money("20k rupees", 20000, "PKR", "USD"), "20k rupees"),
-                Tuple.Create(money("usd 5.5", 5.5, "USD", "PKR"), "usd 5.5"),
-                Tuple.Create(notMoney("5 km to mi") && notMoney("2024") && notMoney("1 gb in mb") && notMoney("12*7") && notMoney("chrome")
-                    && notMoney("100 usd to xyz") && notMoney("$5 usd") && notMoney("5 usd to usd"), "not money"),
                 Tuple.Create(ParseDefine("define serendipity") == "serendipity" && ParseDefine("Meaning of life") == "life"
                     && ParseDefine("what does ubiquitous mean?") == "ubiquitous" && ParseDefine("define ad hoc") == "ad hoc"
                     && ParseDefine("serendipity meaning") == "serendipity" && ParseDefine("chrome") == null && ParseDefine("define") == null, "define"),
@@ -194,7 +109,7 @@ namespace Glass
                     && AsUrl("5.5") == null && AsUrl("hello world.com") == null, "urls"),
             })
                 if (!c.Item1) fails.Add(c.Item2);
-            return fails.Count == 0 ? "PASS Spotlight currency/define/url parsing" : "FAIL Spotlight parsing: " + string.Join(", ", fails);
+            return fails.Count == 0 ? "PASS Spotlight define/url parsing" : "FAIL Spotlight parsing: " + string.Join(", ", fails);
         }
     }
 }

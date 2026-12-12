@@ -33,7 +33,8 @@ namespace Glass
         public Ellipse Dot;
         public Ellipse Badge; // red dot: the app has notifications waiting
         public double Scale = 1, X, Lift, Shift; // Shift: how far it still has to glide to its place
-        public DateTime BounceUntil;
+        public DateTime BounceUntil, BounceFrom;
+        public bool Launch; // a launch bounce (the picked look: decaying hops); false = an attention bounce (Classic)
         public bool Attention; // the app flashed (wants you): it bounces until you switch to it
         public string Key { get { return Kind == DockKind.App ? App.Id : Kind.ToString(); } }
         public string Label
@@ -151,6 +152,8 @@ namespace Glass
         {
             Magnify = Settings.On("magnify", true);
             ReadSettings();
+            string kept = Settings.Get("dock_hidden", "");
+            if (kept.Length > 0) { hiddenApps.Restore(kept); Settings.Set("dock_hidden", ""); }
             layer = new IconLayer(this);
             layer.Show();
             refreshDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
@@ -302,6 +305,8 @@ namespace Glass
         // clicking shows it again (Windows.Activate). Only windows that were up 4 s or more: not splash screens.
         readonly HiddenApps hiddenApps = new HiddenApps();
         List<AppWindow> KeepHidden(List<AppWindow> wins) { return hiddenApps.Keep(wins); }
+        // Kept across a restart (App.Quit saves, Start reads once): a restart forgot every app hidden to the tray
+        public void SaveHidden() { Settings.Set("dock_hidden", hiddenApps.Save()); }
         public static string HiddenCheck() { return HiddenApps.Check(); }
 
         class HiddenApps
@@ -334,6 +339,35 @@ namespace Glass
                 return wins;
             }
 
+            // "hwnd:pid" of every app hidden now, the one hidden last first
+            public string Save()
+            {
+                return string.Join(";", goneAt.OrderByDescending(g => g.Value).Where(g => Native.IsWindow(g.Key) && !Native.IsWindowVisible(g.Key) && seenWin.ContainsKey(g.Key))
+                    .Select(g => g.Key.ToInt64() + ":" + seenWin[g.Key].Pid));
+            }
+
+            // Back in as hidden, if the window is still there, still hidden and still the same app's (a reused handle isn't)
+            public void Restore(string kept)
+            {
+                DateTime now = DateTime.UtcNow;
+                int n = 0;
+                foreach (string part in kept.Split(';'))
+                {
+                    string[] f = part.Split(':');
+                    long hv; int pid, owner;
+                    if (f.Length != 2 || !long.TryParse(f[0], out hv) || !int.TryParse(f[1], out pid) || pid == 0) continue;
+                    var h = new IntPtr(hv);
+                    if (!Native.IsWindow(h) || Native.IsWindowVisible(h)) continue;
+                    Native.GetWindowThreadProcessId(h, out owner);
+                    if (owner != pid) continue;
+                    string exe = Native.ProcessPath(pid);
+                    if (exe == null) continue;
+                    seenWin[h] = new AppWindow { Handle = h, Exe = exe, Aumid = Native.WindowAumid(h) ?? Native.ProcessAumid(pid), Title = Native.Title(h), Pid = pid };
+                    seenFrom[h] = now.AddMinutes(-1); // (not a splash screen)
+                    goneAt[h] = now.AddSeconds(-++n); // (the saved order: the one hidden last first)
+                }
+            }
+
             // --shot self-check, with throwaway windows far off screen
             public static string Check()
             {
@@ -351,6 +385,16 @@ namespace Glass
                     if (!r.Any(w => w.Handle == a.Handle && w.Hidden && w.Minimized && w.Pid == 1)) bad.Add("hidden app dropped");
                     if (r.Any(w => w.Handle == splash.Handle)) bad.Add("splash kept");
                     if (k.Keep(new List<AppWindow> { aw(b, "x.exe") }).Any(w => w.Hidden)) bad.Add("kept beside the app's other window");
+                    // across a restart: saved, read back by a new list (a wrong pid isn't)
+                    var me = new AppWindow { Handle = a.Handle, Exe = "x.exe", Title = "t", Pid = Native.Pid };
+                    k.seenWin[a.Handle] = me;
+                    var k2 = new HiddenApps();
+                    k2.Restore(k.Save());
+                    if (!k2.Keep(new List<AppWindow>()).Any(w => w.Handle == a.Handle && w.Hidden)) bad.Add("forgotten across a restart");
+                    var k3 = new HiddenApps();
+                    k3.Restore(a.Handle.ToInt64() + ":1");
+                    if (k3.seenWin.ContainsKey(a.Handle)) bad.Add("restored a handle now another process's");
+                    k.seenWin[a.Handle] = aw(a, "x.exe");
                     Native.ShowWindow(a.Handle, 5);
                     if (k.Keep(new List<AppWindow>()).Any(w => w.Handle == a.Handle)) bad.Add("kept while visible but not listed");
                     Native.ShowWindow(a.Handle, 0);
@@ -359,15 +403,39 @@ namespace Glass
                     if (k.Keep(new List<AppWindow>()).Any()) bad.Add("kept after closing");
                 }
                 finally { a.Dispose(); b.Dispose(); splash.Dispose(); }
-                return bad.Count == 0 ? "PASS dock keeps tray-hidden apps (not splashes, closed or shown-elsewhere windows)" : "FAIL dock hidden apps: " + string.Join(", ", bad);
+                return bad.Count == 0 ? "PASS dock keeps tray-hidden apps (not splashes, closed or shown-elsewhere windows), across a restart too" : "FAIL dock hidden apps: " + string.Join(", ", bad);
             }
         }
 
         // macOS-style red dot on apps with notifications still in the list (Windows' list, which Glass reads)
         void Badges()
         {
+            bool fresh = (DateTime.UtcNow - startedAt).TotalSeconds > 10 && !hidden && Motion.Rich("bell"); // (what's waiting at start isn't new)
             foreach (DockItem i in items)
-                if (i.Badge != null) i.Badge.Opacity = Notify.Current.Any(n => n.Aumid != null && i.App.Matches(null, n.Aumid)) ? 1 : 0;
+            {
+                if (i.Badge == null) continue;
+                bool want = Notify.Current.Any(n => n.Aumid != null && i.App.Matches(null, n.Aumid));
+                bool came = want && i.Badge.Opacity == 0;
+                i.Badge.BeginAnimation(UIElement.OpacityProperty, null);
+                i.Badge.Opacity = want ? 1 : 0;
+                if (!came || !fresh) continue;
+                // a new notification: the app's icon rings like a bell and its badge pops in (2nd: only the badge pops)
+                if (Motion.Style("bell") == 1) { Motion.Swell(i.Badge, "bell", 320, 0, 1.3, 1); continue; }
+                UIElement face = Face(i);
+                if (face != null) Motion.Swing(face, "bell", 700, 0, 18, -14, 10, -6, 3, 0);
+                Motion.Pop(i.Badge, "bell", 0, 300, 200);
+            }
+        }
+
+        readonly DateTime startedAt = DateTime.UtcNow;
+        static UIElement Face(DockItem i) { var g = i.Visual as Panel; return g != null && g.Children.Count > 0 ? g.Children[0] : null; } // the icon, without the dot
+
+        // Trash: squashes when something is dropped in, shakes when it's emptied (Settings > Animations "Trash")
+        void TrashFx(DockItem it, bool emptied)
+        {
+            UIElement face = Face(it);
+            if (face == null || hidden || !Motion.Rich("trash")) return;
+            if (emptied) Motion.Shake(face, "trash", 420); else Motion.Squash(face, "trash", 450);
         }
 
         DockItem Existing(DockKind kind, AppEntry app, bool pinned)
@@ -555,6 +623,7 @@ namespace Glass
             if (it.Kind == DockKind.Trash)
             {
                 DragOut.Trash(files); // recycled as you, not as admin (DragOut.cs)
+                TrashFx(it, false);
                 var later = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
                 later.Tick += (s, e) => { later.Stop(); CheckTrash(); }; // the full-bin picture
                 later.Start();
@@ -565,7 +634,7 @@ namespace Glass
             string exe = it.Wins.Select(w => w.Exe).FirstOrDefault(e => e != null) ?? it.App.Exe;
             if (exe == null || System.IO.Path.GetFileName(exe).Equals("Update.exe", StringComparison.OrdinalIgnoreCase)) { Log.Write("drop: no program file for " + it.App.Name); return; }
             Native.RunAsUser(exe, string.Join(" ", files.Select(Native.Quote)));
-            if (it.Wins.Count == 0) { it.BounceUntil = DateTime.UtcNow.AddSeconds(8); Kick(); }
+            if (it.Wins.Count == 0) { LaunchBounce(it); Kick(); }
         }
 
         // Any app window on top of the dock's spot (maximized windows always are)
@@ -660,13 +729,16 @@ namespace Glass
             DockItem it = items.FirstOrDefault(i => i.Kind == DockKind.App && i.Wins.Any(w => w.Handle == h));
             if (it == null) return;
             it.Attention = true;
-            it.BounceUntil = DateTime.UtcNow.AddSeconds(8);
+            it.Launch = false;
+            it.BounceFrom = DateTime.UtcNow;
+            it.BounceUntil = it.BounceFrom.AddSeconds(8);
             // Not while the dock is hidden (a game in front): an 8 s animation redrew the hidden dock every frame and
             // could knock the game out of fullscreen when Discord & co. flashed. It still shows the dot when the dock returns.
             if (!hidden) Kick();
         }
 
         public void ApplyTint() { layer.ApplyTint(); }
+        public void ApplyColour(bool glide) { layer.ApplyColour(glide); } // Settings > General "Glass colour"
 
         // --shot: the Downloads stack open
         public void StackForShot() { DockItem it = items.FirstOrDefault(i => i.Kind == DockKind.Downloads); if (it != null) Stack.Toggle(IconRect(it)); }
@@ -710,6 +782,14 @@ namespace Glass
             CompositionTarget.Rendering += Frame;
         }
 
+        // Opening an app: it bounces until its window appears (Refresh stops it); picked look: decaying hops, at most 5 s
+        static void LaunchBounce(DockItem it)
+        {
+            it.Launch = true;
+            it.BounceFrom = DateTime.UtcNow;
+            it.BounceUntil = !Motion.On("dock_launch") ? DateTime.MinValue : it.BounceFrom.AddSeconds(Motion.Rich("dock_launch") ? 5 : 8);
+        }
+
         void Frame(object s, EventArgs e)
         {
             if (hidden) { CompositionTarget.Rendering -= Frame; animating = false; return; } // (behind a game: no redraws)
@@ -720,6 +800,10 @@ namespace Glass
             double dt = lastRender == TimeSpan.Zero ? 1 / 60.0 : Math.Min(0.05, (rt - lastRender).TotalSeconds);
             lastRender = rt;
             double k = 1 - Math.Exp(-dt * 20);
+            // magnify, the picked look: 1.3x at most, cosine falloff over ~2.5 icons, following in ~120 ms; off: it jumps
+            bool richMag = Motion.Rich("dock_magnify"), richHop = Motion.Rich("dock_launch");
+            double maxScale = richMag ? 1.3 : MaxScale, radius = richMag ? 2.5 * Slot : Radius;
+            double km = !Motion.On("dock_magnify") ? 1 : richMag ? 1 - Math.Exp(-dt * 25 * Motion.Speed("dock_magnify")) : k;
             bool moving = false;
 
             // Where each icon sits with no magnification (to measure distance from the mouse)
@@ -737,18 +821,18 @@ namespace Glass
                 if (hovering && Magnify && !it.IsLine)
                 {
                     double d = Math.Abs(mouseRel - baseCenters[n]);
-                    if (d < Radius) target = 1 + (MaxScale - 1) * Math.Pow(Math.Cos(d / Radius * Math.PI / 2), 2);
+                    if (d < radius) target = 1 + (maxScale - 1) * (richMag ? Math.Cos(d / radius * Math.PI / 2) : Math.Pow(Math.Cos(d / radius * Math.PI / 2), 2));
                 }
                 if (Theme.IPhone && it == held) target = 1.16; // (its menu is open: it lifts out, see Hold)
                 else if (Theme.IPhone && it == pressed && !dragging) target *= 0.9;
-                it.Scale += (target - it.Scale) * k;
+                it.Scale += (target - it.Scale) * km;
                 if (Math.Abs(target - it.Scale) > 0.002) moving = true; else it.Scale = target;
 
                 double lift = 0;
                 if (it.BounceUntil > now && !Theme.ReduceMotion)
                 {
-                    double t = (now - (it.BounceUntil - TimeSpan.FromSeconds(8))).TotalSeconds;
-                    lift = Math.Abs(Math.Sin(t * Math.PI / 0.62)) * 20 * Unit;
+                    double t = (now - it.BounceFrom).TotalSeconds;
+                    lift = (it.Launch && richHop ? Motion.Hop(t) : Math.Abs(Math.Sin(t * Math.PI / 0.62))) * 20 * Unit;
                     moving = true;
                 }
                 else if (it == held) { double up = 8 * Unit; lift = it.Lift + (up - it.Lift) * k; if (Math.Abs(up - lift) > 0.3) moving = true; else lift = up; }
@@ -796,7 +880,7 @@ namespace Glass
             }
             if (it.Wins.Count == 0)
             {
-                it.BounceUntil = DateTime.UtcNow.AddSeconds(8);
+                LaunchBounce(it);
                 Kick();
                 if (it.App.Id == it.App.Exe) Catalog.Open(it.App.Exe); else Catalog.Launch(it.App);
                 return;
@@ -806,7 +890,7 @@ namespace Glass
             IntPtr front = Native.GetForegroundWindow();
             if (!top.Minimized && !top.Hidden && it.Wins.Any(w => w.Handle == front)) { Glass.Windows.Minimize(front); return; }
             if (it.Wins.All(w => w.Minimized) && !top.Hidden && MinimizeFx.Enabled) { MinimizeFx.RestoreFromDock(top.Handle, IconRect(it)); return; }
-            Glass.Windows.Activate(top.Handle);
+            Glass.Windows.Activate(top.Handle, top.Hidden); // (a tray-hidden app: relaunched to show it, Core.cs)
         }
 
         public void Menu(DockItem it)
@@ -816,7 +900,7 @@ namespace Glass
             if (it.Kind == DockKind.Trash)
             {
                 rows.Add(new GlassMenu.Row("Open", () => Catalog.Open("shell:RecycleBinFolder")));
-                rows.Add(new GlassMenu.Row("Empty Trash…", () => Native.SHEmptyRecycleBin(IntPtr.Zero, null, 0))); // Windows asks to confirm
+                rows.Add(new GlassMenu.Row("Empty Trash…", () => { if (Native.SHEmptyRecycleBin(IntPtr.Zero, null, 0) == 0) TrashFx(it, true); })); // Windows asks to confirm
             }
             else if (it.Kind == DockKind.Apps)
             {
@@ -841,7 +925,7 @@ namespace Glass
                     foreach (AppWindow w in it.Wins.Take(8))
                     {
                         AppWindow win = w;
-                        rows.Add(new GlassMenu.Row(Short(win.Title), () => Glass.Windows.Activate(win.Handle)));
+                        rows.Add(new GlassMenu.Row(Short(win.Title), () => Glass.Windows.Activate(win.Handle, win.Hidden)));
                     }
                     rows.Add(GlassMenu.Row.Line);
                 }
@@ -876,6 +960,7 @@ namespace Glass
             Rect r = IconRect(it);
             double dpi = layer.Dpi;
             double off = Theme.IPhone ? 22 : 10;
+            if (it.Kind == DockKind.App && it.App != null) GlassMenu.NextApp = it.App.Parsing;
             if (Side == 0) GlassMenu.Show(rows, new Point(r.Left / dpi + r.Width / dpi / 2, r.Top / dpi - off), true);
             else GlassMenu.Show(rows, new Point(Side < 0 ? r.Right / dpi + off : r.Left / dpi - off, (r.Top + r.Height / 2) / dpi), false, false, Side < 0 ? 1 : -1);
             if (Theme.IPhone) Hold(it);
@@ -1002,7 +1087,8 @@ namespace Glass
                 if (MinimizeFx.Back(MinimizeFx.Turn(r, side), side) != r || MinimizeFx.Turn(edge, side).Bottom <= MinimizeFx.Turn(mid, side).Bottom)
                     fails.Add((side < 0 ? "left" : "right") + ": minimize flight turned wrong");
             }
-            return (fails.Count == 0 ? "PASS" : "FAIL " + string.Join("; ", fails.Take(6)) + " |") + " dock layout check: 3 edges x sizes 36/48/72, at least " + fewest + " icons fit";
+            if (App.Dock != null && App.Dock.layer != null) { string placed = App.Dock.layer.PlacedCheck(); if (placed != null) fails.Add(placed); }
+            return (fails.Count == 0 ? "PASS" : "FAIL " + string.Join("; ", fails.Take(6)) + " |") + " dock layout check: 3 edges x sizes 36/48/72, at least " + fewest + " icons fit, icons and dividers placed by transform";
         }
         internal const double LabelMax = 202; // a side dock's label: 180 of text + padding and rim
     }
@@ -1017,6 +1103,9 @@ namespace Glass
         readonly TextBlock labelText = new TextBlock { FontFamily = Theme.Text, FontSize = 13, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis }; // (its plate is dark in Light mode too)
         // Nearly invisible strip over the pill, so the mouse is tracked between icons too (alpha 1 isn't click-through)
         readonly Rectangle band = new Rectangle { Fill = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)) };
+        readonly ScaleTransform bandSize = new ScaleTransform(0.001, 0.001);
+        readonly TranslateTransform bandMove = new TranslateTransform();
+        Rect bandRect = Rect.Empty;
         readonly Image backdrop = new Image { Stretch = Stretch.Fill };
         readonly LiquidEffect glass = new LiquidEffect();
         readonly TranslateTransform slide = new TranslateTransform();
@@ -1078,6 +1167,9 @@ namespace Glass
             label.BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255));
             label.BorderThickness = new Thickness(1);
             label.Child = labelText;
+            band.Width = band.Height = 1;
+            var bandT = new TransformGroup(); bandT.Children.Add(bandSize); bandT.Children.Add(bandMove);
+            band.RenderTransform = bandT;
             canvas.Children.Add(band);
             canvas.Children.Add(label);
             RenderOptions.SetBitmapScalingMode(backdrop, BitmapScalingMode.Linear);
@@ -1087,7 +1179,7 @@ namespace Glass
             root.Children.Add(canvas);
             root.RenderTransform = slide;
             Content = root;
-            Loaded += (s, e) => { ApplyTint(); Refresh(); };
+            Loaded += (s, e) => { ApplyTint(); ApplyColour(false); Refresh(); };
             // Resolution / Win+P changes: back to the centre of its edge of the (new) screen
             EventHandler moved = (s, e) => Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -1141,6 +1233,9 @@ namespace Glass
         }
 
         // The Glass slider: the dock's own glass (designed with a 0.05 milk) follows it
+        // Settings > General "Glass colour": the Dock's glass (Default in the per-app and per-menu modes)
+        public void ApplyColour(bool glide) { GlassColours.Wash(glass, LiquidEffect.TintProperty, GlassColours.For("dock", null), glide); }
+
         public void ApplyTint()
         {
             var l = (System.Windows.Media.Media3D.Point4D)glass.GetValue(LiquidEffect.LightProperty);
@@ -1247,8 +1342,8 @@ namespace Glass
             else if (side < 0) r.Right = r.Left + depth;
             else r.Left = r.Right - depth;
             // along the edge: the pill and a little beside it (the window spans the whole edge; the rest of it isn't the dock)
-            double from = V ? Canvas.GetTop(band) : Canvas.GetLeft(band), length = V ? band.Height : band.Width, dpi = Dpi;
-            if (double.IsNaN(from) || length <= 0) return r;
+            double from = V ? bandRect.Top : bandRect.Left, length = V ? bandRect.Height : bandRect.Width, dpi = Dpi;
+            if (bandRect.IsEmpty || length <= 0) return r;
             int a = (int)Math.Round((from - 12) * dpi), b = (int)Math.Round((from + length + 12) * dpi);
             if (V) { r.Bottom = Math.Min(r.Bottom, r.Top + b); r.Top = Math.Max(r.Top, r.Top + a); }
             else { r.Right = Math.Min(r.Right, r.Left + b); r.Left = Math.Max(r.Left, r.Left + a); }
@@ -1276,6 +1371,31 @@ namespace Glass
             slide.BeginAnimation(SlideAxis, anim);
         }
 
+        // Settings > General "Icon Colours" > Dock Downloads: a ring fills over the Downloads stack while something downloads
+        // (the average of those that say how far they are). Listens only while the icon is in the dock
+        void DownloadRing(Grid g, double k)
+        {
+            double size = Dock.IconSize * 0.58, t = 3.2 * k;
+            var holder = new Grid { Width = Dock.IconSize, Height = Dock.IconSize, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+            holder.Children.Add(new Ellipse { Width = size, Height = size, StrokeThickness = t, Stroke = new SolidColorBrush(Color.FromArgb(110, 0, 0, 0)) });
+            var bar = new Ellipse { Width = size, Height = size, StrokeThickness = t, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new RotateTransform(-90) };
+            holder.Children.Add(bar);
+            Far(holder, 0);
+            g.Children.Add(holder);
+            Action show = () =>
+            {
+                var live = Downloads.List.Where(d => !d.Finished && d.Frac >= 0).ToList();
+                bool on = live.Count > 0 && IconColors.On("dock_download");
+                holder.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                if (!on) return;
+                bar.Stroke = IconColors.Brush(IconColors.Blue);
+                double turn = Math.PI * (size - t) / t; // (dashes count in stroke widths)
+                bar.StrokeDashArray = new DoubleCollection { Math.Max(0.01, turn * Math.Min(1, live.Average(d => d.Frac))), turn * 2 };
+            };
+            g.Loaded += (s, e) => { Downloads.Changed -= show; IconColors.Changed -= show; Downloads.Changed += show; IconColors.Changed += show; show(); };
+            g.Unloaded += (s, e) => { Downloads.Changed -= show; IconColors.Changed -= show; };
+        }
+
         public void Build(DockItem it)
         {
             // The icon on the far side of its cell, the running dot on the screen-edge side
@@ -1288,6 +1408,7 @@ namespace Glass
                 if (V) { line.Height = 1; line.Width = Dock.IconSize - Dock.Foot; } else { line.Width = 1; line.Height = Dock.IconSize - Dock.Foot; }
                 Far(line, 5 * k);
                 g.Children.Add(line);
+                Placed(g); // (Place moves every item by this transform: without it a divider sat at the corner)
                 it.Visual = g;
                 return;
             }
@@ -1306,8 +1427,8 @@ namespace Glass
                 it.Badge = new Ellipse { Width = 13 * k, Height = 13 * k, Fill = Badge, Stroke = BadgeRim, StrokeThickness = 1, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, -3 * k, side > 0 ? Dock.Foot - 3 * k : -3 * k, 0), Opacity = 0, IsHitTestVisible = false };
                 g.Children.Add(it.Badge);
             }
-            g.RenderTransformOrigin = side == 0 ? new Point(0.5, 1) : new Point(side < 0 ? 0 : 1, 0.5); // grows from the screen edge
-            g.RenderTransform = new ScaleTransform(1, 1);
+            if (it.Kind == DockKind.Downloads) DownloadRing(g, k);
+            Placed(g);
             g.MouseEnter += (s, e) => { if (!dock.Hover(it)) ShowLabel(it); };
             g.MouseLeftButtonUp += (s, e) => { g.ReleaseMouseCapture(); dock.Click(it); e.Handled = true; };
             g.MouseRightButtonUp += (s, e) => { HideLabel(); dock.Menu(it); e.Handled = true; };
@@ -1328,6 +1449,29 @@ namespace Glass
             e.VerticalAlignment = VerticalAlignment.Center;
             e.HorizontalAlignment = side < 0 ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             e.Margin = side < 0 ? new Thickness(0, 0, m, 0) : new Thickness(m, 0, 0, 0);
+        }
+
+        // Scaled from the screen edge, then moved to its spot (Place)
+        void Placed(FrameworkElement g)
+        {
+            g.RenderTransformOrigin = side == 0 ? new Point(0.5, 1) : new Point(side < 0 ? 0 : 1, 0.5); // grows from the screen edge
+            var place = new TransformGroup();
+            place.Children.Add(new ScaleTransform(1, 1));
+            place.Children.Add(new TranslateTransform());
+            g.RenderTransform = place;
+        }
+        // Every item can be placed (Dock.LayoutCheck2): an icon and a divider, built here
+        internal string PlacedCheck()
+        {
+            var fails = new List<string>();
+            foreach (bool line in new[] { false, true })
+            {
+                var it = new DockItem { Kind = line ? DockKind.Separator : DockKind.Trash };
+                Build(it);
+                var tg = it.Visual == null ? null : it.Visual.RenderTransform as TransformGroup;
+                if (tg == null || tg.Children.Count != 2 || !(tg.Children[0] is ScaleTransform) || !(tg.Children[1] is TranslateTransform)) fails.Add(line ? "a divider" : "an icon");
+            }
+            return fails.Count == 0 ? null : string.Join(", ", fails) + " has no placing transform";
         }
 
         public void Sync(List<DockItem> items)
@@ -1355,10 +1499,9 @@ namespace Glass
                 FrameworkElement v = it.Visual;
                 double w = it.IsLine ? 1 : Dock.IconSize;
                 Rect r = Box(it.X - w / 2, w, inset + it.Lift, across);
-                Canvas.SetLeft(v, r.Left);
-                Canvas.SetTop(v, r.Top);
-                var st = v.RenderTransform as ScaleTransform;
-                if (st != null) { st.ScaleX = st.ScaleY = it.Scale; }
+                // placed by a transform (no Canvas.Left / Top: those ran a layout pass on every magnification frame)
+                var tg = v.RenderTransform as TransformGroup;
+                if (tg != null) { var st = (ScaleTransform)tg.Children[0]; st.ScaleX = st.ScaleY = it.Scale; var tt = (TranslateTransform)tg.Children[1]; tt.X = r.Left; tt.Y = r.Top; }
             }
             if (label.Tag is DockItem) PlaceLabel((DockItem)label.Tag);
             if (items.Count > 0)
@@ -1366,10 +1509,10 @@ namespace Glass
                 DockItem a = items[0], b = items[items.Count - 1];
                 double start = a.X - Dock.Slot * a.Scale / 2 - Dock.Pad, end = b.X + Dock.Slot * b.Scale / 2 + Dock.Pad;
                 Rect r = Box(start, Math.Max(0, end - start), Dock.Gap, Dock.PillHeight);
-                Canvas.SetLeft(band, r.Left);
-                Canvas.SetTop(band, r.Top);
-                band.Width = r.Width;
-                band.Height = r.Height;
+                // (a 1x1 rectangle scaled and moved: a transform each frame, no layout pass)
+                bandRect = r;
+                bandSize.ScaleX = Math.Max(0.001, r.Width); bandSize.ScaleY = Math.Max(0.001, r.Height);
+                bandMove.X = r.Left; bandMove.Y = r.Top;
                 // Clickable (and drawn): the pill with its shadow, every icon as far as it reaches (magnified, bouncing,
                 // dragged) and the name label; the rest of the strip lets clicks through to the windows behind
                 Rect hit = Rect.Inflate(r, 26, 26); // (26: the glass shadow, LiquidEffect)
@@ -1526,6 +1669,7 @@ namespace Glass
         }
 
         static MenuWindow current;
+        public static string NextApp; // the app the next menu belongs to (the Dock sets it): its glass takes the app's colour
         public static bool IsOpen { get { return current != null; } }
         public static event Action MenuClosed;
 
@@ -1536,7 +1680,8 @@ namespace Glass
             rows = rows.Where((r, i) => r != Row.Line || (i > 0 && rows[i - 1] != Row.Line)).ToList(); // (no doubled separators)
             while (rows.Count > 0 && rows[rows.Count - 1] == Row.Line) rows.RemoveAt(rows.Count - 1);
             if (current != null) current.Close();
-            current = new MenuWindow(rows, anchor, above, left) { Beside = beside };
+            current = new MenuWindow(rows, anchor, above, left) { Beside = beside, ColourApp = NextApp }; // (Glass colour "Match each app")
+            NextApp = null;
             current.Closed += (s, e) => { current = null; if (MenuClosed != null) MenuClosed(); };
             current.Show();
             current.Activate();

@@ -20,95 +20,14 @@ namespace Glass
             if (timer != null) return new Hit { Name = "Start a " + Countdown.Text(timer.Value) + " timer", Detail = "Counts down in the menu bar", Glyph = "", Score = 1000, Run = () => Countdown.Start(timer.Value) };
             Hit live = LiveHit(q); // stopwatch, follow / unfollow a team (LiveSources2.cs)
             if (live != null) return live;
-            string result = Calc(q) ?? Convert(q);
-            if (result == null) return null;
-            return new Hit { Name = "= " + result, Detail = "Enter copies it", Glyph = "", Score = 1000, Run = () => System.Windows.Clipboard.SetText(result) };
-        }
-
-        // Plain arithmetic only (+ - * / % and brackets); x and ÷ work too
-        public static string Calc(string q)
-        {
-            string e = q.Replace("×", "*").Replace("x", "*").Replace("X", "*").Replace("÷", "/").Replace(",", "").Trim();
-            if (!Regex.IsMatch(e, @"^[\d\s\.\+\-\*\/\(\)%]+$") || !Regex.IsMatch(e, @"\d\s*[\+\-\*\/%]\s*[\d\(]")) return null;
-            if (Regex.IsMatch(e, @"^\d+(-\d+){2,}$")) return null; // a date (2024-05-12) or a number with dashes, not a sum
-            try
-            {
-                object v = new System.Data.DataTable().Compute(e, null);
-                double d = System.Convert.ToDouble(v, CultureInfo.InvariantCulture);
-                if (double.IsNaN(d) || double.IsInfinity(d)) return null;
-                return Math.Round(d, 10).ToString("#,0.##########", CultureInfo.CurrentCulture);
-            }
-            catch { return null; }
-        }
-
-        // Each unit in its base unit (m, kg, l, m/s, bytes); temperatures are handled on their own
-        static readonly Dictionary<string, Tuple<string, double>> Units = new Dictionary<string, Tuple<string, double>>(StringComparer.OrdinalIgnoreCase);
-        static Actions()
-        {
-            Action<string, double, string> add = (kind, k, names) => { foreach (string n in names.Split(' ')) Units[n] = Tuple.Create(kind, k); };
-            add("len", 1, "m meter meters metre metres");
-            add("len", 1000, "km kilometer kilometers kilometre kilometres");
-            add("len", 0.01, "cm centimeter centimeters");
-            add("len", 0.001, "mm millimeter millimeters");
-            add("len", 1609.344, "mi mile miles");
-            add("len", 0.3048, "ft foot feet");
-            add("len", 0.0254, "in inch inches");
-            add("len", 0.9144, "yd yard yards");
-            add("mass", 1, "kg kgs kilo kilos kilogram kilograms");
-            add("mass", 0.001, "g gram grams");
-            add("mass", 0.45359237, "lb lbs pound pounds");
-            add("mass", 0.028349523125, "oz ounce ounces");
-            add("mass", 6.35029318, "st stone stones");
-            add("vol", 1, "l liter liters litre litres");
-            add("vol", 0.001, "ml milliliter milliliters");
-            add("vol", 3.785411784, "gal gallon gallons");
-            add("vol", 0.2365882365, "cup cups");
-            add("speed", 1 / 3.6, "kmh km/h kph");
-            add("speed", 0.44704, "mph");
-            add("speed", 1, "m/s");
-            add("data", 1, "b byte bytes");
-            add("data", 1024, "kb");
-            add("data", 1024 * 1024, "mb");
-            add("data", 1024.0 * 1024 * 1024, "gb");
-            add("data", 1024.0 * 1024 * 1024 * 1024, "tb");
-        }
-
-        public static string Convert(string q)
-        {
-            Match m = Regex.Match(q.Trim().ToLowerInvariant(), @"^(-?[\d.,]+)\s*([a-z°/]+)\s+(?:to|in)\s+([a-z°/]+)$");
-            double v;
-            if (!m.Success || !double.TryParse(m.Groups[1].Value.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return null;
-            string a = m.Groups[2].Value.Replace("°", ""), b = m.Groups[3].Value.Replace("°", "");
-            double r;
-            string ta = Temp(a), tb = Temp(b);
-            if (ta != null && tb != null)
-            {
-                double c = ta == "c" ? v : ta == "f" ? (v - 32) * 5 / 9 : v - 273.15;
-                r = tb == "c" ? c : tb == "f" ? c * 9 / 5 + 32 : c + 273.15;
-                return Math.Round(r, 2).ToString("#,0.##", CultureInfo.CurrentCulture) + " °" + tb.ToUpperInvariant();
-            }
-            Tuple<string, double> ua, ub;
-            if (!Units.TryGetValue(a, out ua) || !Units.TryGetValue(b, out ub) || ua.Item1 != ub.Item1) return null;
-            r = v * ua.Item2 / ub.Item2;
-            return Math.Round(r, r < 1 ? 6 : 2).ToString("#,0.######", CultureInfo.CurrentCulture) + " " + b;
-        }
-
-        static string Temp(string u)
-        {
-            if (u == "c" || u == "celsius") return "c";
-            if (u == "f" || u == "fahrenheit") return "f";
-            if (u == "k" || u == "kelvin") return "k";
-            return null;
+            return null; // (maths, units, currency and the time in a city are Answers.cs)
         }
 
         // --shot self-check for the answer row
         public static string Check()
         {
-            bool ok = Calc("12*7+3") == 87.ToString("#,0", CultureInfo.CurrentCulture) && Calc("(1+2)/4") == 0.75.ToString(CultureInfo.CurrentCulture)
-                && Calc("chrome") == null && Calc("2024") == null && Calc("2024-05-12") == null && Calc("10-3") == 7.ToString(CultureInfo.CurrentCulture)
-                && Convert("5 km to mi") == 3.11.ToString(CultureInfo.CurrentCulture) + " mi" && Convert("212 f to c") == "100 °C"
-                && Convert("1 gb in mb") == 1024.ToString("#,0", CultureInfo.CurrentCulture) + " mb" && Convert("5 kg to km") == null;
-            return (ok ? "PASS" : "FAIL") + " Spotlight math/units check";
+            bool ok = Answer("chrome") == null && Answer("12*7+3") == null && Answer("5 km to mi") == null; // (what Answers.cs answers is not answered twice)
+            return (ok ? "PASS" : "FAIL") + " Spotlight answer row check";
         }
 
         // ---------------------------------------------------------- commands, Settings pages, games
@@ -167,8 +86,10 @@ namespace Glass
                 string uri = "ms-settings:" + Pages[i, 1];
                 if (s > 0) list.Add(new Hit { Name = Pages[i, 0], Detail = "Settings", Glyph = "", Score = s - 5, Run = () => Catalog.Open(uri) });
             }
+            HashSet<string> hiddenGames = GameLib.Keys("games_hidden");
             foreach (Game g in GameLib.All)
             {
+                if (hiddenGames.Contains(g.Key)) continue; // (hidden from Games: hidden from Spotlight too)
                 int s = Search.ScoreName(g.Name, q);
                 Game game = g;
                 if (s > 0) list.Add(new Hit { Name = g.Name, Detail = "Game", Icon = g.Cover ?? g.Icon, Glyph = "", Score = s + 5, Run = () => GameLib.Play(game, false) });

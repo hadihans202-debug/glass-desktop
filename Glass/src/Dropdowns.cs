@@ -24,7 +24,8 @@ namespace Glass
         static DateTime closedAt;
         public readonly StackPanel Body = new StackPanel { Margin = new Thickness(6) };
         readonly double width;
-        readonly Action<Dropdown> fill;
+        Action<Dropdown> fill; // (a warm panel takes the opener's)
+        bool asleep; // a warm panel, hidden: nothing rebuilds it until it opens again
         bool closing;
 
         public static readonly FontFamily Icons = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
@@ -39,21 +40,99 @@ namespace Glass
             if (current != null) { bool same = lastKey == key; current.Dismiss(); if (same) return; }
             else if (lastKey == key && (DateTime.UtcNow - closedAt).TotalMilliseconds < 350) return; // that click is what closed it
             lastKey = key;
-            var d = new Dropdown(anchor, width, fill) { PassOutside = true };
+            Dropdown d;
+            bool reuse = warm.TryGetValue(key, out d) && d.width == width && !d.IsVisible;
+            if (!reuse) d = Make(key, width);
+            d.fill = fill;
             current = d;
             d.Closed += (s, e) => { if (current == d) current = null; closedAt = DateTime.UtcNow; };
+            if (!reuse) { d.Place(anchor); d.Rebuild(); d.Show(); d.Activate(); return; }
+            // a warm window: the same HWND and glass, fresh content, the glass re-read before it shows (like a new window's Loaded)
+            d.StopIdle();
+            d.asleep = false;
+            d.Place(anchor);
             d.Rebuild();
+            d.Refresh();
+            d.Topmost = false; d.Topmost = true; // (back on top of the other topmost windows)
             d.Show();
+            d.SpringIn(0.95);
             d.Activate();
+        }
+
+        static Dropdown Make(string key, double width)
+        {
+            var d = new Dropdown(width) { PassOutside = true, ColourMenu = key, key = key }; // (Glass colour "Each menu its own")
+            d.MotionArea = key.StartsWith("friday") ? "island" : key == "nc" ? "nc_open" : "menus"; // (Control Center opens like any menu; Notification Center its own way)
+            if (key == "cc" || key == "nc" || key == "widgets") d.Morphs(); // (these grow and shrink in place: see Fit; nc / widgets asked by the nc-widgets session)
+            if (Keeps(key))
+            {
+                Dropdown old;
+                if (warm.TryGetValue(key, out old) && old != d && !old.IsVisible) old.Close();
+                warm[key] = d;
+            }
+            return d;
         }
 
         public static void CloseAll() { if (current != null) current.Dismiss(); }
         public static bool IsOpen { get { return current != null; } }
 
-        Dropdown(FrameworkElement anchor, double width, Action<Dropdown> fill)
+        // ---- Warm panels (owner: "keep them warm"): Control Center and Notification Center aren't destroyed when they close,
+        // only hidden, and the next opening reuses the window: making and first-drawing a new one cost 80-190 ms of UI stall plus
+        // a 78-141 ms first frame on every opening (nc-widgets' run); the content itself is built again each time (2-45 ms).
+        // Hidden: no content (cleared, so no timer, hook or animation runs), no clicks (SW_HIDE), no backdrop reads (GlassWindow
+        // reads only while visible). Warm only after its first opening (a startup prewarm froze Glass 575 ms and the 10-minute timer undid it), freed after 10 minutes unused, when a game starts
+        // (GpuMemory.Tick) and when the displays change (size, DPI). Glass colour and light/dark reach hidden windows too
+        // (GlassWindow.Recolour / SetTint walk every loaded window) and the content is rebuilt on each opening.
+        static readonly Dictionary<string, Dropdown> warm = new Dictionary<string, Dropdown>();
+        static bool Keeps(string key) { return key == "cc"; } // (owner: Control Center only; a warm Notification Center measured no faster: 57 vs 53 ms)
+        string key;
+        System.Windows.Threading.DispatcherTimer idle;
+        readonly ScrollViewer scroller;
+
+        // Panels close as "Closed" for their builders' clean-up whether the window is destroyed or hidden: a hidden one raises it
+        // too, and then forgets the handlers (they were for that opening)
+        public new event EventHandler Closed;
+        void Ended() { EventHandler c = Closed; Closed = null; if (c != null) c(this, EventArgs.Empty); }
+
+        // Every hidden warm panel closed (a game started: its GPU memory goes with it; the displays changed)
+        public static void FreeWarm()
         {
+            foreach (Dropdown d in warm.Values.ToList()) if (!d.IsVisible) { warm.Remove(d.key); d.Close(); }
+        }
+
+        // Hidden and empty; closed for good after 10 minutes unused
+        void Asleep()
+        {
+            asleep = true;
+            Body.Children.Clear();
+            Into = null;
+            closing = false;
+            scroller.ScrollToTop(); // (the next opening starts at the top, not where this one was scrolled)
+            // back to small: Fit only grows a morphing window while it's open, so one long Notification Center left it screen-tall
+            // (and its GPU surface with it) for every later opening; the next Fit sizes it again before it shows
+            Root.Height = double.NaN;
+            Height = 2 * Shadow + 1;
+            Ended();
+            if (idle == null)
+            {
+                idle = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
+                idle.Tick += (s, e) => { StopIdle(); if (!IsVisible) Close(); }; // (Closed takes it off the warm list)
+            }
+            idle.Start(); // (no memory trim here: the next opening would fault its pages back in; Core trims every 2 min when idle)
+        }
+        void StopIdle() { if (idle != null) idle.Stop(); }
+
+        static readonly bool displaysHooked = HookDisplays();
+        static bool HookDisplays()
+        {
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) => { if (App.Wpf != null) App.Wpf.Dispatcher.BeginInvoke(new Action(FreeWarm)); };
+            return true;
+        }
+
+        Dropdown(double width)
+        {
+            GC.KeepAlive(displaysHooked);
             this.width = width;
-            this.fill = fill;
             GpuSeeThrough = true; // (its spring and growing height were copied by the CPU each frame)
             Topmost = true;
             Milk = Look[1];
@@ -62,20 +141,78 @@ namespace Glass
             Soften = (int)Look[0];
             GlassWidth = width;
             // Long menus (Notification Center, many networks) scroll with the wheel or touchpad; the bar stays hidden like macOS
-            Root.Children.Add(Theme.Rubber(new ScrollViewer { Content = Body, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly }));
+            scroller = new ScrollViewer { Content = Body, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly };
+            Root.Children.Add(Theme.Rubber(scroller));
+            Place(null);
+            base.Closed += (s, e) => { StopIdle(); Dropdown w; if (key != null && warm.TryGetValue(key, out w) && w == this) warm.Remove(key); Ended(); };
+            Deactivated += (s, e) => Dismiss();
+            KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
+            Loaded += (s, e) => { if (morph) Shape(target); SpringIn(0.95); };
+        }
+
+        // Under its menu bar icon (null: top right)
+        void Place(FrameworkElement anchor)
+        {
             double sw = SystemParameters.PrimaryScreenWidth, x = sw - 8 - width;
             if (anchor != null && PresentationSource.FromVisual(anchor) != null)
                 x = anchor.PointToScreen(new Point(0, 0)).X / (MenuBar.Current != null ? MenuBar.Current.Dpi : App.SystemDpi);
             Left = Math.Max(6, Math.Min(sw - width - 6, x)) - Shadow;
             Top = (MenuBar.Current != null ? MenuBar.BarHeight : 0) + 5 - Shadow;
-            Deactivated += (s, e) => Dismiss();
-            KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
-            Loaded += (s, e) => SpringIn(0.95);
         }
+
+        // ---- Control Center's height: the window is made as tall as it may ever get, once; the glass shape and a clip on the
+        // content then follow the content's height, frame by frame while it changes (a shader value, a clip and the window
+        // region: no layout, no window resize, no new glass picture). The rest of the menus keep Fit's older way.
+        bool morph;
+        double target, shown;
+        int shapeRun;
+        readonly RectangleGeometry shapeClip = new RectangleGeometry();
+        public double Shown { get { return shown; } }
+
+        void Morphs()
+        {
+            morph = true;
+            CustomShape = true;
+            shapeClip.RadiusX = shapeClip.RadiusY = Radius;
+            Root.Clip = shapeClip;
+        }
+
+        void Shape(double h, bool cut = true)
+        {
+            shown = h;
+            shapeClip.Rect = new Rect(0, 0, width, h);
+            if (IsLoaded) PlaceGlassAt(new Rect(0, 0, width, h), Radius, cut);
+        }
+
+        // Springs the glass from where it is now to h (starting on the first frame drawn, so a slow rebuild doesn't eat the start)
+        internal void ShapeTo(double h)
+        {
+            int run = ++shapeRun;
+            double from = shown;
+            if (!IsLoaded || !IsVisible || closing || Math.Abs(h - from) < 0.5 || !Motion.On("menus")) { Shape(h); return; }
+            int ms = Motion.Ms("menus", 420);
+            var ease = Motion.Smooth(ms);
+            Stopwatch clock = null; int ticks = 0;
+            EventHandler tick = null;
+            tick = (s, e) =>
+            {
+                if (run != shapeRun || !IsVisible) { CompositionTarget.Rendering -= tick; return; }
+                if (clock == null) { if (++ticks < 2) return; clock = Stopwatch.StartNew(); } // (from the 2nd frame, like CcLayout.Frames: the 1st draws the new content)
+                double t = Math.Min(1, clock.Elapsed.TotalMilliseconds / ms);
+                Shape(from + (h - from) * ease.Progress(t), false); // (the window's shape was set once, below)
+                if (t >= 1) { CompositionTarget.Rendering -= tick; Shape(h); }
+            };
+            CutTo(new Rect(0, 0, width, Math.Max(from, h) * 1.03 + 2)); // once for the whole glide: the taller of the two, plus the spring's overshoot
+            CompositionTarget.Rendering += tick;
+        }
+
+        protected override Rect HitArea { get { return morph ? new Rect(0, 0, Root.ActualWidth, shown) : base.HitArea; } }
 
         // Fills the panel again (after a switch changes, a scan finishes...) and fits its height to the content
         public void Rebuild()
         {
+            if (asleep || closing || fill == null) return; // (closing: a late StatusMenus.Later during the close spring ran the fill's clean-up over a newly opened menu)
+            CcPerf.Rebuilds++;
             Body.Children.Clear();
             try { fill(this); } catch (Exception e) { Log.Write(e); }
             Fit();
@@ -84,9 +221,24 @@ namespace Glass
         // Exact size from the content (letting WPF size these windows itself sometimes made them screen-wide)
         public void Fit()
         {
+            CcPerf.Fits++;
             Body.Measure(new Size(width, double.PositiveInfinity));
             double room = SystemParameters.PrimaryScreenHeight - (MenuBar.Current != null ? MenuBar.BarHeight : 0) - 24; // to just above the bottom edge
             double h = Math.Min(Body.DesiredSize.Height, room), was = Root.ActualHeight;
+            if (morph)
+            {
+                // The window: as tall as the content plus room to grow, made taller (once, before a glide) only when the content
+                // outgrows it, never shorter while open (a screen-tall 780 px gallery kept ~200 MB more GPU memory: nc-widgets' run)
+                if (double.IsNaN(Root.Height) || Root.Height < Math.Min(room, h * 1.03 + 2))
+                {
+                    double tall = Math.Min(room, h + 200);
+                    Root.Height = tall;
+                    Height = tall + 2 * Shadow;
+                }
+                target = h;
+                ShapeTo(h);
+                return;
+            }
             int n = ++fits;
             // iPhone style: an open menu springs to its new height (the window takes the bigger size first, the glass follows)
             if (Theme.IPhone && IsVisible && !closing && was > 0 && Math.Abs(h - was) > 2)
@@ -105,12 +257,29 @@ namespace Glass
 
         public void Dismiss()
         {
-            if (closing) return;
+            if (closing || !IsVisible) return;
             closing = true;
-            SpringOut(0.97, Close);
+            SpringOut(0.97, () =>
+            {
+                Dropdown w;
+                if (key != null && warm.TryGetValue(key, out w) && w == this) { Hide(); Asleep(); } // (a warm panel: hidden, kept)
+                else Close();
+            });
         }
 
-        public void Add(UIElement e) { Body.Children.Add(e); }
+        public void Add(UIElement e) { (Into ?? Body).Children.Add(e); }
+        public Panel Into; // while set, Add puts rows here (Control Center fills a tile's in-place view with another menu's builder)
+
+        // Its rows, for a staggered opening: a plain list inside (Notification Center's cards) counts row by row
+        protected override IEnumerable<UIElement> Rows()
+        {
+            foreach (UIElement c in Body.Children)
+            {
+                var list = c as StackPanel;
+                if (list != null && list.Background == null) { foreach (UIElement r in list.Children) yield return r; }
+                else yield return c;
+            }
+        }
 
         // ---------------------------------------------------------- pieces the menus are made of
 
@@ -193,7 +362,13 @@ namespace Glass
         {
             var knob = new Ellipse { Width = 16, Height = 16, Fill = on ? Ink : Brushes.White, HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left, Margin = new Thickness(2) };
             var b = new Border { Width = 36, Height = 20, CornerRadius = new CornerRadius(10), Background = on ? On : Theme.FillHover, Child = knob, Cursor = Cursors.Hand };
-            b.MouseLeftButtonUp += (s, e) => { try { flip(); } catch (Exception ex) { Log.Write(ex); } e.Handled = true; };
+            b.MouseLeftButtonUp += (s, e) =>
+            {
+                e.Handled = true;
+                if (b.Tag != null) return; // (still sliding)
+                Action run = () => { try { flip(); } catch (Exception ex) { Log.Write(ex); } };
+                if (!Motion.Flip(b, knob, !on, on ? Theme.FillHover : On, "switches", run)) run(); // (it slides, then the menu redraws it)
+            };
             return b;
         }
 
@@ -298,7 +473,7 @@ namespace Glass
             lastRx = rx; lastTx = tx; lastAt = at;
         }
 
-        static void StopLive(object s, EventArgs e) { speed.Stop(); nic = null; liveFor = null; }
+        internal static void StopLive(object s, EventArgs e) { speed.Stop(); nic = null; liveFor = null; }
 
         // Network tools: each runs off the UI thread and shows its result in its row for a few seconds;
         // the ones that drop the connection (Renew, Reset) want a second click
@@ -382,9 +557,26 @@ namespace Glass
         {
             {
                 WiFiAvailableNetwork net = n;
-                string detail = joining == n.Ssid ? "Joining…" : Secured(n) ? "\U0001F512" : null;
+                bool icons = IconColors.On("wifi_menu"); // Settings > General "Icon Colours": signal bars and a lock glyph
+                string detail = joining == n.Ssid ? "Joining…" : Secured(n) && !icons ? "\U0001F512" : null;
                 Border row = Dropdown.Row("", n.Ssid, detail, false, () => Join(d, net, null));
-                ((TextBlock)((Grid)((DockPanel)row.Child).Children[0]).Children[1]).Opacity = 0.35 + 0.13 * n.SignalBars; // fainter = weaker
+                var dp = (DockPanel)row.Child;
+                var circle = (Grid)dp.Children[0];
+                if (!icons) ((TextBlock)circle.Children[1]).Opacity = 0.35 + 0.13 * n.SignalBars; // fainter = weaker
+                else
+                {
+                    circle.Children.RemoveAt(1);
+                    var bars = BarIcons.Wifi(n.SignalBars);
+                    BarIcons.Ink(bars, Theme.Primary);
+                    circle.Children.Add(new Viewbox { Width = 14, Height = 14, Child = bars });
+                    if (detail == null && Secured(n))
+                    {
+                        var lockGlyph = Dropdown.Glyph("\uE72E", 11, Theme.Secondary);
+                        lockGlyph.Margin = new Thickness(8, 0, 0, 0);
+                        DockPanel.SetDock(lockGlyph, System.Windows.Controls.Dock.Right);
+                        dp.Children.Insert(1, lockGlyph);
+                    }
+                }
                 d.Add(row);
                 if (askFor != null && askFor.Ssid == n.Ssid) d.Add(PasswordBox(d, net));
             }
@@ -540,7 +732,8 @@ namespace Glass
             int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
             bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
             bool charging = (ps.BatteryChargeStatus & System.Windows.Forms.BatteryChargeStatus.Charging) != 0;
-            d.Add(Dropdown.Header("Battery", Dropdown.Text(pct + "%", 13.5, Theme.Primary, true)));
+            Color? ink = BatteryColor(pct, plugged, PowerMode());
+            d.Add(Dropdown.Header("Battery", Dropdown.Text(pct + "%", 13.5, ink.HasValue ? new SolidColorBrush(ink.Value) : Theme.Primary, true)));
             d.Add(Dropdown.Info("Power Source: " + (plugged ? "Power Adapter" : "Battery")));
             if (plugged) d.Add(Dropdown.Info(Charge.Status(pct, charging)));
             else if (ps.BatteryLifeRemaining > 0) d.Add(Dropdown.Info(ps.BatteryLifeRemaining / 3600 + " h " + ps.BatteryLifeRemaining % 3600 / 60 + " min remaining"));
@@ -549,11 +742,100 @@ namespace Glass
             {
                 d.Add(Dropdown.Section("Power Mode"));
                 TrayIcon picker = ModePicker();
-                d.Add(Dropdown.Row("", mode, picker != null ? "Change" : null, true, picker == null ? (Action)null : () => { Dropdown.CloseAll(); POINT p; Native.GetCursorPos(out p); TrayService.Click(picker, false, p); }));
+                int active;
+                string exe = PowerTarget(out active);
+                // One row for the current plan; "Change" unfolds the others in place (folded again each time the menu opens)
+                bool open = modesOpenIn == d;
+                d.Add(ModeColor(Dropdown.Row(ModeGlyph(mode), mode, open ? "Change \u2304" : "Change \u203A", false, () => { modesOpenIn = open ? null : d; d.Closed -= ModesClosed; d.Closed += ModesClosed; d.Rebuild(); }), mode, true));
+                if (open)
+                {
+                    // Each mode switches at once: ModePicker.exe --mode <slot> sends G-Helper's own hotkey and exits (no window)
+                    foreach (KeyValuePair<string, int> m in PowerModes())
+                    {
+                        int slot = m.Value;
+                        d.Add(ModeColor(Dropdown.Row(ModeGlyph(m.Key), m.Key, ModeDetail(slot, m.Key, slot == active), slot == active,
+                            exe == null || slot == active ? (Action)null : () => { modesOpenIn = null; Dropdown.CloseAll(); SetPowerMode(exe, slot); }), m.Key, slot == active));
+                    }
+                    if (picker != null)
+                        d.Add(Dropdown.Row("\uE712", "More options…", null, false, () => { modesOpenIn = null; Dropdown.CloseAll(); POINT p; Native.GetCursorPos(out p); TrayService.Click(picker, false, p); }));
+                }
             }
             Energy.AddTo(d);
             d.Add(Dropdown.Line());
             d.Add(Dropdown.Link("Battery Settings…", "ms-settings:batterysaver"));
+        }
+
+        static Dropdown modesOpenIn; // the menu whose plan list is unfolded
+        static void ModesClosed(object s, EventArgs e) { if (modesOpenIn == s) modesOpenIn = null; } // (a closed menu isn't kept alive)
+
+        // The same icons ModePicker uses for each plan
+        // Settings > General "Icon Colours" > Power mode: the mode's own colour, filled when it's the one on, else its glyph
+        static Border ModeColor(Border row, string mode, bool current)
+        {
+            Color? c = IconColors.Mode(mode);
+            var g = ((Panel)row.Child).Children[0] as Grid;
+            if (!c.HasValue || g == null) return row;
+            if (current) { ((Ellipse)g.Children[0]).Fill = IconColors.Brush(c.Value); ((TextBlock)g.Children[1]).Foreground = c.Value == IconColors.Yellow ? Brushes.Black : Brushes.White; }
+            else ((TextBlock)g.Children[1]).Foreground = IconColors.Brush(c.Value);
+            return row;
+        }
+
+        public static string ModeGlyph(string mode)
+        {
+            switch (mode)
+            {
+                case "Silent": return "\uE708";
+                case "Gaming": case "Gaming on battery": return "\uE7FC";
+                case "Turbo": return "\uE945";
+                case "Work": return "\uE821";
+                case "Max Battery": return "\uE7E8";
+                default: return "\uE713";
+            }
+        }
+
+        // The modes G-Helper has direct hotkeys for (slots 0-4): the built-in three, plus "Work" and "Max Battery" when it has them
+        internal static List<KeyValuePair<string, int>> PowerModes()
+        {
+            var list = new List<KeyValuePair<string, int>> {
+                new KeyValuePair<string, int>("Silent", 2), new KeyValuePair<string, int>("Gaming", 0), new KeyValuePair<string, int>("Turbo", 1) };
+            string cfg = "";
+            try { cfg = System.IO.File.ReadAllText(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"GHelper\config.json")); } catch { }
+            foreach (Match m in Regex.Matches(cfg, "\"mode_name_([34])\"\\s*:\\s*\"([^\"]*)\""))
+            {
+                string name = m.Groups[2].Value;
+                if (name == "Plugged In") list.Add(new KeyValuePair<string, int>("Work", int.Parse(m.Groups[1].Value)));
+                else if (name == "Max Battery") list.Add(new KeyValuePair<string, int>("Max Battery", int.Parse(m.Groups[1].Value)));
+            }
+            return list;
+        }
+
+        // ModePicker.exe next to Glass's folder, for when its tray icon isn't there to ask
+        // Where a power-mode change goes: ModePicker.exe at its fixed install path, beside Glass (never a tray process's own exe:
+        // any process named ModePicker.exe would have been run, elevated, with --mode); null when it isn't there. active: G-Helper's slot now
+        // What ModePicker's --mode also does to the GPU (its SwitchMode): Silent (slot 2) and Max Battery go Eco, RTX off;
+        // Balanced (0) and Turbo (1) go Standard, RTX on; other custom modes leave it. Shown beside each choice (owner: "label it")
+        internal static string Gpu(int slot, string name)
+        {
+            return slot == 2 || name == "Max Battery" ? "RTX off" : slot == 0 || slot == 1 ? "RTX on" : null;
+        }
+        internal static string ModeDetail(int slot, string name, bool active)
+        {
+            string g = Gpu(slot, name);
+            return !active ? g : g == null ? "✓" : g + "  ✓";
+        }
+
+        internal static string PowerTarget(out int active) { active = Charge.GHelper("performance_mode"); return ModePickerExe(); }
+
+        internal static string ModePickerExe()
+        {
+            string exe = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\ModePicker.exe"));
+            return System.IO.File.Exists(exe) ? exe : null;
+        }
+
+        internal static void SetPowerMode(string exe, int slot)
+        {
+            try { using (Process.Start(new ProcessStartInfo(exe, "--mode " + slot) { UseShellExecute = false, CreateNoWindow = true })) { } }
+            catch (Exception e) { Log.Write("power mode: " + e.GetType().Name); }
         }
 
         public static TrayIcon ModePicker()
@@ -562,6 +844,17 @@ namespace Glass
         }
 
         // G-Helper's active mode, read from its config (names as ModePicker shows them)
+        // The battery's colour, iOS style: green on the charger, yellow in Energy Saver or the Max Battery plan, red at 20% or
+        // less on battery; null = the normal ink. Deeper shades on the light bar, so each reads on light grey as on black
+        public static Color? BatteryColor(int pct, bool plugged, string mode)
+        {
+            if (!IconColors.On("battery")) return null; // (IconColors' shades: deeper on the light bar)
+            if (plugged) return IconColors.Green;
+            if (Toggles.EnergySaver || mode == "Max Battery") return IconColors.Yellow;
+            if (pct <= 20) return IconColors.Red;
+            return null;
+        }
+
         public static string PowerMode()
         {
             switch (Charge.GHelper("performance_mode"))
@@ -685,214 +978,5 @@ namespace Glass
             return dp;
         }
     }
-
-    // ---------------------------------------------------------------- Control Center (macOS layout)
-
-    public static class ControlCenter
-    {
-        public static void Toggle() { Dropdown.Toggle("cc", null, 340, Fill); }
-
-        static void Fill(Dropdown d)
-        {
-            Radios.Load();
-            // Top: connectivity (left) and four switches (right), like macOS
-            var top = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            top.ColumnDefinitions.Add(new ColumnDefinition());
-            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            top.ColumnDefinitions.Add(new ColumnDefinition());
-            int bars;
-            string net = Net.Name(out bars);
-            bool wifi = Radios.On(Radios.Wifi), bt = Radios.On(Radios.Bt), plane = Toggles.Airplane, spot = Toggles.HotspotOn;
-            var conn = new StackPanel();
-            conn.Children.Add(Toggle("", "Wi-Fi", Radios.Wifi == null ? "Not found" : !wifi ? "Off" : net ?? "Not connected", wifi,
-                () => { Radios.Toggle(Radios.Wifi); StatusMenus.Later(d, 1200); }, () => Open("wifi")));
-            conn.Children.Add(Toggle("", "Bluetooth", Radios.Bt == null ? "Not found" : bt ? "On" : "Off", bt,
-                () => { Radios.Toggle(Radios.Bt); StatusMenus.Later(d, 1200); }, () => Open("bt")));
-            conn.Children.Add(Toggle("", "Airplane Mode", plane ? "On" : "Off", plane, () => { Toggles.FlipAirplane(); StatusMenus.Later(d, 1200); }, null));
-            conn.Children.Add(Toggle("", "Hotspot", spot ? "Sharing" : "Off", spot, () => Toggles.FlipHotspot(() => StatusMenus.Later(d, 1200)), () => { Dropdown.CloseAll(); Catalog.Open("ms-settings:network-mobilehotspot"); }));
-            var left = Dropdown.Card(conn);
-            left.Margin = new Thickness(0);
-            top.Children.Add(left);
-            bool saver = Toggles.EnergySaver || Toggles.EnergySaverWanted;
-            var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2, Rows = 2, VerticalAlignment = VerticalAlignment.Center };
-            grid.Children.Add(Switch("", Focus.Mode == "" ? "Focus" : Focus.Name(Focus.Mode), Focus.Mode != "", Focus.Open)); // Do Not Disturb, Work, Gaming, Sleep
-            grid.Children.Add(Switch("", "Night Light", Toggles.NightLight, () => { Toggles.FlipNightLight(); StatusMenus.Later(d, 1200); }));
-            grid.Children.Add(Switch("", Toggles.Plugged && saver ? "Saver (battery)" : "Energy Saver", saver, () => Toggles.FlipEnergySaver(() => StatusMenus.Later(d, 1200))));
-            grid.Children.Add(Switch("", "Nearby Share", Toggles.NearbyShare, () => { Toggles.FlipNearbyShare(); d.Rebuild(); }));
-            var right = Dropdown.Card(grid);
-            right.Margin = new Thickness(0);
-            Grid.SetColumn(right, 2);
-            top.Children.Add(right);
-            d.Add(top);
-
-            // Actions: one tap each
-            var acts = new System.Windows.Controls.Primitives.UniformGrid { Columns = 4 };
-            acts.Children.Add(Shortcut("", "Cast", () => MenuBar.Keys(0x5B, 0x4B)));                // Win+K
-            acts.Children.Add(Shortcut("", "Project", () => MenuBar.Keys(0x5B, 0x50)));             // Win+P
-            acts.Children.Add(Shortcut("", "Screenshot", () => MenuBar.Keys(0x5B, 0x10, 0x53)));    // Win+Shift+S
-            acts.Children.Add(Shortcut("", "Captions", () => MenuBar.Keys(0x5B, 0x11, 0x4C)));       // Win+Ctrl+L
-            acts.Children.Add(Shortcut("", "Keyboard", () => MenuBar.Keys(0x5B, 0x20)));            // Win+Space
-            acts.Children.Add(Shortcut("", "Accessibility", () => Catalog.Open("ms-settings:easeofaccess")));
-            TrayIcon picker = StatusMenus.ModePicker();
-            acts.Children.Add(Shortcut("", "Modes", () => { if (picker != null) { POINT p; Native.GetCursorPos(out p); TrayService.Click(picker, false, p); } }));
-            acts.Children.Add(Shortcut("", "Settings", () => Catalog.Open("ms-settings:")));
-            d.Add(Dropdown.Card(acts));
-
-            var display = new PillSlider("");
-            display.Changed = v => Brightness.Set((int)Math.Round(v * 100));
-            ThreadPool.QueueUserWorkItem(_ => { int b = Brightness.Get(); d.Dispatcher.BeginInvoke(new Action(() => { if (b >= 0) display.Set(b / 100.0, false); else display.IsEnabled = false; })); });
-            d.Add(Module("Display", display, null));
-
-            var sound = new PillSlider("");
-            sound.Set(Volume.Level, false);
-            sound.Glyph = sound.Value < 0.01 ? "" : "";
-            sound.Changed = v => { Volume.Level = v; sound.Glyph = v < 0.01 ? "" : ""; };
-            d.Add(Module("Sound", sound, () => Open("sound")));
-
-            // Glass: one slider for every glass surface, clear (left) to tinted (right), live while you drag
-            var tint = new PillSlider("");
-            tint.Set(GlassWindow.Tint, false);
-            tint.Changed = GlassWindow.SetTint;
-            d.Add(Module("Glass", tint, null));
-
-            // Appearance: Dark / Light / Auto (sunrise to sunset); Glass and Windows follow
-            string[] modes = { "dark", "light", "auto" };
-            d.Add(Module("Appearance", Chips(new[] { "Dark", "Light", "Auto" }, Array.IndexOf(modes, Appearance.Mode), i => { Appearance.Set(modes[i]); d.Rebuild(); }), null));
-
-            // Keyboard light: Off / Low / Med / High (G-Helper restores its own level on plug/unplug and wake)
-            d.Add(Module("Keyboard Light", Chips(new[] { "Off", "Low", "Med", "High" }, KeyboardLight.Level, i => { KeyboardLight.Set(i); d.Rebuild(); }), null));
-
-            // Keep awake: no sleep and the screen stays on, for an hour, while plugged in, or until switched off
-            d.Add(Module("☕ Keep Awake", Chips(new[] { "Off", "1 hour", "Plugged", "Always" }, Toggles.Awake, i => { Toggles.SetAwake(i); d.Rebuild(); }), null));
-
-            var playing = new NowPlaying();
-            d.Add(playing.Card);
-
-            var ps = System.Windows.Forms.SystemInformation.PowerStatus;
-            int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
-            bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
-            var batt = Dropdown.Row("", "Battery", pct + "%" + (plugged ? " · plugged in" : ""), false, () => Open("battery"));
-            d.Add(Dropdown.Card(batt));
-
-        }
-
-        static void Open(string which) { if (MenuBar.Current != null) MenuBar.Current.Open(which); }
-
-        // Round on/off button, name and status; the button switches it, the name opens its own menu
-        static FrameworkElement Toggle(string glyph, string name, string status, bool on, Action flip, Action more)
-        {
-            var row = Dropdown.Row(glyph, name, null, on, more);
-            var dp = (DockPanel)row.Child;
-            var circle = (FrameworkElement)dp.Children[0];
-            circle.Width = circle.Height = 32;
-            circle.Cursor = Cursors.Hand;
-            circle.MouseLeftButtonUp += (s, e) => { flip(); e.Handled = true; };
-            var label = (TextBlock)dp.Children[dp.Children.Count - 1];
-            dp.Children.Remove(label);
-            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            label.FontWeight = FontWeights.SemiBold;
-            stack.Children.Add(label);
-            stack.Children.Add(Dropdown.Text(status, 11.5, Theme.Secondary, false));
-            dp.Children.Add(stack);
-            row.Padding = new Thickness(6, 6, 6, 6);
-            return row;
-        }
-
-        // A round on/off switch with its name under it; white when on. Stays open so you see it change.
-        static FrameworkElement Switch(string glyph, string name, bool on, Action flip)
-        {
-            var c = new Grid { Width = 38, Height = 38 };
-            c.Children.Add(new Ellipse { Fill = on ? Theme.OnFill : Theme.FillHover });
-            c.Children.Add(Dropdown.Glyph(glyph, 15, on ? Theme.OnInk : Theme.Primary));
-            var stack = new StackPanel { Cursor = Cursors.Hand, Background = Brushes.Transparent, Margin = new Thickness(0, 4, 0, 4) };
-            stack.Children.Add(c);
-            var t = Dropdown.Text(name, 10.5, Theme.Secondary, false);
-            t.HorizontalAlignment = HorizontalAlignment.Center;
-            t.Margin = new Thickness(0, 3, 0, 0);
-            stack.Children.Add(t);
-            stack.MouseLeftButtonUp += (s, e) => { try { flip(); } catch (Exception ex) { Log.Write(ex); } };
-            return stack;
-        }
-
-        static FrameworkElement Shortcut(string glyph, string name, Action run)
-        {
-            var c = new Grid { Width = 34, Height = 34 };
-            var fill = new Ellipse { Fill = Theme.FillHover };
-            c.Children.Add(fill);
-            c.Children.Add(Dropdown.Glyph(glyph, 14, Theme.Primary));
-            var stack = new StackPanel { Cursor = Cursors.Hand, Background = Brushes.Transparent, Margin = new Thickness(0, 4, 0, 4) };
-            stack.Children.Add(c);
-            var t = Dropdown.Text(name, 10.5, Theme.Secondary, false);
-            t.HorizontalAlignment = HorizontalAlignment.Center;
-            t.Margin = new Thickness(0, 3, 0, 0);
-            stack.Children.Add(t);
-            stack.MouseEnter += (s, e) => fill.Fill = Theme.FillHover2;
-            stack.MouseLeave += (s, e) => fill.Fill = Theme.FillHover;
-            stack.MouseLeftButtonUp += (s, e) => { Dropdown.CloseAll(); run(); };
-            return stack;
-        }
-
-        // A row of pill choices, the chosen one (index on, -1 none) lit; pick gets the index
-        static FrameworkElement Chips(string[] names, int on, Action<int> pick)
-        {
-            var row = new System.Windows.Controls.Primitives.UniformGrid { Columns = names.Length, Margin = new Thickness(2, 0, 2, 0) };
-            for (int i = 0; i < names.Length; i++)
-            {
-                int k = i;
-                var chip = new Border { Height = 28, Margin = new Thickness(2, 0, 2, 0), CornerRadius = new CornerRadius(14), Background = i == on ? Theme.FillHover2 : Theme.Fill, Cursor = Cursors.Hand, Child = Dropdown.Text(names[i], 12.5, Theme.Primary, i == on) };
-                ((TextBlock)chip.Child).HorizontalAlignment = HorizontalAlignment.Center;
-                chip.MouseLeftButtonUp += (s, e) => { try { pick(k); } catch (Exception ex) { Log.Write(ex); } };
-                row.Children.Add(chip);
-            }
-            return row;
-        }
-
-        // A titled card around a slider; the title row opens that menu (more = null: plain title)
-        static FrameworkElement Module(string title, UIElement content, Action more)
-        {
-            var stack = new StackPanel();
-            var head = Dropdown.Row(null, title, more != null ? "›" : null, false, more);
-            ((TextBlock)((DockPanel)head.Child).Children[((DockPanel)head.Child).Children.Count - 1]).FontWeight = FontWeights.SemiBold;
-            head.Padding = new Thickness(6, 2, 6, 4);
-            stack.Children.Add(head);
-            stack.Children.Add(content);
-            var card = Dropdown.Card(stack);
-            card.Padding = new Thickness(8, 6, 8, 10);
-            return card;
-        }
-
-        // What's playing (Spotify, YouTube in a browser…) with previous / play-pause / next; hidden when nothing is
-        // What's playing (Media.cs): title, artist, previous / play-pause / next; hidden when nothing plays
-        class NowPlaying
-        {
-            public readonly Border Card;
-
-            public NowPlaying()
-            {
-                var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                buttons.Children.Add(Button("", Media.Previous));
-                Border pb = Button(Media.Playing ? "" : "", () => { Media.Toggle(); });
-                buttons.Children.Add(pb);
-                buttons.Children.Add(Button("", Media.Next));
-                DockPanel.SetDock(buttons, System.Windows.Controls.Dock.Right);
-                var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
-                text.Children.Add(Dropdown.Text(Media.Title ?? "", 13, Theme.Primary, true));
-                text.Children.Add(Dropdown.Text(Media.Artist ?? "", 12, Theme.Secondary, false));
-                var dp = new DockPanel();
-                dp.Children.Add(buttons);
-                dp.Children.Add(text);
-                Card = Dropdown.Card(dp);
-                Card.Visibility = Media.Has ? Visibility.Visible : Visibility.Collapsed;
-                // (the play button shows the new state at once; Windows confirms a moment later)
-                pb.AddHandler(UIElement.MouseLeftButtonUpEvent, new MouseButtonEventHandler((s, e) => { var t = (TextBlock)pb.Child; t.Text = t.Text == "" ? "" : ""; }), true); // (handled by the button: still flips)
-            }
-
-            static Border Button(string glyph, Action run)
-            {
-                var b = Theme.Hover(new Border { Width = 32, Height = 30, CornerRadius = new CornerRadius(8), Child = Dropdown.Glyph(glyph, 14, Theme.Primary), Cursor = Cursors.Hand }, Brushes.Transparent);
-                b.MouseLeftButtonUp += (s, e) => { try { run(); } catch (Exception ex) { Log.Write(ex); } e.Handled = true; };
-                return b;
-            }
-        }
-    }
+    // (Control Center: CcLayout.cs)
 }

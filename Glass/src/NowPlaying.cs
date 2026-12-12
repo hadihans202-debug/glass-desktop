@@ -82,6 +82,7 @@ namespace Glass
             Body.Margin = new Thickness(14, 12, 14, 12);
             Media.Changed += Update;
             Lyrics.Changed += Sing;
+            Unhook(() => { Media.Changed -= Update; Lyrics.Changed -= Sing; });
             // Covered, full screen or the screen off: checked every 3 s instead of drawing 5 times a second (the look-around
             // walks the windows, so it isn't done every tick)
             int n = 0; bool seen = false;

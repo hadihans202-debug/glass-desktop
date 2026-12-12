@@ -88,6 +88,7 @@ namespace Glass
             Deactivated += (s, e) => Dismiss();
             KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
             Closed += (s, e) => { if (current == this) current = null; closedAt = DateTime.UtcNow; };
+            MotionArea = "menus";
             Loaded += (s, e) => SpringIn(0.94);
         }
 

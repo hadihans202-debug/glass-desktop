@@ -13,6 +13,7 @@ namespace Glass
     public static class Updater
     {
         static bool locked;
+        public static bool Locked { get { return locked; } } // (GpuMemory.Unseen: the same "nobody looking")
 
         public static void Start()
         {

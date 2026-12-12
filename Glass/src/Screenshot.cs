@@ -269,9 +269,21 @@ namespace Glass
             life.Tick += (s, e) => { if ((!IsMouseOver && !draggingOut) || Glass.Focus.GameHold() != null) Dismiss(); };
             Loaded += (s, e) =>
             {
+                life.Start();
+                if (Motion.Rich("screenshot"))
+                {
+                    // Settings > Animations "Screenshot": a white flash (260 ms), then the picture shrinks into the corner (500 ms).
+                    // (a little: it can only grow into its own window's margin, not from the whole screen)
+                    var flash = new Border { Background = Brushes.White, Opacity = 0.85, IsHitTestVisible = false, CornerRadius = new CornerRadius(12) };
+                    card.Children.Add(flash);
+                    var gone = new DoubleAnimation(0.85, 0, TimeSpan.FromMilliseconds(Motion.Ms("screenshot", 260))) { EasingFunction = Motion.Decelerate };
+                    gone.Completed += (x, y) => card.Children.Remove(flash);
+                    flash.BeginAnimation(OpacityProperty, gone);
+                    Shrink(1.12, new Point(1, 1), Motion.Ms("screenshot", 260), Motion.Ms("screenshot", 500));
+                    return;
+                }
                 SpringIn(0.94);
                 BeginAnimation(LeftProperty, new DoubleAnimation(Rest + 70, Rest, TimeSpan.FromMilliseconds(320)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-                life.Start();
             };
             card.Children[0].MouseLeftButtonUp += (s, e) => { if (Leaving || draggingOut) return; string f = Saved(); if (f != null) Screenshot.Edit(f); Dismiss(); };
             Gestures();

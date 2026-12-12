@@ -35,9 +35,14 @@ namespace Glass
         DateTime nearAt = DateTime.UtcNow;
         bool dimmed;
         readonly Image appIcon = new Image { Width = 16, Height = 16, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        readonly Grid clockBox = new Grid(); // the clock, and its rolling digits for a moment when the minute changes
+        readonly DateTime madeAt = DateTime.UtcNow;
+        bool btWasOn, btKnown, btConnected;
         readonly TextBlock clock = Label(""), date = Label(""); // the date opens the month, the time Notification Center
         readonly Border wifi = new Border { VerticalAlignment = VerticalAlignment.Center }, sound = new Border { VerticalAlignment = VerticalAlignment.Center }, bluetooth = new Border { VerticalAlignment = VerticalAlignment.Center, Child = BarIcons.Bluetooth() };
         readonly TextBlock batteryText = Label(""), weatherText = Label("");
+        // G-Helper's power mode (Silent / Work / Gaming / Turbo...): its glyph morphs when the mode changes (Motion.Morph)
+        readonly TextBlock modeIcon = new TextBlock { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(1, 1, 1, 0) };
         StackPanel front; // the app's icon and name
         List<AppMenus.Menu> appMenus = new List<AppMenus.Menu>(); // the front app's own menus (File, Edit...): listed under its name
         Border searchItem;
@@ -73,7 +78,7 @@ namespace Glass
             ShowInTaskbar = false;
             ShowActivated = false;
             Topmost = true;
-            Background = Theme.Bar; // black, or light grey in the light appearance
+            Background = Fill; // black, or light grey in the light appearance (washed with Settings > General "Glass colour")
             // Islands (Glass Settings): the bar splits into floating rounded pills with the wallpaper between them. That
             // needs a see-through window, which Windows only allows from the start (so switching it restarts Glass)
             islands = Settings.On("islands", false);
@@ -100,14 +105,25 @@ namespace Glass
             body.Children.Add(bolt);
             batt.Children.Add(body);
             batt.Children.Add(new Border { Width = 1.6, Height = 4.5, Margin = new Thickness(1, 0, 0, 0), CornerRadius = new CornerRadius(0, 1, 1, 0), Background = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center });
+            modeIcon.Foreground = Theme.BarInk;
+            right.Children.Add(Menu("mode", modeIcon));
             right.Children.Add(Menu("battery", batt));
+            Motion.Live("battery_charge", () => chargingNow && IsVisible && barUp && !Off, Motion.Rested(Motion.Pulse(batteryFill, true), () => 2 * Motion.Ms("battery_charge", 800), 3000)); // (one pulse, then 3 s still)
+            Motion.Live("wifi_search", () => wifiShown == -2 && wifiRadio && (DateTime.UtcNow - searchingSince).TotalMinutes < 2 && IsVisible && barUp && !Off, Motion.Sweep(WifiArcs));
             right.Children.Add(Menu("bt", bluetooth)); // (Bluetooth beside Wi-Fi)
+            // Bluetooth: ripples (or breathes) while a device is connecting from its menu; blue while a device is connected
+            var btIcon = (Grid)bluetooth.Child;
+            Action<bool> ripple = Motion.Rings(btIcon, Theme.BarInk, "bt_search", 12, 0.8, 1.9, 1400, 2), breathe = Motion.Breathe(btIcon, "bt_search", 0.35, 0.9, 1300);
+            Motion.Live("bt_search", () => BtConnect.Connecting && IsVisible && barUp && !Off, on => { if (!on) { ripple(false); breathe(false); } else if (Motion.Style("bt_search") == 0) ripple(true); else breathe(true); });
+            Bluetooth.Changed += BtConnected;
+            IconColors.Changed += () => { soundShown = double.NaN; BtRestyle(); ShowWeather(); UpdateStatus(); }; // (Settings > General "Icon Colours", and a light/dark switch: Appearance.Apply)
             right.Children.Add(Menu("wifi", wifi));
             right.Children.Add(Menu("cc", Switches()));
             right.Children.Add(Menu("friday", Friday.Logo(15, Theme.BarInk))); // FRIDAY, the assistant (a skeleton for now: Friday.cs)
             right.Children.Add(Menu("weather", weatherText));
             right.Children.Add(Menu("cal", date));
-            right.Children.Add(Menu("nc", clock)); // the time opens Notification Center
+            clockBox.Children.Add(clock);
+            right.Children.Add(Menu("nc", clockBox)); // the time opens Notification Center
             bar.Children.Add(right);
 
             var logo = new Border { Width = 15, Height = 11, CornerRadius = new CornerRadius(3.5), Background = Theme.BarInk, VerticalAlignment = VerticalAlignment.Center };
@@ -175,7 +191,7 @@ namespace Glass
             Radios.Changed += UpdateStatus;
             // The icons change the moment something does: volume (Windows calls back), network, plug/unplug; the 5 s
             // status check covers the rest (Wi-Fi signal, battery level)
-            Volume.Changed += () => sound.Child = BarIcons.Speaker(Volume.Muted ? 0 : Volume.Notified); // (only the speaker: the full status refresh ran ~100x/s while a volume key was held)
+            Volume.Changed += () => ShowSound(Volume.Muted ? 0 : Volume.Notified); // (only the speaker: the full status refresh ran ~100x/s while a volume key was held)
             global::Windows.Networking.Connectivity.NetworkInformation.NetworkStatusChanged += s => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             Microsoft.Win32.SystemEvents.PowerModeChanged += (s, e) => Dispatcher.BeginInvoke(new Action(UpdateStatus));
             // A GPU switch can send several display and DPI messages before the monitor settles.
@@ -185,6 +201,7 @@ namespace Glass
             Radios.Load();
             Loaded += (s, e) =>
             {
+                ApplyColour(false); // (not a GlassWindow: in the default dark look nothing else colours the bar at start, so a saved Ocean stayed black)
                 UpdateClock();
                 UpdateStatus();
                 status.Start();
@@ -306,13 +323,25 @@ namespace Glass
             CompositionTarget.Rendering -= ReshapeFrame;
         }
 
+        // The bar's own fill: Theme.Bar's colour, washed with the glass colour (Theme.Bar itself is shared with the HUD and
+        // banners, so it stays as it is). Follows the light/dark switch through GlassWindow.Recolour
+        static readonly SolidColorBrush Fill = new SolidColorBrush(Theme.Bar.Color);
+        public void ApplyColour(bool glide)
+        {
+            Color to = GlassColours.Mix(Theme.Bar.Color, GlassColours.For("bar", null)), from = Fill.Color;
+            Fill.BeginAnimation(SolidColorBrush.ColorProperty, null);
+            Fill.Color = to;
+            if (glide && from != to && Motion.Rich("glass_colour"))
+                Fill.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(from, to, TimeSpan.FromMilliseconds(Motion.Ms("glass_colour", 250))) { FillBehavior = FillBehavior.Stop });
+        }
+
         // One floating pill of the islands look
         static Border Island(StackPanel content, System.Windows.Controls.Dock side)
         {
             bool l = side == System.Windows.Controls.Dock.Left;
             var b = new Border
             {
-                Background = Theme.Bar, CornerRadius = new CornerRadius(13), Height = 26, VerticalAlignment = VerticalAlignment.Center, Child = content,
+                Background = Fill, CornerRadius = new CornerRadius(13), Height = 26, VerticalAlignment = VerticalAlignment.Center, Child = content,
                 Padding = l ? new Thickness(0, 0, 10, 0) : new Thickness(4, 0, 0, 0), Margin = l ? new Thickness(6, 0, 0, 0) : new Thickness(0, 0, 6, 0),
                 HorizontalAlignment = l ? HorizontalAlignment.Left : HorizontalAlignment.Right
             };
@@ -386,7 +415,7 @@ namespace Glass
             {
                 case "wifi": Dropdown.Toggle(which, at, 300, StatusMenus.WiFi); break;
                 case "bt": Dropdown.Toggle(which, at, 280, StatusMenus.Bluetooth); break;
-                case "battery": Dropdown.Toggle(which, at, 280, StatusMenus.Battery); break;
+                case "battery": case "mode": Dropdown.Toggle(which, at, 280, StatusMenus.Battery); break; // (the power mode: the Battery menu, under its icon)
                 case "sound": Dropdown.Toggle(which, at, 300, StatusMenus.Sound); break;
                 case "cc": ControlCenter.Toggle(); break;
                 case "nc": Dropdown.Toggle(which, at, 380, Notify.Center); break;
@@ -425,10 +454,73 @@ namespace Glass
             DateTime now = DateTime.Now;
             bool secs = Settings.On("clock_seconds", false);
             date.Text = now.ToString("ddd d MMM", CultureInfo.CurrentCulture);
-            clock.Text = ClockText(now, secs, CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H"));
+            string was = clock.Text, text = ClockText(now, secs, CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.StartsWith("H"));
+            clock.Text = text;
+            if (was.Length > 0 && was != text && !secs && IsVisible && Motion.Rich("clock")) ClockChange(was, text);
             // once a minute on the minute; with seconds, on each second
             tick.Interval = secs ? TimeSpan.FromMilliseconds(1000 - now.Millisecond + 20) : TimeSpan.FromSeconds(60 - now.Second + 0.2);
             tick.Start();
+        }
+
+        // Minute change: only the digits that changed roll up and out, the new ones come up from below (420 ms); 2nd: a soft blink
+        void ClockChange(string was, string text)
+        {
+            if (Motion.Style("clock") == 1) { Motion.Dip(clockBox, "clock", 0.3, 400); return; }
+            int a = 0, b = 0;
+            while (a < was.Length && a < text.Length && was[a] == text[a]) a++;
+            while (b < was.Length - a && b < text.Length - a && was[was.Length - 1 - b] == text[text.Length - 1 - b]) b++;
+            Func<string, TextBlock> piece = t =>
+            {
+                var x = new TextBlock { Text = t, FontFamily = clock.FontFamily, FontSize = clock.FontSize, FontWeight = clock.FontWeight, Foreground = clock.Foreground, VerticalAlignment = VerticalAlignment.Center };
+                System.Windows.Documents.Typography.SetNumeralAlignment(x, System.Windows.Documents.Typography.GetNumeralAlignment(clock));
+                return x;
+            };
+            TextBlock old = piece(was.Substring(a, was.Length - a - b)), neu = piece(text.Substring(a, text.Length - a - b));
+            var mid = new Grid { ClipToBounds = true };
+            mid.Children.Add(old); mid.Children.Add(neu);
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = clock.Margin, VerticalAlignment = clock.VerticalAlignment, IsHitTestVisible = false, Opacity = clock.Opacity };
+            row.Children.Add(piece(text.Substring(0, a))); row.Children.Add(mid); row.Children.Add(piece(text.Substring(text.Length - b)));
+            double h = Math.Max(10, clock.ActualHeight);
+            var up = new TranslateTransform(); var fromBelow = new TranslateTransform(0, h);
+            old.RenderTransform = up; neu.RenderTransform = fromBelow;
+            clock.Visibility = Visibility.Hidden;
+            clockBox.Children.Add(row);
+            var d = TimeSpan.FromMilliseconds(Motion.Ms("clock", 420));
+            var come = new DoubleAnimation(h, 0, d) { EasingFunction = Motion.Standard };
+            come.Completed += (s, e) => { clockBox.Children.Remove(row); clock.Visibility = Visibility.Visible; };
+            up.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, -h, d) { EasingFunction = Motion.Standard });
+            fromBelow.BeginAnimation(TranslateTransform.YProperty, come);
+        }
+
+        // A paired device connected / all disconnected: the icon turns blue (pop, or one ripple) / back to the ink
+        static Color BtBlue { get { return Theme.Light ? Color.FromRgb(10, 100, 220) : Color.FromRgb(76, 154, 255); } } // (deeper on the light bar, to read)
+
+        // The Bluetooth glyph's colour as it stands (no pop, no new Bluetooth query: an icon-colour or light/dark change)
+        void BtRestyle()
+        {
+            var path = ((Grid)bluetooth.Child).Children.OfType<Path>().FirstOrDefault();
+            if (path != null) path.Stroke = btConnected && IconColors.On("bluetooth") ? new SolidColorBrush(BtBlue) : Theme.BarInk;
+        }
+
+        void BtConnected()
+        {
+            bool now = Bluetooth.Paired().Any(p => p.Item4);
+            if (now == btConnected) return;
+            btConnected = now;
+            var icon = (Grid)bluetooth.Child;
+            var path = icon.Children.OfType<Path>().FirstOrDefault();
+            if (path == null) return;
+            if (!now || !IconColors.On("bluetooth")) { path.Stroke = Theme.BarInk; return; }
+            var blue = new SolidColorBrush(((SolidColorBrush)Theme.BarInk).Color);
+            path.Stroke = blue;
+            Color to = BtBlue;
+            bool show = (DateTime.UtcNow - madeAt).TotalSeconds > 8 && IsVisible; // (what's connected at start isn't a change)
+            if (!show) { blue.Color = to; return; }
+            int style = Motion.Style("bt_connected");
+            Motion.Tint(blue, to, "bt_connected", style == 0 ? 100 : 150);
+            if (!Motion.Rich("bt_connected")) return;
+            if (style == 0) Motion.Swell(icon, "bt_connected", 450, 1, 1.4, 1);
+            else Motion.RingOnce(icon, blue, "bt_connected", 12, 0.8, 2, 700);
         }
 
         public static string ClockText(DateTime now, bool seconds, bool h24)
@@ -441,7 +533,7 @@ namespace Glass
         // Which icons show, the clock, battery %, weather, the app's menus and auto-hide: applied at once when switched
         public void Options()
         {
-            foreach (string k in new[] { "sound", "battery", "bt", "wifi", "cc", "friday" })
+            foreach (string k in new[] { "sound", "mode", "battery", "bt", "wifi", "cc", "friday" })
             {
                 Border b;
                 if (items.TryGetValue(k, out b)) b.Visibility = Settings.On("bar_" + k, true) && (k != "friday" || Friday.On) ? Visibility.Visible : Visibility.Collapsed;
@@ -478,7 +570,17 @@ namespace Glass
             });
         }
 
-        void ShowWeather() { weatherText.Text = Weather.Last == null ? "" : Weather.Symbol(Weather.Last.Code) + " " + Weather.Last.Temp + "\u00B0"; }
+        // The sun, cloud or rain, in its own colour (Settings > General "Icon Colours"), then the temperature
+        void ShowWeather()
+        {
+            weatherText.Inlines.Clear();
+            if (Weather.Last == null) return;
+            var sym = new System.Windows.Documents.Run(Weather.Symbol(Weather.Last.Code));
+            Color? c = IconColors.On("weather_bar") ? IconColors.Weather(Weather.Last.Code) : null;
+            if (c.HasValue) sym.Foreground = IconColors.Brush(c.Value);
+            weatherText.Inlines.Add(sym);
+            weatherText.Inlines.Add(new System.Windows.Documents.Run(" " + Weather.Last.Temp + "\u00B0"));
+        }
 
         // The front app's own menus beside its name (AppMenus: real menus, ready-made ones, Window, Help)
         int menusFor;
@@ -553,11 +655,56 @@ namespace Glass
             var a = new DoubleAnimation(to, TimeSpan.FromMilliseconds(up ? 160 : 220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
             a.Completed += (s, e) => { if (barUp == up) { BeginAnimation(TopProperty, null); Top = to; } }; // (let go: other code can place it again)
             BeginAnimation(TopProperty, a);
+            Motion.Recheck(); // (auto-hidden: the live loops on the bar stop; back: they go on)
         }
+
+        public bool Up { get { return barUp; } } // (auto-hidden: Top moves, IsVisible stays true)
 
         bool netReading;
         int wifiShown = int.MinValue;
         double soundShown = double.NaN;
+
+        bool chargingNow, wifiRadio;
+        DateTime searchingSince = DateTime.MinValue, wavesAt;
+
+        // The Wi-Fi icon's arcs, inner first (BarIcons.Wifi: outer, middle, inner, dot)
+        UIElement[] WifiArcs()
+        {
+            var g = wifi.Child as Panel;
+            return g != null && g.Children.Count >= 4 ? new[] { g.Children[2], g.Children[1], g.Children[0] } : new UIElement[0];
+        }
+
+        // The speaker: a volume step makes its waves step in (not again within their 3 steps, so a held key isn't a flicker)
+        void ShowSound(double vol)
+        {
+            bool first = double.IsNaN(soundShown);
+            soundShown = vol;
+            sound.Child = BarIcons.Speaker(vol);
+            if (vol < 0.01 && IconColors.On("sound")) ((Path)((Panel)sound.Child).Children[1]).Stroke = IconColors.Brush(IconColors.Red); // (the cross)
+            if (first || (DateTime.UtcNow - wavesAt).TotalMilliseconds < Motion.Ms("volume", 480)) return;
+            wavesAt = DateTime.UtcNow;
+            Motion.Waves(sound.Child as Panel);
+        }
+
+        // The battery's colour (StatusMenus.BatteryColor; null = the bar's ink), crossfading in 250 ms (Settings > Animations
+        // "Battery colour"; at once on battery-simple or in a game). Ends on the shared brush, so the ink follows the theme.
+        void FillColor(Color? state)
+        {
+            Brush target = state.HasValue ? new SolidColorBrush(state.Value) : Theme.BarInk;
+            Color to = ((SolidColorBrush)target).Color;
+            var now = batteryFill.Background as SolidColorBrush;
+            if (now != null && now.Color == to && !now.HasAnimatedProperties)
+            {
+                if (!state.HasValue && now != Theme.BarInk) batteryFill.Background = Theme.BarInk;
+                return;
+            }
+            if (now == null || !Motion.Rich("battery_color")) { batteryFill.Background = target; return; }
+            var fade = new SolidColorBrush(now.Color);
+            var a = new ColorAnimation(to, TimeSpan.FromMilliseconds(Motion.Ms("battery_color", Motion.Gentle))) { EasingFunction = Motion.Standard };
+            a.Completed += (s, e) => { if (batteryFill.Background == fade) batteryFill.Background = target; };
+            batteryFill.Background = fade;
+            fade.BeginAnimation(SolidColorBrush.ColorProperty, a);
+        }
 
         void UpdateStatus()
         {
@@ -566,7 +713,6 @@ namespace Glass
             bool charging = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
             batteryText.Text = pct + "%";
             batteryFill.Width = Math.Max(2, 19 * Math.Min(100, pct) / 100.0);
-            batteryFill.Background = pct <= 20 && !charging ? Theme.Amber : charging ? Theme.Green : Theme.BarInk;
             bolt.Visibility = charging ? Visibility.Visible : Visibility.Collapsed;
             bolt.Foreground = pct >= 55 ? Brushes.Black : Theme.BarInk; // (below ~55% the fill doesn't reach the middle: a black bolt vanished)
             // The network through WinRT can take tens of ms: off the UI thread (it hitched the dock's magnification every 5 s)
@@ -581,15 +727,45 @@ namespace Glass
                     {
                         netReading = false;
                         int show = net == null ? -2 : bars; // -2 no network, -1 wired, 0-5 Wi-Fi signal
-                        if (show != wifiShown) { wifiShown = show; wifi.Child = BarIcons.Wifi(show); } // (only when it changed)
-                        wifi.Opacity = net == null ? 0.55 : 1;
+                        if (show != wifiShown)
+                        {
+                            if (show == -2) searchingSince = DateTime.UtcNow; // (lost it: the searching sweep plays up to 2 min)
+                            wifiShown = show; wifi.Child = BarIcons.Wifi(show); // (only when it changed)
+                            Motion.Recheck(); // (a sweep on the old icon stops; one starts on the new)
+                        }
+                        // Settings > General "Icon Colours": red with Wi-Fi off, amber connected without internet
+                        bool off = IconColors.On("wifi") && Radios.Wifi != null && !wifiRadio, limited = IconColors.On("wifi") && net != null && !Net.Online;
+                        BarIcons.Ink(wifi.Child, off ? IconColors.Brush(IconColors.Red) : limited ? IconColors.Brush(IconColors.Orange) : Theme.BarInk);
+                        wifi.Opacity = net == null && !off ? 0.55 : 1;
                     }));
                 });
             }
             Volume.Watch(); // (re-registers only if the output changed, e.g. headphones connected)
             double vol = Volume.Muted ? 0 : Volume.Level; // (muted: the x, as the volume pop-up shows)
-            if (vol != soundShown) { soundShown = vol; sound.Child = BarIcons.Speaker(vol); }
-            bluetooth.Opacity = Radios.On(Radios.Bt) ? 1 : 0.45;
+            if (vol != soundShown) ShowSound(vol);
+            wifiRadio = Radios.On(Radios.Wifi);
+            chargingNow = (ps.BatteryChargeStatus & System.Windows.Forms.BatteryChargeStatus.Charging) != 0 && pct < 100; // (plugged in but held at the charge limit: no pulse)
+            string mode = StatusMenus.PowerMode();
+            items["mode"].Visibility = mode != null && Settings.On("bar_mode", true) ? Visibility.Visible : Visibility.Collapsed;
+            if (mode != null) { Motion.Morph(modeIcon, StatusMenus.ModeGlyph(mode)); items["mode"].ToolTip = mode; }
+            Color? modeColor = IconColors.Mode(mode);
+            modeIcon.Foreground = modeColor.HasValue ? IconColors.Brush(modeColor.Value) : Theme.BarInk;
+            FillColor(StatusMenus.BatteryColor(pct, charging, mode));
+            Motion.Recheck();
+            if (btConnected && IconColors.On("bluetooth")) // (light/dark flipped meanwhile: the blue for this bar)
+            {
+                var btPath = ((Grid)bluetooth.Child).Children.OfType<Path>().FirstOrDefault();
+                var stroke = btPath == null ? null : btPath.Stroke as SolidColorBrush;
+                if (stroke != null && !stroke.HasAnimatedProperties && stroke.Color != BtBlue) btPath.Stroke = new SolidColorBrush(BtBlue);
+            }
+            bool btOn = Radios.On(Radios.Bt);
+            bluetooth.Opacity = btOn ? 1 : 0.45;
+            if (btKnown && btOn && !btWasOn && IsVisible && Motion.Rich("bt_on")) // turned on: pops in (or rises in from below)
+            {
+                if (Motion.Style("bt_on") == 0) Motion.Pop(bluetooth.Child, "bt_on", 0.3, 420);
+                else Motion.RiseIn((FrameworkElement)bluetooth.Child, "bt_on", 6, 420);
+            }
+            btWasOn = btOn; btKnown = true;
             nowBar.Update();
             if (charging) Toggles.ResumeAutoSaver(); // plugged in: Energy Saver's own low-battery level back if it was switched off at low battery
         }

@@ -1,5 +1,5 @@
 // The Control Center's switches that Windows doesn't give apps a simple on/off for: Airplane mode, Mobile hotspot,
-// Night light, Energy saver, Nearby sharing, Keep awake. Each reads the real state and changes the real setting.
+// Night light, Energy saver, Nearby sharing, Keep awake, Live Captions, Camera access. Each reads the real state and changes the real setting.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -231,6 +231,32 @@ namespace Glass
                 k.SetValue("NearShareChannelUserAuthzPolicy", on ? 0 : 1, RegistryValueKind.DWord);
                 if (!on) k.SetValue("CdpSessionUserAuthzPolicy", 1, RegistryValueKind.DWord);
             }
+        }
+
+        // ---- Live Captions: on while its window runs; Win+Ctrl+L starts or closes it (Windows' own shortcut)
+
+        public static bool Captions
+        {
+            get { var p = Process.GetProcessesByName("LiveCaptions"); foreach (var x in p) x.Dispose(); return p.Length > 0; }
+        }
+
+        public static void FlipCaptions() { MenuBar.Keys(0x5B, 0x11, 0x4C); }
+
+        // ---- Camera access (Settings > Privacy > Camera "Camera access"): the machine-wide switch, so no app can use it.
+        // Glass runs as admin, which that switch needs; Windows applies it at once (an app filming now loses the picture)
+
+        const string CamKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
+
+        public static bool CameraAllowed
+        {
+            get { try { using (RegistryKey k = Registry.LocalMachine.OpenSubKey(CamKey)) return k == null || (k.GetValue("Value") as string) != "Deny"; } catch { return true; } }
+        }
+
+        public static void FlipCamera()
+        {
+            bool allow = !CameraAllowed;
+            using (RegistryKey k = Registry.LocalMachine.CreateSubKey(CamKey)) k.SetValue("Value", allow ? "Allow" : "Deny", RegistryValueKind.String);
+            Log.Write("camera access: " + (allow ? "allowed" : "blocked"));
         }
     }
 }

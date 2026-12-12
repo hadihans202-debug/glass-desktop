@@ -29,11 +29,11 @@ namespace Glass
         int drift;
         static readonly int[,] Drift = { { 0, 0 }, { 2, 1 }, { 3, -1 }, { 1, -2 }, { -2, -1 }, { -3, 1 }, { -1, 2 } };
 
-        // Every widget there is: its key, name in the gallery, where it starts, and whether it's on at first
+        // Every widget there is: its key, name in the gallery, where it starts, whether it's on at first, its gallery shelf
         public class Kind
         {
-            public string Key, Name; public Func<WidgetWindow> Make; public double X, Y; public bool On;
-            public Kind(string key, string name, Func<WidgetWindow> make, double x, double y, bool on) { Key = key; Name = name; Make = make; X = x; Y = y; On = on; }
+            public string Key, Name, Shelf; public Func<WidgetWindow> Make; public double X, Y; public bool On;
+            public Kind(string key, string name, Func<WidgetWindow> make, double x, double y, bool on, string shelf) { Key = key; Name = name; Make = make; X = x; Y = y; On = on; Shelf = shelf; }
         }
 
         public static List<Kind> Kinds()
@@ -41,16 +41,16 @@ namespace Glass
             double sw = SystemParameters.PrimaryScreenWidth, m = 28, w = 288, top = m + (MenuBar.Current != null ? MenuBar.BarHeight : 0), mid = sw / 2 - w / 2;
             return new List<Kind>
             {
-                new Kind("clock", "Clock", () => new ClockWidget(), m, top, true),
-                new Kind("music", "Now Playing", () => new NowPlayingWidget(), m, top + 150, true),
-                new Kind("reminders", "Reminders", () => new RemindersWidget(), m, top + 300, true),
-                new Kind("weather", "Weather", () => new WeatherWidget(), sw - m - w, top, true),
-                new Kind("calendar", "Calendar", () => new CalendarWidget(), sw - m - w, top + 290, true), // (below the taller weather card)
-                new Kind("batteries", "Batteries", () => new BatteriesWidget(), sw - m - w, top + 290 + 360, true), // (the calendar grew an Up Next list)
-                new Kind("system", "System", () => new SystemWidget(), mid, top, false),
-                new Kind("screentime", "Screen Time", () => new ScreenTimeWidget(), mid, top + 150, false),
-                new Kind("worldclock", "World Clock", () => new WorldClockWidget(), mid, top + 320, false),
-                new Kind("stacks", "Desktop Stacks", () => new DesktopStacksWidget(), mid, top + 480, true), // (shown by default: the owner asked for it)
+                new Kind("clock", "Clock", () => new ClockWidget(), m, top, true, "Time"),
+                new Kind("music", "Now Playing", () => new NowPlayingWidget(), m, top + 150, true, "Media"),
+                new Kind("reminders", "Reminders", () => new RemindersWidget(), m, top + 300, true, "Productivity"),
+                new Kind("weather", "Weather", () => new WeatherWidget(), sw - m - w, top, true, "Time"),
+                new Kind("calendar", "Calendar", () => new CalendarWidget(), sw - m - w, top + 290, true, "Productivity"), // (below the taller weather card)
+                new Kind("batteries", "Batteries", () => new BatteriesWidget(), sw - m - w, top + 290 + 360, true, "System"), // (the calendar grew an Up Next list)
+                new Kind("system", "System", () => new SystemWidget(), mid, top, false, "System"),
+                new Kind("screentime", "Screen Time", () => new ScreenTimeWidget(), mid, top + 150, false, "System"),
+                new Kind("worldclock", "World Clock", () => new WorldClockWidget(), mid, top + 320, false, "Time"),
+                new Kind("stacks", "Desktop Stacks", () => new DesktopStacksWidget(), mid, top + 480, true, "Productivity"), // (shown by default: the owner asked for it)
             };
         }
 
@@ -72,17 +72,19 @@ namespace Glass
             if (dim == dimmed) return;
             dimmed = dim;
             foreach (WidgetWindow w in All)
-                w.BeginAnimation(UIElement.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(dim ? 0.45 : 1, TimeSpan.FromMilliseconds(300)));
+                w.BeginAnimation(UIElement.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(dim ? 0.45 : 1, Motion.T("widgets", 300)));
         }
 
         public void Start()
         {
-            foreach (Kind k in Kinds()) if (Enabled(k)) Create(k);
+            int order = 0;
+            foreach (Kind k in Kinds()) if (Enabled(k)) Create(k, order++);
             var settle = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(125) };
             settle.Tick += (s, e) => { settle.Stop(); Settle(); };
             Events.Raised += (ev, h) =>
             {
                 if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
+                if (Editing) { string cls = Native.ClassOf(h); if (cls == "Progman" || cls == "WorkerW") Edit(false); } // a click on the empty desktop ends edit mode
                 settle.Stop();
                 settle.Start();
                 Dim(h);
@@ -97,11 +99,23 @@ namespace Glass
             Settle();
         }
 
-        void Create(Kind k)
+        // A window made for a gallery preview and never shown: gone when the gallery closes (Unhook takes off its handlers)
+        internal void Forget(WidgetWindow w) { w.Pause(true); All.Remove(w); w.Close(); }
+
+        // The widget's window, made (hidden) if it isn't yet: the gallery previews its live content
+        public WidgetWindow Instance(Kind k)
         {
-            WidgetWindow w = k.Make();
-            Add(w, k.X, k.Y);
-            if (!(w is NowPlayingWidget) && !Off) w.Show(); // Now Playing shows itself when something plays
+            WidgetWindow w = All.FirstOrDefault(x => x.Key == k.Key);
+            if (w == null) { w = k.Make(); Add(w, k.X, k.Y); }
+            return w;
+        }
+
+        void Create(Kind k, int order = 0)
+        {
+            WidgetWindow w = Instance(k);
+            if (w is NowPlayingWidget || Off) return; // Now Playing shows itself when something plays
+            w.Show();
+            if (Motion.Rich("widgets_in")) w.Enter("widgets_in", order * 80); // (one after another, 80 ms apart)
         }
 
         // Added or removed in the gallery: made the first time it's added, then just shown or hidden
@@ -109,10 +123,80 @@ namespace Glass
         {
             Settings.Set("widget_" + k.Key, on ? "1" : "0");
             WidgetWindow w = All.FirstOrDefault(x => x.Key == k.Key);
+            if (w != null) { w.Return(); w.Pause(!on); } // (its content back from the gallery's preview; its timers rest while it's off the desktop)
             if (on && w == null) Create(k);
-            else if (w != null && !(w is NowPlayingWidget && on)) { if (on && !Off) w.Show(); else w.Hide(); }
+            else if (w != null && !(w is NowPlayingWidget && on))
+            {
+                if (on && !Off) { bool was = w.IsVisible; w.Show(); if (!was && Motion.Rich("widgets_in")) w.Enter("widgets_in", 0); } // (a gallery-made widget appears as a new one does)
+                else w.Hide();
+            }
             if (w is NowPlayingWidget) ((NowPlayingWidget)w).Allowed = on;
+            if (w != null) w.Wiggle(on && Editing && w.IsVisible, 0);
             Settle();
+            if (Changed != null) Changed();
+        }
+
+        public event Action Changed; // a widget was added or removed, or edit mode changed (the open gallery redraws)
+
+        // Added from the gallery: under `cursor` (a drop on the desktop, logical px) or at the next free spot, then shown
+        public void Place(Kind k, Point? cursor, double height)
+        {
+            var want = new Size(WidgetWindow.Sizes[WidgetWindow.SizeOf(k.Key)], height);
+            Rect area = Area();
+            Point? at = cursor.HasValue ? Clamp(cursor.Value, want, area, new Rect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight))
+                : FreeSpot(All.Where(x => x.IsVisible && x.Key != k.Key).Select(x => new Rect(x.Left + GlassWindow.Shadow, x.Top + GlassWindow.Shadow, Math.Max(0, x.ActualWidth - 2 * GlassWindow.Shadow), Math.Max(0, x.ActualHeight - 2 * GlassWindow.Shadow))), want, area) ?? new Point(k.X, k.Y);
+            if (!at.HasValue) return;
+            Point p = at.Value;
+            Point home = new Point(p.X - GlassWindow.Shadow, p.Y - GlassWindow.Shadow);
+            Settings.Set("pos_" + k.Key + "_x", home.X);
+            Settings.Set("pos_" + k.Key + "_y", home.Y);
+            WidgetWindow win = All.FirstOrDefault(x => x.Key == k.Key);
+            if (win != null) { win.Home = home; win.Left = home.X; win.Top = home.Y; }
+            Set(k, true);
+        }
+
+        // Where widgets may go: inside the screen's edges, under the menu bar, above the Dock
+        static Rect Area()
+        {
+            double m = 28, top = m + (MenuBar.Current != null ? MenuBar.BarHeight : 0);
+            return new Rect(m, top, SystemParameters.PrimaryScreenWidth - 2 * m, Math.Max(100, SystemParameters.PrimaryScreenHeight - top - 110));
+        }
+
+        // A drop: the widget's top middle under the pointer, kept whole inside the area (a tall one dropped by the Dock moves
+        // up); null off the primary screen (widgets live there only, though the desktop window spans every monitor)
+        public static Point? Clamp(Point cursor, Size want, Rect area, Rect screen)
+        {
+            if (!screen.Contains(cursor)) return null;
+            return new Point(Math.Max(area.Left, Math.Min(area.Right - want.Width, cursor.X - want.Width / 2)),
+                Math.Max(area.Top, Math.Min(area.Bottom - want.Height, cursor.Y - 16)));
+        }
+
+        // The first spot, column by column from the top left, where `want` overlaps no widget (12 px apart); null: no room
+        public static Point? FreeSpot(IEnumerable<Rect> taken, Size want, Rect area)
+        {
+            var busy = taken.Select(r => { r.Inflate(12, 12); return r; }).ToList();
+            for (double x = area.Left; x + want.Width <= area.Right; x += 24)
+                for (double y = area.Top; y + want.Height <= area.Bottom; y += 24)
+                {
+                    var r = new Rect(x, y, want.Width, want.Height);
+                    if (!busy.Any(b => b.IntersectsWith(r))) return new Point(x, y);
+                }
+            return null;
+        }
+
+        // Edit mode (the gallery's "Edit widgets"): the desktop widgets wiggle with a red remove dot. Ends with Done,
+        // a click on the empty desktop, or after 30 s
+        public bool Editing { get; private set; }
+        DispatcherTimer editEnd;
+        public void Edit(bool on)
+        {
+            if (editEnd == null) { editEnd = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) }; editEnd.Tick += (s, e) => Edit(false); }
+            editEnd.Stop();
+            if (on) editEnd.Start();
+            Editing = on;
+            int i = 0;
+            foreach (WidgetWindow w in All) w.Wiggle(on && w.IsVisible, i++);
+            if (Changed != null) Changed();
         }
 
         void Add(WidgetWindow w, double x, double y)
@@ -129,7 +213,7 @@ namespace Glass
         {
             Off = !on;
             foreach (WidgetWindow w in All)
-                if (!on || !Settings.On("widget_" + w.Key, true)) w.Hide();
+                if (!on || !Kinds().Any(k => k.Key == w.Key && Enabled(k))) w.Hide(); // (a gallery-only preview stays hidden)
                 else if (!(w is NowPlayingWidget) || ((NowPlayingWidget)w).HasMedia) w.Show();
             if (on) Settle();
         }
@@ -181,7 +265,15 @@ namespace Glass
             bool ok = CaptureApp("ScreenClippingHost.exe") && CaptureApp("Lightshot.exe") &&
                 !CaptureApp("Explorer.exe") && SafeAnchor(window, 0) &&
                 !SafeAnchor(window, Native.WS_EX_TOPMOST) && !SafeAnchor(IntPtr.Zero, 0);
-            return (ok ? "PASS" : "FAIL") + " widget stacking: ignores screenshots and unsafe z-order anchors";
+            // the gallery's "+ Add": the first free spot, column by column; none when the area is full
+            var area = new Rect(28, 60, 1000, 800);
+            Point? empty = FreeSpot(new Rect[0], new Size(288, 140), area), below = FreeSpot(new[] { new Rect(28, 60, 288, 140) }, new Size(288, 140), area),
+                full = FreeSpot(new[] { area }, new Size(288, 140), area);
+            bool spots = empty == new Point(28, 60) && below == new Point(28, 228) && full == null && WidgetWindow.CanRefresh;
+            // a drop: a tall widget let go by the Dock moves up to fit; a drop on a second monitor adds nothing
+            var screen = new Rect(0, 0, 1100, 950);
+            bool drops = Clamp(new Point(500, 840), new Size(360, 350), area, screen) == new Point(320, 510) && Clamp(new Point(1500, 400), new Size(360, 350), area, screen) == null;
+            return (ok && spots && drops ? "PASS" : "FAIL") + " widget stacking: ignores screenshots and unsafe z-order anchors; gallery free spots and drops; paused widgets refresh";
         }
 
         // The window holding the desktop (icons layer): Progman or a WorkerW
@@ -208,14 +300,17 @@ namespace Glass
 
         protected WidgetWindow()
         {
+            MotionArea = "widgets";
             NoActivate = true;
-            GlassWidth = Sizes[Math.Max(0, Math.Min(2, (int)Settings.Num("wsize_" + Key, 1)))];
+            GlassWidth = Sizes[SizeOf(Key)];
             SizeToContent = SizeToContent.Height;
             LiveSeconds = 5; // the wallpaper is animated
             Soften = 6;
             Milk = 0.04;
             Topmost = Widgets.OnTop;
             Root.Children.Add(Body);
+            // shortcut: shown while lent (music starts with the gallery open), it takes its content back and the gallery's preview goes blank until the gallery redraws
+            IsVisibleChanged += (s, e) => { if (IsVisible) { WasShown = true; Return(); } };
             Root.Opacity = 0.9;
             MouseEnter += (s, e) => Fade(Root, 1, 180);
             MouseLeave += (s, e) => Fade(Root, 0.9, 400);
@@ -254,6 +349,87 @@ namespace Glass
         protected virtual void OnClick() { }
 
         public static readonly double[] Sizes = { 230, 288, 360 }; // small, medium (as designed), large
+        public static int SizeOf(string key) { return Math.Max(0, Math.Min(2, (int)Settings.Num("wsize_" + key, 1))); }
+
+        // ---- the gallery's live preview: the widget's own content, lent to the gallery while the widget isn't on the desktop
+        internal StackPanel Face { get { return Body; } }
+        internal bool WasShown; // on the desktop at least once (else it was made only for a gallery preview)
+
+        // A static event's handler taken off when the window closes (the gallery closes the previews it made and never showed)
+        protected void Unhook(Action off) { Closed += (s, e) => off(); }
+
+        int lentAt = -1;
+        internal StackPanel Lend() { if (lentAt < 0) { lentAt = Root.Children.IndexOf(Body); Root.Children.Remove(Body); } return Body; }
+        internal void Return()
+        {
+            if (lentAt < 0) return;
+            var holder = Body.Parent as Decorator;
+            if (holder != null) holder.Child = null;
+            if (Body.Parent == null) Root.Children.Insert(Math.Min(lentAt, Root.Children.Count), Body);
+            lentAt = -1;
+        }
+
+        // Its own timers stop while it's neither on the desktop nor in the open gallery, and tick once when they start again
+        // shortcut: only DispatcherTimer fields of the widget class are found; an event (music, calendar) can still redraw a paused one
+        List<DispatcherTimer> paused;
+        static readonly System.Reflection.FieldInfo TickField = typeof(DispatcherTimer).GetField("Tick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        internal static bool CanRefresh { get { return TickField != null && typeof(EventHandler).IsAssignableFrom(TickField.FieldType); } }
+        internal void Pause(bool pause)
+        {
+            if (pause == (paused != null)) return;
+            if (pause)
+            {
+                paused = new List<DispatcherTimer>();
+                for (Type t = GetType(); t != null && t != typeof(WidgetWindow); t = t.BaseType)
+                    foreach (System.Reflection.FieldInfo f in t.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+                    {
+                        var d = f.FieldType == typeof(DispatcherTimer) ? f.GetValue(this) as DispatcherTimer : null;
+                        if (d != null && d.IsEnabled) { d.Stop(); paused.Add(d); }
+                    }
+                return;
+            }
+            foreach (DispatcherTimer d in paused)
+            {
+                d.Start();
+                var tick = CanRefresh ? TickField.GetValue(d) as EventHandler : null; // (now: a paused clock would show an old time until its next minute)
+                if (tick != null) try { tick(d, EventArgs.Empty); } catch (Exception e) { Log.Write(e); }
+            }
+            paused = null;
+        }
+
+        // Edit mode: a gentle wiggle (at most 30 s) and a red dot that removes it
+        RotateTransform wiggle;
+        Border removeDot;
+        static readonly Brush RemoveRed = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
+        static bool Editing() { return App.Widgets != null && App.Widgets.Editing; }
+        internal void Wiggle(bool on, int order)
+        {
+            if (!on && wiggle == null && removeDot == null) return;
+            if (on && removeDot == null)
+            {
+                removeDot = new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(10), Background = RemoveRed, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(6), Cursor = Cursors.Hand, ToolTip = "Remove", Child = Glyph("\uE738", 10, Brushes.White) };
+                ((TextBlock)removeDot.Child).HorizontalAlignment = HorizontalAlignment.Center;
+                removeDot.MouseLeftButtonDown += (s, e) =>
+                {
+                    e.Handled = true; // (not a drag)
+                    Widgets.Kind k = Widgets.Kinds().FirstOrDefault(x => x.Key == Key);
+                    if (k != null && App.Widgets != null) App.Widgets.Set(k, false);
+                };
+            }
+            if (on && removeDot.Parent == null) Root.Children.Add(removeDot);
+            else if (!on && removeDot != null) Root.Children.Remove(removeDot);
+            var frame = (UIElement)Content;
+            var group = frame.RenderTransform as TransformGroup;
+            if (wiggle == null && group != null && !group.IsFrozen) { wiggle = new RotateTransform(); group.Children.Add(wiggle); }
+            if (wiggle == null) return;
+            if (!on || !Motion.On("widgets")) { wiggle.BeginAnimation(RotateTransform.AngleProperty, null); wiggle.Angle = 0; frame.CacheMode = null; return; }
+            // The glass and its shader are drawn once into a cached picture that just turns (not re-rendered every frame)
+            frame.CacheMode = new BitmapCache { RenderAtScale = 1, EnableClearType = false };
+            var a = new DoubleAnimation(-1, 1, TimeSpan.FromMilliseconds(Motion.Ms("widgets", 280))) { AutoReverse = true, RepeatBehavior = new RepeatBehavior(TimeSpan.FromSeconds(30)), FillBehavior = FillBehavior.Stop, BeginTime = TimeSpan.FromMilliseconds(order % 4 * 70), EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
+            a.Completed += (s, e) => { if (!Editing()) frame.CacheMode = null; };
+            if (!Motion.Rich("widgets")) Motion.Capped(a); // on battery (Settings > Animations "On battery: use the simple animations"): at the live-loop rate; plugged in, full frame rate (measured 26% of one core for its 30 s)
+            wiggle.BeginAnimation(RotateTransform.AngleProperty, a);
+        }
         public void Resize(int size) { Settings.Set("wsize_" + Key, size); GlassWidth = Sizes[size]; }
 
         // Right-click: a small glass menu with what fits this widget (none = no menu)
@@ -302,8 +478,21 @@ namespace Glass
             meeting.Visibility = Visibility.Collapsed;
             Body.Children.Add(meeting);
             tick.Tick += (s, e) => Update();
-            Media.Changed += () => ArtColors.Tint(Sheet, Radius, Media.Playing ? 0.6 : 0); // a faint album glow while music plays
+            Media.Changed += Glow;
+            IconColors.Changed += Glow;
+            Unhook(() => { Media.Changed -= Glow; IconColors.Changed -= Glow; });
             Update();
+        }
+
+        // A faint album glow while music plays; otherwise the sky's colour now (Settings > General "Icon Colours" > Clock):
+        // blue by day, warm at sunrise and sunset, deep blue at night (today's sunrise and sunset from the weather, else 7 and 19)
+        void Glow()
+        {
+            if (Media.Playing) { ArtColors.Tint(Sheet, Radius, 0.6); return; }
+            if (!IconColors.On("clock")) { ArtColors.Tint(Sheet, Radius, 0); return; }
+            TimeSpan rise = TimeSpan.FromHours(7), set = TimeSpan.FromHours(19), r, s;
+            if (Weather.Last != null && TimeSpan.TryParse(Weather.Last.Sunrise, out r) && TimeSpan.TryParse(Weather.Last.Sunset, out s)) { rise = r; set = s; }
+            ArtColors.Tint(Sheet, Radius, Weather.Sky(DateTime.Now.TimeOfDay, rise, set), 0.5);
         }
 
         void Update()
@@ -318,6 +507,7 @@ namespace Glass
             meeting.Text = next != null ? "\u25CF  " + Calendar.Brief(next) : "";
             Visibility v = next != null ? Visibility.Visible : Visibility.Collapsed;
             if (meeting.Visibility != v) meeting.Visibility = v;
+            if (now.Minute % 10 == 0 || tick.Interval == TimeSpan.Zero) Glow(); // (the sky moves slowly: every 10 minutes)
             tick.Interval = TimeSpan.FromSeconds(60 - now.Second + 0.2); // wake once a minute, on the minute
             tick.Start();
         }
@@ -341,7 +531,9 @@ namespace Glass
         {
             tick.Tick += (s, e) => { if (DateTime.Today != shown) Build(0); }; // a new day: back to this month (see Build)
             tick.Start();
-            Calendar.Changed += () => Build(0);
+            Action read = () => Build(0);
+            Calendar.Changed += read;
+            Unhook(() => Calendar.Changed -= read);
             MouseEnter += (s, e) => Breathe(true);
             MouseLeave += (s, e) => Breathe(false);
             Build(0);
@@ -403,8 +595,8 @@ namespace Glass
             {
                 var move = new TranslateTransform();
                 grid.RenderTransform = move;
-                var slide = new DoubleAnimation(dir * 40, 0, TimeSpan.FromMilliseconds(260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
-                var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260));
+                var slide = new DoubleAnimation(dir * 40, 0, Motion.T("widgets", 260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                var fade = new DoubleAnimation(0, 1, Motion.T("widgets", 260));
                 Timeline.SetDesiredFrameRate(slide, 30); Timeline.SetDesiredFrameRate(fade, 30); // (each frame redraws the whole see-through widget)
                 move.BeginAnimation(TranslateTransform.XProperty, slide);
                 grid.BeginAnimation(OpacityProperty, fade);
@@ -486,7 +678,7 @@ namespace Glass
         void Breathe(bool on)
         {
             if (glow == null) return;
-            if (!on) { glow.BeginAnimation(OpacityProperty, null); return; }
+            if (!on || !Motion.On("widgets")) { glow.BeginAnimation(OpacityProperty, null); return; } // (Settings > Animations: a still halo)
             var a = new DoubleAnimation(0.3, 1, TimeSpan.FromSeconds(1.4)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase() };
             Timeline.SetDesiredFrameRate(a, 10);
             glow.BeginAnimation(OpacityProperty, a);
@@ -504,7 +696,7 @@ namespace Glass
 
         public BatteriesWidget()
         {
-            tick.Tick += (s, e) => { if (IsVisible) Read(); };
+            tick.Tick += (s, e) => { if (Body.IsVisible) Read(); }; // (Body: also while it's lent to the gallery's preview)
             tick.Start();
             Build(new List<KeyValuePair<string, int>>());
             Read();
@@ -722,6 +914,8 @@ namespace Glass
         public WeatherWidget()
         {
             Current = this;
+            IconColors.Changed += Refresh;
+            Unhook(() => { IconColors.Changed -= Refresh; if (Current == this) Current = null; });
             tick.Tick += (s, e) => Refresh();
             tick.Start();
             Refresh();
@@ -734,11 +928,18 @@ namespace Glass
             if (city.Length == 0) { ShowSetup(); return; }
             double lat = Settings.Num("weather_lat" + sfx, 0), lon = Settings.Num("weather_lon" + sfx, 0);
             int asked = slot;
+            // a refresh of what's showing (Settings > Animations "Widget refresh"): three dots while it loads (2nd), or
+            // the content dips and comes back once the new numbers are in (1st)
+            bool again = Body.Children.Count > 0 && IsVisible && Motion.Rich("widget_refresh");
+            Action<bool> dots = again && Motion.Style("widget_refresh") == 1 ? Motion.Dots(Body, "widget_refresh", Theme.Secondary) : null;
+            if (dots != null) dots(true);
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 Weather.Report r = Weather.Fetch(lat, lon);
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    if (dots != null) dots(false);
+                    if (again && dots == null && r != null && asked == slot) Motion.Dip(Body, "widget_refresh", 0.35, 450);
                     // Offline (e.g. right after sign-in, before Wi-Fi): say so and try again in 2 minutes, not 30
                     tick.Interval = TimeSpan.FromMinutes(r != null ? 30 : 2);
                     if (asked != slot) return; // (switched meanwhile)
@@ -785,7 +986,7 @@ namespace Glass
             // The glass takes the sky's colour at the city's time of day; rain due within the hour gets a line (and the Now Bar says it once)
             DateTime cityNow = DateTime.UtcNow + r.Offset;
             TimeSpan rise, set;
-            if (TimeSpan.TryParse(r.Sunrise, out rise) && TimeSpan.TryParse(r.Sunset, out set)) ArtColors.Tint(Sheet, Radius, Weather.Sky(cityNow.TimeOfDay, rise, set), 0.7);
+            if (TimeSpan.TryParse(r.Sunrise, out rise) && TimeSpan.TryParse(r.Sunset, out set)) ArtColors.Tint(Sheet, Radius, Weather.Card(code, cityNow.TimeOfDay, rise, set), 0.7);
             int rain = Weather.RainIn(r.WetNow, cityNow, r.Slots, r.Rain);
             if (rain >= 0)
             {
@@ -1063,6 +1264,19 @@ namespace Glass
         public static string RainLine(int min) { return min < 5 ? "Rain starting in a few minutes" : "Rain starting in ~" + (min + 2) / 5 * 5 + " min"; }
 
         // The glass's sky: deep navy at night, blue by day, warm orange and pink within an hour of sunrise or sunset
+        // The weather widget's tint: the sky at that hour, or (Settings > General "Icon Colours" > Weather widget) the weather:
+        // warm for sun by day, grey for cloud, blue for rain, icy for snow, violet for storms
+        public static Color[] Card(int code, TimeSpan now, TimeSpan rise, TimeSpan set)
+        {
+            bool day = now > rise && now < set;
+            if (!IconColors.On("weather_card") || (code <= 2 && !day)) return Sky(now, rise, set); // (a clear night: the night sky)
+            if (code <= 2) return new[] { Color.FromRgb(255, 170, 50), Color.FromRgb(255, 120, 70) };
+            if (code == 3 || code == 45 || code == 48) return new[] { Color.FromRgb(110, 122, 145), Color.FromRgb(80, 90, 112) };
+            if (code >= 71 && code <= 77 || code == 85 || code == 86) return new[] { Color.FromRgb(170, 205, 240), Color.FromRgb(120, 160, 220) };
+            if (code >= 95) return new[] { Color.FromRgb(90, 60, 170), Color.FromRgb(40, 40, 100) };
+            return new[] { Color.FromRgb(40, 100, 210), Color.FromRgb(70, 150, 235) };
+        }
+
         public static Color[] Sky(TimeSpan now, TimeSpan rise, TimeSpan set)
         {
             bool day = now > rise && now < set;

@@ -77,9 +77,10 @@ namespace Glass
 
         public DesktopStacksWidget()
         {
+            Unhook(() => { foreach (FileSystemWatcher w in watchers) w.Dispose(); });
             PreviewMouseLeftButtonDown += (s, e) => pressed = null; // (the window sees the press before the pile does)
-            settle.Tick += (s, e) => { settle.Stop(); if (IsVisible) Build(-1); else dirty = true; };
-            IsVisibleChanged += (s, e) => { if (IsVisible && dirty) Build(-1); };
+            settle.Tick += (s, e) => { settle.Stop(); if (Body.IsVisible) Build(-1); else dirty = true; }; // (Body: also lent to the gallery)
+            Body.IsVisibleChanged += (s, e) => { if (Body.IsVisible && dirty) Build(-1); };
             foreach (string d in Folders.Distinct(StringComparer.OrdinalIgnoreCase))
                 try
                 {

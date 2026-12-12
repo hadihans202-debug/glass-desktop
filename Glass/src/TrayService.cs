@@ -282,7 +282,7 @@ namespace Glass
         [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int cls, out int value, int length, out int returned);
 
         // true only when the process runs with normal rights (it can be opened and its token says "not elevated")
-        static bool NotElevated(int pid)
+        internal static bool NotElevated(int pid)
         {
             IntPtr proc = Native.OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
             if (proc == IntPtr.Zero) return false;

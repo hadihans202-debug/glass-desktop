@@ -48,6 +48,7 @@ namespace Glass
             Theme.SetLight(light);
             if (MenuBar.Current != null) MenuBar.Current.BuildTray(); // (one-colour tray icons take the new look's ink)
             GlassWindow.SetTint(GlassWindow.Tint); // every glass surface re-mixes its tint for the new look
+            IconColors.Refresh(); // (the coloured icons' shades are picked per look: the yellow sun was 1.2:1 on the light bar)
             Windows(light);
         }
 

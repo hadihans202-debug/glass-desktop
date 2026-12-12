@@ -26,6 +26,9 @@ namespace Glass
         public string File;
         public Action Run;
         public int Score;
+        public string Kind;        // app, game, cmd, file, folder, setting, web, answer, friday, other (set by Spotlight when it lists the hit)
+        public DateTime? Modified; // files: when changed (the row's "2 days ago")
+        public Answer Ans;         // an instant answer: the big card (Answers.cs)
     }
 
     public static class Search
@@ -100,12 +103,13 @@ namespace Glass
             return list.OrderBy(h => ScoreName(h.Name, q) > 0 ? 0 : 1).Take(max).ToList();
         }
 
-        static Hit FileHit(string path, string name)
+        // Detail is how long ago it changed ("2 days ago"); the folder shows in the preview pane
+        public static Hit FileHit(string path, string name)
         {
-            string parent = Path.GetDirectoryName(path) ?? "";
-            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (parent.StartsWith(home, StringComparison.OrdinalIgnoreCase)) parent = "~" + parent.Substring(home.Length);
-            return new Hit { Name = name ?? Path.GetFileName(path), Detail = parent, File = path, Icon = path };
+            bool dir = Directory.Exists(path);
+            DateTime? when = null;
+            try { when = dir ? Directory.GetLastWriteTime(path) : System.IO.File.GetLastWriteTime(path); } catch { }
+            return new Hit { Name = name ?? Path.GetFileName(path), Detail = when.HasValue ? Recents.Age(when.Value) : "", File = path, Icon = path, Kind = dir ? "folder" : "file", Modified = when };
         }
 
         public static void Open(Hit h)
@@ -256,12 +260,33 @@ namespace Glass
         // Whether Start's own menu for the app has "Run as administrator" (the verb's name is the only way Windows
         // lists it here). shortcut: matches the English name, add other languages if Windows isn't in English.
         static readonly Dictionary<string, bool> adminVerb = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        public static bool AdminCached(AppEntry a) { bool known; lock (adminVerb) return adminVerb.TryGetValue(a.Id, out known) && known; }
+
         static bool HasAdminVerb(AppEntry a)
         {
             bool known;
-            if (adminVerb.TryGetValue(a.Id, out known)) return known; // (asking Windows loads every right-click add-on)
-            adminVerb[a.Id] = known = AskAdminVerb(a);
+            lock (adminVerb) if (adminVerb.TryGetValue(a.Id, out known)) return known; // (asking Windows loads every right-click add-on: 60-250 ms)
+            known = AskAdminVerb(a);
+            lock (adminVerb) adminVerb[a.Id] = known;
             return known;
+        }
+
+        // Runs then() on the UI thread once Windows' verb list for a Store app is known (a desktop app needs none, so at once). The first ask
+        // loads every right-click add-on (60-250 ms): done on a background thread so the screen doesn't freeze; later asks are cached.
+        public static void WhenReady(AppEntry a, Action then)
+        {
+            bool known;
+            if (a.Aumid == null) { then(); return; }
+            lock (adminVerb) known = adminVerb.ContainsKey(a.Id);
+            if (known) { then(); return; }
+            var ui = Dispatcher.CurrentDispatcher;
+            var t = new System.Threading.Thread(() =>
+            {
+                try { HasAdminVerb(a); } catch (Exception e) { Log.Write(e); }
+                ui.BeginInvoke(then);
+            }) { IsBackground = true };
+            t.SetApartmentState(System.Threading.ApartmentState.STA);
+            t.Start();
         }
 
         static bool AskAdminVerb(AppEntry a)
@@ -298,207 +323,6 @@ namespace Glass
         }
     }
 
-    // ---------------------------------------------------------------- Spotlight
-
-    public class Spotlight : GlassWindow
-    {
-        readonly TextBox box = new TextBox();
-        readonly StackPanel results = new StackPanel { Margin = new Thickness(6, 0, 6, 6) };
-        readonly Border divider = new Border { Height = 1, Background = Theme.Faint, Margin = new Thickness(14, 0, 14, 4), Visibility = Visibility.Collapsed };
-        readonly DispatcherTimer typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(110) };
-        List<Hit> hits = new List<Hit>();
-        readonly List<Border> rows = new List<Border>(); // one per hit (results also holds the "Documents" heading)
-        int selected;
-        int searchId;
-        bool hiding, browsing; // browsing: arrowed into the results (Space previews instead of typing)
-
-        public Spotlight()
-        {
-            Topmost = true;
-            GlassWidth = 660;
-            Height = 600; // fixed, so typing never resizes (and re-captures) the window; below the results is see-through
-            Radius = 24;
-            Milk = -0.12;
-            Soften = 8;
-            var col = new StackPanel();
-            var row = new DockPanel { Margin = new Thickness(18, 12, 18, 12) };
-            var glyph = new TextBlock { Text = "", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 20, Foreground = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 2, 12, 0) };
-            DockPanel.SetDock(glyph, System.Windows.Controls.Dock.Left);
-            row.Children.Add(glyph);
-            box.FontFamily = Theme.Display;
-            box.FontSize = 24;
-            box.Foreground = Theme.Primary;
-            box.CaretBrush = Theme.Primary;
-            box.Background = Brushes.Transparent;
-            box.BorderThickness = new Thickness(0);
-            box.SelectionBrush = Theme.Accent;
-            box.FocusVisualStyle = null;
-            var hint = new TextBlock { Text = "Spotlight Search", FontFamily = Theme.Display, FontSize = 24, Foreground = Theme.Faint, IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 0, 0) };
-            var stack = new Grid();
-            stack.Children.Add(hint);
-            stack.Children.Add(box);
-            row.Children.Add(stack);
-            col.Children.Add(row);
-            col.Children.Add(divider);
-            col.Children.Add(results);
-            Root.Children.Add(col);
-
-            box.TextChanged += (s, e) => { browsing = false; hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden; typing.Stop(); typing.Start(); };
-            typing.Tick += (s, e) => { typing.Stop(); Run(box.Text); };
-            PreviewKeyDown += OnKey;
-            Deactivated += (s, e) => AppMenu.OnDeactivated(this, HideAnimated, () => hiding);
-        }
-
-        public void Toggle()
-        {
-            if (IsVisible && !hiding) { HideAnimated(); return; }
-            hiding = false;
-            Catalog.Freshen();
-            box.Text = "";
-            Show(results, new List<Hit>());
-            Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
-            Top = SystemParameters.PrimaryScreenHeight * 0.2 - Shadow;
-            Show();
-            Native.TakeForeground(Handle);
-            Activate();
-            box.Focus();
-            Keyboard.Focus(box);
-            SpringIn(0.95);
-        }
-
-        public void TypeForShot(string s) { box.Text = s; }
-
-        void HideAnimated()
-        {
-            if (hiding || !IsVisible) return;
-            hiding = true;
-            SpringOut(0.97, () => { Hide(); hiding = false; Native.TrimMemory(); });
-        }
-
-        void OnKey(object s, KeyEventArgs e)
-        {
-            if (e.Key == Key.Escape) { HideAnimated(); e.Handled = true; }
-            else if (e.Key == Key.Down && hits.Count > 0) { browsing = true; Select((selected + 1) % hits.Count); e.Handled = true; }
-            else if (e.Key == Key.Up && hits.Count > 0) { browsing = true; Select((selected - 1 + hits.Count) % hits.Count); e.Handled = true; }
-            else if (e.Key == Key.Space && (browsing || (Keyboard.Modifiers & ModifierKeys.Shift) != 0) && hits.Count > 0 && hits[selected].File != null)
-            {
-                // Quick Look (the QuickLook app), started as you: Space on a result previews it, like Finder
-                string ql = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\QuickLook\QuickLook.exe");
-                if (File.Exists(ql)) Native.RunAsUser(ql, Native.Quote(hits[selected].File));
-                e.Handled = true;
-            }
-            else if (e.Key == Key.Enter && (hits.Count > 0 || typing.IsEnabled)) // (typed fast: no search has run yet)
-            {
-                // Results from a search still running don't count: run the latest query first
-                if (typing.IsEnabled) { typing.Stop(); Run(box.Text); }
-                e.Handled = true;
-                if (hits.Count == 0) return; // the latest text found nothing
-                Hit h = hits[Math.Min(selected, hits.Count - 1)];
-                HideAnimated();
-                if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) Search.Reveal(h); else Search.Open(h);
-                e.Handled = true;
-            }
-        }
-
-        void Run(string q)
-        {
-            q = q.Trim();
-            int id = ++searchId;
-            if (Actions.WantsClipboard(q))
-            {
-                Show(results, new List<Hit>());
-                string filter = System.Text.RegularExpressions.Regex.Replace(q, @"^(clip|clipboard|paste)\b\s*", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase); // "clip invoice": only items with "invoice"
-                Actions.ClipHistory(filter, list => { if (id == searchId && IsVisible) Show(results, list); });
-                return;
-            }
-            // The answer (math, units, cached currency/definition, a web address) on top, then apps, commands, Settings pages
-            // and games by how well they match, then Documents, then "Search the web"
-            Hit answer = q.Length == 0 ? null : Actions.Answer(q) ?? Actions.OnlineAnswer(q, false) ?? Actions.UrlHit(q);
-            List<Hit> apps = q.Length == 0 ? new List<Hit>() : Search.Apps(q, 5).Concat(Actions.Matches(q)).OrderByDescending(h => h.Score).ThenBy(h => h.Name.Length).Take(6).ToList();
-            if (answer != null) apps.Insert(0, answer);
-            var web = q.Length == 0 || !Settings.On("spotlight_web", true) ? new List<Hit>() : new List<Hit> { Actions.WebHit(q) };
-            bool more = q.Length >= 2 && answer == null; // files or an online answer follow
-            Show(results, more ? apps : apps.Concat(web).ToList()); // (the web row waits for them: a quick Enter on it sent a file name to Google)
-            if (!more) return;
-            bool online = Actions.WantsOnline(q); // currency or "define": ask the web instead of the index
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                Hit net = null;
-                var files = new List<Hit>();
-                Thread.Sleep(online ? 250 : 120); // only what you stopped typing goes to the network / the index (a dropped index query kept running)
-                if (id != searchId) return;
-                if (online) net = Actions.OnlineAnswer(q, true);
-                else
-                {
-                    var find = Task.Factory.StartNew(() => Search.Files(q, 9 - apps.Count));
-                    if (find.Wait(1000)) files = find.Result; // a slow index mustn't leave old results up
-                }
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (id != searchId || !IsVisible) return;
-                    var top = net == null ? apps : new[] { net }.Concat(apps).ToList();
-                    Show(results, top.Concat(files).Concat(web).ToList());
-                }));
-            });
-        }
-
-        void Show(StackPanel panel, List<Hit> list)
-        {
-            hits = list;
-            panel.Children.Clear();
-            rows.Clear();
-            divider.Visibility = list.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            for (int n = 0; n < list.Count; n++)
-            {
-                Hit h = list[n];
-                int index = n;
-                if (h.File != null && (n == 0 || list[n - 1].File == null))
-                    panel.Children.Add(new TextBlock { Text = "Documents", FontFamily = Theme.Text, FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Theme.Secondary, Margin = new Thickness(10, 6, 0, 2) });
-                var b = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(10, 6, 12, 6), Background = Brushes.Transparent };
-                var dp = new DockPanel();
-                ImageSource src = Icons.Get(h.Icon, 64);
-                FrameworkElement img;
-                if (src != null)
-                {
-                    var im = new Image { Width = 28, Height = 28, Margin = new Thickness(0, 0, 12, 0), Source = src };
-                    RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
-                    img = im;
-                }
-                else img = new TextBlock { Text = h.Glyph ?? "", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 20, Width = 28, Margin = new Thickness(0, 0, 12, 0), Foreground = Theme.Secondary, TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                DockPanel.SetDock(img, System.Windows.Controls.Dock.Left);
-                var detail = new TextBlock { Text = h.Detail, FontFamily = Theme.Text, FontSize = 12.5, Foreground = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 260 };
-                DockPanel.SetDock(detail, System.Windows.Controls.Dock.Right);
-                dp.Children.Add(img);
-                dp.Children.Add(detail);
-                dp.Children.Add(new TextBlock { Text = h.Name, FontFamily = Theme.Text, FontSize = 15, Foreground = Theme.Primary, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
-                b.Child = dp;
-                b.MouseEnter += (s, e) => Select(index);
-                b.MouseLeftButtonUp += (s, e) => { HideAnimated(); Search.Open(h); };
-                b.MouseRightButtonUp += (s, e) =>
-                {
-                    POINT p;
-                    Native.GetCursorPos(out p);
-                    double dpi = Dpi;
-                    GlassMenu.Show(AppMenu.For(h, HideAnimated), new Point(p.X / dpi, p.Y / dpi), false, true);
-                    e.Handled = true;
-                };
-                panel.Children.Add(b);
-                rows.Add(b);
-            }
-            Select(0);
-        }
-
-        // --shot: the right-click menu of the first result
-        public void MenuForShot() { if (hits.Count > 0) GlassMenu.Show(AppMenu.For(hits[0], HideAnimated), new Point(Left + 260, Top + 140), false, true); }
-
-        void Select(int n)
-        {
-            selected = n;
-            for (int i = 0; i < rows.Count; i++)
-                rows[i].Background = i == n ? Theme.Selected : Brushes.Transparent;
-        }
-    }
-
     // ---------------------------------------------------------------- Apps grid (Launchpad)
 
     public class Launchpad : GlassWindow
@@ -508,14 +332,19 @@ namespace Glass
         readonly ScrollViewer scroll = Theme.Rubber(new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Hidden });
         readonly DispatcherTimer typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
         bool hiding;
+        static bool logged;
+        int menuAsk;
         string builtFor; // the apps the grid shows (ids and names): rebuilt when any is added, removed, renamed or replaced
         const double TileW = 132, TileH = 128;
+        static int IconPx { get { return (int)Math.Round(72 * App.SystemDpi); } } // the tile's icon is 72 units: read at exactly that many pixels, so it is never re-scaled
 
         public Launchpad()
         {
+            Closed += (s, e) => App.LaunchpadClosed(this);
             Topmost = true;
             RoundCorners = false;
-            SoftwareDraw = true; // (seldom open: its GPU surfaces stayed in the driver's pool = RAM on the integrated GPU)
+            FlatGlass = true; // (a plain tint over the blurred screen, drawn by the GPU; Closed on hide so its graphics memory is let go)
+            MotionArea = "apps_open";
             AllowsTransparency = false; // full screen anyway; a see-through window this big is copied by the CPU every frame (the lag)
             Milk = -0.18;
             Soften = 10;
@@ -566,25 +395,73 @@ namespace Glass
         public void Toggle()
         {
             if (IsVisible && !hiding) { HideAnimated(); return; }
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             hiding = false;
             Catalog.Freshen();
             if (AppsKey() != builtFor) Build();
             box.Text = "";
             Filter("");
             scroll.ScrollToTop();
+            GpuMemory.Used = true;
+            new System.Windows.Interop.WindowInteropHelper(this).EnsureHandle(); // (the window exists before its first screen read: Refresh does nothing without it)
+            Refresh(); // a fresh read of the screen before it shows (Refresh does nothing till the window exists)
             Show();
             Native.TakeForeground(Handle);
             Activate();
             Keyboard.Focus(box);
             SpringIn(1.06);
+            if (Motion.Rich("apps_open")) Stagger();
+            if (!logged) Log.Write("apps grid: first opening took " + clock.ElapsedMilliseconds + " ms"); // (timings only, once per session: no names)
+            logged = true;
+        }
+
+        // The picked opening: icons grow 0.6 -> 1 and fade in, 220 ms each, row after row (~30 ms apart), all within 350 ms.
+        // Only the rows on screen; a row shares one scale and one fade clock, and lets go of them when done. The fade goes on
+        // the icon and the name, not the tile: a single picture fades as is, a whole tile needed a layer of its own each.
+        int staggerGen;
+        void Stagger()
+        {
+            int gen = ++staggerGen;
+            int cols = Math.Max(1, (int)(grid.MaxWidth / TileW)), rows = (int)Math.Ceiling(SystemParameters.PrimaryScreenHeight / TileH);
+            var tiles = grid.Children.OfType<Panel>().Where(t => t.Visibility == Visibility.Visible).Take(cols * rows).ToList();
+            rows = (tiles.Count + cols - 1) / cols;
+            int each = Motion.Ms("apps_open", 220), total = Motion.Ms("apps_open", 350);
+            double gap = rows > 1 ? Math.Min(Motion.Ms("apps_open", 30), (total - each) / (double)(rows - 1)) : 0;
+            for (int r = 0; r < rows; r++)
+            {
+                var row = tiles.Skip(r * cols).Take(cols).ToList();
+                var begin = TimeSpan.FromMilliseconds(r * gap);
+                var st = new ScaleTransform(0.6, 0.6); // (the base values hold the row back until its turn)
+                var grow = new DoubleAnimation(0.6, 1, TimeSpan.FromMilliseconds(each)) { BeginTime = begin, EasingFunction = Motion.Decelerate };
+                var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(each)) { BeginTime = begin, EasingFunction = Motion.Standard }.CreateClock();
+                foreach (Panel t in row)
+                {
+                    t.RenderTransformOrigin = new Point(0.5, 0.5); t.RenderTransform = st;
+                    foreach (UIElement c in t.Children) { c.Opacity = 0; c.ApplyAnimationClock(OpacityProperty, fade); }
+                }
+                fade.Completed += (s, e) =>
+                {
+                    if (gen != staggerGen) return; // (opened again meanwhile: the new opening owns the tiles)
+                    foreach (Panel t in row)
+                    {
+                        t.RenderTransform = null;
+                        foreach (UIElement c in t.Children) { c.ApplyAnimationClock(OpacityProperty, null); c.Opacity = 1; }
+                    }
+                };
+                st.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+                st.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+            }
         }
 
         void HideAnimated()
         {
             if (hiding || !IsVisible) return;
             hiding = true;
-            SpringOut(1.04, () => { Hide(); hiding = false; Native.TrimMemory(); });
+            SpringOut(1.04, () => { Close(); Native.TrimMemory(); }); // (closed, not hidden: a hidden full-screen window kept tens of MB of graphics memory)
         }
+
+        public double ScrollOffset { get { return scroll.VerticalOffset; } }
+        public void PerfScroll(double dy) { scroll.ScrollToVerticalOffset(scroll.VerticalOffset + dy); } // --perf only
 
         static string AppsKey() { return string.Join("\n", Shown().Select(a => a.Id + "\t" + a.Name)); }
 
@@ -609,16 +486,22 @@ namespace Glass
                 tile.MouseLeave += (s, e) => img.Opacity = 1;
                 tile.MouseRightButtonUp += (s, e) =>
                 {
-                    Point p = tile.PointToScreen(new Point(TileW / 2, TileH - 10));
-                    double dpi = Dpi;
-                    List<GlassMenu.Row> rows = AppMenu.For(new Hit { App = app }, HideAnimated);
-                    rows.Add(new GlassMenu.Row("Hide from Apps", () => { Hidden.Add(app.Id); Settings.Set("apps_hidden", string.Join("|", Hidden)); tile.Visibility = Visibility.Collapsed; }));
-                    GlassMenu.Show(rows, new Point(p.X / dpi, p.Y / dpi), false);
+                    int ask = ++menuAsk; // (a slow answer for another tile, or a double click, must not open its menu over this one)
+                    // (a Store app's menu needs Windows' verb list: asked on a background thread, the menu opens when it is in)
+                    AppMenu.WhenReady(app, () =>
+                    {
+                        if (ask != menuAsk || !IsVisible || hiding || !tile.IsLoaded) return;
+                        Point p = tile.PointToScreen(new Point(TileW / 2, TileH - 10));
+                        double dpi = Dpi;
+                        List<GlassMenu.Row> rows = AppMenu.For(new Hit { App = app }, HideAnimated);
+                        rows.Add(new GlassMenu.Row("Hide from Apps", () => { Hidden.Add(app.Id); Settings.Set("apps_hidden", string.Join("|", Hidden)); tile.Visibility = Visibility.Collapsed; }));
+                        GlassMenu.Show(rows, new Point(p.X / dpi, p.Y / dpi), false);
+                    });
                     e.Handled = true;
                 };
                 grid.Children.Add(tile);
-                // Icons load just after the grid appears, so opening stays instant
-                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => img.Source = Icons.Get(app.Parsing, 144)));
+                // Icons come from background threads (IconWorker), top row first: opening and scrolling never wait on them
+                IconWorker.Get(app.Parsing, IconPx, src => img.Source = src);
             }
         }
 

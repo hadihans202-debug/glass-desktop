@@ -5,6 +5,7 @@ using System.Management;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 
 namespace Glass
@@ -18,6 +19,7 @@ namespace Glass
         readonly TextBlock glyph = Dropdown.Glyph("", 15, Theme.Primary), pct = Dropdown.Text("", 12.5, Theme.Primary, true);
         readonly TextBlock micLabel = Dropdown.Text("", 12.5, Theme.Primary, true);
         readonly Grid track = new Grid { Width = Track, Height = 6, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        readonly TranslateTransform fillMove = new TranslateTransform { X = -Track };
         readonly Border fill = new Border { CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left, Background = Theme.Primary };
         readonly DispatcherTimer life = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
         const double W = 230, Track = 120;
@@ -200,6 +202,10 @@ namespace Glass
             DockPanel.SetDock(pct, System.Windows.Controls.Dock.Right);
             track.Children.Add(new Border { CornerRadius = new CornerRadius(3), Background = Theme.Fill });
             track.Children.Add(fill);
+            // the level is the full-width fill slid left inside the rounded track (a transform: no layout as it glides)
+            fill.Width = Track;
+            fill.RenderTransform = fillMove;
+            track.Clip = new RectangleGeometry(new Rect(0, 0, Track, 6), 3, 3);
             row.Children.Add(glyph);
             row.Children.Add(pct);
             DockPanel.SetDock(track, System.Windows.Controls.Dock.Left);
@@ -219,12 +225,18 @@ namespace Glass
 
         void Away() { life.Stop(); hiding = true; SpringOut(0.96, () => { if (hiding) { Hide(); hiding = false; } }); } // (not if it popped up again meanwhile)
 
+        DateTime turnedAt;
+
         void SetContents(double level, bool volume, bool? micMuted)
         {
             double screenWidth = SystemParameters.PrimaryScreenWidth;
             Left = micMuted.HasValue ? (screenWidth - Width) / 2 : screenWidth - W - 12 - Shadow;
             track.Visibility = pct.Visibility = micMuted.HasValue ? Visibility.Collapsed : Visibility.Visible;
             micLabel.Visibility = micMuted.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            // Settings > General "Icon Colours": brightness yellow, volume blue, the mic red when muted
+            bool tint = IconColors.On("hud");
+            glyph.Foreground = tint && micMuted == true ? IconColors.Brush(IconColors.Red) : tint && micMuted == null && !volume ? IconColors.Brush(IconColors.Yellow) : Theme.Primary;
+            fill.Background = tint ? IconColors.Brush(volume ? IconColors.Blue : IconColors.Yellow) : Theme.Primary;
             if (micMuted.HasValue)
             {
                 glyph.Text = "\uE720";
@@ -233,7 +245,15 @@ namespace Glass
             }
             level = Math.Max(0, Math.Min(1, level));
             glyph.Text = volume ? (level < 0.01 ? "" : "") : ""; // mute, speaker, sun
-            fill.Width = Track * level;
+            double from = fillMove.X, to = Track * (level - 1);
+            fillMove.BeginAnimation(TranslateTransform.XProperty, null);
+            fillMove.X = to;
+            // brightness (Settings > Animations): the bar glides to the new level (2nd: the sun's rays spin and grow)
+            if (!volume && Motion.Rich("brightness"))
+            {
+                if (Motion.Style("brightness") == 1) { if ((DateTime.UtcNow - turnedAt).TotalMilliseconds > Motion.Ms("brightness", 480)) { turnedAt = DateTime.UtcNow; Motion.Turn(glyph, "brightness", -60, 500, 0.75, 1.12, 1); } } // (a held key: not restarted on every step)
+                else if (IsVisible && !hiding) fillMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(Motion.Ms("brightness", 450))) { EasingFunction = Motion.Standard, FillBehavior = FillBehavior.Stop });
+            }
             pct.Text = (int)Math.Round(level * 100) + "%";
         }
 
@@ -248,7 +268,12 @@ namespace Glass
             }
             life.Stop();
             life.Start();
-            if (!IsVisible || hiding) { hiding = false; Show(); SpringIn(0.94); }
+            if (!IsVisible || hiding)
+            {
+                hiding = false; Show();
+                if (!volume && !micMuted.HasValue && Motion.Rich("brightness") && Motion.Style("brightness") == 0) Rise(6, "brightness", 200); // (rises in)
+                else SpringIn(0.94);
+            }
         }
     }
 }

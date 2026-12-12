@@ -40,6 +40,9 @@ namespace Glass
         readonly Border miniArt = new Border { Width = PillH - 4, Height = PillH - 4, CornerRadius = new CornerRadius((PillH - 4) / 2), Visibility = Visibility.Collapsed };
         readonly StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, RenderTransform = new TranslateTransform() };
         readonly TextBlock icon = new TextBlock { FontFamily = Dropdown.Icons, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+        readonly Grid iconBox = new Grid { VerticalAlignment = VerticalAlignment.Center }; // the icon, and a download's progress ring around it
+        readonly Ellipse dlRing = new Ellipse { Width = 17, Height = 17, StrokeThickness = 1.6, Visibility = Visibility.Collapsed, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new RotateTransform(-90), IsHitTestVisible = false };
+        string dlDone; // the download whose tick has popped
         readonly TextBlock text = new TextBlock { FontFamily = Theme.Text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 1), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 230 };
         readonly Bars bars = new Bars(5) { Width = 20, Height = 12, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         readonly Border cover = new Border { Width = 18, Height = 18, CornerRadius = new CornerRadius(9), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed }; // the song's album art
@@ -50,7 +53,8 @@ namespace Glass
         // iPhone style: volume, brightness and the mic show in the island itself (the pill grows into a level)
         const double AlertW = 96;
         readonly Grid alertTrack = new Grid { Width = AlertW, Height = 5, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-        readonly Border alertFill = new Border { CornerRadius = new CornerRadius(2.5), HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
+        readonly Border alertFill = new Border { CornerRadius = new CornerRadius(2.5), HorizontalAlignment = HorizontalAlignment.Left, Width = AlertW };
+        readonly TranslateTransform alertMove = new TranslateTransform { X = -AlertW };
         string alertGlyph, alertText; double alertLevel; bool alertRed; DateTime alertUntil;
         readonly DispatcherTimer tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) }, settle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         readonly DispatcherTimer hoverWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) }, gestureEnd = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
@@ -87,8 +91,15 @@ namespace Glass
             icon.Margin = new Thickness(4, 0, 0, 0);
             alertTrack.Children.Add(new Border { CornerRadius = new CornerRadius(2.5), Background = Theme.Faint });
             alertTrack.Children.Add(alertFill);
+            alertFill.RenderTransform = alertMove;
+            alertTrack.Clip = new RectangleGeometry(new Rect(0, 0, AlertW, 5), 2.5, 2.5);
             alertFill.Background = frontTint;
-            row.Children.Add(cover); row.Children.Add(icon); row.Children.Add(alertTrack); row.Children.Add(text); row.Children.Add(bars);
+            iconBox.Children.Add(dlRing); iconBox.Children.Add(icon);
+            iconBox.Margin = icon.Margin; icon.Margin = new Thickness(0);
+            icon.HorizontalAlignment = HorizontalAlignment.Center;
+            // a download (Settings > Animations "Downloads"): the arrow bobs while it runs
+            Motion.Live("download", () => shownFront == "download" && Downloads.List.Count > 0 && !Downloads.List[0].Finished && pill.IsVisible && Motion.Style("download") == 0, Motion.Bob(icon, "download", 4, 700));
+            row.Children.Add(cover); row.Children.Add(iconBox); row.Children.Add(alertTrack); row.Children.Add(text); row.Children.Add(bars);
             var g = new Grid();
             g.Children.Add(row);
             g.Children.Add(progress);
@@ -319,7 +330,7 @@ namespace Glass
         // A colour wash over the pill and a small bounce: done (green), needs you (amber), a goal (accent)
         void Moment(Color c)
         {
-            var back = new ColorAnimation(c, fillTo, TimeSpan.FromMilliseconds(1800)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } }; // (afterwards the pill's own colour again)
+            var back = new ColorAnimation(c, fillTo, Motion.T("island", 1800)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } }; // (afterwards the pill's own colour again)
             back.Completed += (s, e) => { fill.BeginAnimation(SolidColorBrush.ColorProperty, null); fill.Color = fillTo; };
             fill.BeginAnimation(SolidColorBrush.ColorProperty, back);
             if (!pulsing) Bounce(pillScale, 1.07); // (the timer's breathing keeps the scale)
@@ -327,7 +338,7 @@ namespace Glass
 
         void Bounce(ScaleTransform s, double to)
         {
-            var a = new DoubleAnimation(to, 1, TimeSpan.FromMilliseconds(520)) { EasingFunction = new Spring() };
+            var a = new DoubleAnimation(to, 1, Motion.T("island", 520)) { EasingFunction = new Spring() };
             s.BeginAnimation(ScaleTransform.ScaleXProperty, a);
             s.BeginAnimation(ScaleTransform.ScaleYProperty, a);
             Moving(540);
@@ -344,7 +355,7 @@ namespace Glass
             pillDown = down;
             if (down)
             {
-                var a = new DoubleAnimation(0.94, TimeSpan.FromMilliseconds(90)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                var a = new DoubleAnimation(0.94, Motion.T("island", 90)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
                 pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, a);
                 pillScale.BeginAnimation(ScaleTransform.ScaleYProperty, a);
                 Moving(120);
@@ -489,8 +500,17 @@ namespace Glass
                 case "download": // the biggest (or the one just done), "+2" for the others
                     Downloads.Item d = Downloads.List[0];
                     string more = Downloads.List.Count > 1 ? "  +" + (Downloads.List.Count - 1) : "";
-                    if (d.Finished) ShowFront(front, "", "Done  ·  " + (peeking ? d.Name : Short(d.Name, 18)) + more, -1, false);
-                    else ShowFront(front, "", (peeking ? d.Name : Short(d.Name, 18)) + "  ·  " + (d.Frac >= 0 ? (int)(d.Frac * 100) + "%" : d.Done > 0 ? Downloads.Size(d.Done) : d.Source) + more, d.Frac, false);
+                    // the picked look: a ring fills round the arrow (2nd: the line under it), then a green tick pops in
+                    bool rich = Motion.Rich("download"), ringed = rich && Motion.Style("download") == 0;
+                    if (d.Finished) ShowFront(front, rich ? "\uE73E" : "", "Done  ·  " + (peeking ? d.Name : Short(d.Name, 18)) + more, -1, false);
+                    else ShowFront(front, "", (peeking ? d.Name : Short(d.Name, 18)) + "  ·  " + (d.Frac >= 0 ? (int)(d.Frac * 100) + "%" : d.Done > 0 ? Downloads.Size(d.Done) : d.Source) + more, ringed ? -1 : d.Frac, false);
+                    Ring(ringed && !d.Finished ? d.Frac : -1);
+                    if (d.Finished && rich)
+                    {
+                        icon.Foreground = new SolidColorBrush(Green);
+                        if (dlDone != d.Key) { dlDone = d.Key; Motion.Pop(icon, "download", 0.3, 350); }
+                    }
+                    Motion.Recheck();
                     break;
                 case "call":
                     ShowFront(front, Calls.MicMuted ? "" : "", (peeking ? Calls.App + "  ·  " : Short(Calls.App, 14) + "  ·  ") + Countdown.Text(now - Calls.Since), -1, false);
@@ -529,8 +549,20 @@ namespace Glass
         ImageSource shownCover;
         static readonly FontFamily Symbols = new FontFamily("Segoe UI Symbol");
 
+        // A download's progress ring round the icon (frac < 0: none). Drawn as a dashed circle: dash = the done part
+        void Ring(double frac)
+        {
+            dlRing.Visibility = frac >= 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (frac < 0) return;
+            dlRing.Stroke = frontTint;
+            double turn = Math.PI * (dlRing.Width - dlRing.StrokeThickness) / dlRing.StrokeThickness; // (dashes count in stroke widths)
+            dlRing.StrokeDashArray = new DoubleCollection { Math.Max(0.01, turn * Math.Min(1, frac)), turn * 2 };
+        }
+
         void ShowFront(string kind, string glyph, string label, double frac, bool music)
         {
+            icon.Foreground = frontTint; // (a finished download's tick is green)
+            if (kind != "download") Ring(-1);
             bool changed = kind != shownFront;
             if (changed && shownFront != null) SlideIn();
             shownFront = kind;
@@ -547,8 +579,10 @@ namespace Glass
             if (track == Visibility.Visible)
             {
                 double w = AlertW * Math.Max(0, Math.Min(1, alertLevel));
-                if (alertTrack.Visibility == Visibility.Visible) alertFill.BeginAnimation(FrameworkElement.WidthProperty, new DoubleAnimation(w, TimeSpan.FromMilliseconds(120)));
-                else { alertFill.BeginAnimation(FrameworkElement.WidthProperty, null); alertFill.Width = w; }
+                double was = alertMove.X; // (the level: the full-width fill slid left in the rounded track, a transform)
+                alertMove.BeginAnimation(TranslateTransform.XProperty, null);
+                alertMove.X = w - AlertW;
+                if (alertTrack.Visibility == Visibility.Visible) alertMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(was, w - AlertW, Motion.T("island", 120)) { FillBehavior = FillBehavior.Stop });
             }
             if (text.Text != label || alertTrack.Visibility != track) GrowTo(() => { text.Text = label; alertTrack.Visibility = track; });
             bars.Visibility = music ? Visibility.Visible : Visibility.Collapsed;
@@ -571,8 +605,8 @@ namespace Glass
             var move = (TranslateTransform)row.RenderTransform;
             double from = slide < 0 ? -10 : 10;
             slide = 1;
-            move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(from, 0, TimeSpan.FromMilliseconds(420)) { EasingFunction = new Spring() });
-            row.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(from, 0, Motion.T("island", 420)) { EasingFunction = new Spring() });
+            row.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, Motion.T("island", 260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
         // The second activity in the small round pill, the rest as pancake layers under the main one
@@ -585,24 +619,24 @@ namespace Glass
                 shownMini = second;
                 if (second == null)
                 {
-                    var away = new DoubleAnimation(0, TimeSpan.FromMilliseconds(180));
+                    var away = new DoubleAnimation(0, Motion.T("island", 180));
                     away.Completed += (s, e) => { if (shownMini == null) { mini.Visibility = Visibility.Collapsed; miniMove.BeginAnimation(TranslateTransform.XProperty, null); miniMove.X = 0; } };
                     mini.BeginAnimation(UIElement.OpacityProperty, away);
-                    if (Theme.IPhone) miniMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-PillH, TimeSpan.FromMilliseconds(200)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } }); // (back into the big pill)
+                    if (Theme.IPhone) miniMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-PillH, Motion.T("island", 200)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } }); // (back into the big pill)
                     Moving(220);
-                    miniScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.6, TimeSpan.FromMilliseconds(180)));
-                    miniScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.6, TimeSpan.FromMilliseconds(180)));
+                    miniScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.6, Motion.T("island", 180)));
+                    miniScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.6, Motion.T("island", 180)));
                 }
                 else
                 {
                     FillMini(second);
                     mini.Visibility = Visibility.Visible;
-                    mini.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(220)));
-                    var pop = new DoubleAnimation(was ? 0.8 : Theme.IPhone ? 0.6 : 0.4, 1, TimeSpan.FromMilliseconds(560)) { EasingFunction = new Spring() }; // (springs out of the pill's side)
+                    mini.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, Motion.T("island", 220)));
+                    var pop = new DoubleAnimation(was ? 0.8 : Theme.IPhone ? 0.6 : 0.4, 1, Motion.T("island", 560)) { EasingFunction = new Spring() }; // (springs out of the pill's side)
                     miniScale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
                     miniScale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
                     // iPhone style: it pinches off the big pill, sliding out from under its end
-                    if (Theme.IPhone && !was) miniMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-PillH, 0, TimeSpan.FromMilliseconds(620)) { EasingFunction = new Spring() });
+                    if (Theme.IPhone && !was) miniMove.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-PillH, 0, Motion.T("island", 620)) { EasingFunction = new Spring() });
                     Moving(640);
                 }
             }
@@ -619,7 +653,7 @@ namespace Glass
                 Capsule.InvalidateArrange(); // (the islands window re-cuts to the plates)
                 for (int i = 0; i < 2; i++)
                 {
-                    var a = new DoubleAnimation(i < n ? 1 - 0.3 * i : 0, TimeSpan.FromMilliseconds(300)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                    var a = new DoubleAnimation(i < n ? 1 - 0.3 * i : 0, Motion.T("island", 300)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
                     layers[i].BeginAnimation(UIElement.OpacityProperty, a);
                 }
             }
@@ -646,7 +680,7 @@ namespace Glass
             bool first = now.A == 0;
             now = to;
             if (first) { b.BeginAnimation(SolidColorBrush.ColorProperty, null); b.Color = to; return; }
-            b.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(to, TimeSpan.FromMilliseconds(420)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            b.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(to, Motion.T("island", 420)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
         // Each activity has its own colour on a neutral pill, like the iPhone's (icon, progress line, ring). Dynamic
@@ -694,7 +728,7 @@ namespace Glass
 
         // An app's colour, read from its icon (as the bars read the cover); null when the icon is grey or missing
         static readonly Dictionary<string, Color?> appColors = new Dictionary<string, Color?>(StringComparer.OrdinalIgnoreCase);
-        static Color? AppColor(string parsing)
+        public static Color? AppColor(string parsing)
         {
             if (string.IsNullOrEmpty(parsing)) return null;
             string key = parsing + (Theme.Light ? "|l" : "|d");
@@ -779,7 +813,7 @@ namespace Glass
         {
             if (on == pulsing) return;
             pulsing = on;
-            if (on)
+            if (on && Motion.On("island")) // (off: the timer just counts down, no breathing; a zero-length endless loop would spin)
             {
                 var a = new DoubleAnimation(1, 1.05, TimeSpan.FromMilliseconds(500)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
                 pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, a);
@@ -797,7 +831,7 @@ namespace Glass
             if (hiding || Capsule.Visibility != Visibility.Visible) return;
             hiding = true;
             shownFront = shownMini = null; shownLayers = -1;
-            var a = new DoubleAnimation(0, TimeSpan.FromMilliseconds(220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            var a = new DoubleAnimation(0, Motion.T("island", 220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             a.Completed += (s, e) =>
             {
                 if (!hiding) return; // (something came on meanwhile: ShowFront faded it back)
@@ -807,26 +841,62 @@ namespace Glass
                 foreach (Border l in layers) { l.BeginAnimation(UIElement.OpacityProperty, null); l.Opacity = 0; }
             };
             Capsule.BeginAnimation(UIElement.OpacityProperty, a);
-            var shrink = new DoubleAnimation(0.9, TimeSpan.FromMilliseconds(220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            var shrink = new DoubleAnimation(0.9, Motion.T("island", 220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
             pillScale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
             Moving(240);
         }
 
-        // Width changes glide instead of jumping (the bar's other icons slide along)
+        // Width changes glide. The pill's right edge stays put (the small pill and the icons right of it don't move: it
+        // grows and shrinks to the left). FLIP: laid out once at the wider of the two widths; what shows is a rounded clip
+        // gliding from the old width to the new, the content riding its left edge; laid out at the new width when it lands.
+        // Per frame only the clips and a transform change: no layout pass
+        readonly RectangleGeometry pillClip = new RectangleGeometry { RadiusX = PillH / 2, RadiusY = PillH / 2 };
+        readonly TranslateTransform rowMove = new TranslateTransform();
+        int grows;
         void GrowTo(Action change)
         {
             double from = pill.ActualWidth;
             change();
             if (from <= 0 || Capsule.Visibility != Visibility.Visible) return;
-            pill.BeginAnimation(FrameworkElement.WidthProperty, null); // (mid-glide the pill measured as the glide's width: it snapped at the end)
-            pill.Width = double.NaN;
+            EndGrow(); // (a glide still running lands first)
             pill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double to = pill.DesiredSize.Width;
-            if (Math.Abs(to - from) < 0.5) return;
-            var a = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(420)) { EasingFunction = new Spring() };
-            a.Completed += (s, e) => { if (pill.Width == to || double.IsNaN(pill.Width)) { pill.BeginAnimation(FrameworkElement.WidthProperty, null); pill.Width = double.NaN; } };
-            pill.BeginAnimation(FrameworkElement.WidthProperty, a);
+            bool smooth = Motion.Rich("island"); // (the picked look: a smooth 350 ms Standard morph, no overshoot)
+            double ms = Motion.T("island", smooth ? 350 : 420).TotalMilliseconds;
+            if (Math.Abs(to - from) < 0.5 || ms <= 0) return;
+            IEasingFunction ease = smooth ? (IEasingFunction)Motion.Standard : new Spring();
+            double wide = Math.Max(from, to);
+            pill.Width = wide;
+            pill.Clip = pillClip;
+            pill.Child.RenderTransform = rowMove;
+            int n = grows;
+            TimeSpan? began = null;
+            EventHandler frame = null;
+            frame = (s, e) =>
+            {
+                if (n != grows) { CompositionTarget.Rendering -= frame; return; } // (another change took over)
+                TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
+                if (!began.HasValue) began = now;
+                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms), w = Math.Max(0, from + (to - from) * ease.Ease(t)), x = wide - w;
+                pillClip.Rect = new Rect(x, 0, w, PillH);
+                rowMove.X = x;
+                for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(x, PillH - 1.5, Math.Max(0, w - 14 * (i + 1)), 1.5); // (the plates under it follow)
+                if (t < 1) return;
+                CompositionTarget.Rendering -= frame;
+                EndGrow();
+            };
+            CompositionTarget.Rendering += frame;
+            Moving((int)ms); // (islands: the window's shape follows)
+        }
+
+        void EndGrow()
+        {
+            grows++;
+            pill.Width = double.NaN;
+            pill.Clip = null;
+            rowMove.X = 0;
+            for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(0, PillH - 1.5, 10000, 1.5);
         }
 
         // ---------------------------------------------------------- card
@@ -938,7 +1008,7 @@ namespace Glass
         readonly double capTop, rootW; // the capsule's top on screen; the window's inner width
         Rect shape, target, start;
         double radius, radiusFrom, radiusTo;
-        TimeSpan began; bool fresh; int fadeMode; // the morph: its start (frame clock), timed from the first frame, how the content fades
+        TimeSpan began; bool fresh, morphSmooth; int fadeMode; double morphDur = 1; static readonly Spring MorphSpring = new Spring(); // the morph: its start (frame clock), timed from the first frame, how the content fades
         bool closing, morphing;
         readonly Grid content = new Grid();
         readonly DispatcherTimer live = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
@@ -952,6 +1022,7 @@ namespace Glass
         public NowCard(NowBar bar, Rect capsule, string kind, bool hover)
         {
             this.bar = bar;
+            MotionArea = "island";
             Hovering = hover;
             GpuSeeThrough = true; // (the morph out of the pill was copied by the CPU each frame: it stuttered)
             Topmost = true;
@@ -1103,6 +1174,7 @@ namespace Glass
         // iPhone style: the card's glass takes its activity's colour (the song's cover, the call app's, the game's...),
         // deep enough under white text; grey colours leave the glass as it is
         string kindShown;
+        protected override bool OwnTint { get { return true; } } // (its activity's colour, not Settings > General "Glass colour")
         void Wash()
         {
             if (kindShown == null) return;
@@ -1121,7 +1193,10 @@ namespace Glass
             start = shape; target = to; radiusFrom = radius; radiusTo = r;
             fresh = true; // (timed from the first frame it draws)
             fadeMode = fade;
+            morphSmooth = Motion.Rich("island"); // (read once, not every frame)
+            morphDur = !Motion.On("island") ? 1 : Motion.Ms("island", closing ? 300 : morphSmooth ? 350 : 460);
             morphing = true;
+            CutTo(Rect.Union(start, target)); // (the window's shape: once for the whole morph, see PlaceGlassAt)
             CompositionTarget.Rendering -= Frame;
             CompositionTarget.Rendering += Frame;
         }
@@ -1143,13 +1218,15 @@ namespace Glass
         {
             TimeSpan now = ((RenderingEventArgs)e).RenderingTime; // (the frame's own clock: DateTime moves in 15.6 ms steps, the morph juddered)
             if (fresh) { fresh = false; began = now; }
-            double ms = (now - began).TotalMilliseconds, dur = closing ? 300 : 460;
-            double t = Math.Min(1, ms / dur);
-            double p = closing ? 1 - Math.Pow(1 - t, 3) : new Spring().Ease(t); // opening springs (a hint of overshoot); closing eases in
+            double ms = (now - began).TotalMilliseconds;
+            double t = Math.Min(1, ms / morphDur);
+            double p = closing ? 1 - Math.Pow(1 - t, 3) : morphSmooth ? Motion.Standard.Ease(t) : MorphSpring.Ease(t); // picked: smooth, no overshoot; Classic springs; closing eases in
             shape = new Rect(Lerp(start.Left, target.Left, p), Lerp(start.Top, target.Top, p), Math.Max(1, Lerp(start.Width, target.Width, p)), Math.Max(1, Lerp(start.Height, target.Height, p)));
             radius = Lerp(radiusFrom, radiusTo, Math.Min(1, p));
-            PlaceGlassAt(shape, radius);
-            content.Clip = new RectangleGeometry(new Rect(shape.Left - target.Left, shape.Top - target.Top, shape.Width, shape.Height), radius, radius);
+            PlaceGlassAt(shape, radius, t >= 1);
+            if (content.Clip != morphClip) content.Clip = morphClip; // (one geometry, moved each frame: no new object per frame)
+            morphClip.Rect = new Rect(shape.Left - target.Left, shape.Top - target.Top, shape.Width, shape.Height);
+            morphClip.RadiusX = morphClip.RadiusY = radius;
             content.Margin = new Thickness(target.Left, target.Top, 0, 0);
             // Content: fades in once the card is half open; out quickly when closing
             if (closing) { content.Opacity = Math.Max(0, 1 - t * 2.5); Opacity = Math.Min(1, (1 - t) * 3); } // (the glass fades as it lands: no pop)
@@ -1163,6 +1240,7 @@ namespace Glass
         }
 
         static double Lerp(double a, double b, double t) { return a + (b - a) * t; }
+        readonly RectangleGeometry morphClip = new RectangleGeometry();
 
         // ---------------------------------------------------------- the four cards
 
@@ -1226,8 +1304,8 @@ namespace Glass
                 UIElement show = open ? (UIElement)choices : controls, hide = open ? (UIElement)controls : choices;
                 show.Visibility = Visibility.Visible;
                 show.IsHitTestVisible = true; hide.IsHitTestVisible = false;
-                show.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
-                hide.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+                show.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, Motion.T("island", 200)) { EasingFunction = ease });
+                hide.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, Motion.T("island", 140)) { EasingFunction = ease });
                 moon.Visibility = open ? Visibility.Hidden : Visibility.Visible;
             };
             foreach (int m in new[] { 15, 30, 60, 0 })
@@ -1705,8 +1783,8 @@ namespace Glass
             var move = new TranslateTransform(0, 9);
             t.RenderTransform = move;
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(9, 0, TimeSpan.FromMilliseconds(320)) { EasingFunction = ease });
-            t.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(280)) { EasingFunction = ease });
+            move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(9, 0, Motion.T("island", 320)) { EasingFunction = ease });
+            t.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, Motion.T("island", 280)) { EasingFunction = ease });
         }
     }
 
@@ -1716,9 +1794,10 @@ namespace Glass
     {
         readonly int n;
         readonly double[] shown; // what each bar shows now: eases toward the sound every frame, so motion is fluid
-        bool on, waiting; // waiting: music plays but a game is in front (or the widget is covered): checked every 3 s
-        readonly TimeSpan every;
-        int ticks;
+        bool on, fake, waiting; // fake: no sound data (Spectrum off), the picked 4-period bars instead; waiting: music plays but a game is in front (or the widget is covered): checked every 3 s
+        TimeSpan every;
+        readonly int maxFps; // (its own cap; Settings > Animations "Live animations" 15 / 30 caps it too)
+        int ticks, rate;
         public bool OnDesktop; // a desktop widget: also rests while windows cover it
 
         // fps: how often the bars redraw. Bars inside a see-through glass window (widget, card) cost far more per frame
@@ -1727,8 +1806,10 @@ namespace Glass
         {
             n = count;
             shown = new double[count];
-            frames.Interval = every = TimeSpan.FromMilliseconds(1000.0 / fps);
-            frames.Tick += (s, e) => { if (waiting || ++ticks % (fps * 3) == 0) Watch(); if (Step()) InvalidateVisual(); };
+            maxFps = fps;
+            Pace();
+            frames.Interval = every;
+            frames.Tick += (s, e) => { if (waiting || ++ticks % (rate * 3) == 0) Watch(); if (Step()) InvalidateVisual(); };
             IsVisibleChanged += (s, e) => Watch();
             Loaded += (s, e) => { Media.Changed -= Watch; Media.Changed += Watch; Watch(); };
             Unloaded += (s, e) => { Media.Changed -= Watch; frames.Stop(); if (on) { on = false; Spectrum.Use(false); } };
@@ -1738,12 +1819,18 @@ namespace Glass
 
         // Runs (and asks for sound data) only while showing, music plays and no game is in front; afterwards the bars settle
         // flat, then stop
+        void Pace() { rate = Math.Min(maxFps, Motion.LiveFps); every = TimeSpan.FromMilliseconds(1000.0 / rate); }
+
         void Watch()
         {
+            Pace();
             if (ArtColors.Get() != usedColors) InvalidateVisual(); // a new song's colours, even while the bars rest
             bool playing = IsVisible && Media.Playing;
-            bool want = playing && Spectrum.Allowed && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront() && !Covered();
-            if (want != on) { on = want; Spectrum.Use(on); }
+            bool want = playing && Motion.On("now_bars") && (Spectrum.Allowed || Motion.Rich("now_bars")) && Spectrum.ScreenIsOn
+                && !Glass.Focus.Fullscreen() && !Native.FullscreenInFront() && !Covered();
+            bool real = want && Spectrum.Allowed;
+            if (real != on) { on = real; Spectrum.Use(on); }
+            fake = want && !real;
             waiting = playing && !want;
             if (want) frames.Interval = every;
             if (IsVisible) frames.Start();
@@ -1758,7 +1845,7 @@ namespace Glass
 
         // Each bar = the average of its group of bands (a few bars still show bass, mids and highs), eased toward it.
         // False once nothing moves (then it stops redrawing)
-        readonly System.Diagnostics.Stopwatch stepClock = System.Diagnostics.Stopwatch.StartNew();
+        readonly System.Diagnostics.Stopwatch stepClock = System.Diagnostics.Stopwatch.StartNew(), fakeClock = System.Diagnostics.Stopwatch.StartNew();
 
         bool Step()
         {
@@ -1772,11 +1859,12 @@ namespace Glass
                 int a = i * Spectrum.Count / n, b = Math.Max(a + 1, (i + 1) * Spectrum.Count / n);
                 double target = 0;
                 if (on) { for (int k = a; k < b; k++) target += Spectrum.Bands[k]; target /= b - a; }
+                else if (fake) target = Motion.BarLevel(i, fakeClock.Elapsed.TotalSeconds);
                 double next = shown[i] + (target - shown[i]) * (target > shown[i] ? rise : fall); // quick rise, gentle fall
                 if (Math.Abs(next - shown[i]) > 0.004) moved = true;
                 shown[i] = next;
             }
-            if (!moved && !on) { if (waiting) frames.Interval = TimeSpan.FromSeconds(3); else frames.Stop(); }
+            if (!moved && !on && !fake) { if (waiting) frames.Interval = TimeSpan.FromSeconds(3); else frames.Stop(); }
             return moved;
         }
 
@@ -1798,7 +1886,7 @@ namespace Glass
                 {
                     Color to = c == null ? ink : ArtColors.Blend(c[0], c[1], n > 1 ? i / (double)(n - 1) : 0);
                     if (first) fills[i].Color = to;
-                    else fills[i].BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(to, TimeSpan.FromMilliseconds(600)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+                    else fills[i].BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(to, Motion.T("island", 600)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
                 }
             }
             double w = ActualWidth, h = ActualHeight, gap = Math.Max(1.5, w / n * 0.32), bw = (w - gap * (n - 1)) / n;

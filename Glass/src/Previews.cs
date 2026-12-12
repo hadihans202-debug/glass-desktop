@@ -39,6 +39,8 @@ namespace Glass
         Previews(DockItem it, Rect icon)
         {
             item = it;
+            if (it.App != null) ColourApp = it.App.Parsing; // (Glass colour "Match each app")
+            MotionArea = "menus";
             this.icon = icon;
             Topmost = true;
             NoActivate = true;

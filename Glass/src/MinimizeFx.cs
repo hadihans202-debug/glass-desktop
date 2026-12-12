@@ -107,6 +107,7 @@ namespace Glass
         static void Fly(IntPtr h, Rect from, Rect to, bool restoring, Action done)
         {
             if (flight != null) flight.End();
+            if (!Motion.On("minimize")) { if (done != null) done(); return; } // (Settings > Animations: no genie, the window just goes / comes back)
             flight = new Flight(h, from, to, restoring, done);
         }
 
@@ -185,18 +186,18 @@ namespace Glass
         class Flight
         {
             IntPtr thumb;
-            readonly DateTime start = DateTime.UtcNow;
             DateTime holdUntil = DateTime.MaxValue;
             readonly Rect from, to, box; // from/to turned so the dock's edge is down (see Turn); box on screen
             readonly int side = Dock.Side;
             readonly bool restoring;
             Action done;
             bool ended;
-            const double Ms = 330;
+            readonly double Ms; // the picked look: 450 ms in, 400 ms back out (Classic 330)
 
             public Flight(IntPtr source, Rect a, Rect b, bool restore, Action after)
             {
                 from = Turn(a, side); to = Turn(b, side); restoring = restore; done = after;
+                Ms = Motion.Rich("minimize") ? Motion.Ms("minimize", restore ? 400 : 450) : 330;
                 box = Rect.Union(a, b);
                 IntPtr h = Host();
                 if (h == IntPtr.Zero || Native.DwmRegisterThumbnail(h, source, out thumb) != 0) { End(); return; }
@@ -207,9 +208,12 @@ namespace Glass
 
             // Restoring: the picture lands exactly on the window, the window is restored under it, and the picture stays
             // a moment while the window draws (ending at once, or restoring earlier, showed a gap or a double image)
+            TimeSpan? began; // the first frame's time: frames are timed by their own clock (DateTime moves in 15.6 ms steps: the genie juddered)
             void Frame(object s, EventArgs e)
             {
-                double t = Math.Min(1, (DateTime.UtcNow - start).TotalMilliseconds / Ms);
+                TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
+                if (!began.HasValue) began = now;
+                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / Ms);
                 if (t < 1) { Step(t); return; }
                 if (holdUntil == DateTime.MaxValue)
                 {

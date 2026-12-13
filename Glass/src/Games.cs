@@ -5,7 +5,7 @@
 // edit, show in folder, hide (stores' and found games) or remove (added ones). Loose games (a developer's build, a zip,
 // itch.io) are found by folder: Downloads, Desktop, Documents\Games, <drive>\Games, itch's apps folder and any folder added
 // in Options. Everything chosen is kept in glass-settings.txt:
-// games_manual, games_args, games_fav, games_hidden, games_showhidden, games_sort, games_folders, games_epic_roots.
+// games_manual, games_args, games_fav, games_hidden, games_showhidden, games_sort, games_folders, games_epic_roots, games_ignored.
 // A game with no cover on this PC gets one from steamgriddb.com when the owner has entered a (free) API key in Options: only the
 // game's name or Steam id goes out, the picture is kept in <Glass folder>\game-covers and never fetched twice.
 using System;
@@ -460,6 +460,39 @@ namespace Glass
             return rows;
         }
 
+        // ---- learning from play: a fullscreen game that is in no library (a launcher's own build, a free indie build) is offered once it has closed
+        static readonly HashSet<string> asked = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // (once per run of Glass)
+        // shortcut: a fixed list of programs that go fullscreen but aren't games; the owner's "Never" covers the rest
+        static readonly string[] NotAGame = { "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "iexplore", "vlc", "mpv", "potplayer", "potplayermini64", "wmplayer", "mpc-hc", "mpc-hc64", "explorer", "powerpnt", "mstsc", "obs64", "teams", "ms-teams", "zoom", "slack", "discord", "spotify", "code", "devenv", "notepad", "windowsterminal", "applicationframehost", "msedgewebview2", "claude", "sharex", "photos", "movies" };
+        // Pure, for the self-check: worth asking about? (5 minutes or more, not known, not a browser or player, not in Windows, not refused before)
+        public static bool Worth(string exe, TimeSpan played, bool known, HashSet<string> ignored)
+        {
+            if (string.IsNullOrEmpty(exe) || known || played < TimeSpan.FromMinutes(5) || Array.IndexOf(NotAGame, Path.GetFileNameWithoutExtension(exe).ToLowerInvariant()) >= 0) return false;
+            string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            return !(win.Length > 0 && exe.StartsWith(win.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) && !ignored.Contains(KeyOf(exe));
+        }
+
+        // From GameSession.End, on the UI thread. Asked a few seconds later (the desktop is back), and never over another game. Titles and paths are not logged
+        public static void Offer(string exe, string name, TimeSpan played)
+        {
+            if (!Worth(exe, played, All.Any(x => !string.IsNullOrEmpty(x.Folder) && exe != null && exe.StartsWith(x.Folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)), Keys("games_ignored")) || !asked.Add(exe)) return;
+            string shown = string.IsNullOrWhiteSpace(name) ? GuessName(exe) : name;
+            int min = (int)played.TotalMinutes;
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+            t.Tick += (s, e) =>
+            {
+                t.Stop();
+                if (Glass.Focus.GameHold() != null || !File.Exists(exe)) return;
+                Log.Write("games: asking whether to add a game learned from play");
+                new AddOffer(shown, min, pick =>
+                {
+                    if (pick == "add") { SaveManual(null, exe, shown, "", ""); ThreadPool.QueueUserWorkItem(_ => Scan(true)); }
+                    else if (pick == "never") Flip("games_ignored", KeyOf(exe));
+                }).Show();
+            };
+            t.Start();
+        }
+
         public static void SaveManual(string oldPath, string path, string name, string cover, string args)
         {
             List<string[]> rows = Decode(Settings.Get("games_manual", ""), 3);
@@ -725,7 +758,11 @@ namespace Glass
                 && !ParseRestore("", out rk, out rr, out rp) && !ParseRestore("a,x,1", out rk, out rr, out rp) && !ParseRestore("a,-1,1", out rk, out rr, out rp) && !ParseRestore("a,1,2|b,1,2", out rk, out rr, out rp);
             ok &= RestoreStep(-1, 0, false) == "wait" && RestoreStep(0, 0, true) == "wait" && RestoreStep(0, 0, false) == "restore" && RestoreStep(2, 0, false) == "stop" && RestoreStep(2, 0, true) == "stop";
             ok &= PlanReady(0, 1, 0) && !PlanReady(0, 0, 0) && PlanReady(2, 0, 2) && !PlanReady(1, 1, 0);
-            ok &= KeyBox.Check();
+            ok &= KeyBox.Check() && AddOffer.Check();
+            var none = new HashSet<string>(); string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            ok &= Worth(@"C:\Users\x\AppData\Local\L\vodka.exe", TimeSpan.FromMinutes(40), false, none) && !Worth(@"C:\g\a.exe", TimeSpan.FromMinutes(4), false, none)
+                && !Worth(@"C:\g\a.exe", TimeSpan.FromMinutes(40), true, none) && !Worth(@"C:\Program Files\x\Chrome.exe", TimeSpan.FromMinutes(40), false, none)
+                && !Worth(winDir + @"\system32\a.exe", TimeSpan.FromMinutes(40), false, none) && !Worth(@"C:\g\a.exe", TimeSpan.FromMinutes(40), false, new HashSet<string> { KeyOf(@"C:\g\a.exe") }) && !Worth(null, TimeSpan.FromHours(1), false, none);
             ok &= SteamRun("12", "-windowed -w 1") == "steam://run/12//-windowed%20-w%201/";
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), win = Environment.GetFolderPath(Environment.SpecialFolder.Windows), dl = DownloadsDir();
             ok &= TooBroad(dl) && TooBroad(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)) && TooBroad(Path.Combine(win, "System32")) && TooBroad(home) && TooBroad(Path.GetPathRoot(win)) && !TooBroad(Path.Combine(dl, "SomeGame"));
@@ -1735,6 +1772,66 @@ namespace Glass
             Close();
         }
     }
+    // "Add X to Games?" after a game that no library knew was played: Add, Not now (asked again another day) or Never (this program is not asked about again).
+    // Closing it any other way is Not now. done gets "add", "later" or "never", once
+    public class AddOffer : GlassWindow
+    {
+        readonly Action<string> done;
+        internal bool Done;
+
+        public AddOffer(string name, int minutes, Action<string> done)
+        {
+            this.done = done;
+            Topmost = true;
+            GlassWidth = 400;
+            SizeToContent = SizeToContent.Height;
+            Milk = -0.12;
+            Soften = 8;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            var col = new StackPanel { Margin = new Thickness(20, 16, 20, 18) };
+            col.Children.Add(new TextBlock { Text = "Add " + name + " to Games?", FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Theme.Primary, TextWrapping = TextWrapping.Wrap });
+            col.Children.Add(new TextBlock { FontFamily = Theme.Text, FontSize = 12, Foreground = Theme.Secondary, Margin = new Thickness(0, 8, 0, 0), TextWrapping = TextWrapping.Wrap, Text = "You just played it for about " + minutes + " minutes. Added, it shows in Games with its play time, and Glass treats it as a game (fullscreen rules, game mode)." });
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
+            buttons.Children.Add(KeyBox.Btn("Never", false, () => Pick("never")));
+            buttons.Children.Add(KeyBox.Btn("Not now", false, () => Pick("later")));
+            buttons.Children.Add(KeyBox.Btn("Add", true, () => Pick("add")));
+            col.Children.Add(buttons);
+            Root.Children.Add(col);
+            Loaded += (s, e) => { Activate(); SpringIn(0.95); };
+            PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape) { e.Handled = true; Pick("later"); }
+                else if (e.Key == Key.Enter) { e.Handled = true; Pick("add"); }
+            };
+            Closed += (s, e) => { if (!Done) { Done = true; done("later"); } };
+        }
+
+        internal void Pick(string what) { if (Done) return; Done = true; done(what); Close(); }
+
+        public static bool Check()
+        {
+            bool ok = false;
+            Action body = () =>
+            {
+                try
+                {
+                    string got = null; int n = 0;
+                    var a = new AddOffer("g", 12, p => { got = p; n++; });
+                    a.Pick("add"); a.Pick("never"); // (the second is ignored)
+                    var b = new AddOffer("g", 12, p => { got = p; n++; });
+                    b.Pick("never");
+                    ok = a.Done && n == 2 && got == "never";
+                }
+                catch (Exception e) { Log.Write("add offer check: " + e.GetType().Name); }
+            };
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA) { body(); return ok; }
+            var t = new Thread(() => body());
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            t.Join(10000);
+            return ok;
+        }
+    }
     // A box for one secret line (the SteamGridDB key): takes the keyboard and stays until Save (or Enter) or Cancel (or Esc). Nothing closes it when the focus moves,
     // because getting the key means a trip to a browser. save returns null when it kept the key, else a message that is shown and the box stays
     public class KeyBox : GlassWindow
@@ -1784,7 +1881,7 @@ namespace Glass
             };
         }
 
-        static Border Btn(string text, bool primary, Action click)
+        internal static Border Btn(string text, bool primary, Action click)
         {
             var b = new Border
             {

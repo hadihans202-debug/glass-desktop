@@ -221,6 +221,7 @@ namespace Glass
             Native.GetWindowThreadProcessId(fg, out pid);
             if (pid == own) { Took(fg, "a Glass window", 0); return false; } // (Glass's own Apps grid / Mission Control aren't a game)
             if (Native.FullscreenInFront()) { lastFull = fg; return true; } // (cheap: checked every time, so F11 / Alt+Enter count at once)
+            if (GameBorderless(fg)) { lastFull = fg; return true; } // (one of your games, borderless, whatever its size)
             // An overlay over the game took the front (Discord's in-game notification, Steam / NVIDIA / Game Bar): the game is
             // still what you see. Read as "game left", the bar, dock and banners came up over it and knocked it out of fullscreen.
             int ex = Native.GetWindowLong(fg, Native.GWL_EXSTYLE);
@@ -270,12 +271,23 @@ namespace Glass
             gaveBackLogged = true;
         }
 
-        // The app in front is one of your games (its exe is in a Steam / Epic / Xbox library folder)
+        // The app in front is one of your games (its exe is in a Steam / Epic / Xbox library folder, or is a game you added)
         static bool GameInFront()
         {
             int pid; Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
             string exe = Native.ProcessPath(pid);
-            return GameLib.All.Any(g => InGameFolder(exe, g.Folder));
+            return exe != null && GameLib.All.Any(g => InGameFolder(exe, g.Folder) || string.Equals(exe, g.Launch, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // A game from the Games list in front with a borderless window (the process looked up again at most every 2 s: the Dock asks many times a second)
+        static IntPtr gameFor;
+        static bool gameIs;
+        static DateTime gameAt;
+        static bool GameBorderless(IntPtr fg)
+        {
+            if (fg == IntPtr.Zero || !Native.Borderless(Native.GetWindowLong(fg, Native.GWL_STYLE), Native.GetWindowLong(fg, Native.GWL_EXSTYLE))) return false;
+            if (fg != gameFor || (DateTime.UtcNow - gameAt).TotalSeconds >= 2) { gameFor = fg; gameAt = DateTime.UtcNow; gameIs = GameInFront(); }
+            return gameIs;
         }
 
         // A game in front: exclusive fullscreen, or a game from your libraries. Fullscreen video (VLC, a browser) is not

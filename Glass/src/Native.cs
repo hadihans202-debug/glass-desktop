@@ -387,8 +387,31 @@ namespace Glass
             RECT r;
             if (!GetWindowRect(f, out r)) return false;
             RECT m = MonitorArea(MonitorFromWindow(f, 2));
-            return r.Left <= m.Left && r.Top <= m.Top && r.Right >= m.Right && r.Bottom >= m.Bottom;
+            if (r.Left <= m.Left && r.Top <= m.Top && r.Right >= m.Right && r.Bottom >= m.Bottom) return true;
+            // A borderless game letterboxed or pillarboxed (16:9 on this 16:10 screen: bands top and bottom), never Glass's own
+            int pid; GetWindowThreadProcessId(f, out pid);
+            return pid != Pid && Borderless(GetWindowLong(f, GWL_STYLE), GetWindowLong(f, GWL_EXSTYLE)) && Boxed(r, m);
         }
+
+        // No caption, no resizing frame, not a tool window: how a borderless game's window looks
+        public static bool Borderless(int style, int ex)
+        {
+            return (style & 0x00C00000) != 0x00C00000 && (style & 0x00040000) == 0 && (ex & WS_EX_TOOLWINDOW) == 0;
+        }
+
+        // Fills the screen's full width (or height) and is centred on the other axis (2 px slack), covering at least 3/4 of it
+        internal static bool Boxed(RECT r, RECT m)
+        {
+            long w = r.Right - r.Left, h = r.Bottom - r.Top, mw = m.Right - m.Left, mh = m.Bottom - m.Top;
+            if (mw <= 0 || mh <= 0 || w * h * 4 < mw * mh * 3) return false;
+            bool fullW = Math.Abs(r.Left - m.Left) <= 2 && Math.Abs(r.Right - m.Right) <= 2;
+            bool fullH = Math.Abs(r.Top - m.Top) <= 2 && Math.Abs(r.Bottom - m.Bottom) <= 2;
+            bool midV = r.Top >= m.Top - 2 && r.Bottom <= m.Bottom + 2 && Math.Abs((r.Top - m.Top) - (m.Bottom - r.Bottom)) <= 2;
+            bool midH = r.Left >= m.Left - 2 && r.Right <= m.Right + 2 && Math.Abs((r.Left - m.Left) - (m.Right - r.Right)) <= 2;
+            return (fullW && midV) || (fullH && midH);
+        }
+
+        static RECT Rc(int l, int t, int r, int b) { return new RECT { Left = l, Top = t, Right = r, Bottom = b }; }
 
         static bool FullscreenStyle(int style, bool maximized)
         {
@@ -399,7 +422,11 @@ namespace Glass
         {
             bool ok = FullscreenStyle(unchecked((int)0x80000000), false) &&
                 !FullscreenStyle(0x00040000, true) && !FullscreenStyle(0x00C00000, false);
-            return (ok ? "PASS" : "FAIL") + " fullscreen style: a maximized resizable app keeps the desktop bar";
+            RECT s = Rc(0, 0, 1440, 900);
+            bool boxed = Boxed(Rc(0, 45, 1440, 855), s) && Boxed(Rc(180, 0, 1260, 900), s) && Borderless(0x14000000, 0) // (letterboxed GTA VI; pillarboxed)
+                && !Borderless(0x14CF0000, 0) && !Borderless(0x14040000, 0) && !Borderless(0x14000000, WS_EX_TOOLWINDOW)   // (captioned, resizable, tool window)
+                && !Boxed(Rc(120, 50, 1320, 850), s) && !Boxed(Rc(0, 0, 1440, 810), s) && !Boxed(Rc(0, 300, 1440, 600), s); // (1200x800 centred; top-aligned 16:9; a thin band)
+            return (ok && boxed ? "PASS" : "FAIL") + " fullscreen style: a maximized resizable app keeps the desktop bar; letterboxed borderless games count";
         }
 
         public static string KnownFolder(Guid id)

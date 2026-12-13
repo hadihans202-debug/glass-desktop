@@ -358,7 +358,7 @@ namespace Glass
         static string exe;
         public static string Exe { get { return Active ? exe : null; } } // the game's file (its icon gives the pill its colour)
         static DateTime modeAt;
-        static bool reading;
+        static bool reading, outside; // outside: the game isn't from a library; once it has closed, Games offers to add it (GameLib.Offer)
         static readonly int own = Native.Pid;
 
         public static void Start()
@@ -396,6 +396,7 @@ namespace Glass
             Since = DateTime.UtcNow;
             Name = g != null ? g.Name : Path.GetFileNameWithoutExtension(path);
             Mode = null;
+            outside = g == null;
             Read(g == null);
             Tell();
         }
@@ -409,8 +410,10 @@ namespace Glass
                 after.Interval = TimeSpan.FromSeconds(15.1); // (tells the pill when "Played ..." is over)
                 after.Start();
             }
+            string leftExe = exe, leftName = Name; bool learn = outside;
             Active = false; Name = null; Mode = null; pid = 0; exe = null;
             Tell();
+            if (learn) GameLib.Offer(leftExe, leftName, played);
         }
 
         // Off the UI thread: G-Helper's mode (its config file) and, for a game not in your libraries, its friendly name

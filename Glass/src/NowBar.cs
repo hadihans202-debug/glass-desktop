@@ -2319,9 +2319,9 @@ namespace Glass
             AppEntry shownEntry = null;
             source.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (shownEntry == null) return; Collapse(); Catalog.Launch(shownEntry); };
             names.Children.Add(title); names.Children.Add(artist); names.Children.Add(source);
-            // the album's colours. Still: every frame inside the card repaints its glass, and each repaint left GPU memory behind
-            // (b31 leak test, ~200 MB/min with the card open). shortcut: held still until the glass's repaints stop leaking (Core.cs, glass-animations), then live
-            var cardBars = new Bars(4, 20) { Width = 18, Height = 16, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Still = true };
+            // the album's colours, moving (b31 held them still: the card leaked ~200 MB/min, but that was the endless tint glide, fixed in b32;
+            // IslandShots.CardLeak measures the moving eq against a still one)
+            var cardBars = new Bars(4, 20) { Width = 18, Height = 16, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(cardBars, System.Windows.Controls.Dock.Right);
             top.Children.Add(cardBars);
             top.Children.Add(names);
@@ -2422,7 +2422,7 @@ namespace Glass
             col.Children.Add(playRow);
             // The line being sung glides in (two lines tall, so the card doesn't change size with each line); right-click: timing
             var lyric = new TextBlock { FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.Bold, Foreground = Theme.Primary, TextWrapping = TextWrapping.Wrap,
-                TextTrimming = TextTrimming.CharacterEllipsis, Height = 42, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed, Background = Brushes.Transparent, TextAlignment = TextAlignment.Center };
+                TextTrimming = TextTrimming.CharacterEllipsis, Height = LyricRoom, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed, Background = Brushes.Transparent, TextAlignment = TextAlignment.Center };
             lyric.MouseRightButtonUp += (s, e) => { e.Handled = true; LyricReel.Timing(lyric); };
             col.Children.Add(lyric);
             // No source (nor your folder) has lyrics: said so, with a web search (the browser opens only when pressed) and "Add lyrics…"
@@ -2528,6 +2528,8 @@ namespace Glass
                 if (i != lineAt)
                 {
                     lineAt = i;
+                    if (text.Length > 0) text = FitLyric(lyric, text, lyric.ActualWidth > 0 ? lyric.ActualWidth : 264);
+                    else { lyric.FontSize = 15; lyric.LineHeight = double.NaN; }
                     Glide(lyric, text.Length > 0 ? text : "♪"); // (a note through the intro and instrumental parts)
                     lyric.Tag = null; // (the word-by-word colouring starts over)
                 }
@@ -2538,6 +2540,32 @@ namespace Glass
                 }
             };
             return col;
+        }
+
+        // The sung line fitted to the lyric's two-line room (42 px: the card keeps its height line to line), never cut: 15 px; a long
+        // one 13.5 px; longer, 12 px on three tight lines; past that, shortened at a word with "…" (the owner saw a third line cut off)
+        internal const double LyricRoom = 42;
+        internal static string FitLyric(TextBlock t, string text, double width)
+        {
+            // measured as a TextBlock like the card's own wraps it (FormattedText kept a long word on one overflowing line; the
+            // TextBlock breaks it over three)
+            var m = new TextBlock { FontFamily = t.FontFamily, FontStyle = t.FontStyle, FontWeight = FontWeights.Bold, FontStretch = t.FontStretch, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center };
+            Func<string, double, double, double> tall = (s, size, line) =>
+            {
+                m.Text = s; m.FontSize = size; m.LineHeight = line > 0 ? line : double.NaN;
+                m.Measure(new Size(Math.Max(1, width), double.PositiveInfinity));
+                return m.DesiredSize.Height;
+            };
+            foreach (var f in new[] { new[] { 15.0, 0 }, new[] { 13.5, 0 }, new[] { 12.0, 14 } })
+                if (tall(text, f[0], f[1]) <= LyricRoom) { t.FontSize = f[0]; t.LineHeight = f[1] > 0 ? f[1] : double.NaN; return text; }
+            t.FontSize = 12; t.LineHeight = 14;
+            string cut = text;
+            while (cut.Length > 1 && tall(cut + "\u2026", 12, 14) > LyricRoom)
+            {
+                int sp = cut.LastIndexOf(' ');
+                cut = sp > 0 ? cut.Substring(0, sp).TrimEnd(',', ';', ':', ' ') : cut.Substring(0, cut.Length - 1);
+            }
+            return cut + "\u2026";
         }
 
         UIElement TimerCard()
@@ -3051,7 +3079,7 @@ namespace Glass
             made.RemoveAll(w => !w.IsAlive); made.Add(new WeakReference(this));
             maxFps = fps;
             Pace();
-            frames.Interval = every;
+            frames.Interval = Interval;
             frames.Tick += (s, e) => { if (waiting || ++ticks % (rate * 3) == 0) Watch(); if (Step()) InvalidateVisual(); };
             IsVisibleChanged += (s, e) => Watch();
             Loaded += (s, e) => { Media.Changed -= Watch; Media.Changed += Watch; Watch(); };
@@ -3063,6 +3091,9 @@ namespace Glass
         // Runs (and asks for sound data) only while showing, music plays and no game is in front; afterwards the bars settle
         // flat, then stop
         void Pace() { rate = Math.Min(maxFps, Motion.LiveFps); every = TimeSpan.FromMilliseconds(1000.0 / rate); }
+        // The timer's interval: Windows fires timers on its 15.6 ms tick, so asking for 33 ms got 47 (21 fps: the pill's eq read as
+        // slow); just under a whole number of ticks gets 31 ms at 30 fps (62.5 at 15)
+        TimeSpan Interval { get { return TimeSpan.FromMilliseconds(Math.Max(1, Math.Floor(every.TotalMilliseconds / 15.625)) * 15.625 - 1); } }
 
         void Watch()
         {
@@ -3075,7 +3106,7 @@ namespace Glass
             if (real != on) { on = real; Spectrum.Use(on); }
             fake = want && !real;
             waiting = playing && !want;
-            if (want) frames.Interval = every;
+            if (want) frames.Interval = Interval;
             if (IsVisible) frames.Start();
         }
 
@@ -3096,12 +3127,13 @@ namespace Glass
             // eased by the real time since the last step: the timer fires at 31 or 47 ms, not 33 (fixed steps moved unevenly)
             double dt = Math.Min(0.1, stepClock.Elapsed.TotalSeconds);
             stepClock.Restart();
-            double scale = dt / every.TotalSeconds, rise = 1 - Math.Pow(0.45, scale), fall = 1 - Math.Pow(0.75, scale);
+            // the sound comes smoothed already (Spectrum): eased lightly on top, or the beats came out soft; the steady motion eases more
+            double scale = dt / every.TotalSeconds, rise = 1 - Math.Pow(on ? 0.2 : 0.45, scale), fall = 1 - Math.Pow(on ? 0.6 : 0.75, scale);
             for (int i = 0; i < n; i++)
             {
                 int a = i * Spectrum.Count / n, b = Math.Max(a + 1, (i + 1) * Spectrum.Count / n);
                 double target = 0;
-                if (on) { for (int k = a; k < b; k++) target += Spectrum.Bands[k]; target /= b - a; }
+                if (on) for (int k = a; k < b; k++) target = Math.Max(target, Spectrum.Bands[k]); // (its loudest band: an average of three barely moved)
                 else if (fake) target = Motion.BarLevel(i, fakeClock.Elapsed.TotalSeconds);
                 double next = shown[i] + (target - shown[i]) * (target > shown[i] ? rise : fall); // quick rise, gentle fall
                 if (Math.Abs(next - shown[i]) > 0.004) moved = true;
@@ -3136,7 +3168,7 @@ namespace Glass
             for (int i = 0; i < n; i++)
             {
                 double lv = Media.Pretend && PretendLevels != null ? PretendLevels[i % PretendLevels.Length] : shown[i];
-                double bh = Math.Max(bw, h * (0.15 + 0.85 * Math.Sqrt(Math.Max(0, lv)))); // sqrt: quieter parts still visible
+                double bh = Math.Max(bw, h * (0.15 + 0.85 * (on ? Math.Max(0, lv) : Math.Sqrt(Math.Max(0, lv))))); // the sound: straight (sqrt squeezed its swing near the top); the steady motion: sqrt
                 dc.DrawRoundedRectangle(fills[i], null, new Rect(i * (bw + gap), (h - bh) / 2, bw, bh), bw / 2, bw / 2);
             }
         }

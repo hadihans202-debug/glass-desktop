@@ -1300,6 +1300,8 @@ namespace Glass
         public static void Launch(AppEntry a)
         {
             Usage.Bump(a.Id);
+            IntPtr hidden = Dock.TuckedWindow(a);
+            if (hidden != IntPtr.Zero) { Dock.activate(hidden, true); return; } // (hidden to its tray: shown the tray's way, never a second copy)
             Open("shell:AppsFolder\\" + a.Id);
         }
 

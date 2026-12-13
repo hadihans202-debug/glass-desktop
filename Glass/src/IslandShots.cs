@@ -246,6 +246,8 @@ namespace Glass
         {
             if (App.Wpf == null) App.Wpf = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             Media.Pretend = true;
+            // the eq on its own steady motion, not the sound (music paused mid-run stopped the "moving" eq redrawing): in memory only
+            bool noSave = Settings.NoSave; Settings.NoSave = true; string sound = Settings.Get("music_bars_sound", null); Settings.Set("music_bars_sound", "0");
             var bar = new NowBar(); bar.Islands = true;
             // the bar in a window of its own, off screen too (the card reads the pill's place on screen)
             var host = new Window { WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Left = -20000, Top = 0, Width = 600, Height = 60, Content = bar.Capsule };
@@ -256,9 +258,17 @@ namespace Glass
             for (int i = 0; i < 120; i++) lyric.Add(new Lyrics.Line { At = TimeSpan.FromSeconds(i * 1.5), Text = "line number " + i + " of the words being sung" });
             var variants = new List<Tuple<string, Action<NowCard>>>
             {
-                Tuple.Create("card as now (eq still, no lyrics)", (Action<NowCard>)(c => { })),
+                Tuple.Create("card as now (eq moving, no lyrics)", (Action<NowCard>)(c => { })),
+                Tuple.Create("card eq still", (Action<NowCard>)(c => { foreach (var b in Find<Bars>(c)) b.Still = true; })),
+                Tuple.Create("card eq moving again (after the first-time costs)", (Action<NowCard>)(c => { })),
+                Tuple.Create("bisect: eq moving, the glass shader effect removed", (Action<NowCard>)(c => { foreach (var u in Find<UIElement>(c)) if (u.Effect != null) u.Effect = null; })),
+                Tuple.Create("bisect: eq still, a plain 18x16 box redrawn each 33 ms instead", (Action<NowCard>)(c => {
+                    foreach (var b in Find<Bars>(c)) b.Still = true;
+                    var box = Find<Bars>(c).First(); var p = (Panel)VisualTreeHelper.GetParent(box);
+                    var r = new System.Windows.Shapes.Rectangle { Width = 18, Height = 16, Fill = Brushes.White }; p.Children.Add(r);
+                    var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) }; int k = 0;
+                    t.Tick += (s, e) => { if (!c.IsVisible) { t.Stop(); return; } r.Height = 8 + (k++ % 8); }; t.Start(); })),
                 Tuple.Create("+ lyrics (a new line each 1.5 s, words lighting)", (Action<NowCard>)(c => Lyrics.Current = lyric)),
-                Tuple.Create("+ card eq moving", (Action<NowCard>)(c => { foreach (var b in Find<Bars>(c)) b.Still = false; })),
                 Tuple.Create("+ tint glide every tick (the b31 Wash bug)", (Action<NowCard>)(c => { var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) }; int k = 0;
                     t.Tick += (s, e) => { if (!c.IsVisible) { t.Stop(); return; } typeof(GlassWindow).GetMethod("GlassTint", Any).Invoke(c, new object[] { Color.FromRgb(120, (byte)(40 + k++ % 2), 160), 0.45, 450 }); }; t.Start(); })),
             };
@@ -273,23 +283,79 @@ namespace Glass
                 bool seen = Environment.GetEnvironmentVariable("GLASS_CARDLEAK_ONSCREEN") == "1"; // (on screen: needs the owner's OK; off screen nothing grew)
                 if (!seen) { card.Left = -20000; card.Top = 0; }
                 card.ShowActivated = false; // (activated, it closes the moment it loses focus)
+                if (Environment.GetEnvironmentVariable("GLASS_CARDLEAK_LAYERED") == "1") card.AllowsTransparency = true; // (bisect: WPF's own see-through window instead of the GPU one)
                 var away = (DispatcherTimer)typeof(NowCard).GetField("away", Any).GetValue(card); // (the hover card closes when the mouse is away)
                 card.ContentRendered += (s, e) => away.Stop(); // (after the card's own handler started it)
                 card.Show(); Pump(1500); away.Stop();
                 v.Item2(card);
                 Pump(1500); away.Stop();
-                double before = shared();
+                double before = shared(); string wholeBefore = LeakProbe.Whole(); // (KB 4490156: the per-process counter can show growth that isn't real)
                 var hold = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) }; hold.Tick += (s, e) => away.Stop(); hold.Start();
                 Pump(secs * 1000); hold.Stop();
-                double after = shared();
+                double after = shared(); string wholeAfter = LeakProbe.Whole();
                 GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); Pump(1000);
                 double gc = shared();
                 card.Close(); Pump(2000);
                 double closed = shared();
                 lines.Add(string.Format("{0}: {1:F0} -> {2:F0} ({3:+0;-0;0}, {4:+0;-0;0}/min) -> {5:F0} -> {6:F0}", v.Item1, before, after, after - before, (after - before) * 60 / secs, gc, closed));
+                lines.Add("   before: " + wholeBefore + "; after: " + wholeAfter);
                 File.WriteAllLines(file, lines);
             }
             Media.Pretend = false; Lyrics.Current = null; host.Content = null; host.Close();
+            if (sound == null) Settings.Clear("music_bars_sound"); else Settings.Set("music_bars_sound", sound);
+            Settings.NoSave = noSave;
+            return string.Join("\n", lines);
+        }
+
+        // The song pill's eq, off screen, on the real music and sound: how often it ticks, how far each bar moves, what the sound
+        // gives it, and the process's CPU (nothing logged but numbers: no titles)
+        public static bool OldCurve; // (the before build drew sqrt for the sound too: set it to measure that one)
+        public static string EqProbe(int secs)
+        {
+            if (App.Wpf == null) App.Wpf = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            Media.Start(); Pump(2500);
+            if (!Media.Playing) return "SKIP eq probe: no music playing";
+            var bars = new Bars(4) { Width = 16, Height = 12 };
+            var host = new Window { WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Left = -20000, Top = 0, Width = 60, Height = 40, Content = bars };
+            host.Show(); Pump(1500);
+            var frames = (DispatcherTimer)typeof(Bars).GetField("frames", Any).GetValue(bars);
+            var shown = (double[])typeof(Bars).GetField("shown", Any).GetValue(bars);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var gaps = new List<double>(); var px = new List<double[]>(); var bands = new List<float[]>();
+            double last = -1;
+            var onField = typeof(Bars).GetField("on", Any);
+            Func<double, double> height = lv => Math.Max(2.875, 12 * (0.15 + 0.85 * ((bool)onField.GetValue(bars) && !OldCurve ? Math.Max(0, lv) : Math.Sqrt(Math.Max(0, lv))))); // (OnRender's bar height for a 16 x 12 pill eq)
+            EventHandler rec = (s, e) =>
+            {
+                double now = clock.Elapsed.TotalMilliseconds;
+                if (last >= 0) gaps.Add(now - last);
+                last = now;
+                px.Add(shown.Select(height).ToArray()); bands.Add((float[])Spectrum.Bands.Clone());
+            };
+            frames.Tick += rec;
+            var me = System.Diagnostics.Process.GetCurrentProcess();
+            TimeSpan cpu0 = me.TotalProcessorTime; var wall = System.Diagnostics.Stopwatch.StartNew();
+            Pump(secs * 1000);
+            me.Refresh(); double cpu = (me.TotalProcessorTime - cpu0).TotalMilliseconds / wall.Elapsed.TotalMilliseconds * 100;
+            frames.Tick -= rec;
+            host.Content = null; host.Close(); Pump(300);
+            if (gaps.Count < 10) return "FAIL eq probe: " + gaps.Count + " ticks";
+            var sorted = gaps.OrderBy(g => g).ToList();
+            var lines = new List<string> {
+                string.Format("ticks {0} in {1} s: every {2:F1} ms (p95 {3:F1}, max {4:F1}); CPU {5:F2}% of one core (whole probe process)", gaps.Count, secs, gaps.Average(), sorted[(int)(sorted.Count * 0.95)], sorted.Last(), cpu / Environment.ProcessorCount * Environment.ProcessorCount) };
+            for (int i = 0; i < 4; i++)
+            {
+                var h = px.Select(v => v[i]).ToList();
+                double moved = 0; for (int k = 1; k < h.Count; k++) moved += Math.Abs(h[k] - h[k - 1]);
+                double mean = h.Average(), sd = Math.Sqrt(h.Select(v => (v - mean) * (v - mean)).Average());
+                var hs = h.OrderBy(v => v).ToList();
+                lines.Add(string.Format("bar {0}: drawn {1:F1}..{2:F1} px (10-90%: {3:F1}..{4:F1}), mean {5:F1}, sd {6:F2} px; moves {7:F1} px/s", i, hs[0], hs.Last(), hs[hs.Count / 10], hs[hs.Count * 9 / 10], mean, sd, moved / secs));
+            }
+            for (int b = 0; b < Spectrum.Count; b += 3)
+            {
+                var v = bands.Select(x => (double)x[b]).ToList(); double mean = v.Average(), sd = Math.Sqrt(v.Select(x => (x - mean) * (x - mean)).Average());
+                lines.Add(string.Format("band {0}: mean {1:F2}, sd {2:F2}", b, mean, sd));
+            }
             return string.Join("\n", lines);
         }
 
@@ -363,6 +429,29 @@ namespace Glass
                 return worst < 0.25 ? "PASS card outline matches the glass (worst " + worst.ToString("0.00") + " px)" : "FAIL card outline off the glass by " + worst.ToString("0.00") + " px (" + at + ")";
             }
             finally { Theme.IPhone = was; }
+        }
+
+        // The music card's lyric line never cut: a real TextBlock like the card's, fitted by NowCard.FitLyric, measured at the
+        // card's lyric widths; long lines (about 90 characters, one long word, a whole verse) fit its 42 px room
+        public static string LyricFitCheck()
+        {
+            var lines = new[] { "When it's time",
+                "When it's time, when it's time, when it's time (time, it's time, babe), when it's time to go",
+                "Supercalifragilisticexpialidociouseventhoughthesoundofitissomethingquiteatrocious",
+                string.Join(" ", Enumerable.Repeat("la la la, oh oh, yeah yeah", 12)) };
+            var bad = new List<string>();
+            foreach (double w in new[] { 264.0 }) // (the music card: 300 wide, 18 padding a side)
+                foreach (string line in lines)
+                {
+                    var t = new TextBlock { FontFamily = Theme.Text, FontSize = 15, FontWeight = FontWeights.Bold, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center };
+                    string shown = NowCard.FitLyric(t, line, w);
+                    t.Text = shown;
+                    t.Measure(new Size(w, double.PositiveInfinity));
+                    if (t.DesiredSize.Height > NowCard.LyricRoom + 0.5) bad.Add(line.Length + " chars at " + w + " px: " + t.DesiredSize.Height.ToString("0.0") + " tall at " + t.FontSize + " px");
+                    if (line.Length < 20 && t.FontSize != 15) bad.Add("a short line shrank to " + t.FontSize);
+                    if (shown != line && !(line.Length > 200 && shown.EndsWith("\u2026"))) bad.Add(line.Length + " chars at " + w + " px shortened");
+                }
+            return bad.Count == 0 ? "PASS card lyric fits (short 15 px; 90 chars, one long word, a 300-char verse at the card's 264 px: never taller than " + NowCard.LyricRoom + " px)" : "FAIL card lyric: " + string.Join("; ", bad);
         }
 
         // The mock's song: a pink-to-violet cover, its colours, and the equaliser held at the mock's heights

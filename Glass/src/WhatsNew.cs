@@ -24,7 +24,7 @@ namespace Glass
     {
         // ---------------------------------------------------------- this build (filled in at install time)
 
-        public const string Build = "b32";
+        public const string Build = "b33";
 
         class Light { public string Glyph, Title, Text, Button; public Color Tint; public Action Run; }
 
@@ -52,11 +52,11 @@ namespace Glass
 
         static readonly string[] Fixes =
         {
+            "Discord, Slack and Spotify leave the Dock when you close them, like the taskbar; clicking brings them back properly",
+            "The song pill's equaliser moves on all four bars, at full speed, even with the music app's volume down",
+            "The music card's equaliser moves again",
+            "Long lyric lines fit the card instead of being cut off",
             "Graphics memory no longer climbs while the music card is open (it reached 8 GB in b31)",
-            "Discord and other tray apps come back from the Dock",
-            "Sound sliders are visible in light mode; menus no longer touch their edges",
-            "The music card's corners and shadow are clean",
-            "The ModePicker tray icon follows the power mode",
         };
 
         // ---------------------------------------------------------- when to show

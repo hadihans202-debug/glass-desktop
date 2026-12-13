@@ -27,7 +27,10 @@ namespace Glass
         public DockKind Kind;
         public AppEntry App;
         public bool Pinned;
-        public List<AppWindow> Wins = new List<AppWindow>();
+        public List<AppWindow> Wins = new List<AppWindow>(); // its open windows (the dot, previews, the count, Hide/Quit)
+        // windows hidden to the tray (Discord, Slack, Spotify on X): closed, as on the taskbar (no dot, no preview), but a click
+        // on the icon shows the app the tray's way (Core.cs Windows.Activate)
+        public List<AppWindow> Tucked = new List<AppWindow>();
         public Grid Visual;
         public Image Icon;
         public Ellipse Dot;
@@ -272,7 +275,9 @@ namespace Glass
         public void Refresh()
         {
             if (Catalog.Apps.Count == 0 || dragging) return;
-            List<AppWindow> wins = KeepHidden(Glass.Windows.List());
+            List<AppWindow> all = KeepHidden(Glass.Windows.List());
+            List<AppWindow> wins = all.Where(w => !w.Hidden).ToList(); // (only these open apps: an app hidden to its tray leaves, a pinned one stays plain)
+            tucked = all.Where(w => w.Hidden).ToList();
             var wanted = new List<DockItem>();
             List<string> pins = Pins();
             foreach (string id in pins)
@@ -297,7 +302,7 @@ namespace Glass
             wanted.Add(Existing(DockKind.Downloads, null, true));
             wanted.Add(Existing(DockKind.Control, null, true));
             wanted.Add(Existing(DockKind.Trash, null, true));
-            foreach (DockItem i in wanted) i.Wins = i.Kind == DockKind.App ? wins.Where(w => Owns(i.App, w)).ToList() : new List<AppWindow>();
+            Assign(wanted, wins, tucked);
             // A launched app showed up: stop bouncing
             foreach (DockItem i in wanted) if (i.Wins.Count > 0 && !i.Attention) i.BounceUntil = DateTime.MinValue;
 
@@ -935,6 +940,63 @@ namespace Glass
 
         // ---------------------------------------------------------- clicks
 
+        // Each app item's open and tray-hidden windows
+        static void Assign(IEnumerable<DockItem> its, List<AppWindow> wins, List<AppWindow> hidden)
+        {
+            foreach (DockItem i in its)
+            {
+                i.Wins = i.Kind == DockKind.App ? wins.Where(w => Owns(i.App, w)).ToList() : new List<AppWindow>();
+                i.Tucked = i.Kind == DockKind.App ? hidden.Where(w => Owns(i.App, w)).ToList() : new List<AppWindow>();
+            }
+        }
+
+        // The windows apps have hidden to their tray (last Refresh): the Apps grid and Spotlight show those the tray's way too
+        static List<AppWindow> tucked = new List<AppWindow>();
+        internal static IntPtr TuckedWindow(AppEntry a) { AppWindow w = tucked.FirstOrDefault(x => Owns(a, x) && alive(x.Handle)); /* (quit from its tray since the last Refresh: started normally) */ return w == null ? IntPtr.Zero : w.Handle; }
+        internal static Action<IntPtr, bool> activate = (h, relaunch) => Glass.Windows.Activate(h, relaunch); // (the self-check swaps it)
+        internal static Func<IntPtr, bool> alive = Native.IsWindow; // (the self-check's stand-in windows aren't real)
+
+        // An app with no open window but one hidden to its tray: shown the tray's way (a double-click on its icon, at most one
+        // fresh start: Core.cs), never started as a new copy
+        static bool ShowTucked(DockItem it)
+        {
+            if (it.Wins.Count > 0 || it.Tucked.Count == 0) return false;
+            activate(it.Tucked[0].Handle, true);
+            return true;
+        }
+
+        // Self-check (--desktop check): a window hidden to the tray isn't open (no dot or preview; an unpinned app leaves); its
+        // pinned icon, the Apps grid and Spotlight all show it through the tray path
+        internal static string TrayHiddenCheck()
+        {
+            var x = new AppEntry { Name = "x", Id = "C:\\check\\x.exe", Exe = "C:\\check\\x.exe" };
+            var y = new AppEntry { Name = "y", Id = "C:\\check\\y.exe", Exe = "C:\\check\\y.exe" };
+            var a = new AppWindow { Handle = new IntPtr(0x10), Exe = x.Exe, Title = "a" };
+            var b = new AppWindow { Handle = new IntPtr(0x20), Exe = y.Exe, Title = "b", Hidden = true, Minimized = true };
+            var all = new List<AppWindow> { a, b };
+            List<AppWindow> wins = all.Where(w => !w.Hidden).ToList(), hid = all.Where(w => w.Hidden).ToList();
+            var pinned = new DockItem { Kind = DockKind.App, App = y, Pinned = true };
+            Assign(new[] { pinned }, wins, hid);
+            var bad = new List<string>();
+            if (wins.Any(w => Owns(y, w))) bad.Add("unpinned tray app still listed as open");
+            if (pinned.Wins.Count != 0 || pinned.Bubble.Contains("window")) bad.Add("pinned tray app shown running");
+            if (pinned.Tucked.Count != 1) bad.Add("pinned icon lost its hidden window");
+            var calls = new List<string>();
+            var was = activate; var wasAlive = alive; bool saveWas = Settings.NoSave; var kept = tucked; alive = h => true;
+            activate = (h, r) => calls.Add(h.ToInt64().ToString("X") + (r ? " tray" : " plain"));
+            Settings.NoSave = true; // (Launch counts the use)
+            try
+            {
+                if (!ShowTucked(pinned)) bad.Add("dock click didn't take the tray path");
+                tucked = hid;
+                Catalog.Launch(y); // (the Apps grid and Spotlight)
+            }
+            finally { activate = was; alive = wasAlive; Settings.NoSave = saveWas; tucked = kept; }
+            string seq = string.Join(", ", calls);
+            if (seq != "20 tray, 20 tray") bad.Add("activations " + seq);
+            return (bad.Count == 0 ? "PASS" : "FAIL") + " dock and tray-hidden apps: closed to the tray, no dot; icon, Apps grid and Spotlight show it the tray's way" + (bad.Count == 0 ? "" : ": " + string.Join("; ", bad));
+        }
+
         public void Click(DockItem it)
         {
             if (dragging) { Drop(); return; }
@@ -950,6 +1012,7 @@ namespace Glass
                 case DockKind.Downloads: Stack.Toggle(IconRect(it)); return;
                 case DockKind.Separator: case DockKind.Divider: return;
             }
+            if (ShowTucked(it)) return;
             if (it.Wins.Count == 0)
             {
                 LaunchBounce(it);

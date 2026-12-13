@@ -16,7 +16,8 @@ namespace Glass
         static volatile int gen; // each capture run has its number; a run whose number is no longer current stops
         public static bool ScreenIsOn { get { return screenOn; } }
         static int users;          // visualizers showing right now
-        static float level = 0.5f; // recent loudness (auto-level)
+        static double top = -40; // the recent loudest band, dB (after the tilt): the bars' full height sits here (auto-level)
+        const double Tilt = 3, Range = 24; // dB added per band going up (music's highs sit 20-30 dB under its bass); dB from empty to full
         static bool screenOn = true;
 
         // A visualizer appears / goes away; capture runs while at least one shows and music plays
@@ -116,7 +117,7 @@ namespace Glass
                 client.Start();
                 var ring = new float[N];
                 int filled = 0;
-                var re = new double[N]; var im = new double[N];
+                var re = new double[N]; var im = new double[N]; var db = new double[Count];
                 var raw = new float[Count];
                 uint bufFrames;
                 client.GetBufferSize(out bufFrames);
@@ -145,12 +146,10 @@ namespace Glass
                     if ((DateTime.UtcNow - last).TotalMilliseconds >= 33 && filled >= N) // ~30 times a second
                     {
                         last = DateTime.UtcNow;
-                        Analyse(ring, filled, rate, re, im, raw);
-                        // Auto-level: the loudest band of the last few seconds sets the top, so quiet songs move too
-                        float loud = 0; for (int i = 0; i < Count; i++) loud = Math.Max(loud, raw[i]);
-                        level = Math.Max(loud, level * 0.992f);
-                        float scale = 1 / Math.Max(0.35f, level);
-                        for (int i = 0; i < Count; i++) raw[i] = Math.Min(1, raw[i] * scale);
+                        // Auto-level in dB: the loudest band of the last few seconds is full height, Range dB under it is empty. (It used
+                        // -60..-6 dB as is: with the app's own volume down the mids and highs sat under -60 and never moved, only the bass bar did)
+                        AnalyseDb(ring, filled, rate, re, im, db);
+                        Levels(db, raw, ref top);
                         for (int i = 0; i < Count; i++)
                             Bands[i] = raw[i] > Bands[i] ? Bands[i] + (raw[i] - Bands[i]) * 0.6f : Bands[i] * 0.82f; // quick rise, soft fall
                     }
@@ -170,6 +169,25 @@ namespace Glass
         // Windowed FFT of the newest N samples, grouped into Count bands spaced like hearing (60 Hz .. 16 kHz)
         public static void Analyse(float[] ring, int filled, int rate, double[] re, double[] im, float[] bands)
         {
+            var db = new double[Count];
+            AnalyseDb(ring, filled, rate, re, im, db);
+            for (int b = 0; b < Count; b++) bands[b] = (float)Math.Max(0, Math.Min(1, (db[b] + 60) / 54)); // -60 dB .. -6 dB -> 0 .. 1
+        }
+
+        // Band dB -> 0..1: tilted up Tilt dB a band, read against top (the recent loudest, falling ~2.4 dB a second so a quiet verse
+        // after a loud chorus fills out again); silence (or next to it) is empty
+        static void Levels(double[] db, float[] raw, ref double top)
+        {
+            double loud = -200;
+            for (int i = 0; i < Count; i++) { db[i] += Tilt * i; loud = Math.Max(loud, db[i]); }
+            top = Math.Max(Math.Max(loud, -75), top - 0.08);
+            bool hush = loud < -85;
+            for (int i = 0; i < Count; i++) raw[i] = hush ? 0 : (float)Math.Max(0, Math.Min(1, (db[i] - (top - Range)) / Range));
+        }
+
+        // Each band's loudest bin, in dB (~0 dB for a full-scale tone)
+        public static void AnalyseDb(float[] ring, int filled, int rate, double[] re, double[] im, double[] db)
+        {
             for (int i = 0; i < N; i++)
             {
                 double w = 0.5 - 0.5 * Math.Cos(2 * Math.PI * i / (N - 1)); // Hann window
@@ -183,8 +201,7 @@ namespace Glass
                 int i0 = Math.Max(1, (int)(lo * N / rate)), i1 = Math.Max(i0 + 1, (int)(hi * N / rate));
                 double peak = 0;
                 for (int i = i0; i < i1 && i < N / 2; i++) peak = Math.Max(peak, Math.Sqrt(re[i] * re[i] + im[i] * im[i]));
-                double db = 20 * Math.Log10(peak / (N / 4) + 1e-9); // ~0 dB for a full-scale tone
-                bands[b] = (float)Math.Max(0, Math.Min(1, (db + 60) / 54)); // -60 dB .. -6 dB -> 0 .. 1
+                db[b] = 20 * Math.Log10(peak / (N / 4) + 1e-9);
             }
         }
 
@@ -226,7 +243,27 @@ namespace Glass
             Analyse(ring, N, rate, new double[N], new double[N], bands);
             int band = (int)(Count * Math.Log(1000 / 60.0) / Math.Log(16000.0 / 60));
             bool ok = bands[band] > 0.7 && bands[0] < 0.3;
-            return (ok ? "PASS" : "FAIL") + " spectrum check: 1 kHz tone -> band " + band + " = " + bands[band].ToString("0.00") + ", lowest = " + bands[0].ToString("0.00");
+            // Quiet music (45 dB under full scale, each octave ~5 dB softer: a song with the app's volume down): every band lights
+            // (the old -60..-6 dB scale left the upper half at 0; the tilt evens out music's slope); silence stays empty
+            var rnd = new Random(7); var phase = new double[40];
+            for (int t = 0; t < 40; t++) phase[t] = rnd.NextDouble() * 6.28;
+            for (int i = 0; i < N; i++)
+            {
+                double s = 0;
+                for (int t = 0; t < 40; t++) { double f = 60 * Math.Pow(2, t * 8.0 / 40); s += Math.Pow(10, (-45 - 5 * t * 8.0 / 40) / 20) * Math.Sin(2 * Math.PI * f * i / rate + phase[t]); }
+                ring[i] = (float)s;
+            }
+            var db = new double[Count]; var lv = new float[Count]; double top = -40;
+            AnalyseDb(ring, N, rate, new double[N], new double[N], db);
+            Levels(db, lv, ref top);
+            bool quietOk = System.Linq.Enumerable.All(lv, v => v > 0.15);
+            var none = new double[Count]; for (int i = 0; i < Count; i++) none[i] = -120;
+            var still = new float[Count];
+            Levels(none, still, ref top);
+            bool hushOk = System.Linq.Enumerable.All(still, v => v == 0);
+            ok = ok && quietOk && hushOk;
+            return (ok ? "PASS" : "FAIL") + " spectrum check: 1 kHz tone -> band " + band + " = " + bands[band].ToString("0.00") + ", lowest = " + bands[0].ToString("0.00")
+                + "; quiet music " + (quietOk ? "lights every band" : "leaves bands dark (" + string.Join(" ", System.Linq.Enumerable.Select(lv, v => v.ToString("0.00"))) + ")") + "; silence " + (hushOk ? "empty" : "NOT empty");
         }
     }
 }

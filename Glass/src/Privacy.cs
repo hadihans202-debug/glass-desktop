@@ -11,6 +11,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using System.Windows.Input;
 using Microsoft.Win32;
 
 namespace Glass
@@ -25,6 +26,11 @@ namespace Glass
 
         public static void Start()
         {
+            Action open = () => Open(Dots);
+            Dots.Background = Brushes.Transparent;
+            Dots.Cursor = Cursors.Hand;
+            Dots.MouseLeftButtonUp += (s, e) => { e.Handled = true; open(); };
+            Dropdown.KeyboardAction(Dots, "Microphone and camera activity", open);
             // each dot in its own little box, for its glow ring (or breathing) while in use: Settings > Animations
             foreach (Ellipse dot in new[] { cam, mic })
             {
@@ -42,6 +48,7 @@ namespace Glass
             t.Tick += (s, e) => Check();
             t.Start();
             Volume.MicChanged += muted => Check(); // the mute key: at once, not in 2 s
+            App.Wpf.Exit += (s, e) => CameraActivity.Stop();
             Check();
         }
 
@@ -49,10 +56,35 @@ namespace Glass
         public static List<string> MicApps = new List<string>(), CamApps = new List<string>();
         public static event Action Changed;
 
+        internal static void Open(FrameworkElement anchor)
+        {
+            Dropdown.Toggle("privacy_activity", anchor, 275, Fill);
+        }
+
+        static void Fill(Dropdown d)
+        {
+            d.Add(Dropdown.Section("In use now"));
+            foreach (var device in new[] { new { Name = "Microphone", Apps = MicApps, Page = "microphone" }, new { Name = "Camera", Apps = CamApps, Page = "webcam" } })
+            {
+                if (device.Apps.Count == 0) continue;
+                d.Add(Dropdown.Info(device.Name + ": " + string.Join(", ", device.Apps.Take(5))));
+                var link = Dropdown.Link(device.Name + " privacy settings", "ms-settings:privacy-" + device.Page);
+                Dropdown.KeyboardAction(link, device.Name + " privacy settings", () => { Dropdown.CloseAll(); Catalog.Open("ms-settings:privacy-" + device.Page); });
+                d.Add(link);
+            }
+            if (MicApps.Count + CamApps.Count == 0) d.Add(Dropdown.Info("No device is currently in use"));
+        }
+
         static bool again;
         public static void Check()
         {
-            if (!Settings.On("privacy_dots", true)) { Dots.Visibility = Visibility.Collapsed; return; } // (switched off: no reads either)
+            if (!Settings.On("privacy_dots", true))
+            {
+                Dots.Visibility = Visibility.Collapsed;
+                CameraActivity.Stop();
+                return;
+            }
+            CameraActivity.Start();
             if (reading) { again = true; return; }
             reading = true;
             ThreadPool.QueueUserWorkItem(_ =>
@@ -60,6 +92,7 @@ namespace Glass
                 // (a muted mic records silence: no orange dot, like the mute light on the key)
                 // (Recording() skips muted microphones itself; the registry can't tell which mic, so it's dropped while the default one is muted)
                 List<string> m = (Volume.MicMuted ? new List<string>() : InUse("microphone")).Concat(Volume.Recording()).Distinct().ToList(), c = InUse("webcam");
+                if (c.Count == 0 && CameraActivity.Active) c.Add("App name unavailable");
                 App.Wpf.Dispatcher.BeginInvoke(new Action(() =>
                 {
                     reading = false;
@@ -69,6 +102,7 @@ namespace Glass
                     bool news = string.Join("|", m) != string.Join("|", MicApps) || string.Join("|", c) != string.Join("|", CamApps);
                     MicApps = m; CamApps = c;
                     if (news && Changed != null) Changed();
+                    if (news) Dropdown.RebuildOpen("privacy_activity");
                     Dots.Visibility = m.Count + c.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
                     Motion.Recheck();
                 }));

@@ -241,6 +241,10 @@ namespace Glass
             return pins;
         }
 
+        internal static readonly DockKind[] FixedItems = { DockKind.Apps, DockKind.Mission, DockKind.Games, DockKind.Downloads, DockKind.Control, DockKind.Trash };
+        internal static string FixedKey(DockKind kind) { return "dock_fixed_" + kind.ToString().ToLowerInvariant(); }
+        internal static string FixedLabel(DockKind kind) { return new DockItem { Kind = kind }.Label; }
+
         const string AppsToken = "::apps"; // where the Apps grid button sits among the pins
 
         // The pinned part in the order shown (everything before the first line), then anything just pinned
@@ -254,6 +258,16 @@ namespace Glass
                 if (i.IsLine) before = false;
                 else if (i.Kind == DockKind.Apps && before) order.Add(AppsToken);
                 else if (i.Kind == DockKind.App && i.Pinned) order.Add(i.App.Id);
+            }
+            if (!order.Contains(AppsToken))
+            {
+                List<string> previous = Pins();
+                int marker = previous.IndexOf(AppsToken);
+                if (marker >= 0)
+                {
+                    int at = previous.Take(marker).Select(id => order.IndexOf(id)).Where(i => i >= 0).DefaultIfEmpty(-1).Max() + 1;
+                    order.Insert(at, AppsToken);
+                }
             }
             return string.Join("|", order);
         }
@@ -302,6 +316,7 @@ namespace Glass
             wanted.Add(Existing(DockKind.Downloads, null, true));
             wanted.Add(Existing(DockKind.Control, null, true));
             wanted.Add(Existing(DockKind.Trash, null, true));
+            wanted = VisibleItems(wanted, kind => Settings.On(FixedKey(kind), true));
             Assign(wanted, wins, tucked);
             // A launched app showed up: stop bouncing
             foreach (DockItem i in wanted) if (i.Wins.Count > 0 && !i.Attention) i.BounceUntil = DateTime.MinValue;
@@ -318,6 +333,35 @@ namespace Glass
             if (changed) layer.Sync(items);
             Badges();
             Kick();
+        }
+
+        static List<DockItem> VisibleItems(IEnumerable<DockItem> source, Func<DockKind, bool> enabled)
+        {
+            var result = new List<DockItem>();
+            DockItem separator = null;
+            foreach (DockItem item in source)
+            {
+                if (item.IsLine) { if (result.Count > 0) separator = item; continue; }
+                if (item.Kind != DockKind.App && !enabled(item.Kind)) continue;
+                if (separator != null) { result.Add(separator); separator = null; }
+                result.Add(item);
+            }
+            return result;
+        }
+
+        internal static string FixedCheck()
+        {
+            var order = new[] { DockKind.Apps, DockKind.Mission, DockKind.Games, DockKind.Separator, DockKind.App,
+                DockKind.Divider, DockKind.Downloads, DockKind.Control, DockKind.Trash };
+            for (int mask = 0; mask < 64; mask++)
+            {
+                var visible = VisibleItems(order.Select(k => new DockItem { Kind = k }), k => (mask & (1 << Array.IndexOf(FixedItems, k))) != 0);
+                if (visible.Count(x => x.Kind == DockKind.App) != 1 || visible.First().IsLine || visible.Last().IsLine ||
+                    visible.Zip(visible.Skip(1), (a, b) => a.IsLine && b.IsLine).Any(x => x) ||
+                    FixedItems.Any(k => visible.Any(x => x.Kind == k) != ((mask & (1 << Array.IndexOf(FixedItems, k))) != 0)))
+                    return "FAIL dock fixed items";
+            }
+            return "PASS dock fixed items: all 64 combinations";
         }
 
         // Apps that hide their window instead of minimizing (to the tray: G-Helper, Discord, Spotify, Steam, WhatsApp)

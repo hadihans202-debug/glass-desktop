@@ -10,9 +10,10 @@ namespace Glass
 {
     public static class Shots
     {
-        public static void Run(string dir)
+        public static void Run(string dir, bool clickOnly = false)
         {
             Directory.CreateDirectory(dir);
+            IntPtr foregroundBeforeTest = Native.GetForegroundWindow();
             Widgets.OnTop = true;
             Catalog.LoadAsync(App.Wpf.Dispatcher);
             Events.Start();
@@ -39,7 +40,13 @@ namespace Glass
                 () => { previewed = App.Dock.PreviewForShot(); },
                 () => Save(dir, "dock-previews.png"),
                 () => { Previews.CloseAll(); MenuBar.Current.CheckTrayAnimation(result => trayAnimation = result); },
-                () => { try { ClickCheck(dir); } finally { desktopProbe.Close(); } },
+                () => {
+                    try { ClickCheck(dir, foregroundBeforeTest); }
+                    finally {
+                        desktopProbe.Close();
+                        if (clickOnly) { TrayService.Stop(); App.Wpf.Shutdown(); }
+                    }
+                },
                 () => { App.Dock.MouseAt(App.Dock.LayerCenterForShot()); },
                 () => Save(dir, "dock-magnified.png"),
                 () => { App.Dock.MouseGone(); App.Spotlight.Toggle(); },
@@ -121,14 +128,14 @@ namespace Glass
         static void Later(int ms, Action a) { var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) }; t.Tick += (s, e) => { t.Stop(); a(); }; t.Start(); }
 
         // Self-check for the click-blocking bug: clear parts of the screen must belong to other apps, not Glass
-        static void ClickCheck(string dir)
+        static void ClickCheck(string dir, IntPtr foregroundBeforeTest)
         {
             var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
             double dpi = App.SystemDpi, bar = MenuBar.BarHeight;
             var points = new[]
             {
                 new { Name = "on the menu bar logo", X = (int)(25 * dpi), Y = (int)(bar / 2 * dpi), Ours = true },
-                new { Name = "the menu bar between its pills", X = MenuBar.Current.ClearBarX(), Y = (int)(bar / 2 * dpi), Ours = MenuBar.Style == "full" }, // (the full bar's plate; islands leave the gap between the left pill and the song pill clear: the screen's middle is the song pill's now)
+                new { Name = "the menu bar between its pills", X = MenuBar.Current.ClearBarX(), Y = (int)(bar / 2 * dpi), Ours = MenuBar.Current.BarGapHasPlate }, // (Automatic can show the full plate over a maximised app)
                 new { Name = "just under the menu bar", X = b.Width / 2, Y = (int)((bar + 12) * dpi), Ours = false },
                 new { Name = "screen centre", X = b.Width / 2, Y = b.Height / 2, Ours = false },
                 new { Name = "left middle", X = b.Width / 5, Y = b.Height * 3 / 5, Ours = false },
@@ -151,12 +158,16 @@ namespace Glass
                 if (ours != pt.Ours && !widget) pass = false;
                 lines.Add((ours == pt.Ours || widget ? "PASS " : "FAIL ") + pt.Name + ": " + (widget ? "Glass widget" : ours ? "Glass" : Native.ClassOf(h)));
             }
-            // Dock cover check: nothing is off screen; the app window in front covers its own middle
+            // The probe and the tray can take focus. Glass windows deliberately never count as
+            // covering the Dock, so check an actual external app rather than our new foreground.
             bool offScreen = Dock.Covered(new RECT { Left = -9000, Top = -9000, Right = -8000, Bottom = -8000 });
             RECT fg;
-            Native.GetWindowRect(Native.GetForegroundWindow(), out fg);
-            var mid = new RECT { Left = (fg.Left + fg.Right) / 2, Top = (fg.Top + fg.Bottom) / 2, Right = (fg.Left + fg.Right) / 2 + 2, Bottom = (fg.Top + fg.Bottom) / 2 + 2 };
-            bool front = Dock.Covered(mid);
+            int foregroundPid;
+            Native.GetWindowThreadProcessId(foregroundBeforeTest, out foregroundPid);
+            bool front = foregroundPid != me && Native.GetWindowRect(foregroundBeforeTest, out fg) && Dock.Covered(Middle(fg));
+            if (!front)
+                front = Widgets.AppWindows().Where(rect => b.Contains((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2))
+                    .Any(rect => Dock.Covered(Middle(rect)));
             // Tray reader: the fake icon sent in the first step was read with its tip and callback message
             bool tray = TrayService.Icons.Any(i => i.Tip == TrayService.TestTip && i.Callback == 0x8063 && i.Id == 4242);
             TrayService.Feed(2, MenuBar.Current.Handle);
@@ -184,9 +195,15 @@ namespace Glass
             if (banners.StartsWith("FAIL")) pass = false;
             if (offScreen || !front || !tray || pin.StartsWith("FAIL")) pass = false;
             lines.Add((!offScreen ? "PASS" : "FAIL") + " dock cover check: empty spot is not covered");
-            lines.Add((front ? "PASS" : "FAIL") + " dock cover check: the window in front (" + Native.ClassOf(Native.GetForegroundWindow()) + ") covers its own middle");
+            lines.Add((front ? "PASS" : "FAIL") + " dock cover check: an external app window covers its own middle");
             lines.Insert(0, pass ? "CLICK CHECK PASSED" : "CLICK CHECK FAILED");
             File.WriteAllLines(Path.Combine(dir, "clicks.txt"), lines);
+        }
+
+        static RECT Middle(RECT r)
+        {
+            int x = (r.Left + r.Right) / 2, y = (r.Top + r.Bottom) / 2;
+            return new RECT { Left = x, Top = y, Right = x + 2, Bottom = y + 2 };
         }
 
         static void Save(string dir, string name)

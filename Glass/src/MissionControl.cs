@@ -255,6 +255,10 @@ namespace Glass
             x.Frame.MouseLeftButtonUp += (s, e) => e.Handled = true; // (the card's empty space: not "empty desktop")
             x.Card.MouseLeftButtonUp += (s, e) => { e.Handled = true; Leave(me.Win.Handle); };
             x.Close.MouseLeftButtonUp += (s, e) => { e.Handled = true; CloseWindow(me); };
+            Dropdown.KeyboardAction(x.Card, "Activate " + x.AppName, () => Leave(me.Win.Handle));
+            Dropdown.KeyboardAction(x.Close, "Close " + x.AppName, () => CloseWindow(me));
+            x.Close.GotKeyboardFocus += (s, e) => { Select(me); x.Close.BeginAnimation(OpacityProperty, null); x.Close.Opacity = 1; };
+            x.Close.LostKeyboardFocus += (s, e) => { if (!x.Frame.IsMouseOver) Select(null); };
             canvas.Children.Add(x.Frame);
         }
 
@@ -502,6 +506,7 @@ namespace Glass
         void OnKey(object s, KeyEventArgs e)
         {
             if (closing) return;
+            if (selected != null && e.Key == Key.Enter && Keyboard.FocusedElement == selected.Close) return;
             e.Handled = true;
             switch (e.Key)
             {

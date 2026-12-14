@@ -778,6 +778,18 @@ namespace Glass
 
         DateTime readAt = DateTime.MinValue; // when UseBackdrop last had a picture
         Rect readFor = Rect.Empty;           // the window's place then (WPF units)
+        int backdropGeneration;
+        protected virtual bool BackdropUpdatesAllowed { get { return true; } }
+
+        protected void ReleaseBackdrop()
+        {
+            backdropGeneration++;
+            resized.Stop();
+            readAt = DateTime.MinValue;
+            readFor = Rect.Empty;
+            if (backdrop.Background is ImageBrush) backdrop.Background = Theme.Bar;
+            if (Background is ImageBrush) Background = Theme.Bar;
+        }
         bool Fresh
         {
             get
@@ -793,8 +805,10 @@ namespace Glass
         // in is the whole opening (no ShowWindow, which redraws a GPU window from scratch: ~24 ms). at: the window's rect to
         // be, in WPF units (Left, Top, Width, Height). The UI thread's part: well under a millisecond (Refresh on a hidden
         // window read it right there: ~11 ms).
-        public void ReadGlassFor(Rect at, Action then)
+        public void ReadGlassFor(Rect at, Action then, Func<bool> stillCurrent = null)
         {
+            // A newly mounted window must finish its first layout before moving on screen.
+            var priority = IsLoaded ? DispatcherPriority.Normal : DispatcherPriority.Loaded;
             double dpi = Dpi;
             int soften = Soften;
             var r = new RECT { Left = (int)Math.Round(at.X * dpi), Top = (int)Math.Round(at.Y * dpi), Right = (int)Math.Round(at.Right * dpi), Bottom = (int)Math.Round(at.Bottom * dpi) };
@@ -802,20 +816,18 @@ namespace Glass
             var rect = new Int32Rect(r.Left, r.Top, r.Width, height);
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                BitmapSource bs = null;
-                try { bs = Backdrop.Capture(IntPtr.Zero, rect, false, soften); }
-                finally
+                BitmapSource bs = Backdrop.Capture(IntPtr.Zero, rect, false, soften);
+                Dispatcher.BeginInvoke(priority, new Action(() =>
                 {
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        if (bs != null && IsLoaded) { UseBackdrop(bs, r, height, dpi); readFor = at; }
-                        if (then != null) then();
-                    }));
-                }
+                    if (stillCurrent != null && !stillCurrent()) return;
+                    if (bs != null && IsLoaded) { UseBackdrop(bs, r, height, dpi); readFor = at; }
+                    if (then != null) then();
+                }));
             });
         }
         protected void QueueBackdrop()
         {
+            if (!BackdropUpdatesAllowed) return;
             // FlatGlass windows (Apps grid, Mission Control): a picture read less than a second ago is fresh enough; a second read mid-opening was a visible hitch
             if (FlatGlass && DateTime.UtcNow - readAt < TimeSpan.FromSeconds(1)) return;
             resized.Stop();
@@ -826,7 +838,7 @@ namespace Glass
         // Re-reads what's behind the window (on show, after resizing, and every LiveSeconds for widgets)
         public void Refresh()
         {
-            if (Handle == IntPtr.Zero) return;
+            if (Handle == IntPtr.Zero || !BackdropUpdatesAllowed) return;
             if (DateTime.UtcNow < openingUntil) { QueueBackdrop(); return; }
             // Widgets (LiveSeconds) keep their last clean glass while an app window overlaps them (first capture excepted)
             if (LiveSeconds > 0 && backdrop.Background != null && !OnTop()) return;
@@ -841,7 +853,12 @@ namespace Glass
             int height = CaptureOnce && CaptureHeight > 0 ? Math.Max(r.Height, (int)Math.Ceiling(CaptureHeight * dpi)) : r.Height;
             var rect = new Int32Rect(r.Left, r.Top, r.Width, height);
             if (!visible) { UseBackdrop(Backdrop.Capture(Handle, rect, false, Soften), r, height, dpi); return; } // (before it shows: at once)
-            Backdrop.CaptureLater(Handle, rect, Soften, Dispatcher, bs => { if (IsLoaded && IsVisible) UseBackdrop(bs, r, height, dpi); }); // (hidden by then: a late 20 MB picture would stay pinned)
+            int capture = backdropGeneration;
+            Backdrop.CaptureLater(Handle, rect, Soften, Dispatcher, bs =>
+            {
+                if (IsLoaded && IsVisible && BackdropUpdatesAllowed && capture == backdropGeneration)
+                    UseBackdrop(bs, r, height, dpi);
+            });
         }
 
         void UseBackdrop(BitmapSource bs, RECT r, int height, double dpi)
@@ -865,7 +882,7 @@ namespace Glass
         public void SpringIn(double from)
         {
             openingUntil = DateTime.UtcNow.AddMilliseconds(420);
-            QueueBackdrop();
+            if (!CaptureOnce) QueueBackdrop();
             Settle();
             if (FlatGlass || !Motion.On(MotionArea)) return; // (a full-screen window shows at once: fading or zooming a 2880x1800 tree needs screen-sized offscreen surfaces and dropped frames)
             if (Motion.Rich(MotionArea) && MotionArea == "menus") { ScaleIn(0.92, true, Motion.Ms("menus", 180), GrowFrom); return; }
@@ -1769,7 +1786,7 @@ namespace Glass
             using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero)) SystemDpi = g.DpiX / 96.0;
             GlassWindow.Highlights = Settings.On("highlights", true);
 
-            if (args.Length >= 2 && args[0] == "--shot") { ShotMode = true; Shots.Run(args[1]); return; }
+            if (args.Length >= 2 && args[0] == "--shot") { ShotMode = true; Shots.Run(args[1], args.Length >= 3 && args[2] == "click-only"); return; }
             if (args.Length >= 2 && args[0] == "--perf") { ShotMode = true; Perf.Run(args[1], args.Length >= 3 && args[2] == "alive"); return; } // real-window frame timings (Perf.cs)
 
             Settings.Set("quit", "0"); // ModePicker restarts Glass if it dies without quit=1 (a crash)
@@ -1778,9 +1795,11 @@ namespace Glass
             if (Settings.On("menubar", true)) TrayService.Start();
             Action shell = () =>
             {
+                LiquidProgram.Prepare(); // after fullscreen hold, in parallel with creating the bar
                 // (each only if the tray menu's switches haven't made it meanwhile: App.Apply, during a held start)
                 if (Settings.On("menubar", true) && MenuBar.Current == null) { MenuBar.Current = new MenuBar(); MenuBar.Current.Show(); }
                 if (Settings.On("dock", true) && Dock == null) { Dock = new Dock(); Dock.Start(); }
+                if (MenuBar.Current != null || Dock != null) Dropdown.ScheduleFirstSpare();
                 // The dock and menu bar replace the taskbar (its tray icons are in the menu bar)
                 TaskbarRule();
                 if (Settings.On("widgets", true) && Widgets == null) { Widgets = new Widgets(); Widgets.Start(); }
@@ -1927,11 +1946,11 @@ namespace Glass
                         else if (Widgets != null) Widgets.ShowAll(on);
                         break;
                     case "dock":
-                        if (on && Dock == null) { Dock = new Dock(); Dock.Start(); }
+                        if (on && Dock == null) { Dock = new Dock(); Dock.Start(); Dropdown.ScheduleFirstSpare(); }
                         else if (Dock != null) Dock.SetOn(on);
                         break;
                     case "menubar":
-                        if (on && MenuBar.Current == null) { TrayService.Start(); MenuBar.Current = new MenuBar(); MenuBar.Current.Show(); Notify.Start(); }
+                        if (on && MenuBar.Current == null) { TrayService.Start(); MenuBar.Current = new MenuBar(); MenuBar.Current.Show(); Dropdown.ScheduleFirstSpare(); Notify.Start(); }
                         else if (MenuBar.Current != null) MenuBar.Current.SetOn(on);
                         break;
                 }

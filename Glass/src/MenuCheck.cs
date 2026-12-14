@@ -66,12 +66,12 @@ namespace Glass
             finally { Notify.Current = was; }
         }
 
-        // The tray's "›› N" grid as MenuBar.ShowMore builds it, with six plain buttons in place of the tray icons
-        // shortcut: a copy of MenuBar.FillMore's layout (that fill sets the live bar's moreDrop/moreButtons and needs a bar and hidden icons); keep the two in step
+        // Use the live tray grid and tile sizing with sample glyphs, without starting tray services.
         static void TrayMore(Dropdown d)
         {
-            var grid = new WrapPanel { Width = 6 * 38, Margin = new Thickness(4, -2, 4, 2) };
-            for (int i = 0; i < 6; i++) grid.Children.Add(new Border { Width = 36, Height = 32, Margin = new Thickness(1), Child = new Rectangle { Width = 16, Height = 16, Fill = Theme.Primary } }); // (TrayButton: a 16 px icon, centred)
+            var grid = MenuBar.TrayOverflowGrid(6);
+            for (int i = 0; i < 6; i++)
+                grid.Children.Add(MenuBar.SizeOverflowButton(new Border { Child = new Rectangle { Width = 16, Height = 16, Fill = Theme.Primary } }));
             d.Add(grid);
             d.Add(Dropdown.Info("Drag an icon onto the menu bar to keep it there, or off the bar into here to tuck it away."));
         }

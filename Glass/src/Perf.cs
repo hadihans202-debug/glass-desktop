@@ -134,6 +134,7 @@ namespace Glass
         // alive: a small GPU-drawn window stays open the whole run, like the live Glass's dock and menu bar
         public static void Run(string dir, bool alive = false)
         {
+            if (Environment.GetEnvironmentVariable("GLASS_PERF_SURFACES") == "1") { DesktopSurfacePerf.Run(dir); return; }
             if (Environment.GetEnvironmentVariable("GLASS_PERF_JANK") == "1") { JankPerf.Run(dir); return; } // (where slow frames come from: JankPerf.cs)
             if (Environment.GetEnvironmentVariable("GLASS_PERF_CC") == "1") { CcPerf.Run(dir); return; } // (the cc-redesign session's Control Center frame timing)
             if (Environment.GetEnvironmentVariable("GLASS_PERF_NCW") == "1") { NcwPerf.Run(dir); return; } // (the nc-widgets session's own frame-time run)

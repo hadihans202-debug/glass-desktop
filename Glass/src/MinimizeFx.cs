@@ -4,9 +4,9 @@
 // While this is on, Windows' own minimize/maximize animation is turned off (it's put back when turned off).
 // The animation window has no drawing surface (see Host), so it costs no memory, flying or not.
 using System;
+using System.Diagnostics;
 using System.Windows;
-using System.Windows.Interop;
-using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace Glass
@@ -32,6 +32,7 @@ namespace Glass
         {
             if (!Enabled) return;
             Enabled = false;
+            if (flight != null) flight.End();
             SetWindowsAnimation(true);
             SetWindowFx(true);
         }
@@ -108,7 +109,9 @@ namespace Glass
         {
             if (flight != null) flight.End();
             if (!Motion.On("minimize")) { if (done != null) done(); return; } // (Settings > Animations: no genie, the window just goes / comes back)
-            flight = new Flight(h, from, to, restoring, done);
+            var next = new Flight(from, to, restoring, done);
+            flight = next;
+            next.Start(h);
         }
 
         // Where the window sits when not minimized, in screen pixels
@@ -186,7 +189,11 @@ namespace Glass
         class Flight
         {
             IntPtr thumb;
-            DateTime holdUntil = DateTime.MaxValue;
+            readonly Stopwatch clock = new Stopwatch();
+            readonly DispatcherTimer frames = new DispatcherTimer(DispatcherPriority.Render);
+            readonly double frameMs = 1000.0 / App.AnimFps;
+            double nextFrame;
+            bool landed;
             readonly Rect from, to, box; // from/to turned so the dock's edge is down (see Turn); box on screen
             readonly int side = Dock.Side;
             readonly bool restoring;
@@ -194,38 +201,46 @@ namespace Glass
             bool ended;
             readonly double Ms; // the picked look: 300 ms in, 270 ms back out, as macOS (450 / 400 felt slow); Classic 240
 
-            public Flight(IntPtr source, Rect a, Rect b, bool restore, Action after)
+            public Flight(Rect a, Rect b, bool restore, Action after)
             {
                 from = Turn(a, side); to = Turn(b, side); restoring = restore; done = after;
                 Ms = Motion.Rich("minimize") ? Motion.Ms("minimize", restore ? 270 : 300) : 240;
                 Rect u = Rect.Union(a, b); // (whole pixels: the host sits at these, and the picture is placed relative to them)
                 box = new Rect(Math.Floor(u.Left), Math.Floor(u.Top), Math.Ceiling(u.Right) - Math.Floor(u.Left), Math.Ceiling(u.Bottom) - Math.Floor(u.Top));
+            }
+
+            public void Start(IntPtr source)
+            {
                 IntPtr h = Host();
                 if (h == IntPtr.Zero || Native.DwmRegisterThumbnail(h, source, out thumb) != 0) { End(); return; }
                 Step(0);
                 Native.SetWindowPos(h, Native.HWND_TOPMOST, (int)box.Left, (int)box.Top, (int)Math.Ceiling(box.Width), (int)Math.Ceiling(box.Height), Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
-                CompositionTarget.Rendering += Frame;
+                // The thumbnail is drawn by DWM. WPF can throttle its own Rendering callbacks
+                // to 32 Hz before another visual starts animating, especially on the first flight.
+                // A 16 ms dispatcher timer often rounds up to two 15.6 ms Windows ticks.
+                // Wake within one tick and use the monotonic clock for the selected frame rate.
+                frames.Interval = TimeSpan.FromMilliseconds(8);
+                nextFrame = frameMs;
+                frames.Tick += Frame;
+                clock.Start();
+                frames.Start();
             }
 
             // Restoring: the picture lands exactly on the window, the window is restored under it, and the picture stays
             // a moment while the window draws (ending at once, or restoring earlier, showed a gap or a double image)
-            TimeSpan? began; TimeSpan lastFrame = TimeSpan.MinValue; // the first frame's time: frames are timed by their own clock (DateTime moves in 15.6 ms steps: the genie juddered)
             void Frame(object s, EventArgs e)
             {
-                TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
-                if (now == lastFrame) return; // (Rendering can fire twice in one frame: the same picture, no second DWM call)
-                lastFrame = now;
-                if (!began.HasValue) began = now;
-                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / Ms);
+                if (landed) { End(); return; }
+                double elapsed = clock.Elapsed.TotalMilliseconds;
+                if (elapsed < Ms && elapsed < nextFrame - frameMs / 4) return;
+                nextFrame = Math.Max(nextFrame + frameMs, elapsed + frameMs / 2);
+                double t = Math.Min(1, elapsed / Ms);
                 if (t < 1) { Step(t); return; }
-                if (holdUntil == DateTime.MaxValue)
-                {
-                    Step(1);
-                    if (!restoring || done == null) { End(); return; }
-                    Action a = done; done = null; a();
-                    holdUntil = DateTime.UtcNow.AddMilliseconds(70);
-                }
-                else if (DateTime.UtcNow >= holdUntil) End();
+                Step(1);
+                if (!restoring || done == null) { End(); return; }
+                landed = true;
+                frames.Interval = TimeSpan.FromMilliseconds(70);
+                Action a = done; done = null; a();
             }
 
             void Step(double t)
@@ -241,7 +256,8 @@ namespace Glass
             {
                 if (ended) return;
                 ended = true;
-                CompositionTarget.Rendering -= Frame;
+                frames.Stop();
+                frames.Tick -= Frame;
                 if (thumb != IntPtr.Zero) { Native.DwmUnregisterThumbnail(thumb); thumb = IntPtr.Zero; }
                 if (host != IntPtr.Zero) Native.ShowWindow(host, 0); // hidden till the next flight
                 if (done != null) { Action a = done; done = null; a(); }

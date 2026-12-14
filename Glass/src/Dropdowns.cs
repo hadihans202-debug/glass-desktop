@@ -21,8 +21,12 @@ namespace Glass
     {
         static Dropdown current;
         internal static Dropdown Current { get { return current; } } // (CcPerf)
+        internal static void RebuildOpen(string menu)
+        {
+            if (current != null && current.key == menu && !current.closing && !current.asleep) current.Rebuild();
+        }
         static string lastKey;
-        static DateTime closedAt;
+        static long dismissedAt;
         // (8 top, 10 bottom: with a header's or a last row's own spacing, the text and icons sit 14 px from the glass's top and
         // bottom edge, the owner's rule (MenuCheck); the sides keep 6, the row highlight's inset, and rows pad their text to 14)
         public readonly StackPanel Body = new StackPanel { Margin = new Thickness(6, 8, 6, 10) };
@@ -51,6 +55,7 @@ namespace Glass
 
         void Enter()
         {
+            if (key == "cc") ControlCenter.StartOpening();
             if (!from.IsEmpty && Motion.On(MotionArea)) MorphFrom(from, Motion.Ms(MotionArea, 320));
             else SpringIn(0.95);
         }
@@ -58,31 +63,65 @@ namespace Glass
         public static void Toggle(string key, FrameworkElement anchor, double width, Action<Dropdown> fill)
         {
             if (current != null) { bool same = lastKey == key; current.Dismiss(); if (same) return; }
-            else if (lastKey == key && (DateTime.UtcNow - closedAt).TotalMilliseconds < 350) return; // that click is what closed it
+            else if (lastKey == key && dismissedAt != 0 &&
+                (Stopwatch.GetTimestamp() - dismissedAt) * 1000.0 / Stopwatch.Frequency < 350) return; // that click is what closed it
             lastKey = key;
+            dismissedAt = 0;
             Dropdown d;
             bool reuse = warm.TryGetValue(key, out d) && d.width == width && d.asleep;
-            if (!reuse && Pooled(key) && (d = TakeSpare()) != null) { d.Reconfigure(key, width); reuse = true; } // (any menu: a spare window, already made and drawn)
-            if (!reuse) d = Make(key, width);
+            if (!reuse && (Pooled(key) || Keeps(key)) && (d = TakeSpare()) != null)
+            {
+                d.Reconfigure(key, width);
+                // Promote an already drawn window on first use. CC keeps its own clip and height from here on.
+                if (Keeps(key)) { d.Morphs(); warm[key] = d; RearmSpare(); }
+                reuse = true;
+            }
+            var sw = Stopwatch.StartNew(); var steps = new System.Text.StringBuilder(); // (CcPerf: where an opening's time goes)
+            Action<string> mark = n => { steps.Append(n).Append(" ").Append(sw.Elapsed.TotalMilliseconds.ToString("F1")).Append(" "); sw.Restart(); };
+            if (!reuse) { d = Make(key, width); mark("make"); }
+            // The top of CC stays put as tiles unfold. Pin one backdrop down to its maximum extent,
+            // avoiding a visible capture during the spring without making the HWND screen tall.
+            if (key == "cc")
+            {
+                d.CaptureOnce = true;
+                d.CaptureHeight = SystemParameters.PrimaryScreenHeight - (MenuBar.Current != null ? MenuBar.BarHeight : 0) - 24 + 2 * Shadow;
+            }
             d.opening++;
             d.fill = fill;
             d.from = pendingFrom;
             current = d;
-            d.Closed += (s, e) => { if (current == d) current = null; closedAt = DateTime.UtcNow; };
-            if (!reuse) { d.Place(anchor); d.Rebuild(); d.Show(); d.Activate(); return; }
+            d.Closed += (s, e) => { if (current == d) current = null; };
+            if (!reuse && key == "cc")
+            {
+                // No idle spare yet. Mount the actual panel at minimum height without activation,
+                // then use the same capture, layout and single move-in as an adopted spare.
+                d.parked = true;
+                d.Left = -30000;
+                d.ShowActivated = false;
+                d.Height = 2 * Shadow + 1;
+                d.BackdropFill = Theme.Bar;
+                d.Show(); mark("mount");
+                d.ShowActivated = true;
+                reuse = true;
+            }
+            if (!reuse)
+            {
+                d.Place(anchor);
+                d.Rebuild(); mark("rebuild");
+                d.Show(); mark("show"); d.Activate(); mark("activate");
+                OpenSteps = steps.ToString();
+                return;
+            }
             // a kept window, parked off screen and still shown: fresh content, then its glass read on a pool thread for where it
             // will be (GlassWindow.ReadGlassFor), then moved in. No Show, no glass read on the UI thread (they were 20-40 and 8-15 ms).
-            var sw = Stopwatch.StartNew(); var steps = new System.Text.StringBuilder(); // (CcPerf: where an opening's time goes)
-            Action<string> mark = n => { steps.Append(n).Append(" ").Append(sw.Elapsed.TotalMilliseconds.ToString("F1")).Append(" "); sw.Restart(); };
             d.StopIdle();
             d.asleep = false;
             Point at = d.Spot(anchor); mark("place");
-            d.Rebuild(); mark("rebuild");
+            if (key != "cc") { d.Rebuild(); mark("rebuild"); }
             int asked = d.opening;
             var clock = Stopwatch.StartNew();
-            d.ReadGlassFor(new Rect(at.X, at.Y, d.Width, d.Height), () =>
+            d.ReadGlassFor(new Rect(at.X, at.Y, d.Width, key == "cc" ? d.CaptureHeight : d.Height), () =>
             {
-                if (d.opening != asked || d.asleep || d.closing || !d.IsLoaded) return; // (closed, or opened again, before its glass came)
                 var moveIn = Stopwatch.StartNew();
                 d.parked = false;
                 d.Left = at.X; d.Top = at.Y;
@@ -91,8 +130,9 @@ namespace Glass
                 d.Activate();
                 ShownAfterMs = clock.Elapsed.TotalMilliseconds;
                 MoveInMs = moveIn.Elapsed.TotalMilliseconds;
-            });
+            }, () => d.Still(asked) && d.IsLoaded); // reject stale glass before applying it to a reused panel
             mark("read queued");
+            if (key == "cc") { d.Rebuild(); mark("rebuild"); }
             OpenSteps = steps.ToString();
         }
 
@@ -114,8 +154,8 @@ namespace Glass
         // the menu's own content under 1 ms). A closed menu is hidden, emptied and kept (two at most: one can still be springing
         // out while the next menu opens in the other); the next menu of any kind takes one, with its own width, colour and
         // motion. The first is made a few seconds after Glass starts (not during a game). Freed like warm Control Center: when a
-        // game starts, when the displays change, after 10 minutes unused. Not for the panels that change size in place
-        // (Control Center keeps its own, Notification Center, widgets) or FRIDAY's.
+        // game starts, when the displays change, after 10 minutes unused. Control Center can adopt one permanently.
+        // Notification Center, widgets and FRIDAY use their own windows.
         static readonly List<Dropdown> spares = new List<Dropdown>();
         internal static int Made; // (windows made, for CcPerf)
         internal static string OpenSteps; // (the last reused opening, step by step in ms, for CcPerf)
@@ -131,6 +171,7 @@ namespace Glass
 
         // Parked: closed, emptied, and kept shown where no screen is (moving it back in is far cheaper than showing a hidden window)
         bool parked;
+        protected override bool BackdropUpdatesAllowed { get { return !parked && !asleep; } }
         void Park() { shapeRun++; Left = -30000; parked = true; Asleep(); } // (shapeRun: a glide still running stops here, not off screen)
         // On screen and open (a parked window counts as visible to WPF)
         public bool Showing { get { return IsVisible && !parked && !asleep; } }
@@ -150,24 +191,40 @@ namespace Glass
             if (IsLoaded) ApplyColour(false);
         }
 
-        static readonly bool spareArmed = ArmSpare();
-        static bool ArmSpare()
+        static System.Windows.Threading.DispatcherTimer spareDelay;
+        // The first click used to start the eight-second timer when no other code touched
+        // Dropdown during startup. Start the existing single spare after the shell is drawn.
+        internal static void ScheduleFirstSpare()
         {
-            if (App.Wpf == null) return false;
-            App.Wpf.Dispatcher.BeginInvoke(new Action(() => // (on the UI thread, whichever thread first touched this class)
+            if (spareDelay != null) return;
+            ControlCenter.Prefetch(); // let the original one-shot device read run before the timer, too
+            spareDelay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            spareDelay.Tick += (s, e) =>
             {
-                var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
-                t.Tick += (s, e) => { t.Stop(); App.Wpf.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(MakeSpare)); };
-                t.Start();
-            }));
-            return true;
+                spareDelay.Stop();
+                App.Wpf.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(() =>
+                {
+                    if (!spareDelay.IsEnabled) MakeSpare(); // a game or display change may have postponed it again
+                }));
+            };
+            spareDelay.Start();
+        }
+
+        // FreeWarm is called every two seconds during games. A single delayed attempt follows the last call.
+        static void RearmSpare()
+        {
+            if (spareDelay == null || App.ShotMode) return;
+            spareDelay.Stop();
+            spareDelay.Interval = TimeSpan.FromSeconds(8);
+            spareDelay.Start();
         }
 
         // Made and drawn once where no screen is, without taking the focus, then hidden as a spare
         internal static void MakeSpare()
         {
-            if (Glass.Focus.GameHold() != null) return;
+            if (current != null || Glass.Focus.GameHold() != null) { RearmSpare(); return; }
             LogoMenu.Prefetch(); // (the logo menu's recent items, read off the UI thread before its first opening)
+            ControlCenter.Prefetch();
             if (spares.Count > 0) return;
             var d = new Dropdown(300) { PassOutside = true, ColourMenu = "spare", key = "spare", MotionArea = "menus" };
             d.asleep = true;
@@ -216,6 +273,7 @@ namespace Glass
         {
             foreach (Dropdown d in warm.Values.ToList()) if (d.asleep) { warm.Remove(d.key); d.Close(); }
             foreach (Dropdown d in spares.ToList()) if (d.asleep) { spares.Remove(d); d.Close(); }
+            RearmSpare();
         }
 
         // ---- A page slid in over the menu, in the same window (round 5: the logo menu's "See all ›" Recent page): a picture
@@ -368,6 +426,8 @@ namespace Glass
             }
             Body.Children.Clear();
             Into = null;
+            fill = null;
+            ReleaseBackdrop();
             closing = false;
             scroller.ScrollToTop(); // (the next opening starts at the top, not where this one was scrolled)
             // back to small: Fit only grows a morphing window while it's open, so one long Notification Center left it screen-tall
@@ -398,7 +458,7 @@ namespace Glass
 
         Dropdown(double width)
         {
-            GC.KeepAlive(displaysHooked); GC.KeepAlive(spareArmed);
+            GC.KeepAlive(displaysHooked);
             Made++;
             this.width = width;
             GpuSeeThrough = true; // (its spring and growing height were copied by the CPU each frame)
@@ -417,7 +477,7 @@ namespace Glass
             Deactivated += (s, e) => Dismiss();
             KeyDown += (s, e) => { if (e.Key == Key.Escape) { if (InPage) Pop(); else Dismiss(); } };
             PreviewKeyDown += (s, e) => { if (InPage && PageKeys != null && !(Keyboard.FocusedElement is TextBox)) e.Handled = PageKeys(e.Key); };
-            Loaded += (s, e) => { if (morph) Shape(target); Enter(); };
+            Loaded += (s, e) => { if (parked) return; if (morph) Shape(target); Enter(); };
         }
 
         // Under its menu bar icon (null: top right)
@@ -538,6 +598,9 @@ namespace Glass
         public void Dismiss()
         {
             if (closing || asleep || !IsVisible) return;
+            // Debounce the initiating click, independent of how long the close animation takes to settle.
+            if (current == this) dismissedAt = Stopwatch.GetTimestamp();
+            if (parked && key == "cc") { Park(); return; } // second click before capture: no off-screen morph or activation
             closing = true;
             Action after = () =>
             {
@@ -664,6 +727,25 @@ namespace Glass
             var b = Row(null, text, null, false, () => { CloseAll(); Catalog.Open(target); });
             b.Padding = new Thickness(10, 5, 10, 5);
             return b;
+        }
+
+        internal static void KeyboardAction(FrameworkElement element, string name, Action run)
+        {
+            element.Focusable = true;
+            System.Windows.Automation.AutomationProperties.SetName(element, name);
+            var template = new ControlTemplate(typeof(Control));
+            var outline = new FrameworkElementFactory(typeof(Border));
+            outline.SetValue(Border.BorderBrushProperty, Theme.Primary);
+            outline.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            outline.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            template.VisualTree = outline;
+            element.FocusVisualStyle = new Style(typeof(Control)) { Setters = { new Setter(Control.TemplateProperty, template) } };
+            element.KeyDown += (s, e) =>
+            {
+                if (e.Handled || e.OriginalSource != element || e.Key != Key.Enter && e.Key != Key.Space) return;
+                e.Handled = true;
+                run();
+            };
         }
 
         // macOS switch: white with a dark knob on the right when on
@@ -1596,10 +1678,10 @@ namespace Glass
             return System.IO.File.Exists(exe) ? exe : null;
         }
 
-        internal static void SetPowerMode(string exe, int slot)
+        internal static bool SetPowerMode(string exe, int slot)
         {
-            try { using (Process.Start(new ProcessStartInfo(exe, "--mode " + slot) { UseShellExecute = false, CreateNoWindow = true })) { } }
-            catch (Exception e) { Log.Write("power mode: " + e.GetType().Name); }
+            try { using (var child = Process.Start(new ProcessStartInfo(exe, "--mode " + slot) { UseShellExecute = false, CreateNoWindow = true })) return child != null; }
+            catch (Exception e) { Log.Write("power mode: " + e.GetType().Name); return false; }
         }
 
         public static TrayIcon ModePicker()

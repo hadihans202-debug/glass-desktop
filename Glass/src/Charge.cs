@@ -1,8 +1,10 @@
 // Charging details for the battery menu and the menu bar's charging pill: the charge limit (G-Helper's, 80%),
 // time until the battery reaches it, and "Charging on hold" once it's there.
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 
 namespace Glass
 {
@@ -46,16 +48,44 @@ namespace Glass
             return m.Success && int.TryParse(m.Groups[1].Value, out v) ? v : -1;
         }
 
+        static int SnapshotNumber(Dictionary<string, object> config, string key)
+        {
+            object value;
+            return config != null && config.TryGetValue(key, out value) && value is int && (int)value >= 0 ? (int)value : -1;
+        }
+
+        static bool ParsePowerSnapshot(string snapshot, out int mode, out int gpu)
+        {
+            mode = gpu = -1;
+            try
+            {
+                var config = new JavaScriptSerializer().DeserializeObject(snapshot) as Dictionary<string, object>;
+                mode = SnapshotNumber(config, "performance_mode");
+                gpu = SnapshotNumber(config, "gpu_mode");
+                return mode >= 0;
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+        }
+
+        internal static bool PowerSnapshot(out int mode, out int gpu)
+        {
+            mode = gpu = -1;
+            try { return ParsePowerSnapshot(ReadConfig(), out mode, out gpu); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
         static bool GamingConfig(string snapshot)
         {
-            int gpu = ConfigNumber(snapshot, "gpu_mode");
-            return ConfigNumber(snapshot, "performance_mode") == 0 && (gpu == 1 || gpu == 2); // Standard, or Ultimate (ModePicker leaves Ultimate as it is)
+            int mode, gpu;
+            return ParsePowerSnapshot(snapshot, out mode, out gpu) && mode == 0 && (gpu == 1 || gpu == 2);
         }
 
         public static bool GamingReady()
         {
-            try { return GamingConfig(ReadConfig()); }
-            catch { return false; }
+            int mode, gpu;
+            return PowerSnapshot(out mode, out gpu) && mode == 0 && (gpu == 1 || gpu == 2);
         }
 
         public static string GamingSnapshotCheck()
@@ -63,7 +93,9 @@ namespace Glass
             bool ok = GamingConfig("{\"performance_mode\":0,\"gpu_mode\":1}") && GamingConfig("{\"performance_mode\":0,\"gpu_mode\":2}") &&
                 !GamingConfig("{\"performance_mode\":0,\"gpu_mode\":0}") &&
                 !GamingConfig("{\"performance_mode\":2,\"gpu_mode\":1}") &&
-                !GamingConfig("{\"performance_mode\":0}");
+                !GamingConfig("{\"performance_mode\":0}") &&
+                !GamingConfig("{\"performance_mode\":0,\"gpu_mode\":1,\"partial\":{") &&
+                !GamingConfig("{\"nested\":{\"performance_mode\":0,\"gpu_mode\":1}}");
             return (ok ? "PASS" : "FAIL") + " Gaming mode requires both values in one G-Helper snapshot";
         }
 

@@ -85,7 +85,11 @@ namespace Glass
                 g.WeekMinutes = week.TryGetValue(g.Key, out m) ? m : 0;
                 if (!g.Key.StartsWith("steam:") && total.TryGetValue(g.Key, out m)) g.Minutes = m; // (Steam keeps its own total, with the time played outside Glass)
             }
-            foreach (Game g in list) if (g.Cover == null) g.Cover = CachedCover(g.Key); // (fetched earlier from SteamGridDB)
+            foreach (Game g in list)
+            {
+                if (g.Cover == ChoiceArt(g.Key, false)) g.Cover = null; // Found() can reuse an object after artwork reset.
+                g.Cover = CustomArt(g.Key, false) ?? g.Cover ?? CachedCover(g.Key);
+            } // (fetched earlier from SteamGridDB)
             // A hidden game (Steam's Blender, say) no longer counts as a game in front: no folder, so it holds no banners or hotkeys. A copy: the found list is cached
             HashSet<string> hidden = Keys("games_hidden");
             if (hidden.Count > 0)
@@ -356,8 +360,13 @@ namespace Glass
         // A folder too wide to be one game's: a drive, the user folder, Windows, or one of the folders searched for games (the game is a folder inside)
         public static bool TooBroad(string dir)
         {
+            if (string.IsNullOrWhiteSpace(dir)) return true;
+            string root;
+            try { root = Path.GetPathRoot(dir); }
+            catch (ArgumentException) { return true; }
+            catch (NotSupportedException) { return true; }
             string d = dir.TrimEnd('\\'), win = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\');
-            return Path.GetPathRoot(dir) == dir || d.Equals(win, StringComparison.OrdinalIgnoreCase) || d.StartsWith(win + "\\", StringComparison.OrdinalIgnoreCase)
+            return string.IsNullOrEmpty(root) || root == dir || d.Equals(win, StringComparison.OrdinalIgnoreCase) || d.StartsWith(win + "\\", StringComparison.OrdinalIgnoreCase)
                 || d.Equals(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
                 || SearchFolders().Any(f => d.Equals(f.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
         }
@@ -583,7 +592,74 @@ namespace Glass
                 return Path.Combine(CoverDir, BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(key))).Replace("-", "").Substring(0, 24) + ext);
         }
 
-        static string CachedCover(string key) { string f = CoverFile(key, ".img"); return File.Exists(f) ? f : null; }
+        static string CachedCover(string key) { return SelectedArt(key, false); }
+        static string ArtExtension(bool hero) { return hero ? ".hero" : ".img"; }
+        static string CustomArt(string key, bool hero)
+        {
+            string path = ChoiceArt(key, hero);
+            return File.Exists(path) ? path : null;
+        }
+
+        static string ChoiceArt(string key, bool hero) { return CoverFile(key, ArtExtension(hero) + ".chosen"); }
+
+        static string SelectedArt(string key, bool hero)
+        {
+            string chosen = ChoiceArt(key, hero), automatic = CoverFile(key, ArtExtension(hero));
+            return File.Exists(chosen) ? chosen : File.Exists(automatic) ? automatic : null;
+        }
+
+        internal static void SaveArtwork(Game game, bool hero, byte[] bytes)
+        {
+            string path = ChoiceArt(game.Key, hero);
+            if (bytes == null) File.Delete(path);
+            else
+            {
+                if (bytes.Length > 6 << 20 || !GameLibImage.Valid(bytes)) throw new InvalidDataException();
+                Directory.CreateDirectory(CoverDir);
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(temp, bytes);
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+
+        }
+
+        internal static byte[] ArtworkFile(string path)
+        {
+            using (var input = File.OpenRead(path))
+            {
+                if (input.Length <= 0 || input.Length > 6 << 20) throw new InvalidDataException();
+                byte[] bytes = new byte[(int)input.Length];
+                int at = 0, got;
+                while (at < bytes.Length && (got = input.Read(bytes, at, bytes.Length - at)) > 0) at += got;
+                if (at != bytes.Length) throw new EndOfStreamException();
+                return bytes;
+            }
+        }
+
+        internal static IEnumerable<byte[]> ArtworkOptions(Game game, bool hero)
+        {
+            string key = Creds.Get(KeyName);
+            if (key == "") yield break;
+            string kind = hero ? "heroes" : "grids";
+            string query = ArtQuery(hero);
+            foreach (var url in ArtUrls(game, key, kind, query).Take(6))
+            {
+                byte[] bytes;
+                try { bytes = Read(url, null, 6 << 20); }
+                catch (WebException) { continue; }
+                if (GameLibImage.Valid(bytes)) yield return bytes;
+            }
+        }
+
+        static string ArtQuery(bool hero)
+        {
+            return (hero ? "?dimensions=1920x620" : "?dimensions=600x900") + "&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg";
+        }
 
         // Looks up a cover for every game that has none and hasn't been tried (a ".none" file marks "SteamGridDB has nothing": not asked again, until the folder is cleared).
         // Run on a worker thread; at most 3 requests at a time; arrived() after each picture.
@@ -596,7 +672,7 @@ namespace Glass
             {
                 List<Game> todo = All.Where(g => g.Cover == null && !string.IsNullOrWhiteSpace(g.Name) && !File.Exists(CoverFile(g.Key, ".none"))).ToList();
                 Game hero = HeroGame(All);
-                if (hero != null && (File.Exists(CoverFile(hero.Key, ".hero")) || File.Exists(CoverFile(hero.Key, ".heronone")))) hero = null;
+                if (hero != null && (HeroFile(hero) != null || File.Exists(CoverFile(hero.Key, ".heronone")))) hero = null;
                 if (todo.Count == 0 && hero == null) return;
                 Directory.CreateDirectory(CoverDir);
                 bool denied = false;
@@ -605,8 +681,8 @@ namespace Glass
                     if (denied) return;
                     try
                     {
-                        byte[] img = Art(g, key, "grids", "?dimensions=600x900&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg");
-                        if (img != null) { File.WriteAllBytes(CoverFile(g.Key, ".img"), img); g.Cover = CoverFile(g.Key, ".img"); arrived(); }
+                        byte[] img = Art(g, key, "grids", ArtQuery(false));
+                        if (img != null) { File.WriteAllBytes(CoverFile(g.Key, ".img"), img); g.Cover = CachedCover(g.Key); arrived(); }
                         else File.WriteAllBytes(CoverFile(g.Key, ".none"), new byte[0]);
                     }
                     catch (Exception e) { if (Refused(e)) denied = true; }
@@ -614,7 +690,7 @@ namespace Glass
                 if (hero != null && !denied) // the wide banner for "Continue playing", for that one game
                     try
                     {
-                        byte[] img = Art(hero, key, "heroes", "?dimensions=1920x620&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg");
+                        byte[] img = Art(hero, key, "heroes", ArtQuery(true));
                         if (img != null) { File.WriteAllBytes(CoverFile(hero.Key, ".hero"), img); arrived(); }
                         else File.WriteAllBytes(CoverFile(hero.Key, ".heronone"), new byte[0]);
                     }
@@ -636,16 +712,21 @@ namespace Glass
         // kind: "grids" (the tall cover) or "heroes" (the wide banner)
         static byte[] Art(Game g, string key, string kind, string query)
         {
-            string url = null;
-            if (g.Key.StartsWith("steam:") && Regex.IsMatch(g.Key.Substring(6), @"^\d{1,10}$")) url = GridUrl(Api(key, "/" + kind + "/steam/" + g.Key.Substring(6) + query));
-            if (url == null)
-            {
-                int id = SearchId(Api(key, "/search/autocomplete/" + Uri.EscapeDataString(g.Name)));
-                if (id > 0) url = GridUrl(Api(key, "/" + kind + "/game/" + id + query));
-            }
+            string url = ArtUrls(g, key, kind, query).FirstOrDefault();
             if (url == null) return null;
             byte[] bytes = Read(url, null, 6 << 20);
             return GameLibImage.Valid(bytes) ? bytes : null;
+        }
+
+        static List<string> ArtUrls(Game g, string key, string kind, string query)
+        {
+            if (g.Key.StartsWith("steam:") && Regex.IsMatch(g.Key.Substring(6), @"^\d{1,10}$"))
+            {
+                var urls = GridUrls(Api(key, "/" + kind + "/steam/" + g.Key.Substring(6) + query));
+                if (urls.Count > 0) return urls;
+            }
+            int id = SearchId(Api(key, "/search/autocomplete/" + Uri.EscapeDataString(g.Name)));
+            return id > 0 ? GridUrls(Api(key, "/" + kind + "/game/" + id + query)) : new List<string>();
         }
 
         static string Api(string key, string path) { byte[] b = Read("https://www.steamgriddb.com/api/v2" + path, key, 1 << 20, true); return b == null ? null : System.Text.Encoding.UTF8.GetString(b); }
@@ -693,23 +774,26 @@ namespace Glass
         }
 
         // {"success":true,"data":[{"url":"https://cdn2.steamgriddb.com/grid/....png",...},...]}: the first picture's address, only from steamgriddb.com over https; null otherwise
-        public static string GridUrl(string json)
+        public static string GridUrl(string json) { return GridUrls(json).FirstOrDefault(); }
+
+        static List<string> GridUrls(string json)
         {
+            var urls = new List<string>();
             try
             {
                 var m = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
                 var list = m["data"] as System.Collections.ArrayList;
-                if (list == null) return null;
+                if (list == null) return urls;
                 foreach (object o in list)
                 {
                     var d = o as Dictionary<string, object>;
                     string u = d != null && d.ContainsKey("url") ? d["url"] as string : null;
                     Uri uri;
-                    if (u != null && u.Length < 500 && Uri.TryCreate(u, UriKind.Absolute, out uri) && uri.Scheme == "https" && (uri.Host == "steamgriddb.com" || uri.Host.EndsWith(".steamgriddb.com"))) return u;
+                    if (u != null && u.Length < 500 && Uri.TryCreate(u, UriKind.Absolute, out uri) && uri.Scheme == "https" && (uri.Host == "steamgriddb.com" || uri.Host.EndsWith(".steamgriddb.com", StringComparison.OrdinalIgnoreCase))) urls.Add(u);
                 }
             }
             catch (Exception) { }
-            return null;
+            return urls.Distinct().ToList();
         }
 
         static bool SameStrings(string[] a, string[] b) { return a != null && a.Length == b.Length && a.Zip(b, (x, y) => x == y).All(t => t); }
@@ -757,7 +841,10 @@ namespace Glass
             ok &= ParseRestore(RestoreText("manual:C:\\a|b,c.exe", 3, 0), out rk, out rr, out rp) && rk == "manual:C:\\a|b,c.exe" && rr == 3 && rp == 0
                 && !ParseRestore("", out rk, out rr, out rp) && !ParseRestore("a,x,1", out rk, out rr, out rp) && !ParseRestore("a,-1,1", out rk, out rr, out rp) && !ParseRestore("a,1,2|b,1,2", out rk, out rr, out rp);
             ok &= RestoreStep(-1, 0, false) == "wait" && RestoreStep(0, 0, true) == "wait" && RestoreStep(0, 0, false) == "restore" && RestoreStep(2, 0, false) == "stop" && RestoreStep(2, 0, true) == "stop";
-            ok &= PlanReady(0, 1, 0) && !PlanReady(0, 0, 0) && PlanReady(2, 0, 2) && !PlanReady(1, 1, 0);
+            ok &= PlanReady(0, 1, 0) && !PlanReady(0, 0, 0) && !PlanReady(0, -1, 0) &&
+                PlanReady(2, 0, 2) && !PlanReady(1, 1, 0);
+            ok &= RestoreResult(-1, 2, 0) == "wait" && RestoreResult(0, 2, 0) == "wait" &&
+                RestoreResult(2, 2, 0) == "confirmed" && RestoreResult(1, 2, 0) == "stop";
             ok &= KeyBox.Check() && AddOffer.Check();
             var none = new HashSet<string>(); string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             ok &= Worth(@"C:\Users\x\AppData\Local\L\vodka.exe", TimeSpan.FromMinutes(40), false, none) && !Worth(@"C:\g\a.exe", TimeSpan.FromMinutes(4), false, none)
@@ -851,8 +938,8 @@ namespace Glass
 
         public static void Play(Game g, bool gaming)
         {
-            if (!gaming || Charge.GamingReady()) { Launch(g, !gaming); return; }
             if (gamingPending) return;
+            if (!gaming || Charge.GamingReady()) { Launch(g, !gaming); return; }
             try
             {
                 using (var ask = EventWaitHandle.OpenExisting(@"Local\ModePickerGaming", System.Security.AccessControl.EventWaitHandleRights.Modify))
@@ -877,7 +964,7 @@ namespace Glass
         static void GamingFailed(string detail)
         {
             Log.Write("gaming mode: " + detail);
-            Banner.Pop(new Note { App = "Games", Title = "Couldn't switch to Gaming mode", Body = "Use Play to start with your current settings.", When = DateTime.Now });
+            Banner.Pop(new Note { App = "Games", Title = "Couldn't switch to Gaming mode", Body = "Use Play with current settings from the game's menu.", When = DateTime.Now });
         }
 
         // usePlan: the game's own ModePicker plan (if it has one) goes first and is given back when the game quits. Never switched while a game is already running
@@ -885,27 +972,51 @@ namespace Glass
         {
             int slot = usePlan && g.Watchable ? Plan(g.Key) : -1;
             string exe = slot >= 0 ? StatusMenus.ModePickerExe() : null;
-            if (exe == null) slot = -1;
             if (slot < 0) { Start(g); if (g.Watchable) Watch(g, -1, -1, null); return; }
+            if (exe == null) { PlanFailed(); return; }
             int plan = slot;
+            gamingPending = true;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 int restore = -1;
+                bool ready = false;
                 try
                 {
-                    int now = Charge.GHelper("performance_mode");
-                    if (!Glass.Focus.GameInSession() && now >= 0 && now != plan)
+                    int now, gpu;
+                    if (Charge.PowerSnapshot(out now, out gpu))
                     {
-                        StatusMenus.SetPowerMode(exe, plan);
-                        restore = now;
-                        GameSession.PlanSwitched(StatusMenus.ModeName(plan));
-                        SaveRestore(g.Key, restore, plan); // (GpuMemory restarts Glass when a fullscreen game starts: the way back must outlive the watcher)
-                        for (int i = 0; i < 32 && !PlanReady(Charge.GHelper("performance_mode"), Charge.GHelper("gpu_mode"), plan); i++) Thread.Sleep(250); // (the game starts on the new plan, not before it)
+                        ready = PlanReady(now, gpu, plan);
+                        if (!ready && !Glass.Focus.GameInSession() && StatusMenus.SetPowerMode(exe, plan))
+                        {
+                            if (now != plan) { restore = now; SaveRestore(g.Key, restore, plan); }
+                            for (int i = 0; i <= 32; i++)
+                            {
+                                if (Charge.PowerSnapshot(out now, out gpu) && PlanReady(now, gpu, plan)) { ready = true; break; }
+                                if (i < 32) Thread.Sleep(250);
+                            }
+                            // A partial switch changed the slot, but not the required GPU mode. Give the slot back.
+                            if (!ready && restore >= 0) RequestRestore(g.Key, restore, plan, exe);
+                        }
                     }
                 }
                 catch (Exception e) { Log.Write("game plan: " + e.GetType().Name); }
-                App.Wpf.Dispatcher.BeginInvoke(new Action(() => { Start(g); Watch(g, restore, plan, exe); }));
+                App.Wpf.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    gamingPending = false;
+                    if (!ready) { PlanFailed(); return; }
+                    if (restore >= 0) GameSession.PlanSwitched(StatusMenus.ModeName(plan));
+                    Start(g);
+                    Watch(g, restore, plan, exe);
+                }));
             });
+        }
+
+        internal static void PlayCurrent(Game g) { if (!gamingPending) Launch(g, false); }
+
+        static void PlanFailed()
+        {
+            Banner.Pop(new Note { App = "Games", Title = "Couldn't confirm the game's power plan",
+                Body = "Use Play with current settings to launch without the plan.", When = DateTime.Now });
         }
 
         // ---- watching a started game: how long it runs (play time), and its plan back when it has quit
@@ -943,12 +1054,35 @@ namespace Glass
         {
             for (int i = 0; i < 1080; i++)
             {
-                string step = RestoreStep(Charge.GHelper("performance_mode"), plan, Glass.Focus.GameInSession());
-                if (step == "restore") { StatusMenus.SetPowerMode(exe, restore); GameSession.PlanRestored(StatusMenus.ModeName(restore)); }
-                if (step == "stop") GameSession.PlanRestored(null); // (the owner chose another mode: no "Game mode" left on the Now Bar, and no "Back to")
-                if (step != "wait") { ClearRestore(key); return; }
+                int now, gpu;
+                Charge.PowerSnapshot(out now, out gpu);
+                string step = RestoreStep(now, plan, Glass.Focus.GameInSession());
+                if (step == "restore") { RequestRestore(key, restore, plan, exe); return; }
+                if (step == "stop") { GameSession.PlanRestored(null); ClearRestore(key, restore, plan); return; }
                 Thread.Sleep(10000);
             }
+        }
+
+        // A failed launch uses the same bounded request as the watcher. It must not enter the
+        // three-hour watcher loop or keep the launch buttons busy if another game starts.
+        static void RequestRestore(string key, int restore, int plan, string exe)
+        {
+            int now, gpu;
+            if (Glass.Focus.GameInSession() || !Charge.PowerSnapshot(out now, out gpu) || now != plan ||
+                !StatusMenus.SetPowerMode(exe, restore)) return;
+            for (int attempt = 0; attempt <= 32; attempt++)
+            {
+                Charge.PowerSnapshot(out now, out gpu);
+                string result = RestoreResult(now, restore, plan);
+                if (result != "wait")
+                {
+                    GameSession.PlanRestored(result == "confirmed" ? StatusMenus.ModeName(restore) : null);
+                    ClearRestore(key, restore, plan);
+                    return;
+                }
+                if (attempt < 32) Thread.Sleep(250);
+            }
+            Log.Write("game restore: G-Helper has not confirmed the previous plan; kept the restore record");
         }
 
         // One look: "wait" (config unreadable for a moment, or a game is on), "stop" (the owner chose another mode: leave it), "restore"
@@ -959,7 +1093,12 @@ namespace Glass
         }
 
         // G-Helper has switched: the mode, and the RTX on (not Eco) for the modes that use it (Gaming, Turbo, Gaming on battery)
-        public static bool PlanReady(int mode, int gpu, int plan) { return mode == plan && (gpu != 0 || (plan != 0 && plan != 1 && plan != 5)); }
+        public static bool PlanReady(int mode, int gpu, int plan) { return mode == plan && (gpu > 0 || (plan != 0 && plan != 1 && plan != 5)); }
+
+        static string RestoreResult(int now, int restore, int plan)
+        {
+            return now < 0 || now == plan ? "wait" : now == restore ? "confirmed" : "stop";
+        }
 
         // games_restore: "key,restore,plan" (Encode's form), one row; the ModePicker path is not kept (the setting file isn't trusted to name a program)
         public static string RestoreText(string key, int restore, int plan) { return Encode(new List<string[]> { new[] { key, restore.ToString(), plan.ToString() } }); }
@@ -970,10 +1109,11 @@ namespace Glass
             return rows.Count == 1 && int.TryParse(rows[0][1], out restore) && int.TryParse(rows[0][2], out plan) && restore >= 0 && plan >= 0 && (key = rows[0][0]).Length > 0;
         }
         static void SaveRestore(string key, int restore, int plan) { Settings.Set("games_restore", RestoreText(key, restore, plan)); } // (Settings has its own lock: any thread)
-        static void ClearRestore(string key)
+        static void ClearRestore(string key, int restore, int plan)
         {
             string k; int r, p;
-            if (ParseRestore(Settings.Get("games_restore", ""), out k, out r, out p) && k == key) Settings.Set("games_restore", "");
+            if (ParseRestore(Settings.Get("games_restore", ""), out k, out r, out p) &&
+                k == key && r == restore && p == plan) Settings.Set("games_restore", "");
         }
 
         static bool resumed;
@@ -1096,7 +1236,7 @@ namespace Glass
             return games.Where(g => g.Last.Year > 2000 && !hide.Contains(g.Key)).OrderByDescending(g => g.Last).FirstOrDefault();
         }
 
-        public static string HeroFile(Game g) { if (g == null) return null; string f = CoverFile(g.Key, ".hero"); return File.Exists(f) ? f : null; }
+        public static string HeroFile(Game g) { return g == null ? null : SelectedArt(g.Key, true); }
 
         static void Start(Game g)
         {
@@ -1177,7 +1317,8 @@ namespace Glass
             Radius = 24;
             Milk = -0.4; // darker than the Apps grid: covers and names stay readable over busy windows
             Soften = 12;
-            double w = Math.Min(1060, SystemParameters.PrimaryScreenWidth - 120), h = Math.Min(700, SystemParameters.PrimaryScreenHeight - 180);
+            Rect work = SystemParameters.WorkArea;
+            double w = Math.Min(1060, Math.Max(240, work.Width - 40)), h = Math.Min(700, Math.Max(190, work.Height - 40 - 2 * Shadow));
             GlassWidth = w;
             Height = h + 2 * Shadow;
             Root.Height = h;
@@ -1208,8 +1349,9 @@ namespace Glass
         void Open()
         {
             hiding = false;
-            Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
-            Top = (SystemParameters.PrimaryScreenHeight - Height) / 2;
+            Rect work = SystemParameters.WorkArea;
+            Left = work.Left + (work.Width - Width) / 2;
+            Top = work.Top + (work.Height - Height) / 2;
             Build(GameLib.All); // what was found last time, at once; a fresh scan follows
             Show();
             Native.TakeForeground(Handle);
@@ -1280,6 +1422,14 @@ namespace Glass
             int hidden = games.Count(g => hide.Contains(g.Key));
             count.Text = visible.Count == 0 ? "No games yet: Add game, or install one" : shown.Count + (shown.Count == 1 ? " game" : " games") + (hidden > 0 && !showHidden ? ", " + hidden + " hidden" : "");
             if (hero != null) body.Children.Add(Hero(hero, plans));
+            var recentlyPlayed = shown.Where(g => g.Last != DateTime.MinValue).OrderByDescending(g => g.Last).Take(3).ToList();
+            if (recentlyPlayed.Count > 0)
+            {
+                body.Children.Add(Label("Recently played"));
+                var recent = new WrapPanel { Margin = new Thickness(0, 0, 0, 14) };
+                foreach (var game in recentlyPlayed) recent.Children.Add(Pill("\uE768", game.Name, () => Hold(new GameDetails(game, () => { HideAnimated(); GameLib.Play(game, false); }))));
+                body.Children.Add(recent);
+            }
             List<Game> favs = shown.Where(g => fav.Contains(g.Key)).ToList(), rest = shown.Where(g => !fav.Contains(g.Key)).ToList();
             if (favs.Count > 0)
             {
@@ -1483,11 +1633,17 @@ namespace Glass
             var rows = new List<GlassMenu.Row>
             {
                 new GlassMenu.Row("Play", () => { HideAnimated(); GameLib.Play(g, false); }),
+                new GlassMenu.Row("Play with current settings", () => { HideAnimated(); GameLib.PlayCurrent(g); }),
                 new GlassMenu.Row("Play in Gaming mode", () => { HideAnimated(); GameLib.Play(g, true); }),
             };
             if (g.Watchable) rows.Add(new GlassMenu.Row("Plan", PlanRows(g)));
             rows.Add(GlassMenu.Row.Line);
             rows.Add(new GlassMenu.Row(isFav ? "Remove from Favourites" : "Add to Favourites", () => { GameLib.Flip("games_fav", g.Key); Rebuild(); }));
+            rows.Add(new GlassMenu.Row("Change artwork…", new List<GlassMenu.Row>
+            {
+                new GlassMenu.Row("Library cover…", () => OpenArtwork(g, false)),
+                new GlassMenu.Row("Hero banner…", () => OpenArtwork(g, true))
+            }));
             if (g.TakesOptions) rows.Add(new GlassMenu.Row("Launch options…", () => Edit(g, false)));
             if (g.IsManual) rows.Add(new GlassMenu.Row("Edit…", () => Edit(g, true)));
             rows.Add(new GlassMenu.Row("Details", () => Hold(new GameDetails(g, () => { HideAnimated(); GameLib.Play(g, false); }))));
@@ -1496,6 +1652,11 @@ namespace Glass
             if (g.IsManual) rows.Add(new GlassMenu.Row("Remove from Games", () => { GameLib.RemoveManual(g.Launch); Rescan(false); })); // (the list entry only: the program and its files stay)
             else rows.Add(new GlassMenu.Row(isHidden ? "Show again" : "Hide from Games", () => { GameLib.Flip("games_hidden", g.Key); Rebuild(); Rescan(false); }));
             GlassMenu.Show(rows, MousePoint(), false, true);
+        }
+
+        void OpenArtwork(Game game, bool hero)
+        {
+            Hold(new ArtworkPicker(game, hero, () => Rescan(false, true)));
         }
 
         void SortMenu()
@@ -1605,6 +1766,7 @@ namespace Glass
                 var b = new BitmapImage();
                 b.BeginInit();
                 b.UriSource = new Uri(path);
+                b.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
                 b.DecodePixelWidth = px;
                 b.CacheOption = BitmapCacheOption.OnLoad;
                 b.EndInit();

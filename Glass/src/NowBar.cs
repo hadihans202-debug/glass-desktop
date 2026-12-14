@@ -34,7 +34,7 @@ namespace Glass
         readonly Border pill = new Border { Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Padding = new Thickness(10, 0, 11, 0), VerticalAlignment = VerticalAlignment.Top, ClipToBounds = true, RenderTransformOrigin = new Point(0.5, 0.5) };
         readonly Grid stack = new Grid { VerticalAlignment = VerticalAlignment.Center }; // the pill on top of its layers
         readonly Border[] layers = new Border[2];
-        readonly Border mini = new Border { Width = PillH, Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed, RenderTransformOrigin = new Point(0.5, 0.5), Opacity = 0 };
+        readonly Border mini = new Border { Width = PillH, Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Margin = new Thickness(MenuBar.IslandGap, 0, 0, 0), VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed, RenderTransformOrigin = new Point(0.5, 0.5), Opacity = 0 };
         readonly Grid miniFace = new Grid();
         readonly Ring miniRing = new Ring { Width = PillH - 2 * Room, Height = PillH - 2 * Room };
         readonly TextBlock miniGlyph = new TextBlock { FontFamily = Dropdown.Icons, FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
@@ -53,7 +53,8 @@ namespace Glass
         readonly TextBlock text = new TextBlock { Visibility = Visibility.Collapsed, FontFamily = Theme.Text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 1), TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 230 };
         readonly Bars bars = new Bars(4) { Width = 16, Height = 12, Margin = new Thickness(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         readonly Border cover = new Border { Width = 18, Height = 18, CornerRadius = new CornerRadius(4.5), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed }; // the song's album art
-        readonly Border progress = new Border { Height = 2, CornerRadius = new CornerRadius(1), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 3) };
+        readonly Border progress = new Border { Height = 2, CornerRadius = new CornerRadius(1), VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 3), IsHitTestVisible = false };
+        readonly ScaleTransform progressScale = new ScaleTransform(0, 1);
         readonly SolidColorBrush fill = new SolidColorBrush(), miniFill = new SolidColorBrush(), layerFill = new SolidColorBrush(); // own brushes: a moment can tint them
         readonly ScaleTransform pillScale = new ScaleTransform(1, 1), miniScale = new ScaleTransform(1, 1);
         readonly TranslateTransform miniMove = new TranslateTransform(); // (iPhone style: the small pill pinches off the big one's side)
@@ -92,7 +93,7 @@ namespace Glass
         readonly SolidColorBrush ringBrush = new SolidColorBrush(Colors.Transparent), miniRingBrush = new SolidColorBrush(Colors.Transparent);
         Color ringTo, miniRingTo;
         bool urgent; // the glow breathes: timer done, battery at 5 % or less, a meeting starting now
-        readonly Border badge = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(3, 0, 3, 0), MinWidth = 12, Height = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 0, -8, 0), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        readonly Border badge = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(3, 0, 3, 0), MinWidth = 12, Height = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 3, 0), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
         readonly StackPanel fan = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed }; // the rest, fanned out from the bubble on hover
         bool timerDone, wasTimer, plugSeen; // the countdown ran out: it stays (shaken once, breathing) until tapped
         DateTime timerEnd = DateTime.MaxValue; // (when the running timer would end: told apart from Stop, which also ends it)
@@ -149,6 +150,7 @@ namespace Glass
             stack.RenderTransform = shake;
             var g = new Grid();
             g.Children.Add(row);
+            progress.RenderTransform = progressScale;
             g.Children.Add(progress);
             pill.Child = g;
             pill.Background = fill;
@@ -172,7 +174,6 @@ namespace Glass
             miniFace.Children.Add(miniRing); miniFace.Children.Add(miniGlyph); miniFace.Children.Add(miniArt);
             badge.Child = new TextBlock { FontFamily = Theme.Text, FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             badge.Background = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x3C));
-            miniFace.Children.Add(badge);
             mini.Child = miniFace;
             mini.Background = miniFill;
             var mt = new TransformGroup(); mt.Children.Add(miniScale); mt.Children.Add(miniMove);
@@ -180,11 +181,12 @@ namespace Glass
             Panel.SetZIndex(stack, 1); // (the small pill comes out from under the big one)
             miniGlyph.Foreground = miniTint; miniRing.Stroke = miniTint;
             var both = new StackPanel { Orientation = Orientation.Horizontal };
-            both.Children.Add(stack); both.Children.Add(mini); both.Children.Add(fan); both.Children.Add(privacy);
+            both.Children.Add(stack); both.Children.Add(mini); both.Children.Add(badge); both.Children.Add(fan); both.Children.Add(privacy);
             privacy.Children.Add(micDot); privacy.Children.Add(camDot);
             micDot.Fill = new SolidColorBrush(KOrange); camDot.Fill = new SolidColorBrush(KGreen);
             ToolTipService.SetInitialShowDelay(privacy, 150);
             Capsule.Child = both;
+            Capsule.RenderTransform = Side.RenderTransform = centreMove;
             Restyle();
             pill.MouseLeftButtonUp += (s, e) => { PressPill(false); e.Handled = true; if (DateTime.UtcNow >= alertUntil && !(order.Count > 0 && Tap(order[0]))) Open(order.Count > 0 ? order[0] : null, false); }; // (an alert has no card)
             pill.MouseLeftButtonDown += (s, e) => PressPill(true);
@@ -201,7 +203,7 @@ namespace Glass
             hoverWait.Tick += (s, e) =>
             {
                 hoverWait.Stop();
-                if (card != null || dropHint || order.Count == 0 || DateTime.UtcNow < alertUntil) return;
+                if ((card != null && !card.IsClosing) || dropHint || order.Count == 0 || DateTime.UtcNow < alertUntil) return;
                 if (hoverKind == "mini" && mini.IsMouseOver && order.Count > 1) Open(order[1], true);
                 else if (hoverKind == "front" && pill.IsMouseOver) Open(order[0], true);
             };
@@ -477,6 +479,7 @@ namespace Glass
             if (halo.Visibility == Visibility.Visible && halo.Size > 0) parts.Add(halo); // (the glow round the pill: the window is cut to it too)
             parts.Add(pill);
             if (mini.Visibility == Visibility.Visible) parts.Add(mini);
+            if (badge.Visibility == Visibility.Visible && badge.Opacity > 0) parts.Add(badge);
             if (fan.Visibility == Visibility.Visible) foreach (FrameworkElement f in fan.Children) parts.Add(f);
             if (privacy.Visibility == Visibility.Visible) parts.Add(privacy);
             for (int i = 0; i < Math.Max(0, shownLayers); i++) parts.Add(layers[i]);
@@ -679,9 +682,19 @@ namespace Glass
 
         // A banner dropping out of the island (iPhone style): the pill gives a small kick
         public bool CardOpen { get { return card != null; } }
+        internal bool KeepActivityForHud { get { return CardOpen || dropHint || order.Count > 0 || (Media.Has && Media.Playing) || Countdown.Running; } }
+        internal bool HudAlertActive { get { return DateTime.UtcNow < alertUntil; } }
+
+        internal void EndHudAlert()
+        {
+            if (alertUntil <= DateTime.UtcNow) return;
+            alertUntil = DateTime.MinValue;
+            Update();
+        }
+
         public void Nudge() { if (Capsule.Visibility == Visibility.Visible && !pulsing && !hiding) Bounce(pillScale, 1.06); }
 
-        // A system alert in the island (Hud.cs, iPhone style): glyph, label, level 0..1 (-1: none), red = the mic went
+        // A system alert in the island (Hud.cs): glyph, label, level 0..1 (-1: none), red = the mic went
         // off. False when the island isn't on screen (bar off or hidden, full screen, the card open): Hud shows its box.
         public bool Alert(string glyph, string label, double level, bool red)
         {
@@ -827,7 +840,7 @@ namespace Glass
                     }
                     // Simple (default): compact, the cover and the equaliser; the title opens out for ~3 s when a new song starts
                     // (peeking), and while the pointer is on the pill (or its card is open)
-                    bool open = peeking || pillHover || card != null;
+                    bool open = peeking || pillHover || (card != null && !card.IsClosing);
                     // one line, "Title · Artist" (two lines can't keep 4 px clear in a 28 px pill), trimmed with "…" (text MaxWidth)
                     string title = open ? Short(Media.Title ?? "", 28) : "", two = open && !string.IsNullOrEmpty(Media.Artist) ? title + "  \u00B7  " + Short(Media.Artist, 24) : title;
                     if (Islands && SongIcon() == "cover")
@@ -1043,7 +1056,8 @@ namespace Glass
             bars.Visibility = music && (!album || Islands) ? Visibility.Visible : Visibility.Collapsed;
             bool line = frac >= 0.02 && (!music || album); // (a line just begun was a stray dot)
             progress.Visibility = line ? Visibility.Visible : Visibility.Collapsed;
-            if (line) progress.Width = Math.Max(2, (pill.ActualWidth - 16) * Math.Max(0, Math.Min(1, frac)));
+            // The line stretches inside the measured content and only changes visually with the fraction.
+            if (line) progressScale.ScaleX = Math.Min(1, frac);
             if (Capsule.Visibility != Visibility.Visible || hiding)
             {
                 if (Capsule.Visibility != Visibility.Visible) { Capsule.Visibility = Visibility.Visible; Capsule.BeginAnimation(UIElement.OpacityProperty, null); Capsule.Opacity = 0; }
@@ -1175,7 +1189,7 @@ namespace Glass
             {
                 Color kc = KindColour(k);
                 var g = MiniGlyph(k);
-                var b = new Border { Width = PillH, Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Top, Cursor = Cursors.Hand,
+                var b = new Border { Width = PillH, Height = PillH, CornerRadius = new CornerRadius(PillH / 2), Margin = new Thickness(MenuBar.IslandGap, 0, 0, 0), VerticalAlignment = VerticalAlignment.Top, Cursor = Cursors.Hand,
                     Background = new SolidColorBrush(Mix(dark, kc, 0.2, c.A)), BorderBrush = new SolidColorBrush(kc), BorderThickness = new Thickness(1.5), RenderTransformOrigin = new Point(0.5, 0.5),
                     Child = new TextBlock { Text = g, FontFamily = g.Length > 0 && g[0] < '\uE000' ? Symbols : Dropdown.Icons, FontSize = 10.5, Foreground = new SolidColorBrush(kc), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
                 var sc = new ScaleTransform(0.4, 0.4); b.RenderTransform = sc;
@@ -1654,12 +1668,30 @@ namespace Glass
             Moving(240);
         }
 
-        // Width changes glide. The pill's right edge stays put (the small pill and the icons right of it don't move: it
-        // grows and shrinks to the left). FLIP: laid out once at the wider of the two widths; what shows is a rounded clip
+        // Width changes glide. FLIP: laid out once at the wider of the two widths; what shows is a rounded clip
         // gliding from the old width to the new, the content riding its left edge; laid out at the new width when it lands.
         // Per frame only the clips and a transform change: no layout pass
         readonly RectangleGeometry pillClip = new RectangleGeometry { RadiusX = PillH / 2, RadiusY = PillH / 2 };
         readonly TranslateTransform rowMove = new TranslateTransform();
+        readonly TranslateTransform centreMove = new TranslateTransform();
+        internal double HiddenWidth { get { return pill.Clip == pillClip ? pillClip.Rect.X : 0; } }
+        internal void FitLabel(double spare)
+        {
+            if (pill.Clip != null) return;
+            // Reserve the label's margin while compact, before GrowTo measures a new song.
+            double current = text.Visibility == Visibility.Visible ? text.ActualWidth : -text.Margin.Left - text.Margin.Right;
+            text.MaxWidth = Math.Min(230, Math.Max(0, Math.Floor(current + spare)));
+        }
+        void ClipWidth(double x, double w)
+        {
+            // The islands group is centered. Compensate for the hidden left part of its wide layout
+            // so the pill and its neighbours arrive exactly where the final layout will place them.
+            centreMove.X = Islands ? -x / 2 : 0;
+            pillClip.Rect = new Rect(x, 0, w, PillH);
+            if (Islands && MenuBar.Current != null) MenuBar.Current.AlignMiddle(x);
+            if (halo.Size > 0) halo.Span(x, w);
+            for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(x, PillH - 1.5, Math.Max(0, w - 14 * (i + 1)), 1.5);
+        }
         int grows;
         // soft: the song's title opening (~280 ms ease-out, the title fading and sliding in); fromW: the width it shows now (-1: its own)
         void GrowTo(Action change, bool soft = false, double fromW = -1)
@@ -1679,6 +1711,8 @@ namespace Glass
             pill.Width = wide;
             pill.Clip = pillClip;
             pill.Child.RenderTransform = rowMove;
+            rowMove.X = wide - from;
+            ClipWidth(rowMove.X, from);
             int n = grows;
             TimeSpan? began = null;
             EventHandler frame = null;
@@ -1688,10 +1722,8 @@ namespace Glass
                 TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
                 if (!began.HasValue) began = now;
                 double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms), w = Math.Max(0, from + (to - from) * ease.Ease(t)), x = wide - w;
-                pillClip.Rect = new Rect(x, 0, w, PillH);
+                ClipWidth(x, w);
                 rowMove.X = x;
-                if (halo.Size > 0) halo.Span(x, w);
-                for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(x, PillH - 1.5, Math.Max(0, w - 14 * (i + 1)), 1.5); // (the plates under it follow)
                 if (t < 1) return;
                 CompositionTarget.Rendering -= frame;
                 EndGrow();
@@ -1714,16 +1746,20 @@ namespace Glass
         // the cover rides the clip's left edge over where the title was; laid out without it once it lands
         bool shutting;
         readonly TranslateTransform leadMove = new TranslateTransform();
+        double TitleWidth { get { return text.ActualWidth + text.Margin.Left + text.Margin.Right; } }
         void ShutTitle()
         {
             double ms = Motion.T("island", 280).TotalMilliseconds;
-            double from = pill.ActualWidth, to = from - text.ActualWidth - text.Margin.Left - text.Margin.Right;
-            if (ms <= 0 || from <= 0 || Capsule.Visibility != Visibility.Visible) { Label("", null); return; }
+            double wide = pill.ActualWidth, to = wide - TitleWidth;
+            double from = pill.Clip == pillClip ? pillClip.Rect.Width : wide;
             EndGrow();
+            if (ms <= 0 || from <= 0 || Capsule.Visibility != Visibility.Visible) { Label("", null); return; }
             shutting = true;
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            pill.Width = from;
+            pill.Width = wide;
             pill.Clip = pillClip;
+            leadMove.X = wide - from;
+            ClipWidth(leadMove.X, from);
             cover.RenderTransform = leadMove; iconBox.RenderTransform = leadMove;
             if (row.Children.IndexOf(bars) < row.Children.IndexOf(iconBox)) bars.RenderTransform = leadMove; // (Song pill icon = eq: the bars lead, the clip cut them)
             TitleFade(false, ms);
@@ -1735,11 +1771,9 @@ namespace Glass
                 if (n != grows) { CompositionTarget.Rendering -= frame; return; } // (another change took over: it put things back)
                 TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
                 if (!began.HasValue) began = now;
-                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms), w = Math.Max(0, from + (to - from) * ease.Ease(t)), x = from - w;
-                pillClip.Rect = new Rect(x, 0, w, PillH);
+                double t = Math.Min(1, (now - began.Value).TotalMilliseconds / ms), w = Math.Max(0, from + (to - from) * ease.Ease(t)), x = wide - w;
+                ClipWidth(x, w);
                 leadMove.X = x;
-                if (halo.Size > 0) halo.Span(x, w);
-                for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(x, PillH - 1.5, Math.Max(0, w - 14 * (i + 1)), 1.5);
                 if (t < 1) return;
                 CompositionTarget.Rendering -= frame;
                 Unshut();
@@ -1768,6 +1802,7 @@ namespace Glass
             pill.Width = double.NaN;
             pill.Clip = null;
             rowMove.X = 0;
+            centreMove.X = 0;
             halo.Span(0, -1);
             for (int i = 0; i < layers.Length; i++) ((RectangleGeometry)layers[i].Clip).Rect = new Rect(0, PillH - 1.5, 10000, 1.5);
         }
@@ -1803,6 +1838,7 @@ namespace Glass
         {
             if (card != null)
             {
+                if (card.IsClosing) { card.Reopen(kind, hover); return; }
                 if (!hover && card.Hovering) { card.Pin(); return; }
                 if (!hover) card.Collapse();
                 return;
@@ -1821,7 +1857,37 @@ namespace Glass
 
         public void OpenForShot(string kind) { if (card != null) card.Close(); if (kind != null) Event(kind); Open(); } // --shot
 
+        // --perf: use the real hover card, including its mouse-away timer, without moving the pointer.
+        internal bool OpenMusicHoverForPerf()
+        {
+            if (card != null || shownFront != "music" || pillHover || peeking) return false;
+            Open("music", true);
+            Update();
+            return card != null && card.Hovering;
+        }
+
         public Rect Rect() { return ScreenRect(pill); }
+        internal Rect VisiblePill()
+        {
+            Rect r = Rect();
+            return pill.Clip == pillClip ? new Rect(r.Left + pillClip.Rect.X, r.Top, pillClip.Rect.Width, r.Height) : r;
+        }
+
+        internal Rect ReturnPill(string kind)
+        {
+            if (kind == shownMini && mini.IsVisible) return MiniRect();
+            Rect r = Rect();
+            if (kind != "music" || shownFront != kind || peeking || pillHover || !Islands ||
+                MenuBar.Look == "album" || Settings.Get("island_song_details", "simple") == "full" ||
+                text.Visibility != Visibility.Visible || text.ActualWidth <= 0) return r;
+            // Land the card directly on the idle cover and equalizer. Keep the visible title's
+            // own glide in flight while the card closes, even between the bar's 250 ms ticks.
+            double removed = TitleWidth;
+            double left = r.Left - centreMove.X + removed / 2;
+            if (MenuBar.Current != null) left += MenuBar.Current.MiddleOffset(removed) - MenuBar.Current.MiddleOffset(HiddenWidth);
+            if (!shutting) ShutTitle();
+            return new Rect(left, r.Top, Math.Max(1, r.Width - removed), r.Height);
+        }
         public Rect MiniRect() { return mini.IsVisible ? ScreenRect(mini) : System.Windows.Rect.Empty; }
 
         static Rect ScreenRect(FrameworkElement e)
@@ -1842,8 +1908,6 @@ namespace Glass
 
         // The mouse is over the pills (the card stays open while it's there)
         public bool MouseOverPills() { return Capsule.IsMouseOver; }
-
-        public void CapsuleBack() { GlassWindow.Fade(Capsule, 1, 160); }
 
         // ---------------------------------------------------------- shelf: files dropped on the menu bar
 
@@ -1989,6 +2053,10 @@ namespace Glass
         double radius, radiusFrom, radiusTo;
         TimeSpan began; bool fresh, morphSmooth; int fadeMode; double morphDur = 1; static readonly Spring MorphSpring = new Spring(); // the morph: its start (frame clock), timed from the first frame, how the content fades
         bool closing, morphing;
+        bool closed;
+        Action menuReturn;
+        internal bool IsClosing { get { return closing; } }
+        double resumeOpacity, resumeContent;
         readonly Grid content = new Grid();
         readonly DispatcherTimer live = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         Action refresh = () => { };
@@ -2038,21 +2106,22 @@ namespace Glass
             Loaded += (s, e) => Begin(Target(), Corner, 1); // (the base class read the backdrop first: nothing re-reads it while it moves)
             Deactivated += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (closing || closed) return;
                 if (!GlassMenu.IsOpen) { Collapse(); return; }
                 // Its own right-click menu took the focus: stay open; when that menu closes, take it back (or close if
                 // you clicked away into another app)
-                Action back = null;
-                back = () =>
+                if (menuReturn != null) return;
+                menuReturn = () =>
                 {
-                    GlassMenu.MenuClosed -= back;
+                    StopMenuReturn();
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        if (closing) return;
+                        if (closing || closed) return;
                         int pid; Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out pid);
                         if (pid == Native.Pid) Activate(); else Collapse();
                     }), DispatcherPriority.Input);
                 };
-                GlassMenu.MenuClosed += back;
+                GlassMenu.MenuClosed += menuReturn;
             }), DispatcherPriority.Input);
             KeyDown += (s, e) => { if (e.Key == Key.Escape) Collapse(); };
             MouseWheel += (s, e) => bar.CapsuleWheel(e.Delta);
@@ -2066,7 +2135,7 @@ namespace Glass
                 Rect t = Target();
                 if (!morphing && Math.Abs(t.Height - target.Height) > 6) { Fit(t.Bottom); Begin(t, Corner); }
             };
-            Closed += (s, e) => { live.Stop(); away.Stop(); CompositionTarget.Rendering -= Frame; };
+            Closed += (s, e) => { closed = true; StopMenuReturn(); live.Stop(); away.Stop(); CompositionTarget.Rendering -= Frame; };
             IsVisibleChanged += (s, e) => { if (IsVisible && !closing) live.Start(); else live.Stop(); }; // (hidden: nothing ticks)
             ContentRendered += (s, e) => { if (Hovering) away.Start(); else TakeKeyboard(); };
             // A hover card closes once the mouse has been off both the card and the pills for ~0.35 s
@@ -2082,6 +2151,13 @@ namespace Glass
             };
         }
 
+        void StopMenuReturn()
+        {
+            if (menuReturn == null) return;
+            GlassMenu.MenuClosed -= menuReturn;
+            menuReturn = null;
+        }
+
         void TakeKeyboard()
         {
             Native.TakeForeground(Handle); // Alt tap: Glass may take the foreground (for Esc and click-away)
@@ -2095,6 +2171,20 @@ namespace Glass
             Hovering = false;
             away.Stop();
             TakeKeyboard();
+        }
+
+        internal void Reopen(string kind, bool hover)
+        {
+            if (!closing || kind != kindShown) return;
+            closing = false;
+            Hovering = hover;
+            outside = 0;
+            away.Stop();
+            if (hover) away.Start(); else TakeKeyboard();
+            live.Start();
+            resumeOpacity = Opacity;
+            resumeContent = content.Opacity;
+            Begin(Target(), Corner, 3);
         }
 
         protected override Rect HitArea { get { return shape; } }
@@ -2193,7 +2283,7 @@ namespace Glass
 
         // ---------------------------------------------------------- the morph: one spring for size, place and corners
 
-        // fade: 0 a resize (the content stays), 1 opening (fades in once half open), 2 another activity (fades in at once)
+        // fade: 0 resize, 1 opening, 2 another activity, 3 reverse a close from the current shape and opacity
         void Begin(Rect to, double r, int fade = 0)
         {
             start = shape; target = to; radiusFrom = radius; radiusTo = r;
@@ -2212,10 +2302,9 @@ namespace Glass
             if (closing) return;
             closing = true;
             live.Stop();
-            // back into the pill where it is now (its label may have grown since the card opened)
-            Rect c = bar.Rect(), m = bar.MiniRect();
-            double was = from.Left + Left + Shadow; // (opened from the small pill: back into that one)
-            if (m.Width > 0 && Math.Abs(m.Left - was) < Math.Abs(c.Left - was)) c = m;
+            resumeOpacity = Opacity;
+            resumeContent = content.Opacity;
+            Rect c = bar.ReturnPill(kindShown);
             if (c.Width > 0) from = new Rect(c.Left - Left - Shadow, c.Top - Top - Shadow, c.Width, c.Height);
             Begin(from, from.Height / 2);
         }
@@ -2230,17 +2319,31 @@ namespace Glass
             shape = new Rect(Lerp(start.Left, target.Left, p), Lerp(start.Top, target.Top, p), Math.Max(1, Lerp(start.Width, target.Width, p)), Math.Max(1, Lerp(start.Height, target.Height, p)));
             radius = Lerp(radiusFrom, radiusTo, Math.Min(1, p));
             PlaceGlassAt(shape, radius, t >= 1);
-            ClipContent(new Rect(shape.Left - target.Left, shape.Top - target.Top, shape.Width, shape.Height), radius);
-            content.Margin = new Thickness(target.Left, target.Top, 0, 0);
+            // When closing, clip the content where it was drawn. Moving it to the destination
+            // immediately would flash a displaced copy of the artwork on the first frame.
+            if (!closing) content.Margin = new Thickness(target.Left, target.Top, 0, 0);
+            ClipContent(new Rect(shape.Left - content.Margin.Left, shape.Top - content.Margin.Top, shape.Width, shape.Height), radius);
             // Content: fades in once the card is half open; out quickly when closing
-            if (closing) { content.Opacity = Math.Max(0, 1 - t * 2.5); Opacity = Math.Min(1, (1 - t) * 3); } // (the glass fades as it lands: no pop)
+            if (closing)
+            {
+                content.Opacity = resumeContent * Math.Max(0, 1 - t * 2.5);
+                // The cubic close is already 96% of the way home at two thirds of its duration.
+                // Fade the player by distance so an empty second pill never sits over the cover.
+                Opacity = resumeOpacity * Math.Min(1, (1 - (kindShown == "music" ? p : t)) * 3);
+            }
             else if (fadeMode == 1) content.Opacity = Math.Max(0, Math.Min(1, (t - 0.25) / 0.45));
             else if (fadeMode == 2) content.Opacity = Math.Min(1, t / 0.3);
+            else if (fadeMode == 3)
+            {
+                double blend = Math.Min(1, t / 0.45);
+                Opacity = Lerp(resumeOpacity, 1, blend);
+                content.Opacity = Lerp(resumeContent, 1, blend);
+            }
             if (t < 1) return;
             CompositionTarget.Rendering -= Frame;
             morphing = false;
             if (!closing) Fit(target.Bottom); // a card that shrank: the window follows
-            if (closing) { bar.CapsuleBack(); Close(); }
+            if (closing) Close();
         }
 
         static double Lerp(double a, double b, double t) { return a + (b - a) * t; }

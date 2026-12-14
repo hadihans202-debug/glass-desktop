@@ -372,6 +372,11 @@ namespace Glass
             ModifierKeys mods = Keyboard.Modifiers;
             bool ctrl = (mods & ModifierKeys.Control) != 0, shift = (mods & ModifierKeys.Shift) != 0;
             if (e.Key == Key.Escape) { HideAnimated(); e.Handled = true; }
+            else if (e.Key == Key.P && ctrl && shift && hits.Count > 0 && !typing.IsEnabled)
+            {
+                ToggleFavorite(hits[selected]);
+                e.Handled = true;
+            }
             else if (e.Key == Key.Tab) { SetChip(chip + (shift ? -1 : 1)); e.Handled = true; }
             else if (e.Key == Key.Down && hits.Count > 0) { browsing = true; Select((selected + 1) % hits.Count, true, true); e.Handled = true; }
             else if (e.Key == Key.Up && hits.Count > 0) { browsing = true; Select((selected - 1 + hits.Count) % hits.Count, true, true); e.Handled = true; }
@@ -419,7 +424,7 @@ namespace Glass
             int id = ++searchId;
             noFilter = false;
             pending = false;
-            if (q.Length == 0) { Set(new List<Hit>()); return; } // (the bar alone: no list, no preview)
+            if (q.Length == 0) { Set(FavoriteHits()); return; }
             if (Actions.WantsClipboard(q))
             {
                 Set(new List<Hit>());
@@ -504,6 +509,55 @@ namespace Glass
 
         void Set(List<Hit> list) { raw = list; Rebuild(); }
 
+        static List<string> FavoriteKeys()
+        {
+            return Settings.Get("spotlight_favorites", "").Split(';').Where(x => x.Length > 0).Take(3).ToList();
+        }
+
+        static string FavoriteKey(Hit hit)
+        {
+            if (hit.App != null) return "app:" + hit.App.Id;
+            return hit.Detail == "Command" ? "cmd:" + hit.Name : null;
+        }
+
+        static string EncodeFavorite(string key) { return Uri.EscapeDataString(key); }
+
+        static List<Hit> FavoriteHits()
+        {
+            var hits = new List<Hit>();
+            foreach (string saved in FavoriteKeys())
+            {
+                string key = Uri.UnescapeDataString(saved);
+                if (key.StartsWith("app:", StringComparison.Ordinal))
+                {
+                    var app = Catalog.Apps.FirstOrDefault(a => "app:" + a.Id == key);
+                    if (app != null) hits.Add(new Hit { Name = app.Name, Detail = "App", App = app, Icon = app.Parsing });
+                }
+                else if (key.StartsWith("cmd:", StringComparison.Ordinal))
+                {
+                    var hit = Actions.Matches(key.Substring(4)).FirstOrDefault(h => FavoriteKey(h) == key);
+                    if (hit != null) hits.Add(hit);
+                }
+            }
+            return hits;
+        }
+
+        void ToggleFavorite(Hit hit)
+        {
+            string id = FavoriteKey(hit);
+            if (id == null) return;
+            string key = EncodeFavorite(id);
+            var keys = FavoriteKeys();
+            if (!keys.Remove(key))
+            {
+                keys.Insert(0, key);
+                if (keys.Count > 3) keys.RemoveAt(3);
+            }
+            Settings.Set("spotlight_favorites", string.Join(";", keys));
+            if (box.Text.Length == 0) Run("");
+            else BuildPane(hit, detail, false);
+        }
+
         // The list on screen: the Top hit, then the rest under Apps / Files / Settings / More (nothing while the box is empty: the glass is just the search bar).
         // Built once at its final layout; what is new fades and rises in (all of it, staggered, when the chip changed or the list was empty);
         // the glass then grows or shrinks to fit (GrowTo)
@@ -518,13 +572,19 @@ namespace Glass
             rows.Clear();
             results.Children.Clear();
             childKeys = new List<string>();
-            if (chip == 0 && !noFilter && list.Count > 0)
+            bool favorites = box.Text.Length == 0;
+            if (favorites && list.Count > 0)
+            {
+                Header("Favorites");
+                foreach (Hit hit in list) AddRow(hit, false);
+            }
+            else if (chip == 0 && !noFilter && list.Count > 0)
             {
                 Header("Top hit");
                 AddRow(list[0], true);
                 list.RemoveAt(0);
             }
-            foreach (string g in noFilter ? new[] { "" } : Groups)
+            foreach (string g in favorites ? new string[0] : noFilter ? new[] { "" } : Groups)
             {
                 List<Hit> members = noFilter ? list : list.Where(h => GroupOf(h) == g).ToList();
                 if (members.Count == 0) continue;
@@ -862,6 +922,15 @@ namespace Glass
                 r.MouseLeave += (s, e) => r.Background = Brushes.Transparent;
                 r.MouseLeftButtonUp += (s, e) => { HideAnimated(); act.Run(); e.Handled = true; };
                 acts.Children.Add(r);
+            }
+            string favorite = FavoriteKey(h);
+            if (favorite != null)
+            {
+                bool pinned = FavoriteKeys().Contains(EncodeFavorite(favorite));
+                var pin = new Button { Content = pinned ? "Remove favorite" : "Pin to favorites", Margin = new Thickness(0, 4, 0, 0), Padding = new Thickness(8, 4, 8, 4), HorizontalAlignment = HorizontalAlignment.Left };
+                pin.Click += (s, e) => ToggleFavorite(h);
+                pin.ToolTip = "Ctrl+Shift+P";
+                acts.Children.Add(pin);
             }
             sp.Children.Add(acts);
             pane.Child = sp;

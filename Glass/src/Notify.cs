@@ -22,6 +22,9 @@ namespace Glass
         public uint Id;
         public string App, Aumid, Title, Body;
         public DateTime When;
+        public DateTime Received;
+        public string Delivery;
+        public bool DuringGame, CatchUpUnread;
     }
 
     public static class Notify
@@ -31,6 +34,59 @@ namespace Glass
         static System.Threading.Timer probe; // kept alive
         public static List<Note> Current = new List<Note>(); // newest first
         public static event Action Changed; // the list changed (the dock's red dots)
+        internal static int CatchUpCount { get; private set; }
+        static readonly Dictionary<string, long> later = new Dictionary<string, long>(StringComparer.Ordinal);
+        static string ReminderId(Note note) { return note.Id + ":" + note.When.ToUniversalTime().Ticks; }
+
+        static void LoadReminders()
+        {
+            foreach (string item in Settings.Get("notification_reminders", "").Split(';').Take(16))
+            {
+                int at = item.LastIndexOf('=');
+                long due;
+                if (at > 0 && long.TryParse(item.Substring(at + 1), out due) && due != 0 && due >= -DateTime.MaxValue.Ticks && due <= DateTime.MaxValue.Ticks)
+                    later[item.Substring(0, at)] = due;
+            }
+        }
+
+        static void SaveReminders()
+        {
+            Settings.Set("notification_reminders", string.Join(";", later.Select(x => x.Key + "=" + x.Value)));
+        }
+
+        static void Remind(Note note, DateTime? when)
+        {
+            string id = ReminderId(note);
+            if (!when.HasValue) later.Remove(id);
+            else
+            {
+                if (later.Count >= 16 && !later.ContainsKey(id)) return;
+                later[id] = when.Value.ToUniversalTime().Ticks;
+            }
+            SaveReminders();
+            if (hookedCenter != null) hookedCenter.Rebuild();
+        }
+
+        static void RemindersDue()
+        {
+            if (later.Count == 0) return;
+            long now = DateTime.UtcNow.Ticks;
+            bool changed = false;
+            foreach (Note note in Current)
+            {
+                string key = ReminderId(note);
+                long due;
+                if (!later.TryGetValue(key, out due) || due < 0 || due > now) continue;
+                // A negative due time marks a reminder already presented this run.
+                later[key] = -due;
+                changed = true;
+                if (!Dnd && Focus.Held() == null && Focus.GameHold() == null && !IsPaused(note))
+                    Banner.Pop(note);
+            }
+            foreach (string key in later.Where(x => Math.Abs(x.Value) < now - TimeSpan.TicksPerDay).Select(x => x.Key).ToList())
+                changed |= later.Remove(key);
+            if (changed) SaveReminders();
+        }
         static void Tell() { if (Changed != null) Changed(); }
         const string SettingsKey = @"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
 
@@ -38,6 +94,7 @@ namespace Glass
 
         public static void Start()
         {
+            LoadReminders();
             Toasts.Index();
             Banner.WatchProgress();
             try
@@ -70,7 +127,7 @@ namespace Glass
                         if (!first) App.Wpf.Dispatcher.BeginInvoke(new Action(() => { if (newer) retries = 10; if (!soon.IsEnabled) soon.Start(); })); // (a removal: one read)
                     }, null, 300, 300);
                     var t = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(30) }; // safety net (dismissals made elsewhere, an unreadable file)
-                    t.Tick += (s, e) => Poll();
+                    t.Tick += (s, e) => { Poll(); RemindersDue(); };
                     t.Start();
                 });
             }
@@ -149,7 +206,28 @@ namespace Glass
             known = still;
             Banner.Gone(still); // a call or alarm answered elsewhere: its banner goes too
             notes = notes.OrderByDescending(x => x.When).ToList();
-            var fresh = history.Fresh(notes, DateTime.UtcNow);
+            DateTime received = DateTime.Now;
+            var fresh = history.Fresh(notes, received.ToUniversalTime());
+            foreach (Note note in notes)
+                if (note.Received == default(DateTime)) note.Received = received;
+            var banners = new List<Note>();
+            if (fresh.Count > 0)
+            {
+                bool game = Focus.GameHold() != null;
+                Focus.Count(fresh);
+                string held = Focus.Held();
+                foreach (Note note in fresh)
+                {
+                    note.DuringGame = note.CatchUpUnread = game;
+                    if (game) note.Delivery = "Game in fullscreen";
+                    else if (IsPaused(note)) note.Delivery = "App banners paused";
+                    else if (held != null || !Focus.Allows(note)) note.Delivery = "Focus";
+                    else if (SystemToast(note.Aumid)) note.Delivery = "Handled by Windows";
+                    else if (banners.Count < 3) { note.Delivery = "Shown as a Glass banner"; banners.Add(note); }
+                    else note.Delivery = "Kept in Notification Center";
+                }
+            }
+            CatchUpCount = notes.Count(note => note.CatchUpUnread);
             if (!Current.SequenceEqual(notes))
             {
                 Current = notes;
@@ -162,9 +240,7 @@ namespace Glass
             }
             retries = 0;
             WindowsBanners(false, fresh.Select(x => x.Aumid).Where(id => !string.IsNullOrEmpty(id)).Distinct(StringComparer.OrdinalIgnoreCase));
-            Focus.Count(fresh);
-            if (Focus.Held() == null)
-                foreach (Note x in fresh.Where(x => Focus.Allows(x) && !SystemToast(x.Aumid)).Take(3).Reverse()) Banner.Pop(x); // Focus / Do Not Disturb decide; Windows shows its own prompts
+            for (int i = banners.Count - 1; i >= 0; i--) Banner.Pop(banners[i]);
         }
 
         sealed class History
@@ -376,6 +452,80 @@ namespace Glass
 
         static string GroupKey(Note x) { return x.Aumid ?? x.App; }
         static bool Today(Note x) { return x.When.Date == DateTime.Today; }
+        static string PauseKey(Note x)
+        {
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+                return "notify_pause_" + BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(GroupKey(x) ?? ""))).Replace("-", "");
+        }
+
+        static DateTime ActivePause(string stored, DateTime now)
+        {
+            long ticks;
+            return long.TryParse(stored, out ticks) && ticks > now.Ticks && ticks <= DateTime.MaxValue.Ticks
+                ? new DateTime(ticks, DateTimeKind.Utc) : DateTime.MinValue;
+        }
+
+        static DateTime PausedUntil(Note x, DateTime now)
+        {
+            return ActivePause(Settings.Get(PauseKey(x), ""), now);
+        }
+        internal static bool IsPaused(Note x) { return PausedUntil(x, DateTime.UtcNow) != DateTime.MinValue; }
+
+        static DateTime PauseEnd(DateTime now, int minutes)
+        {
+            return minutes == 0 ? now.Date.AddDays(1).AddHours(8) : now.AddMinutes(minutes);
+        }
+
+        internal static string PauseCheck()
+        {
+            var note = new Note { Aumid = "Glass.Pause.Check" };
+            var other = new Note { Aumid = "Glass.Pause.Other" };
+            var now = new DateTime(2026, 12, 13, 19, 0, 0);
+            var until = PauseEnd(now, 30).ToUniversalTime();
+            string stored = until.Ticks.ToString();
+            bool ok = PauseKey(note) != PauseKey(other) &&
+                ActivePause(stored, until.AddSeconds(-1)) == until &&
+                ActivePause(stored, until) == DateTime.MinValue &&
+                ActivePause("9223372036854775807", until) == DateTime.MinValue &&
+                PauseEnd(now, 0) == now.Date.AddDays(1).AddHours(8);
+            return (ok ? "PASS" : "FAIL") + " notification pause: per-app delivery and expiry";
+        }
+
+        static FrameworkElement PauseOptions(Note note, Action update)
+        {
+            var choices = new WrapPanel { Margin = new Thickness(12, 3, 12, 5) };
+            DateTime end = PausedUntil(note, DateTime.UtcNow);
+            string key = PauseKey(note);
+            if (end != DateTime.MinValue)
+            {
+                var text = end.ToLocalTime();
+                string label = text.Date == DateTime.Today ? text.ToString("t") : text.ToString("ddd t");
+                choices.Children.Add(Chip(null, "Paused until " + label + " · Resume", true, () =>
+                {
+                    Settings.Clear(key);
+                    update();
+                }));
+                return choices;
+            }
+            var more = Chip(null, "Pause banners…", false, () =>
+            {
+                choices.Children.Clear();
+                foreach (var item in new[] { Tuple.Create("30 min", 30), Tuple.Create("1 hour", 60), Tuple.Create("Until tomorrow", 0) })
+                {
+                    var choice = item;
+                    choices.Children.Add(Chip(null, choice.Item1, false, () =>
+                    {
+                        Settings.Set(key, PauseEnd(DateTime.Now, choice.Item2).ToUniversalTime().Ticks.ToString());
+                        Banner.HideApp(GroupKey(note));
+                        update();
+                    }));
+                }
+                choices.Children.Add(Chip(null, "Cancel", false, update));
+            });
+            choices.Children.Add(more);
+            return choices;
+        }
+
         static string DeckKey(Note x) { return GroupKey(x) + (Today(x) ? "|today" : "|earlier"); } // (an app can have a deck in both)
 
         // Per app and day bucket (Today first), the deck with the newest notification first, newest first inside each
@@ -401,6 +551,12 @@ namespace Glass
         internal static long BuildMs; // (perf check: how long the last fill took)
         public static void Center(Dropdown d)
         {
+            if (CatchUpCount > 0)
+            {
+                foreach (Note note in Current) note.CatchUpUnread = false;
+                CatchUpCount = 0;
+                Tell();
+            }
             var t = System.Diagnostics.Stopwatch.StartNew();
             Center(d, d.Body, d.Rebuild, d.Fit);
             BuildMs = t.ElapsedMilliseconds;
@@ -428,7 +584,24 @@ namespace Glass
             if (Current.Count == 0) body.Children.Add(Keyed(Dropdown.Info("No notifications"), "empty"));
             string held = Focus.Held();
             if (held != null) body.Children.Add(Keyed(Dropdown.Info("Banners paused: " + held), "held"));
-            var groups = Groups(Current);
+            if (later.Count > 0)
+            {
+                var saved = Current.Where(note => later.ContainsKey(ReminderId(note))).OrderBy(note => Math.Abs(later[ReminderId(note)])).ToList();
+                if (saved.Count > 0) body.Children.Add(Dropdown.Section("Later"));
+                foreach (Note note in saved)
+                {
+                    long due = later[ReminderId(note)];
+                    string label = due < 0 ? "Ready" : new DateTime(due, DateTimeKind.Utc).ToLocalTime().ToString("g");
+                    body.Children.Add(Dropdown.Row(null, note.App, label, false, () => { Dropdown.CloseAll(); Open(note); }));
+                }
+            }
+            var gameGroups = Groups(Current.Where(note => note.DuringGame));
+            if (gameGroups.Count > 0)
+            {
+                body.Children.Add(Keyed(Dropdown.Section("While you were playing"), "game"));
+                foreach (List<Note> game in gameGroups.Take(Page)) body.Children.Add(Group(game, rebuild, fit, "game:"));
+            }
+            var groups = Groups(Current.Where(note => !note.DuringGame).Concat(gameGroups.Skip(Page).SelectMany(game => game)));
             body.Children.Add(list);
             Action<int> page = null;
             page = start =>
@@ -515,9 +688,9 @@ namespace Glass
         }
 
         // One app's deck. Opening/closing it refills only its own panel (no full rebuild, the scroll stays)
-        static FrameworkElement Group(List<Note> g, Action rebuild, Action fit)
+        static FrameworkElement Group(List<Note> g, Action rebuild, Action fit, string prefix = "")
         {
-            string key = DeckKey(g[0]);
+            string key = prefix + DeckKey(g[0]);
             var box = Keyed(new StackPanel { Background = Brushes.Transparent }, key);
             Border hoverClear = null; // a closed deck's x (clears the app's), shown while the mouse is on the deck
             box.MouseEnter += (s, e) => { if (hoverClear != null) hoverClear.Opacity = 1; };
@@ -565,7 +738,8 @@ namespace Glass
                 hoverClear = null;
                 int shown;
                 Func<Note, Action> dismiss = n => () => { Border c = null; c = box.Children.OfType<Border>().FirstOrDefault(x => x.Tag == n); Out(c ?? (UIElement)box, () => Remove(n), rebuild); };
-                if (g.Count == 1) { box.Children.Add(CenterCard(g[0], null, dismiss(g[0]))); return; }
+                var pause = PauseOptions(g[0], () => { fill(); Relayout(); fit(); });
+                if (g.Count == 1) { box.Children.Add(CenterCard(g[0], null, dismiss(g[0]))); box.Children.Add(pause); return; }
                 if (!opened.TryGetValue(key, out shown))
                 {
                     // Closed deck: a click anywhere on it fans it out; the card's x dismisses the top one, the small x the app's
@@ -588,6 +762,7 @@ namespace Glass
                     foot.MouseLeftButtonUp += (s, e) => show(Page);
                     box.Children.Add(foot);
                     hoverClear = x;
+                    box.Children.Add(pause);
                     return;
                 }
                 // Fanned out: header (app icon and name, "Show less", x), then its cards, a gap before the next app
@@ -607,6 +782,7 @@ namespace Glass
                 box.Children.Add(head);
                 foreach (Note n in g.Take(shown)) box.Children.Add(CenterCard(n, null, dismiss(n)));
                 if (g.Count > shown) box.Children.Add(Dropdown.Row(null, "Show more", (g.Count - shown) + " more", false, () => apply(shown + Page)));
+                box.Children.Add(pause);
             };
             fill();
             return box;
@@ -619,6 +795,33 @@ namespace Glass
             card.Margin = new Thickness(4, 2, 4, 4);
             card.Tag = x; // (its x slides this card out: see Group)
             card.Background = Theme.Fill;
+            var menu = new ContextMenu();
+            card.ContextMenu = menu;
+            menu.Opened += (s, e) =>
+            {
+                menu.Items.Clear();
+                long due;
+                bool scheduled = later.TryGetValue(ReminderId(x), out due);
+                var reminder = new MenuItem { Header = scheduled ? "Change reminder" : "Remind me", IsEnabled = scheduled || later.Count < 16 };
+                foreach (var option in new[] { new { Label = "In 30 minutes", When = DateTime.Now.AddMinutes(30) }, new { Label = "Tomorrow at 9 AM", When = DateTime.Today.AddDays(1).AddHours(9) } })
+                {
+                    var item = new MenuItem { Header = option.Label };
+                    item.Click += (sender, args) => Remind(x, option.When);
+                    reminder.Items.Add(item);
+                }
+                menu.Items.Add(reminder);
+                if (scheduled)
+                {
+                    var cancel = new MenuItem { Header = "Remove reminder" };
+                    cancel.Click += (sender, args) => Remind(x, null);
+                    menu.Items.Add(cancel);
+                }
+                menu.Items.Add(new Separator());
+                menu.Items.Add(new MenuItem { Header = "Windows created it at " + x.When.ToString("T"), IsEnabled = false });
+                if (x.Received != default(DateTime))
+                    menu.Items.Add(new MenuItem { Header = "Glass received it at " + x.Received.ToString("T"), IsEnabled = false });
+                if (x.Delivery != null) menu.Items.Add(new MenuItem { Header = x.Delivery, IsEnabled = false });
+            };
             return card;
         }
 
@@ -694,7 +897,7 @@ namespace Glass
 
         public static void Pop(Note x)
         {
-            if (Glass.Focus.GameHold() != null) return;
+            if (Glass.Focus.GameHold() != null || Notify.IsPaused(x)) return;
             Banner same = shown.Find(y => !y.closing && y.from == (x.Aumid ?? x.App));
             if (same != null && !same.typing) { shown.Remove(same); shown.Add(same); same.Add(x); return; }
             Banner oldest;
@@ -704,6 +907,12 @@ namespace Glass
             b.Show();
             Restack();
             if (b.centred && NowBar.Current != null) NowBar.Current.Nudge(); // (it drops out of the island)
+        }
+
+        internal static void HideApp(string app)
+        {
+            foreach (Banner banner in shown.ToArray())
+                if (banner.from == app && !banner.typing) banner.Dismiss();
         }
 
         // Sticky banners (calls, alarms) whose notification Windows no longer lists
@@ -1069,14 +1278,18 @@ namespace Glass
             var icon = new Grid { Width = 34, Height = 34, Margin = new Thickness(0, 2, 12, 0), VerticalAlignment = VerticalAlignment.Top };
             icon.Children.Add(app);
             // The sender's photo (when the notification has one) replaces the app icon, which moves to a small badge
-            Photos.For(x, photo =>
+            var iconRef = new WeakReference(icon);
+            if (x.Id != 0) Photos.For(x, photo =>
             {
-                icon.Children.Clear();
-                icon.Children.Add(new System.Windows.Shapes.Ellipse { Fill = new ImageBrush(photo) { Stretch = Stretch.UniformToFill } });
-                var badge = new Image { Source = app.Source, Width = 15, Height = 15, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, -3, -3) };
+                var target = iconRef.Target as Grid;
+                if (target == null) return;
+                ImageSource original = ((Image)target.Children[0]).Source;
+                target.Children.Clear();
+                target.Children.Add(new System.Windows.Shapes.Ellipse { Fill = new ImageBrush(photo) { Stretch = Stretch.UniformToFill } });
+                var badge = new Image { Source = original, Width = 15, Height = 15, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, -3, -3) };
                 RenderOptions.SetBitmapScalingMode(badge, BitmapScalingMode.HighQuality);
-                icon.Children.Add(badge);
-                GlassWindow.Fade(icon, 1, 1);
+                target.Children.Add(badge);
+                GlassWindow.Fade(target, 1, 1);
             });
             DockPanel.SetDock(icon, System.Windows.Controls.Dock.Left);
             var head = new DockPanel();

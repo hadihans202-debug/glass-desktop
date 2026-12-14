@@ -182,13 +182,83 @@ namespace Glass
             {
                 try { proc.Refresh(); File.AppendAllText(Path.Combine(dir, "perf-cc-watch.txt"), string.Format("{0:F1}s step {1} rebuilds {2} fits {3} frames {4} cpu {5:F0} ms{6}", clock.Elapsed.TotalSeconds, stepNow, Rebuilds, Fits, frames, proc.TotalProcessorTime.TotalMilliseconds, Environment.NewLine)); } catch { }
             }, null, 1000, 1000);
+            Settings.NoSave = true;
+            Media.Start();
             var steps = new List<Tuple<int, Action>>();
             Action<int, Action> at = (ms, a) => steps.Add(Tuple.Create(ms, a));
             Stopwatch blocked = null;
             TimeSpan cpu = TimeSpan.Zero; Stopwatch wall = null;
+            // The shell already makes a spare at idle. Keep the bare-process path for comparison.
+            int visibleAt = -1;
+            bool withBar = Environment.GetEnvironmentVariable("GLASS_PERF_CC_BAR") == "1";
+            if (withBar)
+                at(100, () => { LiquidProgram.Prepare(); MenuBar.Current = new MenuBar(); MenuBar.Current.Show(); });
+            if (withBar) at(1, ControlCenter.Prefetch);
+            if (withBar && Environment.GetEnvironmentVariable("GLASS_PERF_CC_DOCK") == "1")
+                at(100, () => { Settings.Set("dock_hidden", ""); App.Dock = new Dock(); App.Dock.Start(); report.AppendLine("dock loaded"); });
+            if (Environment.GetEnvironmentVariable("GLASS_PERF_PREWARM") == "1")
+                at(100, () =>
+                {
+                    if (withBar) { Dropdown.ScheduleFirstSpare(); report.AppendLine("shell spare timer armed"); return; }
+                    var startup = Stopwatch.StartNew();
+                    Dropdown.MakeSpare();
+                    report.AppendLine("idle spare preparation: " + startup.ElapsedMilliseconds + " ms UI work");
+                });
             at(2000, () => { Hooks(); Mem("idle"); });
-            at(100, () => { Begin(); blocked = Stopwatch.StartNew(); ControlCenter.Toggle(); ControlCenter.PerfWindow().LayoutUpdated += (s, e) => layouts++; report.AppendLine("open: Toggle() held the UI thread " + blocked.ElapsedMilliseconds + " ms"); });
-            at(1200, () => End("opening"));
+            if (withBar && Environment.GetEnvironmentVariable("GLASS_PERF_CC_CANCEL") == "1")
+            {
+                IntPtr foreground = IntPtr.Zero;
+                at(100, () =>
+                {
+                    foreground = Native.GetForegroundWindow();
+                    var from = MenuBar.Current.RightIslandRect();
+                    ControlCenter.OpenFrom(from);
+                    var panel = Dropdown.Current;
+                    bool parked = panel != null && !panel.Showing && !panel.IsActive;
+                    ControlCenter.OpenFrom(from);
+                    report.AppendLine((parked && Dropdown.Current == null && Native.GetForegroundWindow() == foreground ? "PASS" : "FAIL") + " rapid cancel before capture");
+                });
+                at(500, () => report.AppendLine((Dropdown.Current == null && Native.GetForegroundWindow() == foreground ? "PASS" : "FAIL") + " late capture did not reactivate"));
+            }
+            at(100, () =>
+            {
+                report.AppendLine("music playing when opening: " + (Media.Has && Media.Playing));
+                int windows = Dropdown.Made;
+                Begin();
+                blocked = Stopwatch.StartNew();
+                int first = -1;
+                perFrame = () =>
+                {
+                    if (Dropdown.Current != null && Dropdown.Current.Showing && Dropdown.Current.IsLoaded && Dropdown.Current.Body.ActualHeight > 0 && first < 0)
+                        first = (int)blocked.ElapsedMilliseconds;
+                };
+                if (withBar)
+                {
+                    var from = MenuBar.Current.RightIslandRect();
+                    ControlCenter.OpenFrom(from);
+                    report.AppendLine("menu bar opening, island morph: " + !from.IsEmpty);
+                }
+                else ControlCenter.Toggle();
+                report.AppendLine("open: Toggle() held the UI thread " + blocked.ElapsedMilliseconds + " ms, adopted spare: " + (windows == Dropdown.Made));
+                if (first >= 0) report.AppendLine("visible callback inside Show: " + first);
+                ControlCenter.PerfWindow().LayoutUpdated += (s, e) => layouts++;
+                perFrame = () =>
+                {
+                    var panel = Dropdown.Current;
+                    if (panel == null || !panel.Showing || panel.Body.ActualHeight <= 0) return;
+                    report.AppendLine("first rendering callback with panel on screen: " + blocked.ElapsedMilliseconds + " ms");
+                    visibleAt = gaps.Count;
+                    perFrame = null;
+                };
+            });
+            at(1200, () =>
+            {
+                if (visibleAt >= 0 && gaps.Count > visibleAt)
+                    report.AppendLine("max gap after first panel callback (ms): " + gaps.Skip(visibleAt).Max().ToString("F1"));
+                End("opening");
+                report.AppendLine("open steps (ms): " + Dropdown.OpenSteps);
+            });
+            int firstOpenEnd = steps.Count;
             foreach (string id in new[] { "studio", "sound", "power", "b:appearance" })
             {
                 string k = id;
@@ -241,6 +311,8 @@ namespace Glass
             at(300, () => ControlCenter.Toggle());
             at(1500, () => Mem("1.5 s after the second close"));
             at(100, () => { report.AppendLine("build ms per tile over the run (" + Rebuilds + " rebuilds): " + string.Join(", ", ControlCenter.MakeMs.OrderByDescending(x => x.Value).Select(x => x.Key + " " + x.Value.ToString("F0")))); File.WriteAllText(Path.Combine(dir, "perf-cc.txt"), report.ToString()); App.Wpf.Shutdown(); });
+            if (Environment.GetEnvironmentVariable("GLASS_PERF_CC_OPEN_ONLY") == "1")
+                steps.RemoveRange(firstOpenEnd, steps.Count - firstOpenEnd - 1);
             int n = 0;
             Action next = null;
             next = () =>

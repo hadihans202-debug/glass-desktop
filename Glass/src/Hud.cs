@@ -16,12 +16,41 @@ namespace Glass
     public class Hud : GlassWindow
     {
         enum Kind { Volume, Brightness, Keyboard, Mic }
+        internal static readonly string[] PlacementLabels = { "Automatic", "Live Activity", "Floating popup" };
+        static readonly string[] placementValues = { "auto", "island", "popup" };
+        static readonly string[] placementKeys = { "hud_volume", "hud_brightness", "hud_keyboard", "hud_mic" };
         static Hud current;
         static WinEventProc osdProc;         // kept alive while hooked
         static DateTime lastHudChange, powerChanged; // changes with a Glass indicator, and last plug/unplug
         static ManagementEventWatcher bright; // kept alive while watching
         static System.IO.FileSystemWatcher ghelperConfig; // G-Helper saves the keyboard light's F-key steps there
         static int kbdShown = -2; // the keyboard light level last seen (-2: not read yet)
+        static Kind lastKind;
+        static long lastFeedback;
+        const double RepeatWindowMs = 330;
+
+        internal static int Placement(int kind)
+        {
+            int selected = Array.IndexOf(placementValues, Settings.Get(placementKeys[kind], Theme.IPhone ? "auto" : "popup"));
+            return Math.Max(0, selected);
+        }
+
+        internal static void SetPlacement(int kind, int selection)
+        {
+            Settings.Set(placementKeys[kind], placementValues[selection]);
+            lastFeedback = 0;
+        }
+
+        static bool UseIsland(int placement, bool occupied, bool repeating)
+        {
+            return placement == 1 || (placement == 0 && !occupied && !repeating);
+        }
+
+        static bool Repeat(Kind kind, Kind before, long previous, long now)
+        {
+            return kind != Kind.Mic && kind == before && previous > 0 && now >= previous &&
+                (now - previous) * 1000.0 / System.Diagnostics.Stopwatch.Frequency <= RepeatWindowMs;
+        }
 
         // The pill: icon | bar over a caption | value. The middle column is fixed, so nothing re-lays out as levels change
         const double W = 230, H = 50, Track = 118, Gap = 2, RayLen = 4.5, RayIn = 6.6;
@@ -184,6 +213,7 @@ namespace Glass
         }
 
         internal static void PerfPop(int kind, double level, bool flag) { Pop((Kind)kind, level, flag); } // --perf (IslandPerf): 0 volume, 1 brightness, 2 keyboard light, 3 mic
+        internal static bool PerfFloating { get { return current != null && current.IsVisible && !current.hiding; } }
 
         // Volume click sound (Settings > General): a soft click at the new level, like macOS. Not while muted or in a
         // game, at most every 120 ms while a key is held
@@ -216,20 +246,38 @@ namespace Glass
             if (Glass.Focus.Gaming() || (kind != Kind.Mic && Dropdown.IsOpen)) return; // (fullscreen video still gets it; games don't)
             lastHudChange = DateTime.UtcNow; // Windows' own popup is hidden only when Glass's shows
             level = Math.Max(0, Math.Min(1, level));
-            // iPhone style: in the island while it's on screen (the pill is still there for full-screen video, a hidden bar)
-            if (Theme.IPhone && NowBar.Current != null)
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool repeating = Repeat(kind, lastKind, lastFeedback, now);
+            lastKind = kind;
+            lastFeedback = now;
+            NowBar island = NowBar.Current;
+            if (island != null && UseIsland(Placement((int)kind), island.KeepActivityForHud, repeating))
             {
                 bool mute = kind == Kind.Volume && (flag || level < 0.01);
                 string g = kind == Kind.Mic ? (flag ? "" : "") : kind == Kind.Volume ? (mute ? "" : "") : kind == Kind.Keyboard ? "" : ""; // mic off / on, mute, speaker, keyboard, sun
                 string label = kind == Kind.Mic ? (flag ? "Mic muted" : "Mic on") : kind == Kind.Volume && flag ? "Mute" : kind == Kind.Keyboard ? KbdName(level) : (int)Math.Round(level * 100) + "%";
-                if (NowBar.Current.Alert(g, label, kind == Kind.Mic ? -1 : kind == Kind.Volume && flag ? 0 : level, kind == Kind.Mic && flag))
+                if (island.Alert(g, label, kind == Kind.Mic ? -1 : kind == Kind.Volume && flag ? 0 : level, kind == Kind.Mic && flag))
                 {
                     if (current != null && current.IsVisible && !current.hiding) current.Away(); // (the pill from a moment ago goes)
                     return;
                 }
             }
+            if (island != null) island.EndHudAlert();
             if (current == null) current = new Hud();
             current.Set(kind, level, flag);
+        }
+
+        public static string PlacementCheck()
+        {
+            long first = System.Diagnostics.Stopwatch.Frequency;
+            bool ok = UseIsland(0, false, false) && !UseIsland(0, true, false) && !UseIsland(0, false, true)
+                && UseIsland(1, true, true) && !UseIsland(2, false, false);
+            foreach (Kind kind in new[] { Kind.Volume, Kind.Brightness, Kind.Keyboard })
+                ok &= Repeat(kind, kind, first, first + first / 4)
+                    && !Repeat(kind, kind, first, first + first / 2);
+            ok &= !Repeat(Kind.Mic, Kind.Mic, first, first) && !Repeat(Kind.Brightness, Kind.Volume, first, first)
+                && !Repeat(Kind.Keyboard, Kind.Keyboard, 0, first);
+            return (ok ? "PASS" : "FAIL") + " key feedback routing: automatic with active content and key repeats, explicit placement and burst reset";
         }
 
         public static string MicCheck()

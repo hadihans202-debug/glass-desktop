@@ -14,7 +14,9 @@ using System.Windows.Media.Media3D;
 
 namespace Glass
 {
-    public class LiquidEffect : ShaderEffect
+    // D3DCompile takes ~200 ms on a first opening. Only native bytecode preparation runs on
+    // the pool. One compiler at a time, retryable after failure, no UI or dispatcher dependency.
+    internal static class LiquidProgram
     {
         const string Hlsl = @"
 sampler2D input : register(s0);
@@ -74,23 +76,56 @@ float4 main(float2 uv : TEXCOORD) : COLOR
         [ComImport, Guid("8BA5FB08-5195-40e2-AC58-0D989C3A0102"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface ID3DBlob { [PreserveSig] IntPtr GetBufferPointer(); [PreserveSig] IntPtr GetBufferSize(); }
 
-        static PixelShader shader;
+        static readonly object gate = new object();
+        static byte[] compiled;
+        internal static void Prepare()
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { Bytes(); }
+                catch (Exception e) { Log.Write(e); }
+            });
+        }
 
-        // Compiled once at start with Windows' own HLSL compiler (d3dcompiler_47 ships with Windows 10/11)
+        internal static byte[] Bytes()
+        {
+            lock (gate) return compiled ?? (compiled = Compile());
+        }
+
+        static byte[] Compile()
+        {
+            IntPtr code, errors;
+            byte[] src = Encoding.ASCII.GetBytes(Hlsl);
+            int hr = D3DCompile(src, new IntPtr(src.Length), "liquid", IntPtr.Zero, IntPtr.Zero, "main", "ps_3_0", 1 << 15, 0, out code, out errors);
+            ID3DBlob blob = null;
+            try
+            {
+                if (hr != 0 && errors == IntPtr.Zero) Marshal.ThrowExceptionForHR(hr);
+                blob = (ID3DBlob)Marshal.GetObjectForIUnknown(hr == 0 ? code : errors);
+                if (hr != 0) throw new InvalidOperationException("liquid shader: " + Marshal.PtrToStringAnsi(blob.GetBufferPointer()));
+                var bytes = new byte[blob.GetBufferSize().ToInt64()];
+                Marshal.Copy(blob.GetBufferPointer(), bytes, 0, bytes.Length);
+                return bytes;
+            }
+            finally
+            {
+                if (blob != null) Marshal.ReleaseComObject(blob);
+                if (code != IntPtr.Zero) Marshal.Release(code);
+                if (errors != IntPtr.Zero) Marshal.Release(errors);
+            }
+        }
+    }
+
+    public class LiquidEffect : ShaderEffect
+    {
+        static PixelShader shader;
         static PixelShader Shader()
         {
             if (shader != null) return shader;
-            IntPtr code, errors;
-            byte[] src = Encoding.ASCII.GetBytes(Hlsl);
-            if (D3DCompile(src, new IntPtr(src.Length), "liquid", IntPtr.Zero, IntPtr.Zero, "main", "ps_3_0", 1 << 15, 0, out code, out errors) != 0)
-                throw new InvalidOperationException("liquid shader: " + Marshal.PtrToStringAnsi(((ID3DBlob)Marshal.GetObjectForIUnknown(errors)).GetBufferPointer()));
-            var blob = (ID3DBlob)Marshal.GetObjectForIUnknown(code);
-            var bytes = new byte[blob.GetBufferSize().ToInt64()];
-            Marshal.Copy(blob.GetBufferPointer(), bytes, 0, bytes.Length);
-            shader = new PixelShader();
-            shader.SetStreamSource(new MemoryStream(bytes));
-            shader.Freeze();
-            return shader;
+            var result = new PixelShader();
+            using (var stream = new MemoryStream(LiquidProgram.Bytes(), false)) result.SetStreamSource(stream);
+            result.Freeze();
+            return shader = result;
         }
 
         static DependencyProperty Reg(string name, int slot)

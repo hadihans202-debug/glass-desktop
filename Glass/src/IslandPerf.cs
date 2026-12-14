@@ -20,12 +20,14 @@ namespace Glass
         static double last, busy;
         static long opAt;
         static readonly Stopwatch clock = Stopwatch.StartNew();
+        static List<System.Windows.Rect> closingPill;
 
         static void Frame(object s, EventArgs e)
         {
             double now = clock.Elapsed.TotalMilliseconds;
             if (last > 0) { gaps.Add(now - last); ui.Add(busy); }
             last = now; busy = 0;
+            if (closingPill != null) closingPill.Add(NowBar.Current.VisiblePill());
         }
 
         static void Begin() { gaps = new List<double>(); ui = new List<double>(); last = 0; busy = 0; CompositionTarget.Rendering -= Frame; CompositionTarget.Rendering += Frame; }
@@ -105,9 +107,49 @@ namespace Glass
             at(900, () => End(Media.Has && Media.Playing ? "player opens (the pill grows into it)" : "(nothing)"));
             at(100, () => Begin());
             at(2000, () => End(Media.Has && Media.Playing ? "player open: seek bar, lyric line" : "(nothing)"));
-            at(100, () => { Begin(); NowBar.Current.CloseCard(); });
-            at(800, () => End("card closes back into the pill"));
+            at(100, () =>
+            {
+                Begin();
+                if (Media.Has && Media.Playing) closingPill = new List<System.Windows.Rect> { NowBar.Current.VisiblePill() };
+                NowBar.Current.CloseCard();
+            });
+            at(800, () =>
+            {
+                End("card closes back into the pill");
+                if (closingPill == null) return;
+                var samples = closingPill;
+                closingPill = null;
+                samples.Add(NowBar.Current.VisiblePill());
+                double first = samples[0].Width, lastWidth = samples.Last().Width;
+                double centre = samples[0].Left + first / 2;
+                double drift = samples.Max(r => Math.Abs(r.Left + r.Width / 2 - centre));
+                int between = samples.Count(r => r.Width > lastWidth + 1 && r.Width < first - 1);
+                bool glide = between > 1 || !Motion.On("island");
+                string result = first <= lastWidth + 1 ? "SKIP (title stayed open or already compact)" :
+                    glide && drift <= 2 ? "PASS" : "FAIL";
+                Perf.Line(string.Format("song close geometry {0}: width {1:F1} to {2:F1} DIP, {3} intermediate frames, max centre drift {4:F1} DIP", result, first, lastWidth, between, drift));
+            });
             at(1500, () => Perf.Mem("1.5 s after the card closed"));
+            at(100, () =>
+            {
+                if (!Media.Has || !Media.Playing) return;
+                var idle = NowBar.Current.VisiblePill();
+                if (!NowBar.Current.OpenMusicHoverForPerf()) { Perf.Line("SKIP music hover: pill busy or song no longer in front"); return; }
+                closingPill = new List<System.Windows.Rect> { idle };
+                Begin();
+            });
+            at(1600, () =>
+            {
+                if (closingPill == null) return;
+                End("music hover open and automatic pointer-away close");
+                var samples = closingPill;
+                closingPill = null;
+                double idle = samples[0].Width, peak = samples.Max(r => r.Width), landed = NowBar.Current.VisiblePill().Width;
+                bool closed = !NowBar.Current.CardOpen;
+                bool ok = closed && peak > idle + 1 && Math.Abs(landed - idle) <= 2;
+                Perf.Line(string.Format("music hover return {0}: idle {1:F1}, peak {2:F1}, landed {3:F1} DIP, closed {4}", ok ? "PASS" : "FAIL", idle, peak, landed, closed));
+                if (!closed) NowBar.Current.CloseCard();
+            });
             at(100, () => { Begin(); if (Media.Has && Media.Playing) NowBar.Current.OpenForShot("music"); });
             at(900, () => End("player opens again (warm)"));
             at(100, () => { Begin(); NowBar.Current.CloseCard(); });

@@ -701,6 +701,9 @@ namespace Glass
                     string mbTime = mbNow.ToString(System.Globalization.CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern, System.Globalization.CultureInfo.CurrentCulture);
                     int mbStatus = !Settings.On("bar_sound", true) ? 0 : Settings.On("bar_focus", true) && Settings.On("privacy_dots", true) ? 2 : 1;
                     Group(mbPreview);
+                    Group(Row("Refresh menu bar", "Recheck display size and icon scale",
+                        Button("Refresh", () => { if (MenuBar.Current != null) MenuBar.Current.RefreshMenuBar(); })),
+                        Row("Microphone and camera activity", null, Button("Open", () => Privacy.Open(null))));
                     Group(Row("Menu bar", null, Toggle("menubar")),
                         Row("Style", "Automatic: islands on the desktop, a full bar when an app is maximised. Minimal: a clock until the mouse touches the top edge",
                             mbPick("bar_style", MenuBar.Style, new[] { "Islands", "Automatic", "Full bar", "Minimal" }, new[] { "islands", "auto", "full", "minimal" }, 330)),
@@ -718,6 +721,12 @@ namespace Glass
                         Row("Music bars move with the sound", "Off: Glass stops listening to the sound and the bars stay still", Switch(Spectrum.Allowed, on => { Settings.Set("music_bars_sound", on ? "1" : "0"); Spectrum.Check(); })),
                         Row("Hide the menu bar automatically", "It slides away and comes back when the mouse touches the top edge", Opt("bar_autohide", false)),
                         Row("App menus", "File, Edit, View... of the app in front, listed when you click its name", Opt("app_menus", true)));
+                    Header("Key Feedback", "Automatic keeps activities visible and uses a floating popup for repeated adjustments.");
+                    Func<int, FrameworkElement> hudPlacement = kind => Chips(Hud.PlacementLabels, Hud.Placement(kind), i => Hud.SetPlacement(kind, i), 310);
+                    Group(Row("Volume", null, hudPlacement(0)),
+                        Row("Brightness", null, hudPlacement(1)),
+                        Row("Keyboard light", null, hudPlacement(2)),
+                        Row("Microphone", null, hudPlacement(3)));
                     Header("Clock and Status", null);
                     // Date and time, part by part (the defaults: the mock's "Sat 12 Dec 9:41"; an old Clock preset gives its own)
                     string mbCs = Settings.Get("bar_clock", Settings.On("clock_date", true) ? "full" : "time");
@@ -769,6 +778,20 @@ namespace Glass
 
                 case "Dock":
                     pane.Children.Add(DockPreview());
+                    Header("Show in Dock", null);
+                    Group(Dock.FixedItems.Select(k =>
+                    {
+                        string key = Dock.FixedKey(k);
+                        Default(key, "1", () => { if (App.Dock != null) App.Dock.Refresh(); });
+                        string name = Dock.FixedLabel(k);
+                        var toggle = Switch(Settings.On(key, true), on =>
+                        {
+                            Settings.Set(key, on ? "1" : "0");
+                            if (App.Dock != null) App.Dock.Refresh();
+                        });
+                        System.Windows.Automation.AutomationProperties.SetName(toggle, name);
+                        return Row(name, null, toggle);
+                    }).ToArray());
                     Group(Row("Dock", null, Toggle("dock")),
                         Row("Magnification", "Icons grow under the mouse", Toggle("magnify")),
                         Row("Minimize windows into the dock", null, Toggle("minimize_fx")),
@@ -1040,12 +1063,19 @@ namespace Glass
         Border Switch(bool on, Action<bool> set)
         {
             var knob = new Ellipse { Width = 18, Height = 18, Fill = Brushes.White, Margin = new Thickness(2), HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left };
-            var b = new Border { Width = 38, Height = 22, CornerRadius = new CornerRadius(11), Background = on ? Theme.Accent : Theme.FillHover2, Child = knob, Cursor = Cursors.Hand };
-            b.MouseLeftButtonUp += (s, e) =>
+            var b = new Border { Width = 38, Height = 22, CornerRadius = new CornerRadius(11), Background = on ? Theme.Accent : Theme.FillHover2, Child = knob, Cursor = Cursors.Hand, Focusable = true };
+            Action toggle = () =>
             {
                 if (b.Tag != null) return; // (still sliding)
                 if (Motion.Flip(b, knob, !on, on ? Theme.FillHover2 : Theme.Accent, "switches", Build)) { try { set(!on); } catch (Exception ex) { Log.Write(ex); } } // (takes effect now, the page redraws once it has slid)
                 else Do(() => set(!on));
+            };
+            b.MouseLeftButtonUp += (s, e) => toggle();
+            b.KeyDown += (s, e) =>
+            {
+                if (e.Key != Key.Space && e.Key != Key.Enter) return;
+                e.Handled = true;
+                toggle();
             };
             return b;
         }

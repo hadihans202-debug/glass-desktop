@@ -20,6 +20,7 @@ namespace Glass
     {
         static readonly Brush Red = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
         static readonly Brush Blue = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
+        static readonly Brush JoinBlue = Freeze(new SolidColorBrush(Color.FromRgb(0, 99, 205)));
         static readonly Brush[] Bars =
         {
             Blue, Freeze(new SolidColorBrush(Color.FromRgb(52, 199, 89))), Freeze(new SolidColorBrush(Color.FromRgb(255, 159, 10))),
@@ -32,6 +33,7 @@ namespace Glass
 
         // A clicked day (MinValue: none) in the open panel: its events replace the Today list
         static DateTime picked;
+        static bool dayView;
         static DateTime view; // the month shown (week view: a day of the week shown)
         static Dropdown pickedIn;
         static string status; // the last add's result
@@ -39,9 +41,10 @@ namespace Glass
 
         public static void Fill(Dropdown d)
         {
-            if (d != pickedIn) { pickedIn = d; picked = DateTime.MinValue; view = DateTime.Today; status = null; draft = ""; } // (a fresh panel opens on this month)
+            if (d != pickedIn) { pickedIn = d; picked = DateTime.MinValue; dayView = false; view = DateTime.Today; status = null; draft = ""; } // (a fresh panel opens on this month)
             bool week = Settings.On("cal_week", false);
             DateTime today = DateTime.Today, now = DateTime.Now;
+            if (dayView) { FillDay(d, picked, now); return; }
             var fmt = CultureInfo.CurrentCulture.DateTimeFormat;
             d.Add(Dropdown.Header(Title(view, week, CultureInfo.CurrentCulture), Nav(d, week)));
             DateTime from = week ? WeekStart(view, fmt.FirstDayOfWeek) : new DateTime(view.Year, view.Month, 1);
@@ -76,10 +79,43 @@ namespace Glass
                 if (soon.Count > 0) d.Add(Dropdown.Section("Coming up"));
                 foreach (Calendar.Event e in soon) d.Add(EventRow(e, now, true));
             }
+            if (picked != DateTime.MinValue) d.Add(Btn("Open day", () => { dayView = true; d.Rebuild(); }));
             string clocks = Clocks(DateTime.UtcNow, TimeZoneInfo.Local);
             if (clocks != null) { d.Add(Dropdown.Line()); d.Add(Dropdown.Info(clocks)); }
             d.Add(Dropdown.Line());
             QuickAdd(d, picked != DateTime.MinValue ? picked : today);
+        }
+
+        static void FillDay(Dropdown d, DateTime date, DateTime now)
+        {
+            var nav = new StackPanel { Orientation = Orientation.Horizontal };
+            nav.Children.Add(Btn(Settings.On("cal_week", false) ? "Week" : "Month", () => { dayView = false; d.Rebuild(); }));
+            nav.Children.Add(Btn("‹", () => { view = picked = date.AddDays(-1); d.Rebuild(); }));
+            nav.Children.Add(Btn("›", () => { view = picked = date.AddDays(1); d.Rebuild(); }));
+            d.Add(Dropdown.Header(date.ToString("ddd d MMM", CultureInfo.CurrentCulture), nav));
+            if (Calendar.Urls.Count == 0) d.Add(Dropdown.Info("Connect Google Calendar in Glass Settings to see your events here"));
+            var events = Calendar.Between(date, date.AddDays(1)).OrderBy(e => e.Start).ToList();
+            var timed = events.Where(e => e.Start != e.Start.Date || e.End < e.Start.AddDays(1)).ToList();
+            foreach (var e in events.Except(timed)) d.Add(EventRow(e, now, false));
+            DateTime end = date.AddDays(1);
+            DateTime free = timed.Count == 0 || timed[0].Start >= date.AddHours(9) ? date.AddHours(9) : date;
+            foreach (var e in timed)
+            {
+                if (e.Start > free && e.Start - free >= TimeSpan.FromMinutes(30))
+                    d.Add(Dropdown.Info("Free " + DayRange(free, e.Start)));
+                d.Add(EventRow(e, now, false));
+                if (e.End > free) free = e.End;
+            }
+            DateTime evening = timed.Count > 0 && timed[timed.Count - 1].Start >= date.AddHours(18) ? end : date.AddHours(18);
+            if (evening > free && evening - free >= TimeSpan.FromMinutes(30))
+                d.Add(Dropdown.Info("Free " + DayRange(free, evening)));
+            d.Add(Dropdown.Line());
+            QuickAdd(d, date);
+        }
+
+        static string DayRange(DateTime start, DateTime end)
+        {
+            return start.ToString("t", CultureInfo.CurrentCulture) + " – " + end.ToString("t", CultureInfo.CurrentCulture);
         }
 
         // ---- the month / week grid and its controls
@@ -105,17 +141,23 @@ namespace Glass
         static Border Btn(string text, Action run)
         {
             Border b = Theme.Hover(new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(7, 1, 7, 2), Cursor = Cursors.Hand, Background = Brushes.Transparent, Child = Dropdown.Text(text, 12.5, Theme.Primary, false) }, Brushes.Transparent);
+            b.Focusable = true;
+            System.Windows.Automation.AutomationProperties.SetName(b, text == "‹" ? "Previous" : text == "›" ? "Next" : text);
             b.MouseLeftButtonUp += (s, e) => { e.Handled = true; run(); };
+            b.KeyDown += (s, e) => { if (e.Key == Key.Space || e.Key == Key.Enter) { e.Handled = true; run(); } };
             return b;
         }
 
         static FrameworkElement Cell(Dropdown d, DateTime date, DateTime today, bool hasEvents)
         {
             bool now = date == today;
-            var cell = new Grid { Height = 30, Background = Brushes.Transparent };
+            var cell = new Grid { Height = 30, Background = Brushes.Transparent, Focusable = true };
+            System.Windows.Automation.AutomationProperties.SetName(cell, date.ToString("D", CultureInfo.CurrentCulture));
             if (now) cell.Children.Add(new Ellipse { Width = 24, Height = 24, Fill = Red, Margin = new Thickness(0, 0, 0, 4) });
             else if (date == picked) cell.Children.Add(new Ellipse { Width = 24, Height = 24, Fill = Theme.FillHover, Margin = new Thickness(0, 0, 0, 4) });
-            cell.MouseLeftButtonUp += (s, e) => { picked = picked == date ? DateTime.MinValue : date; status = null; d.Rebuild(); }; // (again: back to Today)
+            Action select = () => { picked = picked == date ? DateTime.MinValue : date; status = null; d.Rebuild(); };
+            cell.MouseLeftButtonUp += (s, e) => select();
+            cell.KeyDown += (s, e) => { if (e.Key == Key.Space || e.Key == Key.Enter) { e.Handled = true; select(); } }; // (again: back to Today)
             var n = Dropdown.Text(date.Day.ToString(), 12.5, now ? Brushes.White : Theme.Primary, now);
             n.HorizontalAlignment = HorizontalAlignment.Center; n.VerticalAlignment = VerticalAlignment.Center; n.Margin = new Thickness(0, 0, 0, 4);
             cell.Children.Add(n);
@@ -150,15 +192,20 @@ namespace Glass
             string link = e.Link;
             if (link != null)
             {
-                join = new Border { CornerRadius = new CornerRadius(11), Padding = new Thickness(11, 3, 11, 4), Background = Blue, VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand, Opacity = 0, Child = Dropdown.Text("Join", 12, Brushes.White, true) };
-                join.MouseLeftButtonUp += (s, ev) => { ev.Handled = true; Dropdown.CloseAll(); Catalog.Open(link); };
+                join = new Border { CornerRadius = new CornerRadius(11), Padding = new Thickness(11, 3, 11, 4), Background = JoinBlue, VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand, Focusable = true, Opacity = 0, Child = Dropdown.Text("Join", 12, Brushes.White, true) };
+                Action open = () => { Dropdown.CloseAll(); Catalog.Open(link); };
+                System.Windows.Automation.AutomationProperties.SetName(join, "Join event");
+                join.MouseLeftButtonUp += (s, ev) => { ev.Handled = true; open(); };
+                join.KeyDown += (s, ev) => { if (ev.Key == Key.Space || ev.Key == Key.Enter) { ev.Handled = true; open(); } };
+                join.GotKeyboardFocus += (s, ev) => GlassWindow.Fade(join, 1, 100);
+                join.LostKeyboardFocus += (s, ev) => { if (!join.IsMouseOver) GlassWindow.Fade(join, 0, 120); };
                 DockPanel.SetDock(join, System.Windows.Controls.Dock.Right);
                 line.Children.Add(join);
             }
             line.Children.Add(text);
             Border host = Theme.Hover(new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(6, 3, 6, 3), Margin = new Thickness(6, 1, 6, 1), Background = Brushes.Transparent, Child = line, Opacity = e.End < now && !allDay ? 0.5 : 1 }, Brushes.Transparent);
             host.MouseEnter += (s, ev) => { if (place != null) GlassWindow.Fade(place, 1, 120); if (join != null) GlassWindow.Fade(join, 1, 120); };
-            host.MouseLeave += (s, ev) => { if (place != null) GlassWindow.Fade(place, 0, 180); if (join != null) GlassWindow.Fade(join, 0, 180); };
+            host.MouseLeave += (s, ev) => { if (place != null) GlassWindow.Fade(place, 0, 180); if (join != null && !join.IsKeyboardFocusWithin) GlassWindow.Fade(join, 0, 180); };
             if (link != null) { host.Cursor = Cursors.Hand; host.MouseLeftButtonUp += (s, ev) => { Dropdown.CloseAll(); Catalog.Open(link); }; }
             return host;
         }

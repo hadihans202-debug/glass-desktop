@@ -50,6 +50,7 @@ namespace Glass
         bool dimmed;
         readonly Image appIcon = new Image { Width = 15, Height = 15, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         readonly Grid clockBox = new Grid();
+        readonly TextBlock gameCatchUp = new TextBlock { FontFamily = Theme.Text, FontSize = 11, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         readonly StackPanel when = new StackPanel { Orientation = Orientation.Horizontal }; // the date and the time, one group // the clock, and its rolling digits for a moment when the minute changes
         readonly DateTime madeAt = DateTime.UtcNow;
         bool btWasOn, btKnown, btConnected;
@@ -154,6 +155,8 @@ namespace Glass
             date.Background = Brushes.Transparent; // (the whole date catches the click, not only its glyphs)
             date.MouseLeftButtonUp += (s, e) => { e.Handled = true; Open("cal"); }; // the date: the month with world clocks; the time: Notification Center
             right.Children.Add(Menu("nc", when));
+            when.Children.Add(gameCatchUp);
+            gameCatchUp.MouseLeftButtonUp += (s, e) => { e.Handled = true; Open("nc"); };
             items["cal"] = items["nc"]; // (the month menu, when something opens it, sits under the same group)
             bar.Children.Add(right);
 
@@ -194,7 +197,7 @@ namespace Glass
                 trayIsland.MouseEnter += (s, e) => { trayHover = true; trayHide.Stop(); };
                 MouseEventHandler left2 = (s, e) => { trayHide.Stop(); trayHide.Start(); };
                 rightIsland.MouseLeave += left2; trayIsland.MouseLeave += left2;
-                var rightGroup = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
+                rightGroup = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
                 rightGroup.Children.Add(trayIsland);
                 rightGroup.Children.Add(rightIsland);
                 bar.Children.Add(rightGroup);
@@ -213,6 +216,11 @@ namespace Glass
                 showing(null, null);
                 bar.Children.Add(middleIsland = middle);
                 bar.Children.Add(leftIsland = Island(left, System.Windows.Controls.Dock.Left));
+                middleIsland.RenderTransform = middleShift;
+                bar.SizeChanged += FitIslands;
+                rightGroup.SizeChanged += FitIslands;
+                middleIsland.SizeChanged += FitIslands;
+                leftPanel.SizeChanged += FitIslands;
             }
             face = bar; // (moves and dims as one, for the OLED: islands included)
             // Behind the islands, the full bar's plate (faded in for Full bar, Automatic with a maximised app); over them, the
@@ -293,15 +301,18 @@ namespace Glass
         {
             base.OnSourceInitialized(e);
             Handle = new WindowInteropHelper(this).Handle;
+            var source = HwndSource.FromHwnd(Handle);
+            // Keep this narrow surface off WPF's accelerated device while Windows replaces it during a GPU switch.
+            source.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
             Native.ToolStyle(Handle, true, false); // never takes focus, not in Alt+Tab
             Native.NoTransitions(Handle);
             // Files dropped on the bar go on the Now Bar's shelf (the old-style file drop gets through to admin Glass)
             Native.RevokeDragDrop(Handle);
             Native.DragAcceptFiles(Handle, true);
             foreach (int m in new[] { 0x233, 0x49, 0x4A }) Native.ChangeWindowMessageFilterEx(Handle, m, 1, IntPtr.Zero); // WM_DROPFILES, WM_COPYGLOBALDATA, WM_COPYDATA
-            HwndSource.FromHwnd(Handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool done) =>
+            source.AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool done) =>
             {
-                if (msg == 0x007E || msg == 0x02E0) QueueDisplayRefresh(); // WM_DISPLAYCHANGE / WM_DPICHANGED
+                if (msg == 0x007E || msg == 0x02E0 || msg == 0x031E) QueueDisplayRefresh(); // display, DPI, or DWM composition change
                 if (msg != 0x233) return IntPtr.Zero;
                 var files = new List<string>();
                 int n = Native.DragQueryFile(w, -1, null, 0);
@@ -719,9 +730,68 @@ namespace Glass
         {
             bool grouped = Grouped.Contains(which);
             Border b = Item(content, () => Open(grouped && StatusMode == "one" ? "cc" : which), null, grouped ? (Func<SolidColorBrush>)(() => GroupLook ? groupWash : null) : null);
-            if (grouped) b.MouseRightButtonUp += (s, e) => { e.Handled = true; Open(which); }; // (right-click: its own menu, in both)
+            if (grouped)
+            {
+                b.MouseRightButtonUp += (s, e) => { e.Handled = true; Open(which); };
+                StatusTip(b, which);
+            } // (right-click: its own menu, in both)
             items[which] = b;
             return b;
+        }
+
+        string wifiName;
+        void StatusTip(Border owner, string which)
+        {
+            var text = Dropdown.Text("", 12.5, Theme.Primary, false);
+            text.TextWrapping = TextWrapping.Wrap;
+            text.MaxWidth = 250;
+            var tip = new ToolTip { Content = text, Background = Theme.Bar, Foreground = Theme.Primary,
+                Padding = new Thickness(12, 8, 12, 8), Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+            owner.ToolTip = tip;
+            ToolTipService.SetInitialShowDelay(owner, 500);
+            ToolTipService.SetBetweenShowDelay(owner, 0);
+            owner.PreviewMouseDown += (s, e) => tip.IsOpen = false;
+            owner.ToolTipOpening += (s, e) =>
+            {
+                if (Glass.Focus.GameHold() != null || Dropdown.Current != null || !IsVisible)
+                { e.Handled = true; return; }
+                if (which == "wifi") { text.Text = wifiName ?? "Not connected"; return; }
+                if (which == "battery")
+                {
+                    var ps = System.Windows.Forms.SystemInformation.PowerStatus;
+                    bool plugged = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
+                    text.Text = pctNow + "% · " + (plugged ? Charge.Status(pctNow, chargingNow) : LogoMenu.BatteryLine(false, false, ps.BatteryLifeRemaining));
+                    return;
+                }
+                text.Text = which == "sound" ? (Volume.Muted ? "Muted" : (double.IsNaN(soundShown) ? "Volume unavailable" : Math.Round(soundShown * 100) + "%")) : "Bluetooth";
+                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        string detail;
+                        if (which == "sound")
+                        {
+                            var output = Volume.Devices(false).FirstOrDefault(d => d.Item2);
+                            detail = output == null ? null : output.Item1;
+                        }
+                        else
+                        {
+                            var devices = Glass.Bluetooth.Paired().Where(p => p.Item4).Select(p => p.Item2).Distinct().Take(4).ToList();
+                            var levels = devices.Count == 0 ? new List<KeyValuePair<string, int>>() : Glass.Bluetooth.Levels();
+                            detail = devices.Count == 0 ? "No connected devices" : string.Join("\n", devices.Select(name =>
+                            {
+                                var battery = levels.FirstOrDefault(l => StringComparer.OrdinalIgnoreCase.Equals(l.Key, name));
+                                return battery.Key == null ? name : name + " · " + battery.Value + "%";
+                            }));
+                        }
+                        if (!string.IsNullOrEmpty(detail)) Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (tip.IsOpen) text.Text = which == "sound" ? detail + " · " + text.Text : detail;
+                        }));
+                    }
+                    catch (Exception) { }
+                });
+            };
         }
 
         // Opens (or closes) one of the bar's menus under its icon
@@ -873,7 +943,7 @@ namespace Glass
             }
             ApplyStatus();
             bool dateFirst = Settings.On("bar_date_first", true);
-            if ((when.Children[0] == date) != dateFirst) { when.Children.Clear(); if (dateFirst) { when.Children.Add(date); when.Children.Add(clockBox); } else { when.Children.Add(clockBox); when.Children.Add(date); } }
+            if ((when.Children[0] == date) != dateFirst) { when.Children.Remove(date); when.Children.Insert(dateFirst ? 0 : 1, date); }
             date.Margin = dateFirst ? new Thickness(0, 0, 5, 0) : new Thickness(5, 0, 0, 0);
             date.Visibility = DateText(DateTime.Now).Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             RestyleIcons();
@@ -992,17 +1062,64 @@ namespace Glass
             Dispatcher.BeginInvoke(new Action(FitMenus), DispatcherPriority.Loaded);
         }
 
-        // As macOS: the menus that don't fit are left out (from the last), so the left pill never runs into the song's pill;
-        // it may take up to 40% of the screen's width
+        StackPanel rightGroup;
+        readonly TranslateTransform middleShift = new TranslateTransform();
+        internal const double IslandGap = 8;
+
+        internal double MiddleOffset(double clipped)
+        {
+            if (rightGroup == null || middleIsland == null) return 0;
+            double right = bar.ActualWidth - rightGroup.ActualWidth - IslandGap;
+            return Math.Min(0, right - (bar.ActualWidth + middleIsland.ActualWidth - clipped) / 2);
+        }
+
+        internal void AlignMiddle(double clipped)
+        {
+            middleShift.X = MiddleOffset(clipped);
+        }
+
+        void FitIslands(object sender, SizeChangedEventArgs e)
+        {
+            if (e.WidthChanged) FitMenus();
+        }
+
+        // Use the wide layout held throughout a song glide. Its visible, centered clip stays inside
+        // these bounds, so menus don't pop in and out on each animation frame.
         void FitMenus()
         {
             if (leftPanel == null) return;
-            foreach (UIElement m in menuTitles.Children) m.Visibility = Visibility.Visible;
-            leftPanel.UpdateLayout();
-            double screen = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth; // (0 before its first show)
-            double room = screen * 0.4 - (leftPanel.ActualWidth - menuTitles.ActualWidth) - 2 * 9, used = 0;
+            if (leftIsland == null)
+            {
+                foreach (UIElement m in menuTitles.Children) m.Visibility = Visibility.Visible;
+                leftPanel.UpdateLayout();
+                double width = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
+                FitTitles(width * 0.4 - (leftPanel.ActualWidth - menuTitles.ActualWidth) - 18);
+                return;
+            }
+            if (bar.ActualWidth <= 0) return;
+            double screen = bar.ActualWidth;
+            double right = screen - rightGroup.ActualWidth - IslandGap;
+            double middle = middleIsland.Visibility == Visibility.Visible ? middleIsland.ActualWidth : 0;
+            double x = Math.Min((screen - middle) / 2, right - middle);
+            AlignMiddle(nowBar.HiddenWidth);
+            double limit = Math.Min(screen * 0.4, middle > 0 ? x - IslandGap : right);
+            double fixedWidth = leftIsland.Margin.Left + leftIsland.Padding.Left + leftIsland.Padding.Right;
+            foreach (FrameworkElement child in leftPanel.Children)
+                if (child != menuTitles && child.Visibility != Visibility.Collapsed) fixedWidth += child.DesiredSize.Width;
+            // Leave a readable app name even with a wide tray on a small display.
+            nowBar.FitLabel(right - middle - IslandGap - (fixedWidth - app.ActualWidth + 64));
+            // If even the app name competes with a long title, let its existing ellipsis take over.
+            double appRoom = Math.Max(0, Math.Floor(limit - fixedWidth + app.ActualWidth));
+            app.MaxWidth = Math.Min(200, appRoom);
+            FitTitles(limit - fixedWidth);
+        }
+
+        void FitTitles(double room)
+        {
+            double used = 0;
             foreach (FrameworkElement m in menuTitles.Children)
             {
+                m.Visibility = Visibility.Visible;
                 m.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 used += m.DesiredSize.Width;
                 if (used > room) m.Visibility = Visibility.Collapsed;
@@ -1350,6 +1467,7 @@ namespace Glass
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
                         netReading = false;
+                        wifiName = net;
                         int show = net == null ? -2 : bars; // -2 no network, -1 wired, 0-5 Wi-Fi signal
                         if (show != wifiShown)
                         {
@@ -1635,8 +1753,16 @@ namespace Glass
         // A new notification: the clock (or the Minimal pill) swells once
         void NotePulse()
         {
+            int catchUp = Notify.CatchUpCount;
+            if (catchUp > 0)
+            {
+                gameCatchUp.Foreground = clock.Foreground;
+                gameCatchUp.Text = catchUp > 99 ? "99+" : catchUp.ToString();
+                gameCatchUp.ToolTip = catchUp + " notifications received while playing";
+            }
+            gameCatchUp.Visibility = catchUp > 0 ? Visibility.Visible : Visibility.Collapsed;
             int n = Notify.Current.Count;
-            if (n > notesSeen && IsVisible && Motion.Rich("clock"))
+            if (catchUp == 0 && n > notesSeen && IsVisible && Motion.Rich("clock"))
             {
                 Motion.Swell(collapsedNow ? (UIElement)pill : clockBox, "clock", 520, 1, 1.12, 1);
                 Reshape(560);
@@ -1740,6 +1866,8 @@ namespace Glass
 
         // The click check (--shot): screen x of a spot on the bar halfway between the left pill and the song pill (or the screen's
         // middle, with no song), which the islands leave clear for the windows below
+        internal bool BarGapHasPlate { get { return plateShown; } }
+
         internal int ClearBarX()
         {
             Func<FrameworkElement, Rect> at = e => e.TransformToVisual(this).TransformBounds(new Rect(0, 0, e.ActualWidth, e.ActualHeight));
@@ -1936,31 +2064,95 @@ namespace Glass
         const string TrayDrag = "GlassTrayExe";
 
         // The grid of the other icons, under "›› N" (open: only opens, for a drag from the bar and --shot)
+        double? trayProbeWidth;
         void ShowMore(bool open)
         {
             if (moreButton == null || open && MoreOpen) return;
-            Dropdown.Toggle("tray_more", moreButton, Math.Max(150, MoreColumns * 38 + 28), FillMore);
+            double preferred = trayProbeWidth ?? Math.Max(150, MoreColumns * TrayCellPitch + 28);
+            Dropdown.Toggle("tray_more", moreButton, Math.Min(preferred, SystemParameters.PrimaryScreenWidth - 12), FillMore);
         }
 
+        const int TrayCellPitch = 38;
         int MoreColumns { get { return Math.Max(1, Math.Min(6, hiddenTray.Count)); } }
 
-        // The "›› N" grid's contents (MenuCheck.TrayMore measures a copy of this layout: keep the two in step)
+        internal static WrapPanel TrayOverflowGrid(int columns)
+        {
+            // Let the dropdown's measure narrow the grid so the last full-size icon can wrap.
+            return new WrapPanel { MaxWidth = columns * TrayCellPitch, Margin = new Thickness(4, -2, 4, 2), AllowDrop = true, Background = Brushes.Transparent };
+        }
+
+        internal static Border SizeOverflowButton(Border button)
+        {
+            button.Width = 36;
+            button.Height = 32;
+            button.Margin = new Thickness(1);
+            return button;
+        }
+
+        // The "›› N" grid's contents.
         internal void FillMore(Dropdown d)
         {
             moreDrop = d;
             moreButtons.Clear();
             // (top -2: the 32 px buttons put the first icon's ink 19 px down; 15, as at the bottom)
-            var grid = new WrapPanel { Width = MoreColumns * 38, Margin = new Thickness(4, -2, 4, 2), AllowDrop = true, Background = Brushes.Transparent };
+            var grid = TrayOverflowGrid(MoreColumns);
             foreach (TrayIcon t in hiddenTray)
             {
-                var b = TrayButton(t);
-                b.Width = 36; b.Height = 32; b.Margin = new Thickness(1);
+                var b = SizeOverflowButton(TrayButton(t));
                 moreButtons.Add(b);
                 grid.Children.Add(b);
             }
             grid.Drop += (s, e) => { string exe = e.Data.GetData(TrayDrag) as string; if (exe != null) PinTray(exe, false); e.Handled = true; };
             d.Add(grid);
             d.Add(Dropdown.Info("Drag an icon onto the menu bar to keep it there, or off the bar into here to tuck it away."));
+        }
+
+        internal string CheckTrayOverflow()
+        {
+            var icons = hiddenTray.ToArray();
+            var buttons = moreButtons.ToArray();
+            var previousDrop = moreDrop;
+            try
+            {
+                hiddenTray.Clear();
+                for (uint i = 0; i < 6; i++) hiddenTray.Add(new TrayIcon { Id = i, Tip = "Overflow sample " + i });
+                foreach (int width in new[] { 218, 256 })
+                {
+                    var sample = Dropdown.Sample(width);
+                    try
+                    {
+                        FillMore(sample);
+                        StackPanel body = sample.Body;
+                        body.Measure(new Size(width, double.PositiveInfinity));
+                        body.Arrange(new Rect(0, 0, width, body.DesiredSize.Height));
+                        body.UpdateLayout();
+                        var points = new List<Point>();
+                        for (int i = 0; i < moreButtons.Count; i++)
+                        {
+                            Border button = moreButtons[i];
+                            var slot = (Grid)button.Child;
+                            Point at = slot.TranslatePoint(new Point(0, 0), body);
+                            points.Add(at);
+                            if (!Equals(button.ToolTip, "Overflow sample " + i) || button.ActualWidth != 36 ||
+                                button.ActualHeight != 32 || slot.ActualWidth != 16 ||
+                                at.X + body.Margin.Left < 12 || at.X + body.Margin.Left + slot.ActualWidth > width - 12)
+                                return "FAIL tray overflow at " + width + ": icon order, size or side inset";
+                        }
+                        int firstRow = width == 218 ? 5 : 6;
+                        if (points.Count != 6 || points.Take(firstRow).Any(p => p.Y != points[0].Y) ||
+                            (width == 218 && (points[5].Y <= points[0].Y || points[5].X != points[0].X)))
+                            return "FAIL tray overflow at " + width + ": row layout";
+                    }
+                    finally { Dropdown.Unsample(sample); }
+                }
+                return "PASS tray overflow: actual tray buttons at 218 (5+1) and 256 (6), full size and in order";
+            }
+            finally
+            {
+                hiddenTray.Clear(); hiddenTray.AddRange(icons);
+                moreButtons.Clear(); moreButtons.AddRange(buttons);
+                moreDrop = previousDrop;
+            }
         }
 
         // Dragging a tray button (more than a few pixels with the left button down): from the bar, the grid opens to take it
@@ -2008,9 +2200,96 @@ namespace Glass
             return (MeasureTray(panel) == 42 ? "PASS" : "FAIL") + " tray layout: collapsed icons measure at their full width";
         }
 
-        // Self-check (the name --shot calls): what stays in the bar and what goes behind "›› N"; tucking away beats
-        // Windows' corner; an icon update keeps its button; the choice is remembered (settings restored after)
-        public void CheckTrayAnimation(Action<string> done)
+        public void CheckTrayAnimation(Action<string> done, bool animate = true, Action<int, Dropdown> capture = null)
+        {
+            string layout = CheckTrayComposition();
+            if (layout.StartsWith("FAIL")) { done(layout); return; }
+            var keys = new[] { "anim", "anim_menus", "anim_follow_windows", "anim_game_pause" };
+            var saved = keys.Select(key => Settings.Get(key, "1")).ToArray();
+            for (int i = 0; i < keys.Length; i++) Settings.Set(keys[i], i < 2 && animate ? "1" : "0");
+            trayTesting = true;
+            var samples = new[] { System.Drawing.SystemIcons.Application, System.Drawing.SystemIcons.Warning, System.Drawing.SystemIcons.Shield,
+                System.Drawing.SystemIcons.Information, System.Drawing.SystemIcons.Question, System.Drawing.SystemIcons.Error };
+            var icons = samples.Select((sample, i) => new TrayIcon
+            {
+                Id = (uint)i, Tip = "Tray sample " + i,
+                Image = Imaging.CreateBitmapSourceFromHIcon(sample.Handle, Int32Rect.Empty, System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions())
+            }).ToList();
+            UpdateTray(icons, new HashSet<string>());
+            UpdateLayout();
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            int width = 218;
+            bool between = false, moved = false;
+            int samplesSeen = 0;
+            var result = new List<string> { layout };
+            Dropdown shown = null;
+            Action open = () =>
+            {
+                trayProbeWidth = width;
+                moreButton.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                    { RoutedEvent = UIElement.MouseLeftButtonUpEvent });
+                shown = Dropdown.Current;
+                clock.Restart();
+            };
+            Action<string> finish = error =>
+            {
+                timer.Stop();
+                Dropdown.CloseAll();
+                trayProbeWidth = null;
+                for (int i = 0; i < keys.Length; i++) Settings.Set(keys[i], saved[i]);
+                trayTesting = false;
+                pinnedTray.Clear(); hiddenTray.Clear();
+                BuildTray();
+                if (error != null) result.Add(error);
+                else result.Add("PASS actual tray: one open at 218 and 256, " + (animate ? "animated" : "reduced motion"));
+                done(string.Join(Environment.NewLine, result));
+            };
+            timer.Tick += (s, e) =>
+            {
+                try
+                {
+                    if (between)
+                    {
+                        if (clock.ElapsedMilliseconds < 500) return;
+                        between = false;
+                        width = 256;
+                        moved = false;
+                        samplesSeen = 0;
+                        open();
+                        return;
+                    }
+                    if (shown == null || Dropdown.Current != shown) { finish("FAIL tray animation: popup closed or was replaced at " + width); return; }
+                    double scale = shown.Body.TransformToAncestor(shown).TransformBounds(new Rect(0, 0, 100, 10)).Width / 100;
+                    samplesSeen++;
+                    if (shown.Showing && scale > 0.5 && scale < 0.995) moved = true;
+                    if (clock.ElapsedMilliseconds < 620) return;
+                    if (animate != moved || !shown.Showing || Math.Abs(scale - 1) > 0.025 || moreButtons.Count != 6)
+                    {
+                        finish("FAIL tray animation: popup did not visibly expand and settle at " + width);
+                        return;
+                    }
+                    var rows = moreButtons.GroupBy(button => Math.Round(button.TranslatePoint(new Point(), shown.Body).Y)).Select(group => group.Count()).ToArray();
+                    if (!rows.SequenceEqual(width == 218 ? new[] { 5, 1 } : new[] { 6 }))
+                    {
+                        finish("FAIL tray rows in the opened popup at " + width + ": " + string.Join("+", rows));
+                        return;
+                    }
+                    result.Add("PASS tray " + width + " DIP: " + string.Join("+", rows) + " actual buttons, "
+                        + samplesSeen + " samples, " + (animate ? "animated once" : "no intermediate scale"));
+                    if (capture != null) capture(width, shown);
+                    if (width == 256) { finish(null); return; }
+                    Dropdown.CloseAll();
+                    between = true;
+                    clock.Restart();
+                }
+                catch (Exception ex) { finish("FAIL tray animation: " + ex.GetType().Name); }
+            };
+            open();
+            timer.Start();
+        }
+
+        string CheckTrayComposition()
         {
             trayTesting = true;
             string pins = Settings.Get("tray_pins", ""), tucked = Settings.Get("tray_hidden", "");
@@ -2035,6 +2314,8 @@ namespace Glass
                 TrayTucked.Clear(); TrayPins.Clear();
                 UpdateTray(icons, new HashSet<string>());
                 if (failure == null && (pinnedTray.Count != 0 || hiddenTray.Count != 4)) failure = "with nothing kept, icons stayed in the bar";
+                string overflow = CheckTrayOverflow();
+                if (failure == null && overflow.StartsWith("FAIL", StringComparison.Ordinal)) failure = overflow;
             }
             catch (Exception e) { failure = e.GetType().Name; }
             finally
@@ -2045,7 +2326,7 @@ namespace Glass
                 pinnedTray.Clear(); hiddenTray.Clear();
                 BuildTray();
             }
-            done(failure == null ? "PASS tray: kept icons in the bar, the rest behind ›› N, tucking away wins, buttons reused" : "FAIL tray: " + failure);
+            return failure == null ? "PASS tray: kept icons in the bar, the rest behind ›› N, tucking away wins, buttons reused, actual overflow fit at 218 and 256" : "FAIL tray: " + failure;
         }
 
         // Exe paths Windows shows on the taskbar ("Other system tray icons" switched on)
@@ -2101,6 +2382,13 @@ namespace Glass
             b.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 2) { doubled = true; TrayClicked(icon); POINT p; Native.GetCursorPos(out p); TrayService.Click(icon, false, p, true); } }; // (no extra click after the double-click)
             // Right-click: the menu opens just under the bar, not over it
             b.MouseRightButtonUp += (s, e) => { TrayClicked(icon); POINT p; Native.GetCursorPos(out p); RECT r; if (Native.GetWindowRect(Handle, out r)) p.Y = r.Bottom; TrayService.Click(icon, true, p); e.Handled = true; };
+            Dropdown.KeyboardAction(b, string.IsNullOrEmpty(icon.Tip) ? "Tray item" : icon.Tip, () =>
+            {
+                if (!b.IsVisible || PresentationSource.FromVisual(b) == null) return;
+                Point at = b.PointToScreen(new Point(b.ActualWidth / 2, b.ActualHeight));
+                TrayClicked(icon);
+                TrayService.Click(icon, false, new POINT { X = (int)at.X, Y = (int)at.Y });
+            });
             return b;
         }
 
@@ -2164,6 +2452,12 @@ namespace Glass
             displayLater.Start();
         }
 
+        internal void RefreshMenuBar()
+        {
+            shaped = null;
+            QueueDisplayRefresh();
+        }
+
         void RefreshDisplay()
         {
             if (Off || PresentationSource.FromVisual(this) == null) return;
@@ -2173,6 +2467,8 @@ namespace Glass
             else PlaceBar(Native.MonitorArea(Native.PrimaryMonitor()));
             OnForeground(Native.GetForegroundWindow());
             if (!trayTesting) BuildTray();
+            ReRaise();
+            if (islands) Shape();
         }
 
         void PlaceBar(RECT area)

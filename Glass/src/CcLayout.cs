@@ -121,6 +121,7 @@ namespace Glass
         // Rect.Empty: the usual opening. Clicking the island again closes it (the same toggle)
         public static void OpenFrom(Rect from)
         {
+            Prefetch(); // A first click can beat the shell's idle spare timer.
             open = null; editing = false; studioRead = brightRead = false;
             Dropdown.Toggle("cc", null, Width, Fill, from);
         }
@@ -140,11 +141,12 @@ namespace Glass
             if (open != "bt") BtConnect.Stop();
             // (read off the UI thread once per opening; the panel shows the last known state meanwhile and redraws only if it differed)
             var items = CcLayout.Load();
+            int opening = d.Opening;
             if (!studioRead && items.Any(p => p.Key == "studio")) // (only with the Studio Effects tile in the layout)
             {
                 studioRead = true;
                 string was = StudioSnap();
-                StudioEffects.Refresh(() => { if (StudioSnap() != was && d.Showing) d.Rebuild(); });
+                StudioEffects.Refresh(() => { if (d.Still(opening) && StudioSnap() != was) Redraw(d, checks); });
             }
             if (!brightRead)
             {
@@ -152,7 +154,7 @@ namespace Glass
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
                     int b = Brightness.Get();
-                    d.Dispatcher.BeginInvoke(new Action(() => { brightness = b < 0 ? -2 : b; if (display != null) { display.IsEnabled = b >= 0; if (b >= 0) display.Set(b / 100.0, false); } }));
+                    d.Dispatcher.BeginInvoke(new Action(() => { if (shownIn != d || !d.Still(opening)) return; brightness = b < 0 ? -2 : b; if (display != null) { display.IsEnabled = b >= 0; if (b >= 0) display.Set(b / 100.0, false); } }));
                 });
             }
             Unhook(null, null);
@@ -320,11 +322,16 @@ namespace Glass
 
         // ---- connectivity: four round buttons; the button switches it, the name under it unfolds its list
 
-        static FrameworkElement Conn(Dropdown d)
+        static Tuple<string, int> Network()
         {
             int bars;
-            var nb = Read("net", () => { int b; string n = Net.Name(out b); return Tuple.Create(n, b); });
-            string net = nb.Item1; bars = nb.Item2;
+            string name = Net.Name(out bars);
+            return Tuple.Create(name, bars);
+        }
+
+        static FrameworkElement Conn(Dropdown d)
+        {
+            string net = Read("net", Network).Item1;
             var radios = Read("radios", () => Tuple.Create(Radios.On(Radios.Wifi), Radios.On(Radios.Bt)));
             bool wifi = radios.Item1, bt = radios.Item2, plane = Read("plane", () => Toggles.Airplane), spot = Read("spot", () => Toggles.HotspotOn);
             var g = new UniformGrid { Columns = 2, Rows = 2 };
@@ -760,13 +767,17 @@ namespace Glass
             var badges = new Grid { Margin = new Thickness(-6, -6, -6, 0), VerticalAlignment = VerticalAlignment.Top };
             var remove = Badge("", "Remove");
             remove.HorizontalAlignment = HorizontalAlignment.Left;
-            remove.MouseLeftButtonUp += (s, e) => { e.Handled = true; Edit(d, l => l.RemoveAll(p => p.Key == id)); };
+            Action removeTile = () => Edit(d, l => l.RemoveAll(p => p.Key == id));
+            remove.MouseLeftButtonUp += (s, e) => { e.Handled = true; removeTile(); };
+            Dropdown.KeyboardAction(remove, "Remove " + Name(id), removeTile);
             badges.Children.Add(remove);
             if (CcLayout.Sizable(id))
             {
                 var size = Badge(wide ? "" : "", wide ? "Make small" : "Make wide"); // (back-to-window / full-screen arrows)
                 size.HorizontalAlignment = HorizontalAlignment.Right;
-                size.MouseLeftButtonUp += (s, e) => { e.Handled = true; Edit(d, l => { int i = l.FindIndex(p => p.Key == id); if (i >= 0) l[i] = new KeyValuePair<string, bool>(id, !wide); }); };
+                Action resize = () => Edit(d, l => { int i = l.FindIndex(p => p.Key == id); if (i >= 0) l[i] = new KeyValuePair<string, bool>(id, !wide); });
+                size.MouseLeftButtonUp += (s, e) => { e.Handled = true; resize(); };
+                Dropdown.KeyboardAction(size, (wide ? "Make small: " : "Make wide: ") + Name(id), resize);
                 badges.Children.Add(size);
             }
             var g = new Grid();
@@ -775,6 +786,27 @@ namespace Glass
             g.Children.Add(tile);
             g.Children.Add(badges);
             wrap.Child = g;
+            wrap.Focusable = true;
+            System.Windows.Automation.AutomationProperties.SetName(wrap, Name(id) + ", use Control and an arrow to reorder");
+            wrap.GotKeyboardFocus += (s, e) => { if (e.NewFocus == wrap) wrap.Opacity = 0.8; };
+            wrap.LostKeyboardFocus += (s, e) => { if (e.OldFocus == wrap) wrap.Opacity = 1; };
+            wrap.KeyDown += (s, e) =>
+            {
+                if (e.OriginalSource != wrap || Keyboard.Modifiers != ModifierKeys.Control) return;
+                int delta = e.Key == Key.Left || e.Key == Key.Up ? -1 : e.Key == Key.Right || e.Key == Key.Down ? 1 : 0;
+                if (delta == 0) return;
+                e.Handled = true;
+                Edit(d, items =>
+                {
+                    int i = items.FindIndex(p => p.Key == id);
+                    int to = i + delta;
+                    if (i < 0 || to < 0 || to >= items.Count) return;
+                    var tileItem = items[i];
+                    items.RemoveAt(i);
+                    items.Insert(to, tileItem);
+                });
+                d.Dispatcher.BeginInvoke(new Action(() => { var next = placed.FirstOrDefault(p => Equals(p.Tag, id)); if (next != null) next.Focus(); }));
+            };
             // drag to reorder: the tile follows the pointer (a translate), lands where you let go
             var tt = (TranslateTransform)wrap.RenderTransform;
             wrap.MouseLeftButtonDown += (s, e) => { if (badges.IsMouseOver) return; dragFrom = e.GetPosition(d.Body); dragging = false; wrap.CaptureMouse(); e.Handled = true; };
@@ -833,7 +865,10 @@ namespace Glass
             foreach (string id in missing)
             {
                 string k = id;
-                stack.Children.Add(Dropdown.Row(Glyph(id), Name(id), "+", false, () => Edit(d, l => l.Add(new KeyValuePair<string, bool>(k, false)))) /* (Parse makes the wide-only ones wide) */);
+                Action add = () => Edit(d, l => l.Add(new KeyValuePair<string, bool>(k, false)));
+                var row = Dropdown.Row(Glyph(id), Name(id), "+", false, add);
+                Dropdown.KeyboardAction(row, "Add " + Name(id), add);
+                stack.Children.Add(row);
             }
             var card = Mover(Card(stack), "~shelf");
             d.Add(card);
@@ -856,9 +891,46 @@ namespace Glass
         static readonly Dictionary<string, object> reads = new Dictionary<string, object>();
         static bool keepReads;
         // A system value the panel shows: the last one read (read here only the first time; Fresh reads them all again off the UI thread)
-        static T Read<T>(string key, Func<T> read) { readers[key] = () => read(); object v; if (!reads.TryGetValue(key, out v)) reads[key] = v = read(); return (T)v; }
+        static T Read<T>(string key, Func<T> read)
+        {
+            readers[key] = () => read();
+            object v;
+            if (!reads.TryGetValue(key, out v))
+            {
+                var snapshot = initialReads;
+                if (snapshot == null || !snapshot.TryGetValue(key, out v)) v = read();
+                reads[key] = v;
+            }
+            return (T)v;
+        }
         static readonly Dictionary<string, Func<object>> readers = new Dictionary<string, Func<object>>();
         static int checks; static Stopwatch openedAt = new Stopwatch();
+        internal static void StartOpening() { openedAt.Restart(); }
+
+        // Publish once without waiting for the dispatcher. It may still be constructing the first window.
+        // Only missing values use the snapshot. Fresh owns all subsequent updates.
+        static volatile Dictionary<string, object> initialReads;
+        static bool startedReads;
+        internal static void Prefetch()
+        {
+            if (checks != 0 || startedReads) return;
+            startedReads = true;
+            var layout = CcLayout.Load();
+            bool connection = layout.Any(p => p.Key == "conn"), sound = layout.Any(p => p.Key == "sound"), captions = layout.Any(p => p.Key == "captions");
+            if (!connection && !sound && !captions) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var initial = new Dictionary<string, object>();
+                try
+                {
+                    if (connection) { initial["net"] = Network(); initial["spot"] = Toggles.HotspotOn; }
+                    if (sound) { initial["vol"] = Volume.Level; initial["outs"] = Volume.Devices(false); }
+                    if (captions) initial["captions"] = Toggles.Captions;
+                }
+                catch (Exception e) { Log.Write(e); }
+                initialReads = initial;
+            });
+        }
 
         // After a switch: the system is read again in ms (off the UI thread); a change redraws the panel. Unchanged, it looks once
         // more 1.8 s later and then redraws anyway, so a switch that didn't take shows its real state. Replaces a full rebuild that
@@ -867,6 +939,7 @@ namespace Glass
         static void Delay(int ms, Action a) { var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(1, ms)) }; t.Tick += (s, e) => { t.Stop(); a(); }; t.Start(); }
         static void Fresh(Dropdown d, int run, int passes)
         {
+            initialReads = null;
             if (run != checks || shownIn != d || !d.Still(d.Opening)) return; // (Still, not Showing: a warm panel is still parked while its glass is read, and its values were left stale)
             var jobs = readers.ToList();
             ThreadPool.QueueUserWorkItem(_ =>
@@ -890,12 +963,19 @@ namespace Glass
             return Equals(a, b);
         }
         // Not over a running animation or a drag: after the opening's spring (420 ms), and once no slider holds the mouse
+        static int pendingRedraw = -1;
         static void Redraw(Dropdown d, int run)
         {
+            if (pendingRedraw == run) return;
             if (run != checks || shownIn != d || !d.Still(d.Opening)) return; // (Still, not Showing: a warm panel is still parked while its glass is read, and its values were left stale)
             double wait = openedAt.IsRunning ? 450 - openedAt.Elapsed.TotalMilliseconds : 0;
             var held = Mouse.Captured as DependencyObject;
-            if (wait > 0 || (held != null && d.IsAncestorOf(held))) { Delay(wait > 0 ? (int)wait + 1 : 250, () => Redraw(d, run)); return; }
+            if (wait > 0 || (held != null && d.IsAncestorOf(held)))
+            {
+                pendingRedraw = run;
+                Delay(wait > 0 ? (int)wait + 1 : 250, () => { if (pendingRedraw == run) { pendingRedraw = -1; Redraw(d, run); } });
+                return;
+            }
             Change(d, null);
         }
 
@@ -1125,7 +1205,11 @@ namespace Glass
             b.MouseEnter += (s, e) => { if (b.Tag == null) b.Background = Theme.FillHover2; };
             b.MouseLeave += (s, e) => { if (b.Tag == null) b.Background = Theme.FillHover; };
             Motion.SpringPress(b);
-            if (click != null) b.MouseLeftButtonUp += (s, e) => { e.Handled = true; Run(click); };
+            if (click != null)
+            {
+                b.MouseLeftButtonUp += (s, e) => { e.Handled = true; Run(click); };
+                Dropdown.KeyboardAction(b, text, () => Run(click));
+            }
             return b;
         }
 

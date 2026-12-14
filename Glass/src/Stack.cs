@@ -304,6 +304,28 @@ namespace Glass
             if (tile) b.Width = Cell;
             items[path] = b;
             order.Add(path);
+            var hint = Dropdown.Text(Path.GetFileName(path), 12, Theme.Primary, true);
+            hint.MaxWidth = 240; hint.TextWrapping = TextWrapping.Wrap;
+            var picture = new Image { MaxWidth = 240, MaxHeight = 150, Margin = new Thickness(0, 0, 0, 7), Visibility = Visibility.Collapsed };
+            var peek = new StackPanel();
+            peek.Children.Add(picture); peek.Children.Add(hint);
+            peek.Children.Add(Dropdown.Text("Space · Quick Look", 11.5, Theme.Secondary, false));
+            var tip = new ToolTip { Content = peek, Placement = PlacementMode.Right, Padding = new Thickness(12, 8, 12, 8),
+                Background = Theme.Bar };
+            b.ToolTip = tip;
+            ToolTipService.SetInitialShowDelay(b, 500);
+            ToolTipService.SetBetweenShowDelay(b, 0);
+            tip.Opened += (s, e) =>
+            {
+                if (!File.Exists(path)) return;
+                Thumbs.Get(path, 240, image =>
+                {
+                    if (image == null || !tip.IsOpen) return;
+                    picture.Source = image;
+                    picture.Visibility = Visibility.Visible;
+                });
+            };
+            tip.Closed += (s, e) => { picture.Source = null; picture.Visibility = Visibility.Collapsed; };
             b.MouseEnter += (s, e) => { if (selected != path) b.Background = Theme.FillHover; };
             b.MouseLeave += (s, e) => { if (selected != path) b.Background = Brushes.Transparent; };
             Point down = new Point(double.NaN, 0);

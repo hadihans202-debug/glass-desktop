@@ -1,0 +1,48 @@
+[package]
+name = "modepicker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ModePickerV2"
+path = "src/main.rs"
+
+[dependencies]
+glass-core = { path = "../glass-core" }
+glass-ui = { path = "../glass-ui" }
+glass-sys = { path = "../glass-sys" }
+gemini = { path = "../gemini" }
+ai = { path = "../ai" }
+serde_json = "1"
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    # stats
+    "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Power",
+    "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation",
+    "Win32_System_Threading", "Win32_UI_WindowsAndMessaging",
+    # hw
+    "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse",
+    # planner
+    "Win32_Security_Credentials", "Win32_Networking_WinHttp", "Win32_Security_Authentication_Identity", "Win32_System_Com", "Win32_UI_Shell",
+    # ui app: tray window, Games signal, clipboard key paste
+    "Win32_System_LibraryLoader", "Win32_Security_Authorization", "Win32_System_DataExchange", "Win32_System_Memory",
+    "Win32_System_Ole",
+    # extras: download speed, Bluetooth batteries
+    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+    "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties",
+    # admin helper pipe, ASUS HID (keyboard light, Slash)
+    "Win32_System_Pipes", "Win32_Devices_HumanInterfaceDevice",
+    # sound: packaged apps' names
+    "Win32_Storage_Packaging_Appx",
+    # dim paused fullscreen: sound peak, controllers
+    "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Input_XboxController",
+    # panel: the card's content clipped to its animated shape
+    "UI_Composition","Win32_System_WinRT_Composition",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true

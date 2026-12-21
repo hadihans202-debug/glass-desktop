@@ -1,0 +1,496 @@
+//! The real reads behind `stats::Os`. Read-only: no hardware, registry or settings writes.
+use super::{Battery, Memory, Os, Proc, Report};
+use std::{
+    collections::{HashMap, HashSet},
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Performance::{
+                PDH_HCOUNTER, PDH_HQUERY, PDH_RAW_COUNTER_ITEM_W, PdhAddEnglishCounterW,
+                PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterArrayW, PdhOpenQueryW,
+            },
+            Power::{CallNtPowerInformation, SYSTEM_BATTERY_STATE, SystemBatteryState},
+            ProcessStatus::{
+                GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+            },
+            Registry::{
+                HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD,
+                RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+            },
+            RemoteDesktop::ProcessIdToSessionId,
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::{
+                GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+        },
+    },
+    core::{BOOL, PCWSTR, PWSTR, w},
+};
+
+/// Live OS reads. Holds the GPU memory counter between samples.
+#[derive(Default)]
+pub struct Windows {
+    pdh: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
+    no_counter: bool,
+    adapters: Option<(Instant, Option<String>, HashSet<String>)>,
+}
+// SAFETY: PDH handles are not tied to the creating thread; one sampler thread owns this at a time.
+unsafe impl Send for Windows {}
+impl Drop for Windows {
+    fn drop(&mut self) {
+        if let Some((q, _)) = self.pdh.take() {
+            // SAFETY: the query this struct opened, closed once.
+            unsafe { PdhCloseQuery(q) };
+        }
+    }
+}
+
+/// Pids with a visible top-level window that has no owner (.NET's MainWindowHandle).
+fn windowed_pids() -> HashSet<u32> {
+    unsafe extern "system" fn visit(h: HWND, l: LPARAM) -> BOOL {
+        // SAFETY: l is the &mut HashSet passed to EnumWindows below, alive for the whole call.
+        unsafe {
+            if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                (*(l.0 as *mut HashSet<u32>)).insert(pid);
+            }
+        }
+        true.into()
+    }
+    let mut pids = HashSet::new();
+    // SAFETY: synchronous enumeration; the set outlives the call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut pids) as isize)) };
+    pids
+}
+
+fn ticks(t: FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
+/// CPU time and private bytes; None when the process can't be opened (protected).
+fn usage(pid: u32) -> Option<(Duration, u64)> {
+    // SAFETY: query-only handle closed before return; out structs are local and sized.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let times = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        let mut mem = PROCESS_MEMORY_COUNTERS_EX {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        let bytes =
+            GetProcessMemoryInfo(h, (&raw mut mem).cast::<PROCESS_MEMORY_COUNTERS>(), mem.cb)
+                .map_or(0, |()| mem.PrivateUsage as u64);
+        let _ = CloseHandle(h);
+        times.ok()?;
+        Some((Duration::from_nanos((ticks(k) + ticks(u)) * 100), bytes))
+    }
+}
+
+fn session(pid: u32) -> Option<u32> {
+    let mut s = 0;
+    // SAFETY: writes one local u32.
+    unsafe { ProcessIdToSessionId(pid, &mut s) }
+        .ok()
+        .map(|()| s)
+}
+
+fn image_path(pid: u32) -> Option<PathBuf> {
+    // SAFETY: query-only handle closed before return; bounded output buffer.
+    unsafe {
+        let h: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        ok.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]).into())
+    }
+}
+
+/// Adapter LUIDs as in the GPU counter names ("0x00000000_0x00014e98", lower case): the NVIDIA
+/// one and the others. From the registry, so the RTX is never woken to ask.
+fn read_adapters() -> (Option<String>, HashSet<String>) {
+    let (mut nvidia, mut others) = (None, HashSet::new());
+    // SAFETY: the key is closed before return; names and values use bounded local buffers.
+    unsafe {
+        let mut dx = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\DirectX"),
+            None,
+            KEY_READ,
+            &mut dx,
+        )
+        .is_err()
+        {
+            return (nvidia, others);
+        }
+        for i in 0.. {
+            let mut name = [0u16; 256];
+            let mut n = name.len() as u32;
+            if RegEnumKeyExW(
+                dx,
+                i,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut n,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            let sub = PCWSTR(name.as_ptr());
+            let (mut vendor, mut luid) = (0u32, 0u64);
+            let (mut vs, mut ls) = (4u32, 8u32);
+            let ok = RegGetValueW(
+                dx,
+                sub,
+                w!("VendorId"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut vendor).cast()),
+                Some(&mut vs),
+            )
+            .is_ok()
+                && RegGetValueW(
+                    dx,
+                    sub,
+                    w!("AdapterLuid"),
+                    RRF_RT_REG_QWORD,
+                    None,
+                    Some((&raw mut luid).cast()),
+                    Some(&mut ls),
+                )
+                .is_ok();
+            if !ok || luid == 0 {
+                continue;
+            }
+            let id = format!("0x{:08x}_0x{:08x}", luid >> 32, luid & 0xFFFF_FFFF);
+            if vendor == 0x10DE {
+                nvidia = Some(id);
+            } else {
+                others.insert(id);
+            }
+        }
+        let _ = RegCloseKey(dx);
+    }
+    (nvidia, others)
+}
+
+/// "pid_1234_luid_0x00000000_0x0000d1a4_phys_0" -> (1234, "0x00000000_0x0000d1a4")
+fn counter_instance(name: &str) -> Option<(u32, String)> {
+    let (pid, rest) = name.strip_prefix("pid_")?.split_once("_luid_")?;
+    let mut parts = rest.splitn(3, '_');
+    let luid = format!("{}_{}", parts.next()?, parts.next()?).to_lowercase();
+    luid.starts_with("0x").then_some(())?;
+    Some((pid.parse().ok()?, luid))
+}
+
+/// Pick the NVIDIA adapter's pids (V1 GpuWatch.ReadPids). None when the registry's adapter list
+/// looks out of date (none of its adapters appear in the counters): never guess.
+fn nvidia_pids(
+    items: &[(u32, String, i64)],
+    nvidia: Option<&str>,
+    others: &HashSet<String>,
+) -> Option<HashMap<u32, u64>> {
+    let present: HashSet<&str> = items.iter().map(|i| i.1.as_str()).collect();
+    let known = nvidia.is_some_and(|n| present.contains(n));
+    if !known && !others.iter().any(|o| present.contains(o.as_str())) {
+        return None;
+    }
+    let mut out = HashMap::new();
+    for (pid, luid, used) in items.iter().filter(|i| i.2 > 0) {
+        let on = if known {
+            Some(luid.as_str()) == nvidia
+        } else {
+            !others.contains(luid) && luid != "0x00000000_0x00000000"
+        };
+        if on {
+            *out.entry(*pid).or_default() += *used as u64;
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn parse_report(xml: &str) -> Option<Report> {
+    let tag = |t: &str| -> Option<u32> {
+        let start = xml.find(&format!("<{t}>"))? + t.len() + 2;
+        xml[start..].split('<').next()?.trim().parse().ok()
+    };
+    let design_mwh = tag("DesignCapacity").filter(|&d| d > 0)?;
+    Some(Report {
+        design_mwh,
+        // Firmware that doesn't count cycles reports 0.
+        cycles: tag("CycleCount").filter(|&c| c > 0),
+    })
+}
+
+impl Os for Windows {
+    fn battery(&mut self) -> Option<Battery> {
+        let p = glass_sys::status::power().ok()?;
+        if p.present == Some(false) {
+            return None;
+        }
+        let mut s = SYSTEM_BATTERY_STATE::default();
+        // SAFETY: output is a local SYSTEM_BATTERY_STATE of the size given.
+        let ok = unsafe {
+            CallNtPowerInformation(
+                SystemBatteryState,
+                None,
+                0,
+                Some((&raw mut s).cast()),
+                size_of::<SYSTEM_BATTERY_STATE>() as u32,
+            )
+        }
+        .is_ok()
+            && s.BatteryPresent;
+        let rate = s.Rate as i32;
+        Some(Battery {
+            percent: p.percent,
+            ac: p.ac,
+            charging: p.charging,
+            rate_mw: (ok && rate != i32::MIN).then_some(rate),
+            remaining_mwh: ok.then_some(s.RemainingCapacity),
+            full_mwh: (ok && s.MaxCapacity > 0).then_some(s.MaxCapacity),
+        })
+    }
+
+    fn cpu_temp(&mut self) -> Option<u8> {
+        glass_sys::status::cpu_temperature().ok().flatten()
+    }
+
+    fn memory(&mut self) -> Option<Memory> {
+        let mut m = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the local buffer advertises its full size.
+        unsafe { GlobalMemoryStatusEx(&mut m) }.ok()?;
+        Some(Memory {
+            load_pct: m.dwMemoryLoad as u8,
+            avail_bytes: m.ullAvailPhys,
+            total_bytes: m.ullTotalPhys,
+        })
+    }
+
+    fn processes(&mut self) -> Option<Vec<Proc>> {
+        // SAFETY: no arguments; the current process id.
+        let own = session(unsafe { GetCurrentProcessId() });
+        let windowed = windowed_pids();
+        let mut out = Vec::new();
+        // SAFETY: an owned snapshot closed before return; the entry is sized before use.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut e = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut more = Process32FirstW(snap, &mut e).is_ok();
+            while more {
+                let pid = e.th32ProcessID;
+                if pid != 0
+                    && let Some((cpu, private_bytes)) = usage(pid)
+                {
+                    let end = e
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(e.szExeFile.len());
+                    let exe = PathBuf::from(String::from_utf16_lossy(&e.szExeFile[..end]));
+                    let s = session(pid);
+                    out.push(Proc {
+                        pid,
+                        name: exe
+                            .file_stem()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        cpu,
+                        private_bytes,
+                        mine: s.is_some() && s == own,
+                        service: s.is_none_or(|s| s == 0),
+                        windowed: windowed.contains(&pid),
+                    });
+                }
+                more = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        Some(out)
+    }
+
+    fn gpu_bytes(&mut self) -> Option<HashMap<u32, u64>> {
+        if self.no_counter {
+            return None;
+        }
+        if self.pdh.is_none() {
+            let (mut q, mut c) = (PDH_HQUERY::default(), PDH_HCOUNTER::default());
+            // SAFETY: local out handles; a half-opened query is closed.
+            let ok = unsafe {
+                PdhOpenQueryW(None, 0, &mut q) == 0
+                    && PdhAddEnglishCounterW(
+                        q,
+                        w!(r"\GPU Process Memory(*)\Dedicated Usage"),
+                        0,
+                        &mut c,
+                    ) == 0
+            };
+            if !ok {
+                if !q.is_invalid() {
+                    // SAFETY: the query opened just above.
+                    unsafe { PdhCloseQuery(q) };
+                }
+                // shortcut: not retried; a counter that appears later (new driver) is seen after a restart.
+                self.no_counter = true;
+                return None;
+            }
+            self.pdh = Some((q, c));
+        }
+        let (q, c) = self.pdh?;
+        let mut items = Vec::new();
+        // SAFETY: the buffer is sized by PDH's first call, 8-byte aligned, and outlives every name
+        // pointer PDH writes into it; only `count` items are read.
+        unsafe {
+            if PdhCollectQueryData(q) != 0 {
+                return None;
+            }
+            let (mut size, mut count) = (0u32, 0u32);
+            let _ = PdhGetRawCounterArrayW(c, &mut size, &mut count, None);
+            if size == 0 {
+                return Some(HashMap::new());
+            }
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+            let first = buf.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>();
+            if PdhGetRawCounterArrayW(c, &mut size, &mut count, Some(first)) != 0 {
+                return None;
+            }
+            for i in std::slice::from_raw_parts(first, count as usize) {
+                if let Ok(name) = i.szName.to_string()
+                    && let Some((pid, luid)) = counter_instance(&name)
+                {
+                    items.push((pid, luid, i.RawValue.FirstValue));
+                }
+            }
+        }
+        // V1: adapters re-read every 5 minutes, or at once when they look stale.
+        if self
+            .adapters
+            .as_ref()
+            .is_none_or(|a| a.0.elapsed() > Duration::from_secs(300))
+        {
+            let (n, o) = read_adapters();
+            self.adapters = Some((Instant::now(), n, o));
+        }
+        let (_, nvidia, others) = self.adapters.as_ref()?;
+        let found = nvidia_pids(&items, nvidia.as_deref(), others);
+        if found.is_none() {
+            self.adapters = None;
+        }
+        found
+    }
+
+    fn describe(&mut self, pid: u32) -> (Option<PathBuf>, Option<String>) {
+        let path = image_path(pid);
+        let label =
+            (path.as_deref()).and_then(|p| glass_sys::app_names::of_exe(&p.to_string_lossy()));
+        (path, label)
+    }
+
+    fn battery_report(&mut self) -> Option<Report> {
+        let tool = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\powercfg.exe");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        let xml = std::env::temp_dir().join(format!(
+            "modepicker-battery-{}-{nanos}.xml",
+            std::process::id()
+        ));
+        // Reserve a fresh file so nothing planted there can be written through.
+        drop(std::fs::File::create_new(&xml).ok()?);
+        let read = (|| {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut child = Command::new(tool)
+                .args(["/batteryreport", "/xml", "/output"])
+                .arg(&xml)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let until = Instant::now() + Duration::from_secs(15);
+            while child.try_wait().ok()?.is_none() {
+                if Instant::now() > until {
+                    let _ = child.kill();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            parse_report(&std::fs::read_to_string(&xml).ok()?)
+        })();
+        let _ = std::fs::remove_file(&xml);
+        read
+    }
+}
+
+#[test]
+fn report_and_counter_parsing() {
+    let xml = "<Batteries><Battery><Id>X</Id><DesignCapacity>90000</DesignCapacity>\
+               <FullChargeCapacity>80000</FullChargeCapacity><CycleCount>123</CycleCount></Battery></Batteries>";
+    assert_eq!(
+        parse_report(xml),
+        Some(Report {
+            design_mwh: 90000,
+            cycles: Some(123)
+        })
+    );
+    assert_eq!(parse_report("<DesignCapacity>0</DesignCapacity>"), None);
+    assert_eq!(
+        parse_report("<DesignCapacity> 5 </DesignCapacity><CycleCount></CycleCount>"),
+        Some(Report {
+            design_mwh: 5,
+            cycles: None
+        })
+    );
+    assert_eq!(
+        counter_instance("pid_1234_luid_0x00000000_0x0000D1A4_phys_0"),
+        Some((1234, "0x00000000_0x0000d1a4".into()))
+    );
+    assert_eq!(counter_instance("_Total"), None);
+    let items = vec![
+        (1, "0x0_0xa".to_owned(), 10),
+        (2, "0x0_0xb".to_owned(), 20),
+        (2, "0x0_0xa".to_owned(), 5),
+        (3, "0x0_0xa".to_owned(), 0),
+    ];
+    let others: HashSet<String> = ["0x0_0xb".to_owned()].into();
+    let on = nvidia_pids(&items, Some("0x0_0xa"), &others).expect("known");
+    assert_eq!(
+        (on.get(&1), on.get(&2), on.get(&3)),
+        (Some(&10), Some(&5), None)
+    );
+    let guessed = nvidia_pids(&items, None, &others).expect("others current");
+    assert_eq!(guessed.get(&2), Some(&5));
+    assert!(
+        nvidia_pids(&items, None, &["0x0_0xc".to_owned()].into()).is_none(),
+        "stale"
+    );
+}

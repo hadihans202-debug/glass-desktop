@@ -1,0 +1,558 @@
+//! One interactive primary host. Secondary hosts take mouse input but never
+//! activate, so typing and Escape always address the complete overview.
+use super::*;
+use sys::desktops::{Display, displays};
+
+fn split(items: Vec<Source>, displays: &[Display]) -> Vec<Vec<Source>> {
+    let mut bins = vec![vec![]; displays.len()];
+    for s in items {
+        let i = displays
+            .iter()
+            .position(|d| d.origin == s.screen)
+            .unwrap_or(0);
+        bins[i].push(s);
+    }
+    bins
+}
+fn create<'a>(ui: &'a Ui, screens: &[Display], fixture: bool, m: Motion) -> Result<Vec<Pane<'a>>> {
+    screens
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let mut model = Model::new(d.size, fixture, m);
+            model.origin = d.origin;
+            if fixture && i != 0 {
+                model.update(fixtures(5));
+                for s in &mut model.sources {
+                    s.screen = d.origin
+                }
+            }
+            Pane::new(ui, model)
+        })
+        .collect()
+}
+fn route(panes: &mut [Pane<'_>], ui: &Ui, i: usize, e: Event) -> Result<Option<(usize, Event)>> {
+    if e != Event::Cancel {
+        return Ok(Some((i, e)));
+    }
+    let Some((key, _, shift)) = panes[i].input.command() else {
+        return Ok(None);
+    };
+    if !matches!(key, 9 | 13 | 37..=40) {
+        return Ok(panes[i].key_event(key).map(|e| (i, e)));
+    }
+    let mut cells = Vec::new();
+    for (j, p) in panes.iter().enumerate() {
+        for slot in &p.frame.slots {
+            let [x, y, w, h] = slot.bounds;
+            cells.push((j, slot.index, x + w / 2, y + h / 2));
+        }
+    }
+    if cells.is_empty() {
+        return Ok(None);
+    }
+    let selected = cells
+        .iter()
+        .position(|&(j, k, _, _)| panes[j].model.selected == Some(k));
+    let backward = matches!(key, 37 | 38) || key == 9 && shift;
+    let n = cells.len();
+    let next = if key == 13 {
+        selected.unwrap_or(0)
+    } else if let Some(at) = selected {
+        let (pane, _, x, y) = cells[at];
+        let linear = if backward {
+            (at + n - 1) % n
+        } else {
+            (at + 1) % n
+        };
+        if matches!(key, 38 | 40) {
+            cells
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.0 == pane && if backward { c.3 < y } else { c.3 > y })
+                .min_by_key(|(_, c)| (c.3.abs_diff(y), c.2.abs_diff(x)))
+                .map_or_else(
+                    || {
+                        (1..=n)
+                            .map(|d| {
+                                if backward {
+                                    (at + n - d) % n
+                                } else {
+                                    (at + d) % n
+                                }
+                            })
+                            .find(|&k| cells[k].0 != pane)
+                            .unwrap_or(if backward { n - 1 } else { 0 })
+                    },
+                    |(k, _)| k,
+                )
+        } else {
+            linear
+        }
+    } else if backward {
+        n - 1
+    } else {
+        0
+    };
+    let (j, k, _, _) = cells[next];
+    for (index, p) in panes.iter_mut().enumerate() {
+        if index != j && p.model.selected.take().is_some() {
+            p.render(ui, false)?;
+        }
+    }
+    let id = panes[j].model.id(k);
+    Ok(Some((
+        j,
+        if key == 13 {
+            Event::Activate(id)
+        } else {
+            Event::Focus(id)
+        },
+    )))
+}
+pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
+    let fixture = watch.is_none();
+    let watch = match watch {
+        Some(w) => w,
+        None => {
+            let Some(w) = preview::Surface::open("mission", true)? else {
+                return Ok(());
+            };
+            std::sync::Arc::new(w)
+        }
+    };
+    let ui = Ui::new()?;
+    let manual = if fixture {
+        vec![]
+    } else {
+        bar::config::Profile::open(Default::default())?.games
+    };
+    let toggle = fixture.then(sys::Toggle::new).and_then(|v| v.ok());
+    let events = WindowEvents::watch()?;
+    let mut fullscreen = Fullscreen::default();
+    if fullscreen.active(&manual)? || glass_sys::notifications::sharing() {
+        return Ok(());
+    }
+    let worker = (!fixture).then(|| sys::Worker::new(preview::wake()));
+    if let Some(w) = &worker {
+        w.refresh();
+    }
+    let mut m = if fixture {
+        Motion::resolve(
+            Preset::Default,
+            "mission",
+            |_| None,
+            glass_ui::windows_motion()?,
+            false,
+            false,
+        )
+    } else {
+        motion()?
+    };
+    let mut screens = displays()?;
+    if screens.first().is_none_or(|d| d.origin != [0, 0]) {
+        return Err("mission extent".into());
+    }
+    let mut panes = create(&ui, &screens, fixture, m)?;
+    for p in &mut panes {
+        p.show(&ui)?;
+    }
+    let mut generation = (events.generation(), events.movement());
+    let mut hooks = Some(events);
+    let mover = (!fixture).then(|| sys::moves::Mover::new(preview::wake()));
+    let mut flight = None;
+    let mut parked = None;
+    while !watch.stopped() {
+        if !panes[0].open {
+            let idle = parked.get_or_insert_with(|| crate::Parked::now(2));
+            // A restore glide owns the thumbnail and animation preference.
+            if flight.is_none() && idle.remaining(fixture).is_zero() {
+                panes.clear();
+                if !parked.take().ok_or("park state")?.wait(&ui, &watch)? {
+                    return Ok(());
+                }
+                screens = displays()?;
+                if !fixture {
+                    m = motion()?;
+                }
+                panes = create(&ui, &screens, fixture, m)?;
+                if panes.is_empty() {
+                    return Err("mission extent".into());
+                }
+                hooks = Some(WindowEvents::watch()?);
+                if let Some(m) = &mover {
+                    m.reopen();
+                }
+                if let Some(w) = &worker {
+                    w.refresh();
+                }
+                for p in &mut panes {
+                    p.show(&ui)?;
+                }
+                continue;
+            }
+            for p in &mut panes {
+                p.host.sync_dpi()?;
+            }
+        } else {
+            parked = None;
+        }
+        let event = if panes[0].open {
+            let mut inputs = panes
+                .iter_mut()
+                .map(|p| (&mut p.input, &mut p.host, p.frame.keys.as_slice()))
+                .collect::<Vec<_>>();
+            Input::pump(&mut inputs)?
+        } else {
+            Input::pump(&mut [])?
+        };
+        let pressed = watch.requested() || toggle.as_ref().is_some_and(sys::Toggle::pressed);
+        let now = hooks
+            .as_ref()
+            .map_or(generation, |e| (e.generation(), e.movement()));
+        if panes[0].open && generation != now && displays()? != screens {
+            for p in &mut panes {
+                p.action = None;
+                p.hide(&ui)?;
+            }
+            hooks = None;
+            flight = None;
+            continue;
+        }
+        if pressed || generation != now {
+            generation = now;
+            if fullscreen.active(&manual)? || glass_sys::notifications::sharing() {
+                for p in &mut panes {
+                    p.action = None;
+                    p.hide(&ui)?;
+                }
+                flight = None;
+                hooks = None;
+                continue;
+            }
+            if pressed {
+                if panes[0].open && panes[0].closing.is_none() {
+                    for p in &mut panes {
+                        p.close()?;
+                    }
+                } else {
+                    if hooks.is_none() {
+                        if let Some(m) = &mover {
+                            m.reopen();
+                        }
+                        hooks = Some(WindowEvents::watch()?);
+                    }
+                    let current = displays()?;
+                    if current.first().is_none_or(|d| d.origin != [0, 0]) {
+                        break;
+                    }
+                    if !fixture && !panes[0].open {
+                        m = motion()?;
+                        for p in &mut panes {
+                            p.model.motion = m;
+                        }
+                    }
+                    if current != screens {
+                        for p in &mut panes {
+                            p.hide(&ui)?;
+                        }
+                        screens = current;
+                        panes = create(&ui, &screens, fixture, m)?;
+                    }
+                    for p in &mut panes {
+                        p.show(&ui)?;
+                    }
+                }
+            }
+            if panes[0].open
+                && panes[0].closing.is_none()
+                && let Some(w) = &worker
+            {
+                w.refresh();
+            }
+        }
+        if let Some((items, strip)) = worker.as_ref().and_then(sys::Worker::take)
+            && panes[0].open
+            && panes[0].closing.is_none()
+        {
+            for (p, items) in panes.iter_mut().zip(split(items, &screens)) {
+                let first = p.model.sources.is_empty();
+                p.model.ribbon.sync(strip.clone());
+                p.model.update(items);
+                p.render(&ui, first)?;
+            }
+        }
+        let mut moving = false;
+        if panes[0].open {
+            if !pressed
+                && let Some((i, e)) = event
+                && let Some((i, e)) = route(&mut panes, &ui, i, e)?
+            {
+                let before = panes[i].model.query.clone();
+                let p = &mut panes[i];
+                if i == 0
+                    && let Some(m) = mover.as_ref().filter(|m| m.available())
+                    && p.closing.is_none()
+                    && let Event::Drag(id, _, _) | Event::Release(id) = e
+                    && let Some(k) = p.model.index(id)
+                    && p.model.id(k) == id
+                    && p.model.sources[k].interactive
+                {
+                    let [x, y] = p.input.position();
+                    let app = &p.model.sources[k].app;
+                    if matches!(e, Event::Release(_)) {
+                        if let Some(target) = p.frame.tree.hit(x as i32, y as i32, &p.frame.keys) {
+                            p.model.ribbon.drop_app(m, &p.host, app, target);
+                        }
+                        p.render(&ui, false)?;
+                    } else {
+                        p.glides.drag(app, [x, y], p.host.scale());
+                    }
+                } else {
+                    p.event(&ui, e)?;
+                }
+                if before != panes[i].model.query {
+                    let query = panes[i].model.query.clone();
+                    for (j, p) in panes.iter_mut().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        p.model.query.clone_from(&query);
+                        p.model.selected = None;
+                        p.model.page = 0;
+                        p.render(&ui, false)?;
+                    }
+                }
+            }
+            let lost = panes[0].focus.as_ref().is_some_and(MenuFocus::lost);
+            if lost || panes.iter().any(|p| p.closing.is_some()) {
+                for p in &mut panes {
+                    if lost {
+                        p.action = None;
+                    }
+                    if p.closing.is_none() {
+                        p.close()?;
+                    }
+                }
+            }
+            for p in &mut panes {
+                moving |= p.glides.tick(m);
+            }
+            if panes[0]
+                .closing
+                .as_ref()
+                .is_some_and(glass_ui::Done::finished)
+            {
+                let mut action = None;
+                for p in &mut panes {
+                    p.hide(&ui)?;
+                    if let Some((s, mut rect)) = p.action.take() {
+                        rect[0] += p.model.origin[0];
+                        rect[1] += p.model.origin[1];
+                        action = Some((s, rect));
+                    }
+                }
+                if let Some((s, rect)) = action
+                    && !fullscreen.active(&manual)?
+                    && !glass_sys::notifications::sharing()
+                {
+                    if s.app.minimized && !m.instant && !m.fade {
+                        flight = Flight::start(&s.app, rect, true).ok();
+                    }
+                    if flight.is_none() {
+                        let _ = s.app.perform(Command::Restore);
+                    }
+                }
+            }
+        }
+        if let Some(f) = &mut flight {
+            if f.update().unwrap_or(false) {
+                moving = true
+            } else {
+                flight = None;
+            }
+        }
+        if !panes[0].open {
+            hooks = None;
+        }
+        if event.is_none() {
+            let p = &panes[0];
+            let wait = if moving {
+                glass_ui::pacing::wait()?;
+                Duration::ZERO
+            } else {
+                Duration::MAX
+            };
+            let wait = p.closing.as_ref().map_or(wait, |d| wait.min(d.left()));
+            let wait = if p.open || moving {
+                wait
+            } else {
+                parked_wait(
+                    wait,
+                    parked
+                        .get_or_insert_with(|| crate::Parked::now(2))
+                        .remaining(fixture),
+                )
+            };
+            Input::wait_events(Some(&p.host), &watch.signals(), wait)?;
+        }
+    }
+    Ok(())
+}
+/// Retirement may shorten a closed pane's wait, never lengthen a closing
+/// deadline or replace the zero wait of a running glide.
+fn parked_wait(wait: Duration, retire: Duration) -> Duration {
+    wait.min(retire)
+}
+#[test]
+fn closed_pane_keeps_motion_and_deadlines() {
+    let s = Duration::from_secs;
+    assert_eq!(parked_wait(Duration::ZERO, s(30)), Duration::ZERO);
+    assert_eq!(
+        parked_wait(Duration::from_millis(80), s(30)),
+        Duration::from_millis(80)
+    );
+    assert_eq!(parked_wait(Duration::MAX, s(30)), s(30));
+    assert_eq!(parked_wait(Duration::MAX, Duration::ZERO), Duration::ZERO);
+}
+#[test]
+fn groups_windows_by_monitor_even_at_negative_origins() {
+    let monitors = [
+        Display {
+            origin: [0, 0],
+            size: [1280, 720],
+        },
+        Display {
+            origin: [-1920, -30],
+            size: [1920, 1080],
+        },
+    ];
+    let mut windows = fixtures(6);
+    windows[2].screen = monitors[1].origin;
+    windows[4].screen = monitors[1].origin;
+    windows[5].screen = [65000, 0];
+    let bins = split(windows, &monitors);
+    assert_eq!(bins[0].len(), 4);
+    assert_eq!(bins[1].len(), 2);
+    assert!(bins[1].iter().all(|s| s.screen == monitors[1].origin))
+}
+
+// The source is the same test binary in a child process. No tracker,
+// desktop capture, user window enumeration, focus transfer or input injection.
+#[cfg(test)]
+mod cross_process {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+
+    #[test]
+    #[ignore = "disposable source for the cross-process glide test only"]
+    fn source() -> Result<()> {
+        if std::env::var_os("GLASS_MISSION_CHILD").is_none() {
+            return Ok(());
+        }
+        let ui = Ui::new()?;
+        let tree = layout::rect(128, 84, 0xff306090, 10., None)?;
+        let mut host = ui.host(Kind::Bar, &tree, 0, false)?;
+        host.place([10, 120], 10., 0)?;
+        host.show_inactive()?;
+        println!("fixture-handle={}", host.hwnd().0 as isize);
+        let start = Instant::now();
+        if std::env::var_os("GLASS_MISSION_HANG").is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        while start.elapsed() < Duration::from_secs(140) {
+            crate::wait_fixture(40)?;
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "one visible inactive disposable source, hidden overview"]
+    fn fifty_cycles() -> Result<()> {
+        let mut guard = Fullscreen::default();
+        if guard.active(&[])? || glass_sys::notifications::sharing() {
+            return Err("blocked".into());
+        }
+        let exe = std::env::current_exe()?;
+        let mut child = Command::new(&exe)
+            .args(["--ignored", "--nocapture", "cross_process::source"])
+            .env("GLASS_MISSION_CHILD", "1")
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let result = (|| -> Result<()> {
+            let mut reader = BufReader::new(child.stdout.take().ok_or("pipe")?);
+            let mut line = String::new();
+            let id = loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    return Err("child".into());
+                }
+                if let Some((_, id)) = line.split_once("fixture-handle=") {
+                    break id.trim().parse()?;
+                }
+            };
+            let ui = Ui::new()?;
+            let m = synthetic(1).motion;
+            let screens = displays()?;
+            let mut panes = create(&ui, &screens, false, m)?;
+            let p = &mut panes[0];
+            let mut source = fixtures(1).remove(0);
+            source.app.id = id;
+            source.app.pid = child.id();
+            source.app.path = exe.to_string_lossy().into_owned();
+            source.app.minimized = false;
+            source.home = [10, 120, 128, 84];
+            if std::env::var_os("GLASS_MISSION_HANG").is_some() {
+                crate::wait_fixture(7600)?;
+                let hung = sys::force::status(&source.app);
+                crate::wait_fixture(3200)?;
+                if hung != Some(true) || sys::force::status(&source.app) != Some(false) {
+                    return Err("hung fixture".into());
+                }
+                println!("hung=true recovered=true");
+                return Ok(());
+            }
+            let mut peak = 0;
+            for i in 0..50 {
+                if guard.active(&[])? || glass_sys::notifications::sharing() {
+                    return Err("interrupted".into());
+                }
+                let hooks = WindowEvents::watch()?;
+                p.model.update(vec![source.clone()]);
+                p.render(&ui, true)?;
+                if !p.glides.has_source() {
+                    return Err("cross process registration".into());
+                }
+                while p.glides.tick(m) {
+                    glass_ui::flush_frame()?;
+                    Input::pump(&mut [])?;
+                }
+                p.close()?;
+                while p.glides.tick(m) {
+                    glass_ui::flush_frame()?;
+                    Input::pump(&mut [])?;
+                }
+                p.hide(&ui)?;
+                drop(hooks);
+                if !p.model.sources.is_empty() || p.glides.has_source() {
+                    return Err("stale sources".into());
+                }
+                let ws = glass_sys::sample()?.private_working_set;
+                peak = peak.max(ws);
+                if i == 4 || i == 49 {
+                    println!(
+                        "cycle={} private={ws} peak={peak} handles={}",
+                        i + 1,
+                        glass_sys::handle_count()?
+                    );
+                }
+            }
+            Ok(())
+        })();
+        let _ = child.kill();
+        let _ = child.wait();
+        result
+    }
+}

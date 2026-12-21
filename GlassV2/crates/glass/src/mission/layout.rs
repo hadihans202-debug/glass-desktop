@@ -1,0 +1,452 @@
+use super::*;
+use glass_ui::{Material, Node, Paint};
+
+pub(super) const ROOT: usize = 1;
+pub(super) type Box4 = [i32; 4];
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub index: usize,
+    pub bounds: [u32; 4],
+    pub shelf: bool,
+}
+/// Everything a tile's look depends on (window id, hover parts, place, name, closable).
+pub(super) type TileKey = (usize, bool, [u32; 4], bool, usize, String, bool);
+pub(super) struct Frame {
+    pub tree: Node,
+    pub slots: Vec<Slot>,
+    pub keys: Vec<usize>,
+}
+pub(super) fn key(index: usize) -> usize {
+    1000 + index * 64
+}
+pub(super) fn rect(w: u32, h: u32, argb: u32, r: f32, border: Option<u32>) -> Result<Node> {
+    Ok(Node::leaf(
+        w,
+        h,
+        Paint::Rect {
+            argb,
+            radius: r,
+            border,
+        },
+    )?
+    .continuous(true))
+}
+pub(super) fn badge(ui: &Ui, s: &Source, n: u32, accent: u32) -> Result<Node> {
+    if let Some(icon) = &s.icon {
+        return Ok(Node::leaf(
+            n,
+            n,
+            Paint::Image {
+                width: icon.width,
+                height: icon.height,
+                bgra: icon.pixels.clone(),
+            },
+        )?);
+    }
+    let letter = ui.label(
+        &s.name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string(),
+        n as f32 * 0.55,
+        700,
+        n,
+        false,
+        0xffffffff,
+    )?;
+    let (a, b) = letter.size();
+    Ok(
+        rect(n, n, accent, n as f32 * 0.24, Some(0x45ffffff))?.with_children(vec![(
+            n.saturating_sub(a) / 2,
+            n.saturating_sub(b) / 2,
+            letter,
+        )])?,
+    )
+}
+const ACCENTS: [u32; 6] = [
+    0xff4678d4, 0xff437e73, 0xffaf6953, 0xff7866ab, 0xff437f9a, 0xffb5567c,
+];
+/// Only the fixture draws synthetic content. Live thumbnails stay entirely in DWM.
+fn sample(w: u32, h: u32, i: usize) -> Result<Node> {
+    let color = ACCENTS[i % 6];
+    let mut layers = vec![];
+    if w >= 80 && h >= 40 {
+        let pad = w / 28;
+        let side = w / 4;
+        layers.push((0, 0, rect(side, h, color, 7., None)?));
+        for k in 0..3 {
+            layers.push((
+                pad,
+                6 + k * 7,
+                rect(side - 2 * pad, 3, 0x77ffffff, 1., None)?,
+            ));
+        }
+        let x = side + pad;
+        let width = w - x - pad;
+        layers.push((x, 6, rect(width * 2 / 3, 4, color, 2., None)?));
+        for k in 0..3 {
+            let a = width / 3;
+            layers.push((
+                x + k * a,
+                14,
+                rect(
+                    a - 2,
+                    h / 3,
+                    (color & 0xffffff) | (0x54000000 + k * 0x20000000),
+                    3.,
+                    None,
+                )?,
+            ));
+        }
+        for k in 0..h.saturating_sub(h / 3 + 22) / 9 {
+            layers.push((
+                x,
+                18 + h / 3 + k * 9,
+                rect(width - k % 3 * width / 7, 4, 0xffc9cfda, 2., None)?,
+            ));
+        }
+    }
+    Ok(rect(w, h, 0xfff4f6fa, 8., None)?.with_children(layers)?)
+}
+fn dims(n: usize, w: u32, h: u32) -> (u32, u32) {
+    let n = n.max(1) as u32;
+    let columns = (1..=n)
+        .max_by_key(|&c| {
+            let a = (w / c).saturating_sub(24);
+            let b = (h / n.div_ceil(c)).saturating_sub(60);
+            a.min(b * 16 / 10)
+        })
+        .unwrap_or(1);
+    (columns, n.div_ceil(columns))
+}
+pub(super) fn slots(sources: &[Source], query: &str, [w, h]: [u32; 2], page: usize) -> Vec<Slot> {
+    let mut normal = vec![];
+    let mut small = vec![];
+    let q = query.to_lowercase();
+    for (i, s) in sources.iter().enumerate() {
+        if s.app.tucked
+            || !(q.is_empty()
+                || s.name.to_lowercase().contains(&q)
+                || s.title.to_lowercase().contains(&q))
+        {
+            continue;
+        }
+        if s.app.minimized {
+            small.push(i)
+        } else {
+            normal.push(i)
+        }
+    }
+    let top = 112;
+    let bottom = if small.is_empty() { 24 } else { 140 };
+    let space = h.saturating_sub(top + bottom);
+    let width = w.saturating_sub(48);
+    let count = ((width / 156).max(1) * (space / 145).max(1)).min(40) as usize;
+    let shelf_count = (width / 124).max(1) as usize;
+    let page_of = |v: Vec<usize>, count: usize| {
+        let offset = page.min(v.len().saturating_sub(1) / count) * count;
+        v.into_iter().skip(offset).take(count).collect::<Vec<_>>()
+    };
+    let normal = page_of(normal, count);
+    let small = page_of(small, shelf_count);
+    let (cols, rows) = dims(normal.len(), width, space);
+    let cw = width / cols;
+    let ch = space / rows;
+    let mut cards = Vec::new();
+    for (i, index) in normal.iter().copied().enumerate() {
+        let j = i as u32;
+        let row = j / cols;
+        let used = cols.min(normal.len() as u32 - row * cols);
+        let home = sources[index].home;
+        let scale = (1. - 0.065 * j as f32).max(0.74);
+        let aspect = (home[2] as f32 / home[3].max(1) as f32).clamp(0.5, 3.);
+        let a = (cw.saturating_sub(32) as f32).min(ch.saturating_sub(68) as f32 * aspect) * scale;
+        let b = a / aspect;
+        let a = (a as u32).max(44);
+        let b = (b as u32).max(34);
+        let x = (w - used * cw) / 2 + j % cols * cw + (cw - a) / 2;
+        let y = top + row * ch + (ch - 44 - b) / 2;
+        cards.push(Slot {
+            index,
+            bounds: [x, y, a, b],
+            shelf: false,
+        });
+    }
+    let pitch = (width / small.len().max(1) as u32).min(172);
+    let start = (w - pitch * small.len() as u32) / 2;
+    for (i, index) in small.into_iter().enumerate() {
+        cards.push(Slot {
+            index,
+            bounds: [start + pitch * i as u32 + 6, h - 89, pitch - 12, 64],
+            shelf: true,
+        });
+    }
+    cards
+}
+/// The hover parts every tile carries, clear until hovered (`Pane::light` fades them),
+/// so a hover changes no tree: lit card, shadow, close button.
+pub(super) const LIT: [usize; 3] = [7, 3, 1];
+/// `parts`: carry the hover parts (always on screen; a still picture only for the lit tile).
+fn tile(ui: &Ui, s: &Source, slot: Slot, fixture: bool, parts: bool, k: usize) -> Result<Node> {
+    let [_, _, w, h] = slot.bounds;
+
+    let c = ACCENTS[slot.index % 6];
+    let n = if slot.shelf { 26 } else { 30 };
+    let mut children = vec![];
+    if fixture && !slot.shelf {
+        children.push((6, 6, sample(w, h, slot.index)?.keyed(k + 4)));
+    }
+    if slot.shelf {
+        children.push((6 + (w - n) / 2, 10, badge(ui, s, n, c)?.keyed(k + 5)));
+    } else {
+        children.push((6 + (w - n) / 2, 6 + h, badge(ui, s, n, c)?.keyed(k + 5)));
+    }
+    let label = ui
+        .label(&s.name, 12., 600, w, false, 0xfffafbff)?
+        .keyed(k + 6);
+    let (lw, lh) = label.size();
+    let y = if slot.shelf { 43 } else { h + 37 };
+    children.push((6 + w.saturating_sub(lw) / 2, y, label));
+    // The resting card stays; the lit card, shadow and close button fade in 100 ms
+    // and out 200 ms (spec hover) on their own layers.
+    let still = |n: Node| n.entering(glass_ui::Appear::NONE);
+    if parts {
+        children.insert(
+            0,
+            (
+                2,
+                2,
+                still(rect(w + 8, h + 8, 0xa53374bf, 10., Some(0xffa3d7ff))?.keyed(k + 7)),
+            ),
+        );
+    }
+    children.insert(
+        0,
+        (
+            2,
+            2,
+            rect(w + 8, h + 8, 0x4c172132, 10., Some(0x52ffffff))?.keyed(k + 2),
+        ),
+    );
+    if parts {
+        children.insert(
+            0,
+            (
+                0,
+                4,
+                still(rect(w + 12, h + 10, 0x4c000000, 13., None)?.keyed(k + 3)),
+            ),
+        );
+    }
+    if parts {
+        let mark = ui
+            .label(
+                "×",
+                14.,
+                600,
+                20,
+                false,
+                if s.interactive {
+                    0xffffffff
+                } else {
+                    0xffbcbfcb
+                },
+            )?
+            .keyed(k + 8);
+        let (a, b) = mark.size();
+        let close = rect(
+            22,
+            22,
+            if s.interactive {
+                0xffe54447
+            } else {
+                0xff545863
+            },
+            11.,
+            Some(0x55ffffff),
+        )?
+        .keyed(k + 1)
+        .accessible(
+            if s.interactive {
+                "Close window"
+            } else {
+                "Close unavailable. Use the app’s own controls."
+            },
+            glass_ui::Role::Button,
+        )
+        .with_children(vec![(
+            22u32.saturating_sub(a) / 2,
+            22u32.saturating_sub(b) / 2,
+            mark,
+        )])?;
+        children.push((0, 0, still(close)));
+    }
+    Ok(Node::leaf(w + 12, (y + lh + 1).max(h + 14), Paint::Empty)?
+        .keyed(k)
+        .accessible(&s.name, glass_ui::Role::Button)
+        .with_children(children)?)
+}
+pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame> {
+    let [w, h] = model.size;
+    if w < 480 || h < 420 {
+        return Err("mission extent".into());
+    }
+    let slots = slots(&model.sources, &model.query, model.size, model.page);
+    let mut nodes = vec![];
+    if let Some(name) = wall {
+        let base = if name == "bright" {
+            0xffc0dff7
+        } else {
+            0xff172039
+        };
+        nodes.push((0, 0, rect(w, h, base, 0., None)?));
+        if name == "striped" {
+            for j in 0..12 {
+                let x = j * w / 12;
+                nodes.push((
+                    x,
+                    0,
+                    rect(
+                        (j + 1) * w / 12 - x,
+                        h,
+                        [0xffc7e2ff, 0xfff5c7b4, 0xfff5e5d9][j as usize % 3],
+                        0.,
+                        None,
+                    )?,
+                ));
+            }
+        }
+    }
+    nodes.push((0, 0, rect(w, h, 0x870c1424, 0., None)?.keyed(4)));
+    let title = ui
+        .label("Mission Control", 22., 650, 230, false, 0xffffffff)?
+        .keyed(5);
+    let mut keys = vec![];
+    if model.ribbon.enabled() && model.origin == [0, 0] {
+        nodes.push(model.ribbon.draw(ui, w, model.origin, &mut keys)?);
+    }
+    if w >= 900 || !model.ribbon.enabled() || model.origin != [0, 0] {
+        nodes.push((28, 28, title));
+    }
+    let search = if model.query.is_empty() {
+        "Type to filter windows"
+    } else {
+        &model.query
+    };
+    let sw = (w / 3).min(340);
+    let field = ui
+        .label(search, 13., 500, sw - 38, false, 0xffe3e8f5)?
+        .keyed(7);
+    let field_h = field.size().1;
+    nodes.push((
+        w - sw - 26,
+        23,
+        rect(sw, 40, 0xab242e42, 20., Some(0x48ffffff))?
+            .keyed(6)
+            .readable_tint()
+            .material(Material::default())
+            .with_children(vec![(18, 40u32.saturating_sub(field_h) / 2, field)])?,
+    ));
+
+    if slots.iter().any(|s| s.shelf) {
+        let plate = rect(w - 32, 122, 0x89303e51, 23., Some(0x45ffffff))?
+            .keyed(8)
+            .readable_tint()
+            .material(Material::default());
+        nodes.push((16, h - 132, plate));
+        nodes.push((
+            34,
+            h - 124,
+            ui.label("Minimized", 13., 600, 180, false, 0xffe7edff)?
+                .keyed(9),
+        ));
+    }
+    if slots.is_empty() {
+        let text = ui
+            .label("No windows", 19., 600, w - 32, false, 0xffffffff)?
+            .keyed(10);
+        nodes.push(((w - text.size().0) / 2, h / 2, text));
+    }
+    let mut built = HashMap::new();
+    for slot in &slots {
+        let i = slot.index;
+        let on = model.selected == Some(i);
+        let [x, y, ..] = slot.bounds;
+        let s = &model.sources[i];
+        let parts = wall.is_none() || on;
+        let key = (
+            model.id(i),
+            parts,
+            slot.bounds,
+            slot.shelf,
+            i,
+            s.name.clone(),
+            s.interactive,
+        );
+        let cached = model.tiles.borrow().get(&key).cloned();
+        let node = match cached {
+            Some(node) => node,
+            None => tile(ui, s, *slot, model.fixture, parts, model.id(i))?,
+        };
+        built.insert(key, node.clone());
+        nodes.push((x - 6, y - 6, node));
+        keys.push(model.id(i));
+        if on {
+            let close = model.id(i) + 1;
+            keys.push(close);
+            if model.close_hint == Some(close) && !model.sources[i].interactive {
+                let hint = ui.label(
+                    "Close unavailable · Use the app’s controls",
+                    12.,
+                    500,
+                    272,
+                    false,
+                    0xffffffff,
+                )?;
+                let width = hint.size().0 + 20;
+                nodes.push((
+                    x.saturating_sub(6).min(w.saturating_sub(width)),
+                    y.saturating_sub(39),
+                    rect(width, 28, 0xf0272930, 8., Some(0x4affffff))?
+                        .keyed(close + 9)
+                        .with_children(vec![(10, 6, hint)])?,
+                ));
+            }
+        }
+    }
+    keys.push(ROOT);
+    *model.tiles.borrow_mut() = built;
+    let tree = Node::leaf(w, h, Paint::Empty)?
+        .transparent()
+        .keyed(ROOT)
+        .with_children(nodes)?;
+    Ok(Frame { tree, slots, keys })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shelf_filter_and_density() {
+        let mut data = fixtures(24);
+        data[1].app.tucked = true;
+        for size in [[480, 420], [1280, 760], [1920, 1080]] {
+            let cards = slots(&data, "", size, 0);
+            for slot in &cards {
+                let [x, y, w, h] = slot.bounds;
+                assert!(x >= 6 && y >= 6 && x + w <= size[0] && y + h <= size[1]);
+                assert_ne!(slot.index, 1);
+                assert_eq!(data[slot.index].app.minimized, slot.shelf);
+            }
+            assert!(cards.iter().any(|s| s.shelf));
+        }
+        assert!(slots(&data, "unmatched", [1280, 760], 0).is_empty());
+        assert!(
+            slots(&data, "window 1", [1280, 760], 0)
+                .iter()
+                .any(|s| s.index == 0)
+        );
+    }
+}

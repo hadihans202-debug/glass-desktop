@@ -1,0 +1,2980 @@
+//! Launchpad. A clipped three-page strip lives on one compositor transform.
+//! The catalog, icon atlas and game matching never block pointer input.
+mod folders;
+use crate::Result;
+use folders::{FOLDER, Library, Profile};
+use games_window::ui::Theme;
+use glass_sys::{
+    apps,
+    catalog::{self, App, Index, Launch, Update},
+    desktop, preview,
+};
+use glass_ui::{
+    Appear, Curve, Event, Host, Input, Kind, Material, Motion, Node, Paint, Preset, Role,
+    Transform, Ui,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+const CHIP: usize = 20;
+/// The glass plate: full-screen open 350 ms `enter`, close 280 ms `exit`, from/to 1.04.
+const PLATE: usize = 1;
+const OPEN: Appear = Appear {
+    ms: 350.,
+    delay: 0.,
+    offset: [0., 0.],
+    scale: 1.04,
+    curve: Curve::Enter,
+};
+const CLOSE: Appear = Appear {
+    ms: 280.,
+    curve: Curve::Exit,
+    ..OPEN
+};
+/// Owner pick: each tile grows 0.6 -> 1 and fades in over 220 ms, 30 ms later per
+/// row; four steps at most keep the whole stagger within 350 ms.
+fn tile_in(n: usize) -> Appear {
+    Appear {
+        ms: 220.,
+        delay: (n / COLS).min(4) as f32 * 30.,
+        scale: 0.6,
+        curve: Curve::Out,
+        ..OPEN
+    }
+}
+const SEARCH: usize = 10;
+const VIEW: usize = 11;
+const STRIP: usize = 12;
+const BACK: usize = 13;
+const DOT: usize = 100;
+/// The one lit page dot; it glides between pages instead of a colour swap.
+const DOT_ON: usize = 99;
+const TILE: usize = 1 << 24;
+/// A tile's lift shadow (key SHADOW + item) and its colour while held.
+const SHADOW: usize = 5 * TILE;
+const LIFT: u32 = 0x2a000000;
+const CHIPS: [&str; 5] = ["All", "Recent", "Games", "Office", "Tools"];
+const COLS: usize = 6;
+const TOP: u32 = 132;
+type Areas = Vec<(usize, [u32; 4])>;
+type Options = BTreeMap<String, String>;
+
+fn id(app: &App) -> &str {
+    match &app.launch {
+        Launch::AppId(id) => id,
+        Launch::File(path) => path.to_str().unwrap_or(app.identity().0),
+        _ => app.identity().0,
+    }
+}
+fn office(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.strip_prefix("microsoft ").unwrap_or(&name),
+        "word"
+            | "excel"
+            | "powerpoint"
+            | "outlook"
+            | "outlook (classic)"
+            | "outlook (new)"
+            | "onenote"
+            | "access"
+            | "publisher"
+            | "visio"
+            | "project"
+    ) || matches!(
+        name.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .next(),
+        Some("libreoffice" | "openoffice" | "wps")
+    )
+}
+fn tool(app: &App, win: &str) -> bool {
+    let name = app.name.to_ascii_lowercase();
+    let target = app.identity().0;
+    let compact = name.trim_end_matches(".exe").replace([' ', '_', '-'], "");
+    matches!(
+        compact.as_str(),
+        "applypatch" | "windowsappcertkit" | "windowsappcertificationkit"
+    ) || TOOL_NAMES.contains(&name.as_str())
+        || TOOL_WORDS.iter().any(|w| name.contains(w))
+        || target.ends_with(".msc")
+        || target.ends_with(".cpl")
+        || (!win.is_empty() && target.starts_with(win) && !name.contains("explorer"))
+}
+fn options() -> Options {
+    glass_sys::settings_text()
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| {
+            k.starts_with("apps_")
+                || k.starts_with("anim")
+                || matches!(
+                    *k,
+                    "recent"
+                        | "games_folders"
+                        | "reduce_motion"
+                        | "glass_colour"
+                        | "glass_material"
+                )
+        })
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
+}
+fn value<'a>(opts: &'a Options, key: &str) -> &'a str {
+    opts.get(key).map_or("", String::as_str)
+}
+fn recent(text: &str, apps: &[App]) -> Vec<usize> {
+    let mut out = vec![];
+    for item in text.split('|').take(40) {
+        if let Some((key, t)) = item.rsplit_once('*')
+            && t.parse::<u64>().is_ok()
+            && let Some(i) = apps
+                .iter()
+                .position(|app| id(app).eq_ignore_ascii_case(key))
+            && !out.contains(&i)
+        {
+            out.push(i)
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    cell: u32,
+    row: u32,
+    rows: usize,
+}
+impl Geometry {
+    fn fit(w: u32, h: u32) -> Result<Self> {
+        if w < 560 || h < 310 {
+            return Err("Apps needs more workspace".into());
+        }
+        let rows = ((h - TOP - 72) / 117).clamp(1, 5);
+        Ok(Self {
+            cell: ((w - 48) / 6).min(140),
+            row: ((h - TOP - 72) / rows).min(134),
+            rows: rows as usize,
+        })
+    }
+    fn icon(self) -> u32 {
+        (self.row - 48).min(self.cell - 20).min(72)
+    }
+    fn capacity(self) -> usize {
+        COLS * self.rows
+    }
+    fn width(self) -> u32 {
+        self.cell * 6 + 48
+    }
+    fn height(self) -> u32 {
+        TOP + self.row * self.rows as u32 + 48
+    }
+    fn slot(self, n: usize) -> [u32; 4] {
+        [
+            (n % COLS) as u32 * self.cell,
+            (n / COLS) as u32 * self.row,
+            self.cell,
+            self.row,
+        ]
+    }
+}
+struct Grid {
+    lib: Library,
+    geo: Geometry,
+    index: Arc<Index>,
+    items: Vec<usize>,
+    tools: HashSet<usize>,
+    recent: Vec<usize>,
+    usage: Vec<u32>,
+    games: HashSet<usize>,
+    chip: usize,
+    query: Vec<u16>,
+    page: usize,
+    base: usize,
+    loaded: bool,
+    paused: bool,
+    lifted: Option<usize>,
+    fixture: bool,
+    icons: HashMap<usize, Paint>,
+    front: HashSet<usize>,
+    tiles: HashMap<usize, Node>,
+    theme: Theme,
+}
+impl Grid {
+    fn new(geo: Geometry, fixture: bool, theme: Theme) -> Self {
+        let mut grid = Self {
+            lib: Library::default(),
+            geo,
+            fixture,
+            theme,
+            index: Arc::default(),
+            items: vec![],
+            tools: HashSet::new(),
+            recent: vec![],
+            usage: vec![],
+            games: HashSet::new(),
+            chip: 0,
+            query: vec![],
+            page: 0,
+            base: 0,
+            loaded: false,
+            paused: false,
+            lifted: None,
+            icons: HashMap::new(),
+            front: HashSet::new(),
+            tiles: HashMap::new(),
+        };
+        if fixture {
+            let names: Vec<_> = (0..216)
+                .map(|i| {
+                    fixture_name(i).map_or_else(
+                        || {
+                            if i < 29 {
+                                format!("Design {i:03}")
+                            } else {
+                                format!("Studio{i:03}")
+                            }
+                        },
+                        str::to_owned,
+                    )
+                })
+                .collect();
+            grid.index = Arc::new(Index::named_fixture(
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            ));
+            grid.loaded = true;
+            grid.recent = vec![2, 0, 3];
+            grid.games.insert(11);
+            grid.tools.insert(4);
+            grid.group(&Options::new());
+            grid.lib.dots.insert(3);
+        }
+        grid
+    }
+    fn set_index(&mut self, index: Arc<Index>, prefs: &Options) {
+        let win = std::env::var("WINDIR").unwrap_or_default().to_lowercase();
+        if self.loaded
+            && self.index.apps().len() == index.apps().len()
+            && self
+                .index
+                .apps()
+                .iter()
+                .zip(index.apps())
+                .all(|(a, b)| a.identity() == b.identity() && a.name == b.name && a.same_art(b))
+        {
+            return;
+        }
+        self.tools = index
+            .apps()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| tool(a, &win).then_some(i))
+            .collect();
+        let history = crate::search::recent();
+        let map: HashMap<_, _> = index
+            .apps()
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (crate::search::token(a), i))
+            .collect();
+        self.usage = vec![0; index.apps().len()];
+        self.recent.clear();
+        for i in history
+            .iter()
+            .filter_map(|id| map.get(id))
+            .copied()
+            .chain(recent(value(prefs, "recent"), index.apps()))
+        {
+            self.usage[i] += 1;
+            if !self.recent.contains(&i) {
+                self.recent.push(i);
+            }
+        }
+        let new_ids: HashMap<_, _> = index
+            .apps()
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (id(a), i))
+            .collect();
+        self.icons = std::mem::take(&mut self.icons)
+            .into_iter()
+            .filter_map(|(i, icon)| {
+                let old = self.index.apps().get(i)?;
+                let next = *new_ids.get(id(old))?;
+                old.same_art(&index.apps()[next]).then_some((next, icon))
+            })
+            .collect();
+        self.tiles.clear();
+        self.games.clear();
+        self.front.clear();
+        self.index = index;
+        self.loaded = true;
+        self.group(prefs)
+    }
+    fn filter(&mut self) {
+        let apps = self.index.apps();
+        if self.lib.revealing {
+            self.items = self.lib.hidden.iter().copied().collect();
+            self.items.sort_unstable();
+            self.page = 0;
+            self.base = 0;
+            return;
+        }
+        self.items = if let Some(key) = self.lib.opened {
+            self.lib.members(key).to_vec()
+        } else if self.chip == 0 && self.query.is_empty() {
+            self.lib.all(apps.len(), &self.tools)
+        } else if !self.query.is_empty() {
+            self.index
+                .ranked(&String::from_utf16_lossy(&self.query), &self.usage)
+        } else if self.chip == 1 {
+            self.recent.clone()
+        } else {
+            (0..apps.len())
+                .filter(|i| match self.chip {
+                    2 => self.games.contains(i),
+                    3 => !self.tools.contains(i) && office(&apps[*i].name),
+                    4 => self.tools.contains(i),
+                    _ => !self.tools.contains(i),
+                })
+                .collect()
+        };
+        self.items.retain(|i| !self.lib.hidden.contains(i));
+        self.page = 0;
+        self.base = 0;
+    }
+    fn edit(&mut self, c: u16) -> bool {
+        if c == 8 {
+            if let Some(unit) = self.query.pop() {
+                if (0xdc00..=0xdfff).contains(&unit) {
+                    self.query.pop();
+                }
+            } else {
+                return false;
+            }
+        } else if c >= 32
+            && c != 127
+            && self.query.len() < 128
+            && !(self.query.len() == 127 && (0xd800..=0xdbff).contains(&c))
+            && (!(0xdc00..=0xdfff).contains(&c)
+                || self
+                    .query
+                    .last()
+                    .is_some_and(|n| (0xd800..=0xdbff).contains(n)))
+        {
+            self.query.push(c)
+        } else {
+            return false;
+        }
+        self.filter();
+        true
+    }
+    fn count(&self) -> usize {
+        self.items.len().div_ceil(self.geo.capacity()).max(1)
+    }
+    fn page_at(&self, p: usize) -> &[usize] {
+        let start = (p * self.geo.capacity()).min(self.items.len());
+        &self.items[start..(start + self.geo.capacity()).min(self.items.len())]
+    }
+    fn next(&self, d: isize) -> usize {
+        self.page.saturating_add_signed(d).min(self.count() - 1)
+    }
+    fn shift(&self, scale: f32) -> f32 {
+        -((self.page - self.base) as f32) * ((self.geo.width() - 48) as f32 * scale).round()
+    }
+    /// Where page `i`'s dot sits on the plate (DIP), while the dots show.
+    fn dot_at(&self, i: usize) -> Option<[u32; 2]> {
+        let dots = self.dots();
+        if (self.lib.opened.is_some() && self.count() == 1) || !dots.contains(&i) {
+            return None;
+        }
+        let (w, h) = (self.geo.width(), self.geo.height());
+        Some([
+            (w - dots.len() as u32 * 22) / 2 + 7 + (i - dots.start) as u32 * 22,
+            h - 30,
+        ])
+    }
+    fn dots(&self) -> std::ops::Range<usize> {
+        let max = 21.min(self.count());
+        let first = self.page.saturating_sub(max / 2).min(self.count() - max);
+        first..first + max
+    }
+    fn folder_bounds(&self) -> [u32; 4] {
+        let g = self.geo;
+        let n = self.items.len().clamp(1, g.capacity());
+        let cols = if n <= 4 {
+            n
+        } else if n <= 8 {
+            4
+        } else {
+            COLS
+        };
+        let w = g.cell * cols as u32 + 32;
+        let h = g.row * n.div_ceil(cols) as u32 + 88;
+        [(g.width() - w) / 2, (g.height() - h) / 2, w, h]
+    }
+    fn slot(&self, n: usize) -> [u32; 4] {
+        if self.lib.opened.is_none() {
+            return self.geo.slot(n);
+        }
+        let [x, y, w, _] = self.folder_bounds();
+        let cols = (w - 32) / self.geo.cell;
+        [
+            x - 8 + (n as u32 % cols) * self.geo.cell,
+            y + 72 + (n as u32 / cols) * self.geo.row,
+            self.geo.cell,
+            self.geo.row,
+        ]
+    }
+    fn regions(&self) -> Areas {
+        let g = self.geo;
+        if let Some(menu) = &self.lib.menu {
+            return menu.regions(g);
+        }
+        let mut areas = vec![(SEARCH, [(g.width() - 460) / 2, 22, 460, 46])];
+        for i in 0..5 {
+            areas.push((
+                CHIP + i,
+                [(g.width() - 410) / 2 + 82 * i as u32, 78, 82, 34],
+            ))
+        }
+        if self.lib.opened.is_some() {
+            let [x, y, w, _] = self.folder_bounds();
+            areas = vec![(SEARCH, [x + 16, y + 12, w - 32, 48])];
+        } else if self.lib.revealing {
+            areas.clear();
+        }
+        for (i, &app) in self.page_at(self.page).iter().enumerate() {
+            let [x, y, w, h] = self.slot(i);
+            areas.push((
+                TILE + app,
+                [
+                    24 + x + 8,
+                    if self.lib.opened.is_some() {
+                        y + 4
+                    } else {
+                        TOP + y + 4
+                    },
+                    w - 16,
+                    h - 8,
+                ],
+            ));
+        }
+        for (n, i) in self.dots().enumerate() {
+            if self.lib.opened.is_some() && self.count() == 1 {
+                break;
+            }
+            areas.push((
+                DOT + i,
+                [
+                    (g.width() - self.dots().len() as u32 * 22) / 2 + n as u32 * 22,
+                    g.height() - 42,
+                    22,
+                    32,
+                ],
+            ))
+        }
+        areas.push((BACK, [0, 0, g.width(), g.height()]));
+        areas
+    }
+}
+const TOOL_WORDS: &[&str] = &[
+    "bug report",
+    "install manager",
+    "software update",
+    "privacy view",
+    "updater",
+    "diagnostic",
+    "driver",
+    "(32-bit",
+    "(64-bit",
+    "repair",
+    "setup",
+    "help",
+    "support",
+    "feedback",
+    "get started",
+    "tips",
+    "safe mode",
+    "debug",
+    "reset",
+    "skinned",
+    "kernel",
+    "preferences",
+    "health check",
+    "control panel",
+    "audio console",
+    "back up",
+    "backup",
+    "shared albums",
+];
+const TOOL_NAMES: &[&str] = &[
+    "character map",
+    "component services",
+    "computer management",
+    "control panel",
+    "defragment and optimise drives",
+    "defragment and optimize drives",
+    "disk clean-up",
+    "disk cleanup",
+    "event viewer",
+    "iscsi initiator",
+    "local security policy",
+    "odbc data sources (32-bit)",
+    "odbc data sources (64-bit)",
+    "performance monitor",
+    "print management",
+    "recovery drive",
+    "registry editor",
+    "resource monitor",
+    "services",
+    "system configuration",
+    "system information",
+    "task scheduler",
+    "windows fax and scan",
+    "windows memory diagnostic",
+    "windows powershell ise",
+    "windows powershell ise (x86)",
+    "windows powershell (x86)",
+    "windows media player legacy",
+    "xps viewer",
+    "steps recorder",
+    "quick assist",
+    "remote desktop connection",
+    "on-screen keyboard",
+    "magnifier",
+    "narrator",
+    "windows speech recognition",
+    "math input panel",
+    "wordpad",
+    "command prompt",
+    "windows powershell",
+    "click to do",
+    "family",
+    "windows backup",
+    "windows tools",
+    "dev home",
+    "altserver",
+    "alternative a2dp driver",
+    "live captions",
+    "voice access",
+    "windows security",
+    "phone link",
+    "media player legacy",
+    "run",
+    "sharemouse.exe",
+    "git cmd",
+    "git gui",
+    "power automate",
+    "translucenttb",
+    "nilesoft shell",
+    "quicklook",
+    "lghub",
+    "lightshot",
+    "microsoft defender",
+    "myasus",
+    "iloader",
+    "sticky notes",
+    "office language preferences",
+    "game bar",
+    "xbox game bar",
+];
+
+fn rect(w: u32, h: u32, fill: u32, radius: f32) -> Result<Node> {
+    Ok(Node::leaf(
+        w,
+        h,
+        Paint::Rect {
+            argb: fill,
+            radius,
+            border: None,
+        },
+    )?
+    .continuous(true))
+}
+fn center(w: u32, h: u32, n: Node) -> (u32, u32, Node) {
+    let (nw, nh) = n.size();
+    (w.saturating_sub(nw) / 2, h.saturating_sub(nh) / 2, n)
+}
+fn fixture_name(i: usize) -> Option<&'static str> {
+    [
+        "Assistant",
+        "Browser Home",
+        "Browser Work",
+        "Chat",
+        "PowerShell",
+        "Calendar",
+        "Camera",
+        "Clock",
+        "Contacts",
+        "Files",
+        "Gallery",
+        "Games",
+        "Mail",
+        "Maps",
+        "Music",
+        "Notes",
+        "OneNote",
+        "Outlook",
+        "Photos",
+        "Podcasts",
+        "Recorder",
+        "Settings",
+        "Studio",
+        "Weather",
+        "Word",
+        "Workspace",
+    ]
+    .get(i)
+    .copied()
+}
+fn placeholder(ui: &Ui, i: usize, d: u32) -> Result<Node> {
+    const COLORS: [u32; 12] = [
+        0xff8051de, 0xff0184ca, 0xff166be5, 0xff0eb969, 0xff48505e, 0xffeb5058, 0xff657186,
+        0xff2a303e, 0xffef8550, 0xff3aa5df, 0xffd44f89, 0xff5156c6,
+    ];
+    const GLYPHS: [char; 26] = [
+        '\u{E945}', '\u{E774}', '\u{E8B7}', '\u{E8F2}', '\u{E756}', '\u{E787}', '\u{E722}',
+        '\u{E823}', '\u{E77B}', '\u{E8B7}', '\u{E91B}', '\u{E7FC}', '\u{E715}', '\u{E707}',
+        '\u{E8D6}', '\u{E70F}', '\u{E70B}', '\u{E715}', '\u{EB9F}', '\u{E8D6}', '\u{E720}',
+        '\u{E713}', '\u{E790}', '\u{E706}', '\u{E8A5}', '\u{E821}',
+    ];
+    let glyph = ui.symbol(GLYPHS[i % GLYPHS.len()], d as f32 * 0.51, 0xffffffff)?;
+    Ok(rect(d, d, COLORS[i % 12], d as f32 * 0.235)?.with_children(vec![center(d, d, glyph)])?)
+}
+impl Grid {
+    fn name(&self, i: usize) -> &str {
+        self.lib
+            .name(i)
+            .unwrap_or_else(|| &self.index.apps()[i].name)
+    }
+    // Keep labels legible even when a clear plate sits over opposite-tone content.
+    fn label_fill(&self) -> u32 {
+        if self.theme.light {
+            0x99ffffff
+        } else {
+            0x990e1119
+        }
+    }
+    fn tile(&mut self, ui: &Ui, i: usize) -> Result<Node> {
+        if let Some(node) = self.tiles.get(&i) {
+            return Ok(node.clone());
+        }
+        let g = self.geo;
+        let d = g.icon();
+        let icon = self.icon(ui, i, d)?;
+        let label = ui.label(
+            &self.name(i).replace(['\r', '\n'], " "),
+            12.5,
+            500,
+            g.cell - 12,
+            false,
+            self.theme.ink,
+        )?;
+        // The placeholder and the real icon have their own keys under one stable
+        // group (the launch swell's layer), so a late icon crossfades in.
+        let real = i < FOLDER && self.icons.contains_key(&i);
+        let icon = Node::leaf(d, d, Paint::Empty)?
+            .keyed(2 * TILE + i)
+            .with_children(vec![(
+                0,
+                0,
+                icon.keyed((if real { 3 } else { 4 }) * TILE + i),
+            )])?;
+        // Every tile keeps a clear lift shadow: holding a tile tints it in place
+        // (no tree rebuild), letting go fades it out.
+        let shadow = rect(
+            d + 4,
+            d + 4,
+            if self.lifted == Some(i) { LIFT } else { 0 },
+            d as f32 * 0.24 + 2.,
+        )?
+        .keyed(SHADOW + i);
+        let (w, h) = label.size();
+        let label =
+            rect(w + 12, h + 4, self.label_fill(), 8.)?.with_children(vec![(6, 2, label)])?;
+        let mut parts = vec![
+            ((g.cell - d) / 2 - 2, 16, shadow),
+            ((g.cell - d) / 2, 12, icon),
+            ((g.cell - label.size().0) / 2, 20 + d, label),
+        ];
+        if self.lib.dots.contains(&i)
+            || self
+                .lib
+                .members(i)
+                .iter()
+                .any(|app| self.lib.dots.contains(app))
+        {
+            parts.push(((g.cell + d) / 2 - 6, 10, rect(10, 10, 0xff087cff, 5.)?))
+        }
+        let node = Node::leaf(g.cell, g.row, Paint::Empty)?
+            .keyed(TILE + i)
+            .accessible(self.name(i), Role::Button)
+            .with_children(parts)?;
+        self.tiles.insert(i, node.clone());
+        Ok(node)
+    }
+    fn tree(&mut self, ui: &Ui, single: bool) -> Result<Node> {
+        let t = self.theme;
+        let g = self.geo;
+        let (w, h) = (g.width(), g.height());
+        let mut parts = vec![];
+        let text = if self.query.is_empty() {
+            "Search Apps".to_owned()
+        } else {
+            String::from_utf16_lossy(&self.query)
+        };
+        let label = ui.label(
+            &text,
+            17.,
+            400,
+            396,
+            false,
+            if self.query.is_empty() {
+                t.muted
+            } else {
+                t.ink
+            },
+        )?;
+        let lens = ui.symbol('\u{E721}', 18., t.muted)?;
+        let field = rect(460, 46, if t.light { t.field } else { 0xbb141822 }, 23.)?;
+        let field = if self.lib.opened.is_some() {
+            field
+        } else {
+            field.keyed(SEARCH).accessible(&text, Role::Button)
+        };
+        parts.push((
+            (w - 460) / 2,
+            22,
+            field.with_children(vec![
+                (18, (46 - lens.size().1) / 2, lens),
+                (49, (46 - label.size().1) / 2, label),
+            ])?,
+        ));
+        for (n, title) in CHIPS.iter().enumerate() {
+            let selected = self.chip == n && self.query.is_empty();
+            let label = ui.label(
+                title,
+                13.5,
+                if selected { 600 } else { 500 },
+                76,
+                false,
+                if selected { 0xffffffff } else { t.ink },
+            )?;
+            let chip = rect(
+                78,
+                32,
+                if selected {
+                    0xff086ad7
+                } else {
+                    self.label_fill()
+                },
+                16.,
+            )?
+            .keyed(CHIP + n)
+            .accessible(title, Role::Button)
+            .with_children(vec![center(78, 32, label)])?;
+            parts.push(((w - 410) / 2 + 2 + n as u32 * 82, 79, chip));
+        }
+        let width = w - 48;
+        let top = if self.lib.opened.is_some() { 0 } else { TOP };
+        let height = if top == 0 { h } else { h - TOP - 48 };
+        let mut tiles = vec![];
+        let first = if single { self.page } else { self.base };
+        let pages = if single {
+            1
+        } else {
+            (self.count() - first).min(3)
+        };
+        let mut keep = HashSet::new();
+        for p in 0..pages {
+            for (n, i) in self.page_at(first + p).to_vec().into_iter().enumerate() {
+                let [x, y, _, _] = self.slot(n);
+                tiles.push((x + p as u32 * width, y, self.tile(ui, i)?));
+                keep.insert(i);
+            }
+        }
+        self.tiles.retain(|key, _| keep.contains(key));
+        if self.items.is_empty() {
+            let text = if self.paused {
+                "Paused while a game is running"
+            } else if !self.loaded {
+                "Loading Apps…"
+            } else if self.query.is_empty() {
+                "No apps in this category"
+            } else {
+                "No matching apps"
+            };
+            let label = ui.label(text, 17., 500, width - 24, false, t.ink)?;
+            let (lw, lh) = label.size();
+            tiles.push(center(
+                width,
+                height,
+                rect(lw + 24, lh + 12, self.label_fill(), 12.)?
+                    .with_children(vec![(12, 6, label)])?,
+            ));
+        }
+        let strip = Node::leaf(width * pages as u32, height, Paint::Empty)?
+            .keyed(STRIP)
+            .with_children(tiles)?
+            .horizontal_viewport(width)?
+            .keyed(VIEW);
+        if self.lib.revealing {
+            parts.clear();
+            let label = ui.label(
+                "Hidden apps · Choose one to restore",
+                18.,
+                600,
+                w - 60,
+                false,
+                t.ink,
+            )?;
+            parts.push(center(w, TOP, label));
+        }
+        if let Some(key) = self.lib.opened {
+            let text = self.name(key).replace(['\n', '\r'], " ");
+            for (n, &i) in self.lib.background.iter().enumerate() {
+                let [x, y, c, _] = g.slot(n);
+                let d = g.icon();
+                parts.push((24 + x + (c - d) / 2, TOP + y + 12, self.icon(ui, i, d)?));
+                let name = ui.label(self.name(i), 12.5, 500, c - 12, false, t.ink)?;
+                parts.push((24 + x + (c - name.size().0) / 2, TOP + y + d + 22, name));
+            }
+            // Dim and panel fade in (and out on close) instead of popping.
+            let dim = rect(w, h, 0x87000000, 32.)?.keyed(14).entering(Appear {
+                scale: 1.,
+                ..Appear::ENTER
+            });
+            parts.push((0, 0, dim));
+            let [x, y, c, r] = self.folder_bounds();
+            let editing = self.lib.rename.is_some();
+            let title = self
+                .lib
+                .rename
+                .as_ref()
+                .map_or(text, |v| format!("{}│", String::from_utf16_lossy(v)));
+            let label = ui.label(&title, 21., 600, c - 52, false, t.ink)?;
+            let field = rect(c - 32, 46, if editing { t.field } else { 0 }, 16.)?
+                .keyed(SEARCH)
+                .accessible("Rename folder", Role::Button)
+                .with_children(vec![center(c - 32, 46, label)])?;
+            parts.push((
+                x,
+                y,
+                rect(c, r, t.sheet | 0xfa000000, 30.)?
+                    .keyed(15)
+                    .with_children(vec![(16, 12, field)])?,
+            ));
+        }
+        parts.push((24, top, strip));
+        for (n, i) in self.dots().enumerate() {
+            if self.lib.opened.is_some() && self.count() == 1 {
+                break;
+            }
+            let dot = rect(8, 8, t.control, 4.)?
+                .keyed(DOT + i)
+                .accessible(&format!("Page {}", i + 1), Role::Button);
+            parts.push((
+                (w - self.dots().len() as u32 * 22) / 2 + 7 + n as u32 * 22,
+                h - 30,
+                dot,
+            ));
+        }
+        if let Some([x, y]) = self.dot_at(self.page) {
+            parts.push((x, y, rect(8, 8, t.ink, 4.)?.keyed(DOT_ON)));
+        }
+        if let Some(menu) = &self.lib.menu {
+            parts.push(menu.view(ui, t)?)
+        }
+        Ok(rect(w, h, t.tint(), 32.)?
+            .keyed(PLATE)
+            .material(Material {
+                wash: t.wash,
+                frosted: t.frosted,
+                squircle: true,
+                active: true,
+            })
+            .icon_tint()
+            .with_children(parts)?)
+    }
+    fn stagger(&self, host: &Host, m: Motion) -> Result<()> {
+        for (n, &i) in self.page_at(self.page).iter().enumerate() {
+            host.transition(TILE + i, tile_in(n), false, m)?
+        }
+        Ok(())
+    }
+}
+
+// Retained Image nodes share native-resolution pixels with the catalog worker.
+type Slice = catalog::IconSlice;
+// Only the process catalog owns the snapshot across UI retirement. A newer
+// index invalidates this weak reference. No layout or GPU object crosses STAs.
+struct Front {
+    index: std::sync::Weak<Index>,
+    images: Vec<Slice>,
+}
+static FRONT: std::sync::Mutex<Option<Front>> = std::sync::Mutex::new(None);
+impl Front {
+    fn capture(grid: &Grid) -> Self {
+        let front = grid.page_icons(1);
+        let images = front
+            .into_iter()
+            .filter_map(|i| match grid.icons.get(&i)? {
+                Paint::Image { width, bgra, .. } => Some((i, *width, bgra.clone())),
+                _ => None,
+            })
+            .collect();
+        Self {
+            index: Arc::downgrade(&grid.index),
+            images,
+        }
+    }
+    fn restore(self, grid: &mut Grid, px: u32, prefs: &Options) {
+        if let Some(index) = self.index.upgrade() {
+            grid.set_index(index, prefs);
+            grid.apply(
+                Delivery::Icons(
+                    self.images
+                        .into_iter()
+                        .filter(|(_, d, _)| *d == px)
+                        .collect(),
+                ),
+                prefs,
+            );
+        }
+    }
+}
+enum Delivery {
+    Paused,
+    Index(Arc<Index>),
+    Icons(Vec<Slice>),
+    Games(HashSet<usize>),
+    Done,
+}
+
+type ScanGames = Box<dyn FnOnce(Arc<Index>) -> std::io::Result<()> + Send>;
+struct Feed {
+    games: Option<ScanGames>,
+    recv: mpsc::Receiver<Delivery>,
+    pages: mpsc::Sender<Vec<usize>>,
+    wanted: HashSet<usize>,
+}
+impl Grid {
+    fn band(&self) -> HashSet<usize> {
+        self.page_icons(3)
+    }
+    fn page_icons(&self, count: usize) -> HashSet<usize> {
+        self.icons_for_pages(self.base..(self.base + count).min(self.count()))
+    }
+    fn icons_for_pages(&self, pages: std::ops::Range<usize>) -> HashSet<usize> {
+        let mut ids = HashSet::new();
+        for page in pages {
+            for &i in self.page_at(page) {
+                if i < self.index.apps().len() {
+                    ids.insert(i);
+                } else {
+                    ids.extend(self.lib.members(i).iter().take(4).copied())
+                }
+            }
+        }
+        ids
+    }
+    fn request(&mut self, feed: &mut Feed) {
+        // Game discovery walks installed libraries. Only this filter needs it.
+        if self.loaded
+            && self.chip == 2
+            && self.query.is_empty()
+            && let Some(scan) = feed.games.take()
+        {
+            let _ = scan(self.index.clone());
+        }
+        self.request_icons(feed, self.band());
+    }
+    // The parked window has no visible neighbours. Consume the catalog and its
+    // bounded icon queue now, keeping only page one and no additional GPU tree.
+    fn warm_front(&mut self, feed: &mut Feed, prefs: &Options, indexed: &mut bool) -> bool {
+        let mut changed = false;
+        while let Ok(mut msg) = feed.recv.try_recv() {
+            if let Delivery::Icons(batch) = &mut msg {
+                batch.retain(|(i, _, _)| feed.wanted.contains(i));
+            }
+            if matches!(msg, Delivery::Index(_)) {
+                *indexed = true;
+                feed.wanted.clear();
+            }
+            changed |= self.apply(msg, prefs);
+        }
+        if self.loaded && feed.wanted.is_empty() {
+            self.request_icons(feed, self.page_icons(1));
+        }
+        changed
+    }
+    fn request_icons(&mut self, feed: &mut Feed, wanted: HashSet<usize>) {
+        if feed.wanted == wanted {
+            return;
+        }
+        if self.base == 0
+            && self.chip == 0
+            && self.query.is_empty()
+            && self.lib.opened.is_none()
+            && !self.lib.revealing
+        {
+            self.front = self.page_icons(1);
+        }
+        self.icons
+            .retain(|i, _| wanted.contains(i) || self.front.contains(i));
+        // Ask only for missing slots. A spread of folder thumbnails may
+        // span many atlas pages, most of whose other apps aren't visible.
+        let visible = self.icons_for_pages(self.page..self.page + 1);
+        let mut pages: Vec<_> = wanted
+            .iter()
+            .copied()
+            .filter(|i| !self.icons.contains_key(i))
+            .collect();
+        pages.sort_unstable_by_key(|i| (!visible.contains(i), *i));
+        feed.wanted = wanted;
+        let _ = feed.pages.send(pages);
+    }
+}
+fn workers(px: u32, prefs: &Options, existing: Option<Arc<Index>>) -> Result<Feed> {
+    let (pages, demand) = mpsc::channel();
+    let feed = catalog::selected_icons(existing, px.clamp(16, 256), demand)?;
+    let (send, recv) = mpsc::sync_channel(2);
+    let folders: Vec<_> = value(prefs, "games_folders")
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let wake = preview::wake();
+    let game_wake = preview::wake();
+    let games = send.clone();
+    let scan = move |index: Arc<Index>| {
+        std::thread::Builder::new()
+            .name("apps-games".into())
+            .spawn(move || {
+                if desktop::Fullscreen::default().active(&[]).unwrap_or(true) {
+                    return;
+                }
+                let titles = games_window::scan::all(&folders);
+                let names: HashSet<_> = titles.iter().map(|t| t.name.to_lowercase()).collect();
+                let folders: Vec<_> = titles
+                    .iter()
+                    .filter_map(|t| t.folder.as_ref())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("{}\\", s.trim_end_matches('\\').to_lowercase()))
+                    .collect();
+                let ids = index
+                    .apps()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| {
+                        (names.contains(&a.name.to_lowercase())
+                            || folders.iter().any(|f| a.identity().0.starts_with(f)))
+                        .then_some(i)
+                    })
+                    .collect();
+                if games.send(Delivery::Games(ids)).is_ok() {
+                    game_wake()
+                }
+            })
+            .map(|_| ())
+    };
+    std::thread::Builder::new()
+        .name("apps-slice".into())
+        .spawn(move || {
+            let index = loop {
+                match feed.recv() {
+                    Ok(Update::Paused) => {
+                        if send.send(Delivery::Paused).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                    Ok(Update::Indexed(i)) => break Some(i),
+                    Ok(Update::Icons(_)) => continue,
+                    Err(_) => break None,
+                }
+            };
+            if let Some(index) = index {
+                if send.send(Delivery::Index(index)).is_err() {
+                    return;
+                }
+                wake();
+                for msg in feed {
+                    let Update::Icons(atlas) = msg else {
+                        continue;
+                    };
+                    if send.send(Delivery::Icons(atlas.icons)).is_err() {
+                        return;
+                    }
+                    wake()
+                }
+            }
+            if send.send(Delivery::Done).is_ok() {
+                wake()
+            }
+        })?;
+    Ok(Feed {
+        games: Some(Box::new(scan)),
+        recv,
+        pages,
+        wanted: HashSet::new(),
+    })
+}
+impl Grid {
+    fn apply(&mut self, msg: Delivery, prefs: &Options) -> bool {
+        match msg {
+            Delivery::Paused => {
+                self.paused = true;
+                true
+            }
+            Delivery::Index(index) => {
+                self.paused = false;
+                self.set_index(index, prefs);
+                true
+            }
+            Delivery::Icons(batch) => {
+                let mut update = false;
+                for (i, d, bgra) in batch {
+                    self.icons.insert(
+                        i,
+                        Paint::Image {
+                            width: d,
+                            height: d,
+                            bgra,
+                        },
+                    );
+                    update |= self.tiles.remove(&i).is_some();
+                    if let Some(parent) = self.lib.member.get(&i) {
+                        update |= self.tiles.remove(parent).is_some();
+                    }
+                }
+                update
+            }
+            Delivery::Games(ids) => {
+                self.games = ids;
+                if self.chip == 2 && self.query.is_empty() {
+                    self.filter();
+                    true
+                } else {
+                    false
+                }
+            }
+            Delivery::Done => {
+                let change = !self.loaded || self.paused;
+                self.paused = false;
+                self.loaded = true;
+                change
+            }
+        }
+    }
+}
+fn instant(m: Motion) -> Motion {
+    Motion { instant: true, ..m }
+}
+fn clip(host: &Host) -> Result<()> {
+    let view = host.layer(VIEW)?;
+    view.SetClip(&view.Compositor()?.CreateInsetClip()?)?;
+    Ok(())
+}
+fn keys(host: &Host, g: &Grid) -> Result<Vec<usize>> {
+    let regions = g.regions();
+    host.regions(&regions)?;
+    Ok(regions.into_iter().map(|(k, _)| k).collect())
+}
+
+#[derive(Default)]
+struct Swipe {
+    offset: f32,
+    /// The finger's own offset before edge resistance (the wheel adds to it).
+    raw: f32,
+    due: Option<Instant>,
+    origin: Option<f32>,
+    /// Last offset sample and the smoothed finger speed (px/s), for a flick.
+    sample: Option<(f32, Instant)>,
+    speed: f32,
+    /// Pulled past the first or last page: a release only springs back.
+    edge: bool,
+}
+impl Swipe {
+    fn drag(&mut self, v: f32, page: usize, count: usize, w: f32, now: Instant) -> f32 {
+        let blocked = (page == 0 && v > 0.) || (page + 1 == count && v < 0.);
+        self.edge = blocked;
+        self.raw = v.clamp(-w, w);
+        // Past the first or last page: Apple's rubber band, (1 - 1/(x*0.55/d + 1)) * d.
+        self.offset = if blocked {
+            (1. - 1. / (self.raw.abs() * 0.55 / w + 1.)) * w * self.raw.signum()
+        } else {
+            self.raw
+        };
+        if let Some((x, t)) = self.sample {
+            let dt = now.saturating_duration_since(t).as_secs_f32();
+            if dt > 0. {
+                self.speed = 0.6 * self.speed + 0.4 * (self.offset - x) / dt;
+            }
+        }
+        self.sample = Some((self.offset, now));
+        self.offset
+    }
+    /// Where the finger left the strip (offset from the page) and its speed (px/s; 0
+    /// after a pause), for the release spring.
+    fn release(&self, now: Instant) -> (f32, f32) {
+        let moving = self
+            .sample
+            .is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_millis(100));
+        (self.offset, if moving { self.speed } else { 0. })
+    }
+    /// Pages on a drag past 17 % of the width, or on a quick flick the same way.
+    fn finish(&mut self, w: f32, now: Instant) -> isize {
+        let dx = self.offset;
+        // A pause before release is not a flick.
+        let moving = self
+            .sample
+            .is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_millis(100));
+        let flick = moving && self.speed.abs() > w * 0.5 && self.speed.signum() == dx.signum();
+        let edge = self.edge;
+        *self = Self::default();
+        if edge {
+            0
+        } else if dx.abs() > w * 0.17 || (flick && dx.abs() > w * 0.02) {
+            -dx.signum() as isize
+        } else {
+            0
+        }
+    }
+}
+#[derive(Default)]
+struct Wheel {
+    remainder: i32,
+    last: Option<Instant>,
+}
+impl Wheel {
+    fn page(&mut self, delta: i16, now: Instant) -> Option<isize> {
+        if self
+            .last
+            .replace(now)
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(400))
+        {
+            self.remainder = 0;
+        }
+        let wheel = &mut self.remainder;
+        *wheel += i32::from(delta);
+        if wheel.abs() < 120 {
+            return None;
+        }
+        let step = -wheel.signum() as isize;
+        *wheel %= 120;
+        Some(step)
+    }
+}
+fn paste_units(out: &mut Vec<u16>, text: &str, limit: usize) {
+    for c in text.chars() {
+        if out.len() + c.len_utf16() > limit {
+            break;
+        }
+        out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    }
+}
+#[test]
+fn paste_whole_characters() {
+    for limit in [48, 128] {
+        let mut text = vec![65; limit - 1];
+        paste_units(&mut text, "😀Z", limit);
+        assert_eq!(text.len(), limit - 1);
+        text.pop();
+        paste_units(&mut text, "😀Z", limit);
+        assert_eq!(text.len(), limit);
+        assert!(String::from_utf16(&text).is_ok());
+    }
+}
+fn page_key(vk: u16) -> Option<isize> {
+    match vk {
+        33 | 37 | 38 => Some(-1),
+        34 | 39 | 40 => Some(1),
+        _ => None,
+    }
+}
+fn event(key: u16, grid: &Grid) -> Option<Event> {
+    if let Some(d) = page_key(key) {
+        return Some(Event::Activate(DOT + grid.next(d)));
+    }
+    match key {
+        13 => grid
+            .page_at(grid.page)
+            .first()
+            .map(|i| Event::Activate(TILE + i)),
+        27 => Some(Event::Close),
+        32 => Some(Event::Character(32)),
+        _ => None,
+    }
+}
+fn motions(opts: &Options) -> Result<[Motion; 3]> {
+    let windows = glass_ui::windows_motion()?;
+    let battery = glass_sys::status::power().is_ok_and(|p| p.ac == Some(false));
+    Ok([
+        (Preset::Default, "apps_open"),
+        (Preset::Snappy, "apps_open"),
+        (Preset::Bouncy, "apps_launch"),
+    ]
+    .map(|(preset, id)| {
+        Motion::resolve(
+            preset,
+            id,
+            |k| opts.get(k).map(String::as_str),
+            windows,
+            battery,
+            false,
+        )
+    }))
+}
+
+/// Seed the plate and tiles before the first frame, then show and take focus.
+fn show(host: &Host, grid: &Grid, m: Motion) -> Result<Option<glass_ui::MenuFocus>> {
+    host.transition(PLATE, OPEN, false, m)?;
+    grid.stagger(host, m)?;
+    crate::mark(1, 1);
+    let focus = host.show_menu()?;
+    crate::shown(1);
+    Ok(Some(focus))
+}
+pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
+    let fixture = watch.is_none();
+    let mut fullscreen = desktop::Fullscreen::default();
+    if fullscreen.active(&[])? {
+        return Ok(());
+    }
+    let watch = match watch {
+        Some(w) => w,
+        None => {
+            let Some(w) = preview::Surface::open("apps", true)? else {
+                return Ok(());
+            };
+            std::sync::Arc::new(w)
+        }
+    };
+    let ui = Ui::new()?;
+    // The Apps plate follows the owner's Apps glass level (liquid by default).
+    glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Apps));
+    if !fixture && glass_sys::tint::generation() == 0 {
+        glass_sys::tint::load();
+    }
+    let mut tint_generation = glass_sys::tint::generation();
+    let mut profile = if fixture {
+        Profile::default()
+    } else {
+        Profile::live()?
+    };
+    let prefs = profile.values.clone();
+    let [mut open, mut page, mut launch] = motions(&prefs)?;
+    let settings = bar::config::settings(prefs.clone());
+    let theme = Theme::new(
+        if fixture {
+            0x182233
+        } else {
+            preview::glass_tone()
+        },
+        settings.wash,
+        settings.frosted,
+    );
+    let area = desktop::work_area()?;
+    let percent = preview::display().percent.max(50);
+    let width = (area.right - area.left) as u32;
+    let height = (area.bottom - area.top) as u32;
+    let geo = Geometry::fit(width * 100 / percent, height * 100 / percent)?;
+    let mut grid = Grid::new(geo, fixture, theme);
+    let start = |s: f32, index| {
+        if fixture {
+            Ok(None)
+        } else {
+            workers((geo.icon() as f32 * s).round() as u32, &prefs, index).map(Some)
+        }
+    };
+    let mut scale = percent as f32 / 100.;
+    if !fixture && let Some(front) = FRONT.lock().ok().and_then(|mut slot| slot.take()) {
+        front.restore(
+            &mut grid,
+            (geo.icon() as f32 * scale).round().clamp(16., 256.) as u32,
+            &prefs,
+        );
+    }
+    let mut feed = start(scale, None)?;
+    let mut retried = false;
+    let mut changes = (!fixture)
+        .then(|| catalog::Changes::new(preview::wake()).ok())
+        .flatten();
+    let mut indexed_while_parked = false;
+    'mount: loop {
+        if indexed_while_parked {
+            grid.mark_seen(&mut profile)?;
+            indexed_while_parked = false;
+        }
+        let tree = grid.tree(&ui, true)?;
+        let mut host = ui.host(Kind::Popup, &tree, 0, false)?;
+        drop(tree);
+        let center = |available: u32, size: u32| {
+            ((available as f32 - size as f32 * host.scale()) / 2.).round() as i32
+        };
+        let origin = [
+            area.left + center(width, geo.width()),
+            area.top + center(height, geo.height()),
+        ];
+        host.place(origin, 32., 12)?;
+        host.exclude_capture()?;
+        let alternate = if fixture {
+            apps::Alternate::preview(host.hwnd())
+        } else {
+            None
+        };
+        let mut targets = keys(&host, &grid)?;
+        clip(&host)?;
+        let mut strip = Transform::new(host.layer(STRIP)?)?;
+        let mut input = Input::default();
+        input.separate_space();
+        let mut swipe = Swipe::default();
+        // The app to launch once its swell has played (the compositor says when).
+        let mut pending: Option<(usize, glass_ui::Done)> = None;
+        let mut tab: Option<usize> = None;
+        let mut hot: Option<usize> = None;
+        // Submit the visible page before mounting neighbours. A reopen used to
+        // rebuild up to three pages immediately, on top of the first animation.
+        if let Some(rx) = &mut feed {
+            grid.request(rx);
+        }
+        let mut populate = Some(Instant::now() + Duration::from_millis(48));
+        let mut check = Instant::now() + Duration::from_millis(500);
+        let mut wheel = Wheel::default();
+        let mut pressed = None;
+        // The tile held down: it presses to 0.94 and springs back on release.
+        let mut down: Option<usize> = None;
+        let mut hold: Option<(usize, Instant)> = None;
+        let mut paging = false;
+        // The page spring's end: the retained band is rebased once it lands.
+        let mut settle: Option<glass_ui::Done> = None;
+        // An edge nudge's lean; the strip springs back once it lands.
+        let mut nudge: Option<glass_ui::Done> = None;
+        let mut caught = false;
+        if fullscreen.active(&[])? {
+            return Ok(());
+        }
+        let mut drag: Option<(usize, Transform, [f32; 2])> = None;
+        // A pre-warm only mounts (never shown) and waits parked for the first real open.
+        let warm = watch.take_warm();
+        let mut focus = if warm {
+            None
+        } else {
+            show(&host, &grid, open)?
+        };
+        let mut dismiss = warm;
+        loop {
+            if watch.stopped() {
+                break;
+            }
+            if watch.requested()
+                || focus.as_ref().is_some_and(|f| f.lost())
+                || alternate.as_ref().is_some_and(apps::Alternate::pressed)
+            {
+                dismiss = true
+            }
+            if dismiss {
+                if focus.take().is_some() {
+                    let done = host.batched(|h| h.transition(PLATE, CLOSE, true, open))?;
+                    crate::settle(&mut host, &mut input, done)?;
+                }
+                host.park();
+                dismiss = false;
+                settle = None;
+                nudge = None;
+                pressed = None;
+                down = None;
+                hold = None;
+                if let Some(i) = grid.lifted.take() {
+                    grid.tiles.remove(&i);
+                    host.tint_to(SHADOW + i, 0, 0., Curve::Out, instant(page))?;
+                }
+                paging = false;
+                caught = false;
+                wheel = Wheel::default();
+                if let Some(i) = tab.take().or(hot.take()) {
+                    host.icon_depth(2 * TILE + i, false, instant(page))?;
+                }
+                if let Some((_, mut tile, origin)) = drag.take() {
+                    tile.target(origin, [1.; 2], instant(page))?
+                }
+                grid.lib.menu = None;
+                grid.lib.revealing = false;
+                grid.lib.rename = None;
+                grid.lib.opened = None;
+                grid.chip = 0;
+                grid.query.clear();
+                grid.filter();
+                let front = grid.page_icons(1);
+                grid.icons.retain(|id, _| front.contains(id));
+                if let Some(rx) = &mut feed {
+                    rx.wanted.clear();
+                }
+                host.set_tree(grid.tree(&ui, true)?)?;
+                clip(&host)?;
+                strip = Transform::new(host.layer(STRIP)?)?;
+                targets = keys(&host, &grid)?;
+                ui.trim_idle();
+                strip.target([0.; 2], [1.; 2], instant(page))?;
+                pending = None;
+                input = Input::default();
+                input.separate_space();
+                swipe = Swipe::default();
+                let mut updated = false;
+                let parked = crate::Parked::now(1);
+                loop {
+                    if watch.stopped() {
+                        return Ok(());
+                    }
+                    if watch.requested() || alternate.as_ref().is_some_and(apps::Alternate::pressed)
+                    {
+                        crate::mark(1, 0);
+                        if !fullscreen.active(&[])? && !glass_sys::notifications::sharing() {
+                            break;
+                        }
+                    } else {
+                        Input::pump(&mut [])?;
+                    }
+                    if let Some(rx) = &mut feed {
+                        updated |= grid.warm_front(rx, &profile.values, &mut indexed_while_parked);
+                    }
+                    let remaining = parked.remaining(fixture);
+                    if remaining.is_zero() {
+                        drop(alternate);
+                        drop(strip);
+                        drop(host);
+                        grid.tiles.clear();
+                        // Save the first page before waiting, so a failed wake keeps its icons.
+                        if grid.loaded
+                            && let Ok(mut slot) = FRONT.lock()
+                        {
+                            *slot = Some(Front::capture(&grid));
+                            watch.release_on_expiry(|| {
+                                if let Ok(mut front) = FRONT.lock() {
+                                    *front = None;
+                                }
+                            });
+                        }
+                        if !parked.wait(&ui, &watch)? {
+                            return Ok(());
+                        }
+                        continue 'mount;
+                    }
+                    host.sync_dpi()?;
+                    Input::wait_events(Some(&host), &watch.signals(), remaining)?;
+                }
+                host.sync_dpi()?;
+                if indexed_while_parked {
+                    grid.mark_seen(&mut profile)?;
+                    indexed_while_parked = false;
+                }
+                let generation = glass_sys::tint::generation();
+                if updated || generation != tint_generation {
+                    tint_generation = generation;
+                    host.set_tree(grid.tree(&ui, true)?)?;
+                    clip(&host)?;
+                    strip = Transform::new(host.layer(STRIP)?)?;
+                    targets = keys(&host, &grid)?;
+                }
+                // Re-read reduce motion, power and game state on every open.
+                [open, page, launch] = motions(&prefs)?;
+                check = Instant::now() + Duration::from_millis(500);
+                focus = show(&host, &grid, open)?;
+                if let Some(rx) = &mut feed {
+                    grid.request(rx);
+                }
+                populate = Some(Instant::now() + Duration::from_millis(48));
+                continue;
+            }
+            let now = Instant::now();
+            if now >= check {
+                if fullscreen.active(&[])? {
+                    dismiss = true;
+                    continue;
+                }
+                check = now + Duration::from_millis(500)
+            }
+            let generation = glass_sys::tint::generation();
+            let mut rebuild = generation != tint_generation
+                || (populate.is_some_and(|due| now >= due) && grid.count() > 1);
+            tint_generation = generation;
+            if populate.is_some_and(|due| now >= due) {
+                populate = None;
+            }
+            if settle.as_ref().is_some_and(glass_ui::Done::finished)
+                && pressed.is_none()
+                && swipe.due.is_none()
+            {
+                settle = None;
+                grid.base = grid
+                    .page
+                    .saturating_sub(1)
+                    .min(grid.count().saturating_sub(3));
+                rebuild = true;
+            }
+            let was_loaded = grid.loaded;
+            let mut filter = false;
+            // Rebuild with enter/exit motion (menus, rename) without a filter's resets.
+            let mut animate = false;
+            let mut to = None;
+            // A drag release: where the finger left the strip and its speed (px/s).
+            let mut fling: Option<(f32, f32)> = None;
+            // A wheel notch or arrow key past the first or last page (its direction).
+            let mut edge = None;
+            let mut e = if let Some((key, ctrl, shift)) = apps::key(host.hwnd()) {
+                if key == 27 && shift {
+                    break;
+                }
+                if ctrl && key == 86 {
+                    if let Some(text) = glass_sys::lyrics_paste::read() {
+                        let pasted = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if let Some(name) = &mut grid.lib.rename {
+                            paste_units(name, &pasted.replace('|', ""), 48);
+                        } else if !grid.lib.revealing {
+                            grid.lib.opened = None;
+                            paste_units(&mut grid.query, &pasted, 128);
+                            grid.filter();
+                        }
+                        filter = true;
+                    }
+                    None
+                } else if grid.lib.rename.is_some() && matches!(key, 13 | 27) {
+                    if key == 13 {
+                        grid.finish_name(&mut profile)?;
+                    } else {
+                        grid.lib.rename = None;
+                    }
+                    filter = true;
+                    None
+                } else if key == 9 {
+                    let active = grid.page_at(grid.page);
+                    if !active.is_empty() {
+                        let prev = tab.and_then(|id| active.iter().position(|&i| i == id));
+                        let next = match (prev, shift) {
+                            (Some(p), true) => (p + active.len() - 1) % active.len(),
+                            (Some(p), false) => (p + 1) % active.len(),
+                            (None, true) => active.len() - 1,
+                            _ => 0,
+                        };
+                        if let Some(old) = tab.or(hot.take()) {
+                            host.icon_depth(2 * TILE + old, false, page)?;
+                        }
+                        tab = Some(active[next]);
+                        host.icon_depth(2 * TILE + active[next], true, page)?;
+                    }
+                    continue;
+                } else if key == 13 && tab.is_some() {
+                    tab.map(|i| Event::Activate(TILE + i))
+                } else {
+                    edge = page_key(key).filter(|&d| grid.next(d) == grid.page);
+                    event(key, &grid)
+                }
+            } else {
+                input.poll(&mut host, &targets)?
+            };
+            let Some(focus) = &focus else {
+                dismiss = true;
+                continue;
+            };
+            if focus.lost() {
+                dismiss = true;
+                continue;
+            }
+            if let Some((i, swell)) = &pending {
+                let (i, left) = (*i, swell.left());
+                if matches!(e, Some(Event::Close)) {
+                    dismiss = true;
+                    continue;
+                }
+                if left.is_zero() {
+                    if !fixture
+                        && focus.active()
+                        && !fullscreen.active(&[])?
+                        && glass_sys::search::launch(&grid.index.apps()[i], 0)
+                    {
+                        crate::search::record(&grid.index.apps()[i]);
+                        grid.clear_dot(i, &mut profile)?;
+                        grid.recent.retain(|v| *v != i);
+                        grid.recent.insert(0, i);
+                        if let Some(count) = grid.usage.get_mut(i) {
+                            *count += 1;
+                        }
+                        dismiss = true;
+                        continue;
+                    }
+                    if fixture {
+                        grid.clear_dot(i, &mut profile)?;
+                        rebuild = true;
+                    }
+                    pending = None;
+                } else {
+                    if e.is_none() {
+                        Input::wait(&host, left)?
+                    }
+                    continue;
+                }
+            }
+            if host.scale() != scale {
+                scale = host.scale();
+                feed = start(scale, grid.loaded.then(|| grid.index.clone()))?;
+                retried = false;
+                grid.tiles.clear();
+                grid.icons.clear();
+                rebuild = true;
+            }
+            if pressed.is_none()
+                && settle.is_none()
+                && swipe.due.is_none()
+                && pending.is_none()
+                && grid.lib.menu.is_none()
+                && grid.lib.rename.is_none()
+                && changes.as_mut().is_some_and(catalog::Changes::changed)
+            {
+                feed = start(scale, None)?;
+                retried = false;
+            }
+            let mut disconnected = false;
+            if let Some(rx) = &mut feed
+                && settle.is_none()
+                && pressed.is_none()
+                && swipe.due.is_none()
+                && grid.lib.menu.is_none()
+                && grid.lib.rename.is_none()
+                && matches!(e, None | Some(Event::Hover(_)))
+            {
+                // Keep the current page progressing even under continuous hover.
+                let budget = if e.is_some() { 1 } else { 6 };
+                for _ in 0..budget {
+                    let mut msg = match rx.recv.try_recv() {
+                        Ok(Delivery::Done) | Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Ok(msg) => msg,
+                    };
+                    if let Delivery::Icons(ref mut batch) = msg {
+                        batch.retain(|(i, _, _)| rx.wanted.contains(i));
+                    }
+                    if let Delivery::Index(i) = &msg
+                        && Arc::ptr_eq(i, &grid.index)
+                    {
+                        // Refresh replaces the channel even when the catalog
+                        // reuses the same Arc. The new proxy has no pending work.
+                        grid.request(rx);
+                        rebuild |= grid.paused;
+                        grid.paused = false;
+                        continue;
+                    }
+                    let index = matches!(msg, Delivery::Index(_));
+                    rebuild |= grid.apply(msg, &profile.values);
+                    if index {
+                        // A request made during refresh used the previous index's slots.
+                        rx.wanted.clear();
+                        grid.mark_seen(&mut profile)?
+                    }
+                }
+            }
+            if disconnected {
+                if retried {
+                    feed = None;
+                    rebuild |= grid.apply(Delivery::Done, &profile.values);
+                } else {
+                    retried = true;
+                    feed = start(scale, None)?;
+                }
+            }
+            if swipe.due.is_some_and(|at| now >= at) && e.is_none() {
+                e = Some(Event::Release(BACK))
+            }
+            let width = (geo.width() - 48) as f32 * scale;
+            // The stable inner icon survives late artwork. Its label and hit region stay flat.
+            if let Some(Event::Hover(hit)) = e
+                && pressed.is_none()
+                && grid.lib.menu.is_none()
+                && settle.is_none()
+            {
+                let next = hit.and_then(|id| id.checked_sub(TILE));
+                if hot != next {
+                    if let Some(old) = hot.take().or(tab.take()) {
+                        host.icon_depth(2 * TILE + old, false, page)?;
+                    }
+                    if let Some(i) = next {
+                        host.icon_depth(2 * TILE + i, true, page)?;
+                    }
+                    hot = next;
+                }
+            }
+            let mut pivot = None;
+            if let Some(Event::Press(k)) = e
+                && (k >= TILE || k == BACK)
+                && grid.lib.menu.is_none()
+            {
+                pressed = Some(now);
+                let origin = strip.moving_origin().map(|[x, _]| x - grid.shift(scale));
+                caught = settle.is_some() && origin.is_some_and(|x| x.abs() > 1.);
+                swipe.origin = origin;
+                if !caught
+                    && (TILE..TILE + FOLDER).contains(&k)
+                    && grid.chip == 0
+                    && grid.lib.opened.is_none()
+                    && !grid.lib.revealing
+                    && grid.query.is_empty()
+                {
+                    hold = Some((k, now + Duration::from_millis(300)));
+                }
+                if !caught && k >= TILE {
+                    if let Some(old) = hot.take().or(tab.take()) {
+                        host.icon_depth(2 * TILE + old, false, page)?;
+                    }
+                    host.press(TILE + k, true, 0.94, page)?;
+                    down = Some(k);
+                }
+                if caught {
+                    swipe.offset = origin.unwrap_or_default();
+                    strip.target(
+                        [grid.shift(scale) + swipe.offset, 0.],
+                        [1.; 2],
+                        instant(page),
+                    )?;
+                }
+            }
+            if let Some(Event::Drag(k, dx, dy)) = e
+                && k >= TILE
+                && drag.is_none()
+            {
+                paging |= caught
+                    || k >= TILE + FOLDER
+                    || grid.lib.opened.is_some()
+                    || grid.lib.revealing
+                    || grid.chip != 0
+                    || !grid.query.is_empty()
+                    || pressed.is_none_or(|t| now.duration_since(t) < Duration::from_millis(300));
+                if paging {
+                    hold = None;
+                    e = Some(Event::Drag(BACK, dx, dy));
+                    if let Some(k) = down.take() {
+                        host.press(TILE + k, false, 1., page)?;
+                    }
+                }
+            }
+            if matches!(
+                e,
+                Some(Event::Release(_) | Event::Activate(_) | Event::Cancel | Event::Context(_))
+            ) {
+                if paging || caught {
+                    e = Some(Event::Release(BACK));
+                }
+                paging = false;
+                pressed = None;
+                hold = None;
+                if let Some(k) = down.take() {
+                    host.press(TILE + k, false, 1., page)?;
+                }
+                if let Some(i) = grid.lifted.take() {
+                    grid.tiles.remove(&i);
+                    host.tint_to(SHADOW + i, 0, 200., Curve::Out, page)?;
+                }
+                caught = false;
+            }
+            if grid.lib.rename.is_some() && matches!(e, Some(Event::Close)) {
+                grid.lib.rename = None;
+                rebuild = true;
+                e = None;
+            }
+            if grid.lib.menu.is_some() {
+                match e {
+                    Some(Event::Activate(k)) => {
+                        if !fixture && (!focus.active() || fullscreen.active(&[])?) {
+                            dismiss = true;
+                            continue;
+                        }
+                        e = grid.choose(k, &mut profile)?;
+                        filter = true
+                    }
+                    Some(Event::Close | Event::Cancel | Event::Context(_)) => {
+                        grid.lib.menu = None;
+                        e = None;
+                        rebuild = true;
+                        animate = true
+                    }
+                    _ => e = None,
+                }
+            }
+            if let Some((k, t)) = hold
+                && now >= t
+                && pressed.is_some()
+            {
+                hold = None;
+                let p = host.layer(k)?.Offset()?;
+                grid.lifted = Some(k - TILE);
+                host.tint_to(SHADOW + k - TILE, LIFT, 100., Curve::Out, page)?;
+                let mut layer = host.anchored(k, [0.5; 2])?;
+                if !page.fade && !page.instant {
+                    layer.target([p.X, p.Y - 4. * scale], [1.06; 2], page)?;
+                }
+                drag = Some((k, layer, [p.X, p.Y]));
+            }
+            if let Some(Event::Drag(k, dx, dy)) = e
+                && (TILE..TILE + FOLDER).contains(&k)
+                && grid.chip == 0
+                && grid.query.is_empty()
+                && grid.lib.opened.is_none()
+            {
+                if drag.is_none() {
+                    let layer = host.layer(k)?;
+                    let p = layer.Offset()?;
+                    drag = Some((k, host.anchored(k, [0.5; 2])?, [p.X, p.Y]));
+                }
+                if let Some((_, m, [x, y])) = &mut drag {
+                    let zoom = if page.instant || page.fade { 1. } else { 1.06 };
+                    m.target([*x + dx as f32, *y + dy as f32], [zoom; 2], instant(page))?
+                }
+            }
+            if matches!(
+                e,
+                Some(Event::Release(_) | Event::Activate(_) | Event::Cancel | Event::Context(_))
+            ) && let Some((from, mut tile, origin)) = drag.take()
+            {
+                tile.target(origin, [1.; 2], page)?;
+                rebuild = true;
+                animate = true;
+                let [px, py] = input.position();
+                if matches!(e, Some(Event::Release(_)))
+                    && let Some((target, _)) =
+                        grid.regions().into_iter().find(|(key, [x, y, w, h])| {
+                            *key >= TILE
+                                && px >= *x as f32
+                                && px < (*x + *w) as f32
+                                && py >= *y as f32
+                                && py < (*y + *h) as f32
+                        })
+                {
+                    filter = grid.merge(from - TILE, target - TILE, &mut profile)?
+                }
+            }
+            match e {
+                Some(Event::Context(_)) if grid.lib.revealing => {}
+                Some(Event::Context(k)) => {
+                    grid.context(k, input.position());
+                    rebuild = true;
+                    animate = true
+                }
+                Some(Event::Activate(SEARCH)) if grid.lib.opened.is_some() => {
+                    let key = grid.lib.opened.unwrap_or(FOLDER);
+                    grid.lib.rename = Some(grid.name(key).encode_utf16().collect());
+                    rebuild = true;
+                    animate = true
+                }
+                Some(Event::Close | Event::Activate(BACK))
+                    if grid.lib.opened.is_some() || grid.lib.revealing =>
+                {
+                    grid.leave();
+                    filter = true
+                }
+                Some(Event::Close) if !grid.query.is_empty() => {
+                    grid.query.clear();
+                    grid.filter();
+                    filter = true
+                }
+                Some(Event::Close | Event::Activate(BACK)) => {
+                    dismiss = true;
+                    continue;
+                }
+                Some(Event::Character(c)) if grid.lib.rename.is_some() => {
+                    if let Some(text) = grid.lib.rename.as_mut() {
+                        if c == 8 {
+                            if text.pop().is_some_and(|u| (0xdc00..=0xdfff).contains(&u)) {
+                                text.pop();
+                            }
+                        } else if c >= 32
+                            && c != 124
+                            && text.len() < 48
+                            && !(text.len() == 47 && (0xd800..=0xdbff).contains(&c))
+                            && (!(0xdc00..=0xdfff).contains(&c)
+                                || text.last().is_some_and(|n| (0xd800..=0xdbff).contains(n)))
+                        {
+                            text.push(c)
+                        }
+                    }
+                    rebuild = true;
+                }
+                Some(Event::Character(c)) => {
+                    grid.lib.opened = None;
+                    filter = grid.edit(c)
+                }
+                Some(Event::Activate(k)) if (CHIP..CHIP + 5).contains(&k) => {
+                    grid.query.clear();
+                    grid.lib.opened = None;
+                    grid.chip = k - CHIP;
+                    grid.filter();
+                    filter = true;
+                }
+                Some(Event::Activate(k)) if (DOT..TILE).contains(&k) => {
+                    to = Some((k - DOT).min(grid.count() - 1))
+                }
+                Some(Event::Activate(k))
+                    if k >= TILE && grid.page_at(grid.page).contains(&(k - TILE)) =>
+                {
+                    if grid.lib.revealing {
+                        grid.restore(k - TILE, &mut profile)?;
+                        filter = true;
+                    } else if k >= TILE + FOLDER {
+                        pivot = grid.enter(k - TILE);
+                        filter = true
+                    } else {
+                        let swell = host.batched(|h| h.swell(TILE + k, [1.18; 2], launch))?;
+                        pending = Some((k - TILE, swell));
+                    }
+                }
+                Some(Event::Wheel(_, delta)) => {
+                    if let Some(d) = wheel.page(delta, now) {
+                        if grid.next(d) == grid.page {
+                            edge = Some(d)
+                        } else {
+                            to = Some(grid.next(d))
+                        }
+                    }
+                }
+                Some(Event::HorizontalWheel(_, delta)) => {
+                    let dx = swipe.drag(
+                        swipe.raw - f32::from(delta) * width / 600.,
+                        grid.page,
+                        grid.count(),
+                        width,
+                        now,
+                    );
+                    swipe.due = Some(now + Duration::from_millis(110));
+                    strip.target([grid.shift(scale) + dx, 0.], [1.; 2], instant(page))?;
+                }
+                Some(Event::Press(BACK)) => {
+                    swipe.origin = strip.moving_origin().map(|[x, _]| x - grid.shift(scale))
+                }
+                Some(Event::Drag(BACK, dx, _)) => {
+                    let offset = swipe.drag(
+                        dx as f32 + swipe.origin.unwrap_or_default(),
+                        grid.page,
+                        grid.count(),
+                        width,
+                        now,
+                    );
+                    strip.target([grid.shift(scale) + offset, 0.], [1.; 2], instant(page))?;
+                }
+                Some(Event::Release(BACK)) => {
+                    let (offset, speed) = swipe.release(now);
+                    fling = Some((grid.shift(scale) + offset, speed));
+                    to = Some(grid.next(swipe.finish(width, now)))
+                }
+                Some(Event::Cancel) => to = Some(grid.page),
+                _ => {}
+            }
+            if filter || to.is_some() {
+                if let Some(old) = tab.take().or(hot.take()) {
+                    host.icon_depth(2 * TILE + old, false, page)?;
+                }
+                swipe = Swipe::default();
+            }
+            if let Some(d) = edge
+                && to.is_none_or(|t| t == grid.page)
+                && !page.instant
+                && !page.fade
+                && pressed.is_none()
+            {
+                // Past the last page the strip leans 24 DIP that way, then springs back.
+                to = None;
+                let shift = grid.shift(scale);
+                let lean = [shift - d as f32 * 24. * scale, 0.];
+                nudge = Some(host.batched(|_| strip.hop(&[(lean, 110.)], page))?);
+            }
+            if nudge.as_ref().is_some_and(glass_ui::Done::finished) {
+                nudge = None;
+                if pressed.is_none() && swipe.due.is_none() {
+                    strip.target([grid.shift(scale), 0.], [1.; 2], page)?;
+                }
+            }
+            if let Some(target) = to {
+                let lit = grid.dot_at(grid.page);
+                if !(grid.base..grid.base + 3).contains(&target) {
+                    // Shift the retained band at a page boundary. Rebase the old
+                    // position in this same commit, before starting the next flight.
+                    let left = target < grid.page;
+                    grid.base = if left {
+                        target.saturating_sub(1)
+                    } else {
+                        target.saturating_sub(2)
+                    };
+                    rebuild = true;
+                    grid.page = grid.page.clamp(grid.base, grid.base + 2);
+                    strip.target([grid.shift(scale), 0.], [1.; 2], instant(page))?;
+                }
+                grid.page = target;
+                if !rebuild && let Some(rx) = &mut feed {
+                    // A page may change inside the same three-page band.
+                    // Prioritise the new front before waiting for the slide.
+                    rx.wanted.clear();
+                    grid.request(rx);
+                }
+                if let (Some(a), Some(b)) = (lit, grid.dot_at(target))
+                    && a != b
+                {
+                    let s = host.scale();
+                    let at = |[x, y]: [u32; 2]| glass_ui::Bounds {
+                        origin: [x as f32 * s, y as f32 * s],
+                        size: [8. * s; 2],
+                    };
+                    host.flip(DOT_ON, (at(a), at(b)), page)?;
+                }
+                if !rebuild {
+                    let shift = grid.shift(scale);
+                    settle = Some(host.batched(|_| match fling.take() {
+                        Some((at, speed)) => strip.fling([at, 0.], [shift, 0.], [speed, 0.], page),
+                        None => strip.target([shift, 0.], [1.; 2], page),
+                    })?);
+                    targets = keys(&host, &grid)?;
+                    continue;
+                }
+            }
+            if filter || rebuild {
+                populate = None;
+                if let Some(rx) = &mut feed {
+                    grid.request(rx)
+                }
+                let next = grid.tree(&ui, false)?;
+                if filter || animate {
+                    host.animate_tree(next, page)?
+                } else {
+                    host.set_tree(next)?;
+                }
+                clip(&host)?;
+                targets = keys(&host, &grid)?;
+                if let Some(at) = pivot {
+                    // The panel and its icons grow out of the tapped folder icon.
+                    for id in [15, VIEW] {
+                        let l = host.layer(id)?;
+                        let (o, z, s) = (l.Offset()?, l.Size()?, host.scale());
+                        let pivot = [
+                            (at[0] * s - o.X) / z.X.max(1.),
+                            (at[1] * s - o.Y) / z.Y.max(1.),
+                        ];
+                        let mut layer = host.anchored(id, pivot)?;
+                        if !page.instant && !page.fade {
+                            host.seed(id, 0.18, if id == VIEW { 1. } else { 0. })?
+                        }
+                        layer.press(1., page)?;
+                    }
+                    host.ease(15, "Opacity", 1., 150., Curve::Out, page)?;
+                    grid.stagger(&host, page)?
+                }
+                if !was_loaded && grid.loaded {
+                    grid.stagger(&host, open)?
+                }
+                if filter
+                    || to.is_some()
+                    || settle.is_none() && pressed.is_none() && swipe.due.is_none()
+                {
+                    let shift = grid.shift(scale);
+                    let m = if to.is_some() && !filter {
+                        page
+                    } else {
+                        instant(page)
+                    };
+                    let done = host.batched(|_| strip.target([shift, 0.], [1.; 2], m))?;
+                    if to.is_some() {
+                        settle = Some(done);
+                    }
+                }
+                if tab.is_some_and(|i| !grid.page_at(grid.page).contains(&i)) {
+                    tab = None
+                }
+            } else if e.is_none() {
+                let due = swipe
+                    .due
+                    .unwrap_or(check)
+                    .min(check)
+                    .min(hold.map_or(check, |(_, at)| at));
+                let mut wait = due
+                    .min(populate.unwrap_or(due))
+                    .saturating_duration_since(Instant::now());
+                if let Some(d) = settle.as_ref().filter(|_| pressed.is_none()) {
+                    wait = wait.min(d.left())
+                }
+                if let Some(d) = &nudge {
+                    wait = wait.min(d.left())
+                }
+                Input::wait_events(Some(&host), &watch.signals(), wait)?
+            }
+        }
+        return Ok(());
+    }
+}
+
+/// `--motion-frames`: full-screen Apps (synthetic grid, not focused) opens with the
+/// tile stagger, is swiped across pages with a finger-like drag, nudges at the edge
+/// and closes; WGC of its own window only.
+pub fn frames(dir: &std::path::Path) -> Result<Vec<String>> {
+    let ui = Ui::new()?;
+    let full = |p, id| Motion::resolve(p, id, |_| None, true, false, false);
+    let (open, page) = (
+        full(Preset::Default, "apps_open"),
+        full(Preset::Snappy, "apps_open"),
+    );
+    let area = desktop::work_area()?;
+    let percent = preview::display().percent.max(50);
+    let (width, height) = (
+        (area.right - area.left) as u32,
+        (area.bottom - area.top) as u32,
+    );
+    let geo = Geometry::fit(width * 100 / percent, height * 100 / percent)?;
+    let mut grid = Grid::new(geo, true, Theme::new(0x142034, 0, false));
+    let tree = grid.tree(&ui, false)?;
+    // A preview host: never takes focus, clicks pass through to the desktop.
+    let mut host = ui.host(Kind::Popup, &tree, percent, true)?;
+    let center = |available: u32, size: u32| {
+        ((available as f32 - size as f32 * host.scale()) / 2.).round() as i32
+    };
+    let origin = [
+        area.left + center(width, geo.width()),
+        area.top + center(height, geo.height()),
+    ];
+    host.place(origin, 32., 12)?;
+    clip(&host)?;
+    let scale = host.scale();
+    let mut strip = Transform::new(host.layer(STRIP)?)?;
+    // WGC needs a shown window: show it clear, then start capturing.
+    host.seed(PLATE, 1., 0.)?;
+    host.show_inactive()?;
+    let mut rec = crate::frames::Rec::new(&host)?;
+    rec.run(100)?;
+    // Picture pass: the stagger 120 ms in, then cleared again (not measured).
+    host.transition(PLATE, OPEN, false, open)?;
+    grid.stagger(&host, open)?;
+    rec.run(120)?;
+    rec.shot(&host, PLATE, &dir.join("apps-mid-stagger.png"))?;
+    host.seed(PLATE, 1., 0.)?;
+    rec.run(300)?;
+    rec.report("")?;
+    let mut out = vec![];
+    let t = Instant::now();
+    host.transition(PLATE, OPEN, false, open)?;
+    grid.stagger(&host, open)?;
+    rec.handled(t);
+    rec.run(600)?;
+    out.push(rec.report("apps open (plate + tile stagger)")?);
+    let lane = (geo.width() - 48) as f32 * scale;
+    let last = grid.count().min(3) - 1;
+    for target in [1, 2, 1, 0].into_iter().filter(|t| *t <= last) {
+        let d = if target > grid.page { 1. } else { -1. };
+        // A finger drags 35 % of a page over 14 frames, then lets go.
+        for k in 1..=14 {
+            let x = grid.shift(scale) - d * lane * 0.35 * k as f32 / 14.;
+            strip.target([x, 0.], [1.; 2], instant(page))?;
+            rec.frame()?;
+        }
+        // Released where the drag left it, at the drag's speed (one step per 120 Hz frame).
+        let (at, speed) = (
+            grid.shift(scale) - d * lane * 0.35,
+            -d * lane * 0.35 / 14. * 120.,
+        );
+        let t = Instant::now();
+        grid.page = target;
+        let shift = grid.shift(scale);
+        let done = host.batched(|_| strip.fling([at, 0.], [shift, 0.], [speed, 0.], page))?;
+        rec.handled(t);
+        rec.until(&done)?;
+    }
+    // Wheel past the first page: lean 24 DIP, spring back.
+    let shift = grid.shift(scale);
+    let done = host.batched(|_| strip.hop(&[([shift + 24. * scale, 0.], 110.)], page))?;
+    rec.until(&done)?;
+    let done = host.batched(|_| strip.target([shift, 0.], [1.; 2], page))?;
+    rec.until(&done)?;
+    out.push(rec.report(&format!(
+        "apps page swipes ({} pages, drag + release) + edge nudge",
+        last + 1
+    ))?);
+    let done = host.batched(|h| h.transition(PLATE, CLOSE, true, open))?;
+    rec.until(&done)?;
+    out.push(rec.report("apps close")?);
+    host.park();
+    Ok(out)
+}
+// Proof contains only this process's synthetic labels, glyphs and background.
+fn fixture(tone: u32) -> Result<Grid> {
+    Ok(Grid::new(
+        Geometry::fit(1040, 760)?,
+        true,
+        Theme::new(tone, 0, false),
+    ))
+}
+pub fn proof() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    for (name, tone) in [
+        ("bright", 0xd6e5fd),
+        ("dark", 0x142034),
+        ("striped", 0x475775),
+        ("hold", 0x142034),
+        ("folder", 0x142034),
+    ] {
+        let mut g = fixture(tone)?;
+        if name == "hold" {
+            g.lifted = g.items.first().copied();
+        }
+        if name == "folder" {
+            g.enter(FOLDER).ok_or("synthetic folder")?;
+        }
+        let content = g.tree(&ui, true)?;
+        let (w, h) = (g.geo.width() + 80, g.geo.height() + 80);
+        let mut parts = vec![];
+        if name == "striped" {
+            for x in (0..w).step_by(96) {
+                parts.push((x, 0, rect(48.min(w - x), h, 0xff92a7c8, 0.)?));
+            }
+        }
+        parts.push((40, 40, content));
+        let bg = rect(w, h, 0xff000000 | tone, 0.)?.with_children(parts)?;
+        glass_ui::diagnostics::png(
+            std::path::Path::new(&format!("apps-{name}.png")),
+            w * 2,
+            h * 2,
+            ui.offscreen(&bg, 200)?,
+        )?;
+    }
+    Ok(())
+}
+/// Hidden Apps reopen the way the shell parks it: host dropped, tiles
+/// cleared, Ui and device kept warm, 64 s idle, then remount to the first
+/// composed frame (Review 22 #3). Also a cold start on a fresh Ui. Numeric only.
+pub fn reopen() -> Result<()> {
+    use glass_ui::diagnostics as diag;
+    use std::io::Write;
+    let mut fs = desktop::Fullscreen::default();
+    let mut file = std::fs::File::create("apps-reopen.txt")?;
+    let [open, _, _] = motions(&Options::new())?;
+    let percent = preview::display().percent;
+    // Trigger to first frame: tree, host, stagger, then the first DWM frame.
+    fn mount<'a>(ui: &'a Ui, g: &mut Grid, open: Motion, percent: u32) -> Result<(Host<'a>, u128)> {
+        let start = Instant::now();
+        let clock = diag::clock()?;
+        let root = Node::leaf(g.geo.width(), g.geo.height(), Paint::Empty)?
+            .transparent()
+            .with_children(vec![(0, 0, g.tree(ui, true)?)])?;
+        let host = ui.host(Kind::Popup, &root, percent, false)?;
+        clip(&host)?;
+        if host.visible() {
+            return Err("fixture visibility".into());
+        }
+        let mut observer = diag::Observer::proof(&host)?;
+        g.stagger(&host, open)?;
+        host.panel_visible(true, 0.)?;
+        for _ in 0..250 {
+            crate::wait_fixture(2)?;
+            if let Some((t, w)) = observer.coverage(host.scale())?
+                && t >= clock
+                && w > 1
+            {
+                // QPC ticks are 100 ns.
+                let ready = start.elapsed().as_micros() - ((diag::clock()? - t) / 10) as u128;
+                drop(observer);
+                return Ok((host, ready));
+            }
+        }
+        Err("missing hidden opening frame".into())
+    }
+    fn check(fs: &mut desktop::Fullscreen) -> Result<()> {
+        if fs.active(&[])? {
+            return Err("fullscreen".into());
+        }
+        Ok(())
+    }
+    check(&mut fs)?;
+    // Cold stages: Ui (dispatcher, compositor, device), grid, first frame.
+    let cold = Instant::now();
+    let ui = Ui::new_proof()?;
+    let ui_us = cold.elapsed().as_micros();
+    let mut g = fixture(0x142034)?;
+    let grid_us = cold.elapsed().as_micros() - ui_us;
+    let (host, first) = mount(&ui, &mut g, open, percent)?;
+    writeln!(
+        file,
+        "cold_us={} ui_us={ui_us} grid_us={grid_us} first_mount_us={first}",
+        cold.elapsed().as_micros()
+    )?;
+    // In the shell the bar already holds the device: a cold Apps thread
+    // only adds its own dispatcher and compositor.
+    let shell = std::thread::spawn(move || -> std::result::Result<String, String> {
+        let run = || -> Result<String> {
+            let cold = Instant::now();
+            let ui = Ui::new_proof()?;
+            let ui_us = cold.elapsed().as_micros();
+            let mut g = fixture(0x142034)?;
+            let (_host, first) = mount(&ui, &mut g, open, percent)?;
+            Ok(format!(
+                "shell_cold_us={} ui_us={ui_us} first_mount_us={first}",
+                cold.elapsed().as_micros()
+            ))
+        };
+        run().map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "shell cold thread")??;
+    writeln!(file, "{shell}")?;
+    populate_sample(&mut g, host.scale(), 3)?;
+    drop(host);
+    let mut warm = vec![];
+    for _ in 0..5 {
+        check(&mut fs)?;
+        let (host, us) = mount(&ui, &mut g, open, percent)?;
+        warm.push(us);
+        crate::wait_fixture(310)?;
+        drop(host);
+    }
+    warm.sort_unstable();
+    writeln!(file, "warm_us={warm:?}")?;
+    // Park like Parked::wait: no host, tiles cleared, device trimmed and kept.
+    g.tiles.clear();
+    ui.trim_idle();
+    let ws = glass_sys::sample()?.private_working_set;
+    for _ in 0..64 {
+        check(&mut fs)?;
+        crate::wait_fixture(1000)?;
+    }
+    check(&mut fs)?;
+    let (host, after) = mount(&ui, &mut g, open, percent)?;
+    writeln!(
+        file,
+        "parked_ws={ws} after_64s_us={after} target_us=40000 pass={}",
+        after <= 40_000
+    )?;
+    // Apps on AC keeps its window: hidden for 64 s, then only shown again.
+    crate::wait_fixture(310)?;
+    host.panel_visible(false, 0.)?;
+    ui.trim_idle();
+    let kept_ws = glass_sys::sample()?.private_working_set;
+    for _ in 0..64 {
+        check(&mut fs)?;
+        crate::wait_fixture(1000)?;
+    }
+    let mut observer = diag::Observer::proof(&host)?;
+    let start = Instant::now();
+    let clock = diag::clock()?;
+    g.stagger(&host, open)?;
+    host.panel_visible(true, 0.)?;
+    let mut shown = None;
+    for _ in 0..250 {
+        crate::wait_fixture(2)?;
+        if let Some((t, w)) = observer.coverage(host.scale())?
+            && t >= clock
+            && w > 1
+        {
+            shown = Some(start.elapsed().as_micros() - ((diag::clock()? - t) / 10) as u128);
+            break;
+        }
+    }
+    let shown = shown.ok_or("missing hidden opening frame")?;
+    writeln!(
+        file,
+        "kept_ws={kept_ws} kept_after_64s_us={shown} pass={}",
+        shown <= 40_000
+    )?;
+    Ok(())
+}
+fn populate_sample(g: &mut Grid, scale: f32, pages: usize) -> Result<()> {
+    let d = (g.geo.icon() as f32 * scale).round() as u32;
+    let ids = g.page_icons(pages);
+    let icons = std::thread::spawn(move || {
+        ids.into_iter()
+            .map(|i| {
+                let data = [
+                    (73 + i * 7 % 169) as u8,
+                    (54 + i * 19 % 176) as u8,
+                    (43 + i * 31 % 191) as u8,
+                    255,
+                ]
+                .repeat((d * d) as usize);
+                (i, d, Arc::from(data))
+            })
+            .collect()
+    })
+    .join()
+    .map_err(|_| "sample worker")?;
+    g.apply(Delivery::Icons(icons), &Options::new());
+    Ok(())
+}
+pub fn memory_tree(ui: &Ui) -> Result<Node> {
+    let mut g = fixture(0x142034)?;
+    populate_sample(&mut g, preview::display().percent as f32 / 100., 1)?;
+    g.tree(ui, true)
+}
+// The Shell probe runs only after the synthetic observer has been destroyed.
+// It creates no observer, never receives foreground focus, and logs counts only.
+fn page_during_load(ui: &Ui, file: &mut std::fs::File, page: Motion) -> Result<()> {
+    use std::io::Write;
+    let mut guard = desktop::Fullscreen::default();
+    if guard.active(&[])? {
+        return Err("fullscreen".into());
+    }
+    let mut g = fixture(0x142034)?;
+    let mut host = ui.host(
+        Kind::Popup,
+        &g.tree(ui, false)?,
+        preview::display().percent,
+        false,
+    )?;
+    clip(&host)?;
+    if host.visible() {
+        return Err("fixture visibility".into());
+    }
+    let px = (g.geo.icon() as f32 * host.scale()).round() as u32;
+    let (send, demand) = mpsc::channel();
+    let feed = catalog::paged(px, demand)?;
+    let count = match feed.recv_timeout(Duration::from_secs(20))? {
+        Update::Indexed(index) => index.apps().len(),
+        _ => return Err("app indexing paused".into()),
+    };
+    let pages = count.div_ceil(16).min(6);
+    if pages == 0 {
+        return Err("empty app index".into());
+    }
+    let mut strip = Transform::new(host.layer(STRIP)?)?;
+    let start = Instant::now();
+    let before = glass_ui::diagnostics::timing()?.1;
+    send.send((0..pages).collect())?;
+    let mut batches = vec![];
+    let mut flights = 0;
+    while batches.len() < pages {
+        if host.visible() || guard.active(&[])? || start.elapsed() > Duration::from_secs(30) {
+            return Err("paged load interrupted".into());
+        }
+        g.page = 1 - g.page;
+        strip.target([g.shift(host.scale()), 0.], [1.; 2], page)?;
+        flights += 1;
+        crate::wait_fixture(300)?;
+        for msg in feed.try_iter() {
+            if let Update::Icons(atlas) = msg {
+                batches.push(atlas)
+            } else {
+                return Err("app indexing paused".into());
+            }
+        }
+    }
+    let drops = glass_ui::diagnostics::timing()?.1.saturating_sub(before);
+    let wanted = g.band();
+    for batch in batches {
+        let mut icons = batch.icons;
+        icons.retain(|(i, _, _)| wanted.contains(i));
+        g.apply(Delivery::Icons(icons), &Options::new());
+    }
+    if g.icons.is_empty() {
+        return Err("no decoded icons".into());
+    }
+    host.set_tree(g.tree(ui, false)?)?;
+    clip(&host)?;
+    glass_ui::flush_frame()?;
+    writeln!(
+        file,
+        "shell_icons={} px={px} flights={flights} flight_global_drops={drops}",
+        g.icons.len()
+    )?;
+    Ok(())
+}
+pub fn budget() -> Result<()> {
+    use glass_ui::diagnostics as diag;
+    use std::io::Write;
+    let mut fs = desktop::Fullscreen::default();
+    if fs.active(&[])? {
+        return Err("fullscreen".into());
+    }
+    let mut file = std::fs::File::create("apps-budget.txt")?;
+    let cold = Instant::now();
+    let ui = Ui::new_proof()?;
+    let ui_us = cold.elapsed().as_micros();
+    let base_ws = glass_sys::sample()?.private_working_set;
+    let mut g = fixture(0x142034)?;
+    let [open, page, _] = motions(&Options::new())?;
+    // Capture the parent: Composition ignores opacity on the capture root itself.
+    let root = Node::leaf(g.geo.width(), g.geo.height(), Paint::Empty)?
+        .transparent()
+        .with_children(vec![(0, 0, g.tree(&ui, true)?)])?;
+    let mut host = ui.host(Kind::Popup, &root, preview::display().percent, false)?;
+    clip(&host)?;
+    if host.visible() {
+        return Err("fixture visibility".into());
+    }
+    g.stagger(&host, open)?;
+    host.panel_visible(true, 0.)?;
+    writeln!(
+        file,
+        "hidden=true base_ws={base_ws} apps={} ui_us={ui_us} cold_handler_us={} scale={} hz={} dwm_hz={}",
+        g.index.apps().len(),
+        cold.elapsed().as_micros(),
+        host.scale(),
+        diag::display_mode(&host)?.hz,
+        diag::timing()?.0
+    )?;
+    // Have the neighbouring page mounted before starting the flight.
+    let band = Node::leaf(g.geo.width(), g.geo.height(), Paint::Empty)?
+        .transparent()
+        .with_children(vec![(0, 0, g.tree(&ui, false)?)])?;
+    host.set_tree(band)?;
+    clip(&host)?;
+    let mut strip = Transform::new(host.layer(STRIP)?)?;
+    let dropped = diag::timing()?.1;
+    g.page = 1;
+    strip.target([g.shift(host.scale()), 0.], [1.; 2], page)?;
+    let load = Instant::now();
+    populate_sample(&mut g, host.scale(), 3)?;
+    writeln!(file, "resident_icons={}", g.icons.len())?;
+    let loaded = load.elapsed().as_micros();
+    crate::wait_fixture(310)?;
+    let warm = Node::leaf(g.geo.width(), g.geo.height(), Paint::Empty)?
+        .transparent()
+        .with_children(vec![(0, 0, g.tree(&ui, false)?)])?;
+    host.set_tree(warm)?;
+    clip(&host)?;
+    strip = Transform::new(host.layer(STRIP)?)?;
+
+    writeln!(
+        file,
+        "page_icons_us={loaded} global_drops={}",
+        diag::timing()?.1.saturating_sub(dropped)
+    )?;
+    let mut observer = diag::Observer::proof(&host)?;
+    let scale = host.scale();
+    let adapter = host.adapter()?;
+    let mut peak = 0;
+    let mut max_gpu = 0;
+    let pause = crate::wait_fixture;
+    pause(400)?;
+    for n in 0..50 {
+        if fs.active(&[])? || host.visible() {
+            return Err("budget interrupted".into());
+        }
+        for _ in 0..8 {
+            if observer.coverage(scale)?.is_none() {
+                break;
+            }
+        }
+        host.panel_visible(false, 0.)?;
+        pause(80)?;
+        let mut clear = false;
+        for _ in 0..64 {
+            if let Some((_, 0)) = observer.coverage(scale)? {
+                clear = true;
+                break;
+            }
+            pause(2)?
+        }
+        if !clear {
+            writeln!(file, "failed=clear")?;
+            return Err("missing transparent frame".into());
+        }
+        g.page = 0;
+        strip.target([0.; 2], [1.; 2], instant(page))?;
+        let (vblank, period, _) = diag::refresh_grid()?;
+        let start = diag::clock()?;
+        g.stagger(&host, open)?;
+        host.panel_visible(true, 0.)?;
+        let end = diag::clock()?;
+        let next = period - (end - vblank).rem_euclid(period);
+        let mut first = None;
+        for _ in 0..100 {
+            pause(2)?;
+            if let Some((t, w)) = observer.coverage(scale)?
+                && t >= start
+                && w > 1
+            {
+                first = Some(t);
+                break;
+            }
+        }
+        if first.is_none() {
+            writeln!(file, "failed=first")?;
+        }
+        let t = first.ok_or("missing hidden opening frame")?;
+        let refresh = 1 + ((t - end - next + period / 2).div_euclid(period)).max(0);
+        g.page = 1;
+        let move_start = Instant::now();
+        strip.target([g.shift(scale), 0.], [1.; 2], page)?;
+        let move_us = move_start.elapsed().as_micros();
+        pause(310)?;
+        let mem = glass_sys::sample()?;
+        let (local, shared) = glass_sys::gpu_bytes(&adapter)?;
+        peak = peak.max(mem.private_working_set);
+        max_gpu = max_gpu.max(local + shared);
+        writeln!(
+            file,
+            "cycle={n} handler_us={} opacity_proxy_us={} refresh={refresh} period_us={} page_handler_us={move_us} private={} peak_private={peak} commit={} peak_commit={} local={local} shared={shared} peak_gpu={max_gpu}",
+            (end - start) / 10,
+            (t - start) / 10,
+            period / 10,
+            mem.private_working_set,
+            mem.private_commit,
+            mem.peak_commit
+        )?;
+    }
+    drop(observer);
+    drop(strip);
+    drop(host);
+    drop(g);
+    page_during_load(&ui, &mut file, page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn utility_launchers_stay_searchable() {
+        let index = Index::named_fixture(&[
+            "Apply Patch",
+            "apply_patch.exe",
+            "Windows App Cert Kit",
+            "Windows App Certification Kit",
+            "Patch Work",
+        ]);
+        for (i, a) in index.apps().iter().enumerate() {
+            assert_eq!(tool(a, ""), i < 4);
+            assert!(index.ranked(&a.name, &[]).contains(&i));
+        }
+    }
+
+    #[test]
+    #[ignore = "Real local launcher catalog, reports counts only"]
+    fn local_launcher_cleanup() -> Result<()> {
+        let (tx, req) = mpsc::channel();
+        let rx = catalog::selected_icons(None, 128, req)?;
+        let Update::Indexed(index) = rx.recv_timeout(Duration::from_secs(30))? else {
+            return Err("waiting for fullscreen exit".into());
+        };
+        let mut ids = vec![];
+        let mut helpers = 0;
+        for (i, a) in index.apps().iter().enumerate() {
+            let name = a.name.to_ascii_lowercase().replace([' ', '_', '-'], "");
+            match name.trim_end_matches(".exe") {
+                "ollama" | "ollamaapp" => ids.push(i),
+                "applypatch" | "windowsappcertkit" | "windowsappcertificationkit" => {
+                    helpers += 1;
+                    assert!(tool(a, "") && index.ranked(&a.name, &[]).contains(&i));
+                }
+                _ => {}
+            }
+        }
+        eprintln!("launcher_count={} helper_count={helpers}", ids.len());
+        assert_eq!(ids.len(), 1);
+        tx.send(ids.clone())?;
+        let Update::Icons(atlas) = rx.recv_timeout(Duration::from_secs(20))? else {
+            return Err("waiting for fullscreen exit".into());
+        };
+        let images = atlas.icons;
+        let visible = images
+            .iter()
+            .filter(|(i, _, bytes)| {
+                *i == ids[0] && bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 0)
+            })
+            .count();
+        eprintln!("visible_icon_count={visible}");
+        assert_eq!(visible, 1);
+        Ok(())
+    }
+    #[test]
+    fn band_is_bounded_and_changes_on_paging() -> Result<()> {
+        let mut g = fixture(0)?;
+        let initial = g.band();
+        assert!(!initial.is_empty() && initial.len() <= g.geo.capacity() * 3 + 12);
+        g.base = 5;
+        assert!(initial.is_disjoint(&g.band()));
+        Ok(())
+    }
+    /// Every Apps target presses: tiles on Apps' own press, the search field, chips and
+    /// page dots on the engine's default. Only the page backdrop (BACK) is a region.
+    #[test]
+    fn every_button_presses() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut g = fixture(0)?;
+        let tree = g.tree(&ui, false)?;
+        let targets: Vec<_> = g.regions().into_iter().map(|(k, _)| k).collect();
+        let tiles: Vec<_> = targets.iter().copied().filter(|&k| k >= TILE).collect();
+        let gaps = glass_ui::diagnostics::press_gaps(&ui, &tree, &targets, &tiles)?;
+        assert_eq!(gaps, [BACK], "targets with no press");
+        Ok(())
+    }
+    #[test]
+    fn pages_and_dots() -> Result<()> {
+        let mut g = fixture(0)?;
+        assert_eq!(g.geo.capacity(), 24);
+        assert_eq!(g.count(), 9);
+        assert_eq!(g.next(-1), 0);
+        g.page = 8;
+        g.base = 6;
+        assert_eq!(g.next(1), 8);
+        assert_eq!(g.shift(1.25), -2100.);
+        assert_eq!(g.page_at(8).len(), 19);
+        assert_eq!(page_key(34), Some(1));
+        assert_eq!(page_key(37), Some(-1));
+        assert_eq!(g.regions().last().map(|r| r.0), Some(BACK));
+        Ok(())
+    }
+    #[test]
+    fn chips_and_search() -> Result<()> {
+        let mut g = fixture(0)?;
+        for (chip, count) in [(0, 211), (1, 3), (2, 1), (3, 3), (4, 1)] {
+            g.chip = chip;
+            g.filter();
+            assert_eq!(g.items.len(), count)
+        }
+        for c in "Browser W".encode_utf16() {
+            assert!(g.edit(c))
+        }
+        assert_eq!(g.items.first(), Some(&2));
+        assert_eq!(event(13, &g), Some(Event::Activate(TILE + 2)));
+        g.edit(8);
+        assert!(g.items.contains(&1));
+        assert!(office("Microsoft Outlook (new)"));
+        assert!(!office("WordPad"));
+        assert!(office("LibreOffice Writer"));
+        assert!(!office("WPScript"));
+        assert_eq!(
+            recent(
+                "Fixture002!App*1|Fixture000!App*3|missing*4",
+                g.index.apps()
+            ),
+            [2, 0]
+        );
+        Ok(())
+    }
+    #[test]
+    fn refresh_preserves_icons_even_if_order_changes() -> Result<()> {
+        let mut g = fixture(0)?;
+        g.set_index(
+            Arc::new(Index::named_fixture(&["Alpha", "Beta"])),
+            &Options::new(),
+        );
+        let old = g.index.clone();
+        g.icons.insert(0, Paint::Empty);
+        g.set_index(
+            Arc::new(Index::named_fixture(&["Alpha", "Beta"])),
+            &Options::new(),
+        );
+        assert!(Arc::ptr_eq(&old, &g.index));
+        // The larger catalog introduces new apps before fixture slot zero.
+        g.set_index(Arc::new(Index::fixture()), &Options::new());
+        let moved = g
+            .index
+            .apps()
+            .iter()
+            .position(|a| id(a) == id(&old.apps()[0]))
+            .expect("fixture");
+        assert_ne!(moved, 0);
+        assert!(g.icons.contains_key(&moved));
+        Ok(())
+    }
+    #[test]
+    fn parked_grid_requests_only_the_front_and_keeps_its_icons() -> Result<()> {
+        let mut grid = fixture(0)?;
+        let front = grid.page_icons(1);
+        let i = *front.iter().next().expect("front");
+        let other = *grid
+            .band()
+            .difference(&front)
+            .next()
+            .expect("adjacent page");
+        let (tx, recv) = mpsc::channel();
+        let (pages, demand) = mpsc::channel();
+        let (started, scans) = mpsc::channel();
+        let mut feed = Feed {
+            games: Some(Box::new(move |_| {
+                let _ = started.send(());
+                Ok(())
+            })),
+            recv,
+            pages,
+            wanted: HashSet::new(),
+        };
+        let mut indexed = false;
+        grid.warm_front(&mut feed, &Options::new(), &mut indexed);
+        let requested = demand.try_recv()?;
+        assert_eq!(feed.wanted, front);
+        assert!(front.iter().all(|id| requested.contains(id)));
+        tx.send(Delivery::Icons(vec![
+            (i, 2, vec![0; 16].into()),
+            (other, 2, vec![0; 16].into()),
+        ]))
+        .expect("delivery");
+        grid.warm_front(&mut feed, &Options::new(), &mut indexed);
+        assert!(grid.icons.contains_key(&i) && !grid.icons.contains_key(&other));
+        assert!(demand.try_recv().is_err());
+        grid.request(&mut feed);
+        assert_eq!(feed.wanted, grid.band());
+        assert!(scans.try_recv().is_err());
+        grid.chip = 2;
+        grid.request(&mut feed);
+        grid.request(&mut feed);
+        assert_eq!(scans.try_iter().count(), 1);
+        Ok(())
+    }
+    #[test]
+    fn retired_front_reuses_only_matching_density() -> Result<()> {
+        let mut g = fixture(0)?;
+        let i = *g.page_icons(1).iter().next().expect("front");
+        g.apply(
+            Delivery::Icons(vec![(i, 2, vec![0; 16].into())]),
+            &Options::new(),
+        );
+        let mut next = Grid::new(g.geo, false, Theme::new(0, 0, false));
+        Front::capture(&g).restore(&mut next, 2, &Options::new());
+        assert!(Arc::ptr_eq(&g.index, &next.index));
+        assert!(next.icons.contains_key(&i));
+        let mut changed = fixture(0)?;
+        Front::capture(&g).restore(&mut changed, 3, &Options::new());
+        assert!(!changed.icons.contains_key(&i));
+        Ok(())
+    }
+    #[test]
+    fn precision_wheel_respects_threshold_and_reversal() {
+        let mut wheel = Wheel::default();
+        let now = Instant::now();
+        assert_eq!(wheel.page(90, now), None);
+        assert_eq!(wheel.page(-90, now), None);
+        assert_eq!(wheel.page(-110, now), None);
+        assert_eq!(wheel.page(-15, now), Some(1));
+        assert_eq!(wheel.remainder, -5);
+        assert_eq!(wheel.page(125, now), Some(-1));
+        assert_eq!(wheel.page(90, now), None);
+        assert_eq!(wheel.page(30, now + Duration::from_millis(401)), None);
+    }
+    #[test]
+    fn interrupted_swipe_and_edges() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut s = Swipe::default();
+        // Rubber band at the first page: half a width in moves ~172 px, never past d.
+        let edge = s.drag(400., 0, 5, 800., t);
+        assert!((170. ..175.).contains(&edge) && s.drag(5000., 0, 5, 800., t) < 800. * 0.36);
+        assert_eq!(s.finish(800., t), 0);
+        s.drag(-660., 2, 5, 800., t);
+        s.drag(300., 2, 5, 800., ms(200));
+        assert_eq!(s.finish(800., ms(400)), -1);
+        assert_eq!(s.finish(800., t), 0);
+        // A short quick flick pages; the same distance slowly, or after a pause, does not.
+        s.drag(0., 2, 5, 800., t);
+        s.drag(-60., 2, 5, 800., ms(40));
+        assert_eq!(s.finish(800., ms(50)), 1);
+        s.drag(0., 2, 5, 800., t);
+        s.drag(-60., 2, 5, 800., ms(40));
+        assert_eq!(s.finish(800., ms(300)), 0);
+        s.drag(0., 2, 5, 800., t);
+        s.drag(-60., 2, 5, 800., ms(600));
+        assert_eq!(s.finish(800., ms(610)), 0)
+    }
+    #[test]
+    fn sparse_icon_slots_keep_absolute_indices() -> Result<()> {
+        let icons: Vec<Slice> = vec![(22, 2, vec![255; 16].into())];
+        let mut g = fixture(0)?;
+        g.apply(Delivery::Icons(icons), &Options::new());
+        assert!(g.icons.contains_key(&22));
+        Ok(())
+    }
+}

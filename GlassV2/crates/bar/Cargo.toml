@@ -1,0 +1,15 @@
+[package]
+name = "bar"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+glass-ui={path="../glass-ui"}
+glass-sys={path="../glass-sys"}
+glass-core={path="../glass-core"}
+control-center={path="../control-center"}
+lyrics={path="../lyrics"}

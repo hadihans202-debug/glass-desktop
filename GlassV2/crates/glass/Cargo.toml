@@ -1,0 +1,27 @@
+[package]
+name = "glass"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "GlassV2"
+path = "src/main.rs"
+
+[build-dependencies]
+winresource = { version = "=0.1.34", default-features = false }
+
+[lints]
+workspace = true
+
+[dependencies]
+glass-ui={path="../glass-ui"}
+glass-sys={path="../glass-sys"}
+bar={path="../bar"}
+dock={path="../dock"}
+games-window={path="../games-window"}
+settings-window={path="../settings-window"}
+hud={path="../hud"}
+desktop-extras={path="../desktop-extras"}
+spotlight={path="../spotlight"}
+glass-core={path="../glass-core"}

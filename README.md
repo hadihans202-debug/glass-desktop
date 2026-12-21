@@ -1,82 +1,80 @@
-<p align="center">
-  <img src="assets/logo.svg" width="140" alt="Glass desktop logo">
-</p>
+<p align="center"><img src="assets/logo.svg" width="112" alt="Glass desktop"></p>
 
-<h1 align="center">Glass desktop</h1>
+# Glass V2 for Windows 11
 
-<p align="center">
-  A macOS 27 "Golden Gate"-style <b>Liquid Glass</b> desktop for Windows 11, plus <b>ModePicker</b>,
-  a power-mode companion for ASUS laptops running G-Helper.
-</p>
+Glass brings a Dock, menu bar, widgets and live activities to Windows 11. ModePicker is its companion for switching power plans on supported ASUS laptops running G-Helper. V2 is a native Rust rewrite. The [original C# version and its setup guide](README-V1.md) are still available.
 
----
+**[Download the Windows x64 installer](https://github.com/hadihans202-debug/glass-desktop/releases/download/v2.0.1-rc.2/GlassV2-2.0.1-rc.2-win-x64.zip)** · [Release notes and checksum](https://github.com/hadihans202-debug/glass-desktop/releases/tag/v2.0.1-rc.2) · [V2 source](GlassV2)
 
-Two small native Windows apps written in C# (.NET Framework 4, built with the compiler that ships with Windows,
-no SDK, no third-party dependencies). Built for and tuned on an ASUS ROG Zephyrus G14 (2024, GA403UI), but Glass runs
-on any Windows 11 PC.
+> **First public preview · 2.0.1-rc.2**  
+> The installer is an unsigned ZIP with a PowerShell setup script. Save your work and close games before switching desktop versions. Avoid switching during calls or screen sharing.
 
-## Glass
+## Explore V2
 
-A Mac-style desktop shell drawn in real Liquid Glass: a pixel shader (rounded-box SDF, compiled at start with Windows'
-own `d3dcompiler_47`) bends the light along each glass rim, adds a directional highlight and a soft shadow, over a live
-capture of what is really behind the window.
+| Surface | What you can do |
+| --- | --- |
+| Dock and window previews | Magnify app icons, preview open windows and close a window from its preview. |
+| Menu bar and Control Center | Open the calendar from the date, notifications from the time, and adjust sound, brightness and glass tint. |
+| Live activities | Expand the music player for playback, lyrics and optional Spotify controls. Follow calls, timers and charging from the menu bar. |
+| Apps, Spotlight and Games | Find apps and files, preview a result with Quick Look and inspect game launch details. |
+| Desktop widgets | Keep files, weather, reminders, calendar and playback controls on the desktop. |
+| ModePicker | Switch plans from the icon strip and check battery health, charge limits and device status. Available controls depend on your hardware. |
 
-- **Menu bar** with the front app's name, the system tray icons, overflow for crowded icons, a clock and a month menu
-- **Control Center**: Wi-Fi, Bluetooth (pair and connect), sound with per-app volume, brightness, Focus modes, Night Shift
-  and more, plus a clear-to-tinted glass slider
-- **Now Bar**: a Samsung-style live capsule in the menu bar for the song playing (synced lyrics, visualizer), timers and
-  charging, which morphs into a full card when clicked
-- **Notifications**: glass banners and a Notification Center grouped by app
-- **Dock**: magnification, launch bounce, attention bounce, unread badges, live window previews, separate icons per Chrome
-  profile, a Downloads stack, drop a file on an app to open it with that app, Trash, minimize-into-dock animation, auto-hide
-- **Spotlight** (Alt+Space): apps, files (Windows Search index), math and unit conversion, clipboard history, quick
-  commands; press Space to preview a file
-- **Apps grid** (Alt+F1), **Mission Control** (Ctrl+Up) and a **Games** view for Steam, Epic and Xbox games
-- **Widgets** you can add and remove: clock, calendar, weather (feels-like, air quality, UV, sunrise/sunset),
-  batteries (laptop + Bluetooth devices), now playing, reminders, system stats, screen time, world clock, photos
-- **Volume and brightness HUD**, **Live Text** (copy text from any part of the screen with Windows' on-device OCR),
-  privacy dots for mic/camera use, auto light/dark
-- **Silent updates**: a new build waits and swaps itself in only while the screen is locked or the user is away
+## Install
 
-## ModePicker
+Use **Windows 11 x64** and **64-bit PowerShell 7**. You need administrator approval for installation. The prebuilt package includes Glass and ModePicker. It does not require Rust.
 
-A tray companion for [G-Helper](https://github.com/seerge/g-helper): pick a power mode when the charger is plugged in
-or removed, low-battery / weak-charger / heat / memory alerts, an app-on-the-big-GPU watcher, battery calibration and
-trip charge, quick fixes (audio, Wi-Fi), notes and text snippets, and a glass control panel.
+1. Download the installer ZIP above. GitHub’s automatic source archives do not contain the installer.
+2. From the download folder, run the following command and compare the result with the SHA-256 value on the release page. Stop if it differs.
 
-## Build from source
+   ```powershell
+   Get-FileHash .\GlassV2-2.0.1-rc.2-win-x64.zip -Algorithm SHA256
+   ```
+
+3. Extract the entire ZIP into a fresh folder. Keep the checksum file outside it. Open PowerShell 7 **as Administrator** in the folder containing `Setup.ps1`.
+4. Run `.\Setup.ps1` to install. For the optional hardware helper on a supported ASUS laptop, run `.\Setup.ps1 -Helper` instead on first install.
+5. **Activate V2** with one command from the table. Activation starts V2 and enables it at sign-in.
+
+| Your setup | Run after installation |
+| --- | --- |
+| No previous Glass installation | `.\install\switch-to-v2.ps1 -WithoutV1` |
+| Switching from V1 | `.\install\switch-to-v2.ps1` and follow the prompt to quit V1 from the tray |
+
+Keep the extracted folder for maintenance. The root-level `Install.ps1` belongs to V1.
+
+## Update or undo
+
+Run these commands from the extracted installer folder in elevated PowerShell 7.
+
+| Goal | Command |
+| --- | --- |
+| Update an active V2 installation | `.\Setup.ps1 -Update` from the new package. This restarts Glass. |
+| Restore the previous V2 binaries after an update | `.\install\update-v2.ps1 -Rollback` |
+| Undo V2 activation | `.\install\rollback-to-v1.ps1` restores the previous startup state. Only an existing V1 installation can be restored. |
+| Remove V2 | Undo activation first, then run `.\install\uninstall-v2.ps1`. User data is retained. |
+
+## Personalization and privacy
+
+- Liquid Glass can sample the background behind supported panels when local sampling is enabled. Leave sampling off if you prefer to avoid reading background pixels.
+- For Velvet, supply your own artwork at `%LOCALAPPDATA%\GlassV2\Settings\Velvet.jpg`.
+- Spotify account features require your own developer app and authorization. Keep credentials, logs and personal screenshots out of public issues.
+
+## Known limits
+
+Frame delivery can vary on high-refresh displays. ModePicker reached 8.37 ms per frame in testing, but some runs were closer to 16.74 ms. The 90 MB idle and 150 MB active targets have not been verified across all processes. Hardware-specific controls have limited coverage outside the test laptop.
+
+## Build the public V2 apps
+
+Use a recent stable Rust toolchain with the x64 MSVC target, Visual Studio C++ Build Tools and the Windows SDK including `fxc.exe`. From the repository root, run
 
 ```powershell
-# Glass
-powershell -ExecutionPolicy RemoteSigned -File Glass\Build-Glass.ps1 -Out $env:TEMP\Glass.exe
-# ModePicker
-powershell -ExecutionPolicy RemoteSigned -File Build.ps1 -Out $env:TEMP\ModePicker.exe
+Set-Location GlassV2
+cargo build --locked --release --bin GlassV2 --bin ModePickerV2
 ```
 
-Requirements: Windows 11 (64-bit) with .NET Framework 4.8 (built in). ModePicker needs G-Helper and an ASUS laptop.
-
-The two build commands produce executables in your temp directory. Start with the Glass build if you only want to evaluate the desktop shell. ModePicker is a separate app for G-Helper and compatible ASUS hardware. A source build does not register a login task.
-
-Before configuring launch at sign-in, review [the Windows permissions and compatibility notes](#deployment) and [the privacy information](PRIVACY.md).
-
-## Testing
-
-`Glass.exe --shot <folder>` opens every window, saves screenshots and writes `clicks.txt`: a self-check that the clear
-parts of the screen still pass clicks through to other apps. It must say `CLICK CHECK PASSED` before a build is deployed.
-
-## Deployment
-
-- Glass is supplied as source. Build it and run the click check above before using it as part of your desktop setup.
-- `Install.ps1` registers and starts a highest-privilege **ModePicker** login task from an existing Program Files installation. It does not copy the executable or set up Glass.
-- `Uninstall.ps1` removes the ModePicker startup task. The [maintainer setup notes](START-HERE.md) describe the original laptop configuration.
-
-## Status
-
-A personal project, shaped around one laptop and one person's preferences. It works daily on that machine, but it is
-not packaged for general use: read the code before running it, and use it at your own risk.
-
-Not affiliated with Apple, ASUS or the G-Helper project. No Apple artwork, icons, fonts or sounds are included.
+The executables are in `GlassV2\target\release`. Building does not activate the desktop. The [installer scripts](GlassV2/install) handle activation and rollback.
 
 ## License
 
-[MIT](LICENSE): use, change and share it freely; keep the copyright notice.
+[MIT](LICENSE). This independent project is unaffiliated with Apple, ASUS or G-Helper.
+

@@ -378,7 +378,7 @@ struct App<'a> {
     /// When the working set was last given back with nothing on screen (None: something shown).
     trimmed: Option<Instant>,
     /// The closed panel's window, cloaked: the next open reuses it (no window or surface setup).
-    parked: Option<Host<'a>>,
+    parked: Option<(Host<'a>, Option<Instant>)>,
 }
 
 /// Starts the app. Returns when the user quits or Windows ends the session.
@@ -543,7 +543,7 @@ pub fn run() -> Result<()> {
     while !app.quit {
         // CPU-driven motion (count-up, tray morph) steps once per composed frame.
         if app.cpu_motion() {
-            let _ = glass_ui::pacing::wait();
+            let _ = super::art::wait_frame();
         }
         let timeout = app.timeout();
         let host = app
@@ -759,6 +759,14 @@ fn light() -> bool {
     r.is_ok() && v != 0
 }
 
+// Keep the cloaked HWND and device for the next open, but release the
+// previous panel's textures once the quick-reopen window has passed.
+pub(super) fn retire_panel(ui: &Ui, host: &mut Host<'_>) -> Result<()> {
+    host.set_tree(glass_ui::Node::leaf(1, 1, glass_ui::Paint::Empty)?)?;
+    ui.trim_unmounted();
+    Ok(())
+}
+
 impl<'a> App<'a> {
     fn theme(&self) -> Theme {
         Theme::configured(light(), self.model.more.settings.feature("glass"))
@@ -877,6 +885,16 @@ impl<'a> App<'a> {
             || self.popup.is_some()
             || super::note::showing()
             || super::palette::showing();
+        if !shown
+            && let Some((host, since)) = self.parked.as_mut()
+            && since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(glass_sys::memory::QUIET_SECS))
+        {
+            *since = None;
+            if retire_panel(self.ui, host).is_err() {
+                self.parked = None;
+            }
+        }
         if shown {
             self.trimmed = None;
         } else if self
@@ -933,7 +951,7 @@ impl<'a> App<'a> {
                 super::art::release();
                 p.host.park();
                 self.ui.trim_idle();
-                self.parked = Some(p.host);
+                self.parked = Some((p.host, Some(Instant::now())));
             } else {
                 super::art::release();
             }
@@ -2216,7 +2234,7 @@ impl<'a> App<'a> {
             && let Ok(host) = self.ui.host(Kind::Popup, &f.tree, 0, false)
         {
             host.park();
-            self.parked = Some(host);
+            self.parked = Some((host, Some(Instant::now())));
         }
     }
 
@@ -2246,7 +2264,7 @@ impl<'a> App<'a> {
         // A parked window already knows its DPI. Fit before rendering so the first
         // open and work-area changes do not install a full stale panel first.
         let wa = self.work_area();
-        let scale = if let Some(h) = self.parked.as_mut() {
+        let scale = if let Some((h, _)) = self.parked.as_mut() {
             h.sync_dpi()?;
             h.scale()
         } else {
@@ -2255,7 +2273,7 @@ impl<'a> App<'a> {
         fit_panel(&mut self.model.max_h, wa, scale);
         let mut frame = panel::render(self.ui, t, &self.model, None, 0)?;
         let mut host = match self.parked.take() {
-            Some(mut h) => {
+            Some((mut h, _)) => {
                 h.set_tree(frame.tree.clone())?;
                 h
             }

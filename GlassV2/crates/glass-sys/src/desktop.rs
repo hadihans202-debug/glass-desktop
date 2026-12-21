@@ -241,7 +241,7 @@ pub(crate) fn process_running(name: &str) -> Result<bool> {
 pub fn running_image(path: &str) -> bool {
     image_pids(path).is_ok_and(|pids| !pids.is_empty())
 }
-fn image_pids(path: &str) -> Result<Vec<u32>> {
+pub(crate) fn image_pids(path: &str) -> Result<Vec<u32>> {
     let path = path.replace('/', "\\").to_lowercase();
     let mut ids = Vec::new();
     process_matches(path.rsplit('\\').next().ok_or(E_INVALIDARG)?, |pid| {

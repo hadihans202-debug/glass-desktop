@@ -434,7 +434,7 @@ impl<'a> Center<'a> {
     }
     pub fn hide(&mut self) {
         if self.showing {
-            self.retire_at = Some(Instant::now() + Duration::from_secs(8));
+            self.retire_at = Some(Instant::now() + Duration::from_secs(2));
         }
         self.dirty |= self.choosing.is_some() || self.pause_failed || self.swipe.is_some();
         self.choosing = None;
@@ -763,7 +763,7 @@ impl<'a> Center<'a> {
     pub fn tick(&mut self, ui: &'a Ui, o: &Options) -> Result<Duration> {
         let mounted = self.surface.is_some();
         if let Some(wait) = self.retire(Instant::now(), || {
-            glass_sys::sample().map_or(0, |s| glass_sys::memory::combined_resident(s.resident))
+            glass_sys::sample().map_or(0, |s| glass_sys::memory::budget_resident(s.resident))
         }) {
             return Ok(wait);
         }
@@ -981,7 +981,7 @@ fn parked_center_releases_only_after_grace_and_keeps_history() -> Result<()> {
     let now = Instant::now();
     assert!(c.retire(now, || panic!("too early")).is_some());
     let count = c.cards.len();
-    let due = now + Duration::from_secs(10);
+    let due = now + Duration::from_secs(3);
     let retry = c
         .retire(due, || glass_sys::memory::WS_LIMIT)
         .expect("retry while parked");

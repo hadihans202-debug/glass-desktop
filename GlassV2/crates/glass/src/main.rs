@@ -241,7 +241,7 @@ fn marks(id: usize) -> [Option<std::time::Instant>; 3] {
 use glass_sys::memory::HUD_WS;
 fn resident_budget_used() -> Option<u64> {
     let shell = glass_sys::sample().ok()?.resident;
-    Some(glass_sys::memory::combined_resident(shell))
+    Some(glass_sys::memory::budget_resident(shell))
 }
 /// Soon after start-up, mount Apps (first) and Spotlight hidden (device, host and tree
 /// ready), so their first open is a show instead of a 125-186 ms cold start. Each one only
@@ -556,6 +556,7 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
     }
     let _clear = ClearHudSample;
     let mut heap = IdleHeap::default();
+    let mut companion = glass_sys::memory::CompanionSample::default();
     use std::time::{Duration, Instant};
     let quit = |child: &mut std::process::Child| {
         let _ = hud::run(&["--quit".into()]);
@@ -579,6 +580,7 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
             .args(["--hud-preview", "--live"])
             .spawn()?;
         loop {
+            companion.refresh();
             if let Ok(bytes) = glass_sys::child_resident(&child) {
                 HUD_WS.store(bytes, std::sync::atomic::Ordering::Relaxed);
             }

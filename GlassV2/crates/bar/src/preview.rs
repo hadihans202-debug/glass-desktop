@@ -265,9 +265,9 @@ fn room(page: Node, height: u32) -> Result<Node> {
 }
 fn menu_trim_due(now: u64, previous: Option<u64>, closed: bool, parked: bool) -> Option<u64> {
     if closed {
-        Some(now + 4_000)
+        Some(now + 2_000)
     } else {
-        previous.or_else(|| parked.then_some(now + 4_000))
+        previous.or_else(|| parked.then_some(now + 2_000))
     }
 }
 
@@ -275,9 +275,9 @@ fn menu_trim_due(now: u64, previous: Option<u64>, closed: bool, parked: bool) ->
 fn dropped_menu_gets_one_pressure_check_even_after_hover() {
     assert_eq!(menu_trim_due(0, None, false, false), None);
     let pending = menu_trim_due(100, None, true, false);
-    assert_eq!(pending, Some(4100));
+    assert_eq!(pending, Some(2100));
     assert_eq!(menu_trim_due(3000, pending, false, false), pending);
-    assert_eq!(menu_trim_due(3500, pending, true, false), Some(7500));
+    assert_eq!(menu_trim_due(3500, pending, true, false), Some(5500));
     assert_eq!(menu_trim_due(100, None, false, true), pending);
 }
 
@@ -2147,8 +2147,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     pressure_check = Some(now + 250);
                 } else {
                     if glass_sys::sample().is_ok_and(|s| {
-                        glass_sys::memory::combined_resident(s.resident)
-                            > glass_sys::memory::WS_LIMIT
+                        glass_sys::memory::budget_resident(s.resident) > glass_sys::memory::WS_LIMIT
                     }) {
                         parked = None;
                         ui.trim_closed_panel();
@@ -2229,7 +2228,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 if parked.is_none()
                     && (!live_sources
                         || glass_sys::sample().is_ok_and(|s| {
-                            glass_sys::memory::combined_resident(s.resident)
+                            glass_sys::memory::budget_resident(s.resident)
                                 < glass_sys::memory::WS_LIMIT
                         }))
                 {

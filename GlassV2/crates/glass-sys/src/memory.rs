@@ -17,6 +17,95 @@ pub fn combined_resident(shell: usize) -> u64 {
     shell.saturating_add(HUD_WS.load(std::sync::atomic::Ordering::Relaxed)) as u64
 }
 
+/// Keep the companion separate from the shell/HUD display in Settings.
+/// Only the supervisor samples processes. Panel paths read one atomic.
+static COMPANION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn budget_resident(shell: usize) -> u64 {
+    combined_resident(shell)
+        .saturating_add(COMPANION.load(std::sync::atomic::Ordering::Relaxed) as u64)
+}
+
+#[derive(Default)]
+pub struct CompanionSample {
+    next: Option<Instant>,
+    peers: Vec<std::os::windows::io::OwnedHandle>,
+}
+
+impl CompanionSample {
+    pub fn refresh(&mut self) {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let now = Instant::now();
+        if self.next.is_none_or(|due| now >= due) {
+            self.next = Some(now + Duration::from_secs(30));
+            if let Some(ids) = std::env::current_exe()
+                .ok()
+                .map(|p| p.with_file_name("ModePickerV2.exe"))
+                .and_then(|p| crate::desktop::image_pids(p.to_str()?).ok())
+            {
+                self.peers.clear();
+                for pid in ids {
+                    if !same_session(pid) {
+                        continue;
+                    }
+                    // SAFETY: a successful read-only query handle transfers to OwnedHandle once.
+                    unsafe {
+                        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                            self.peers.push(OwnedHandle::from_raw_handle(h.0));
+                        }
+                    }
+                }
+            }
+        }
+        let mut total = 0usize;
+        self.peers.retain(|p| {
+            if let Ok(ws) = crate::process_resident(p) {
+                total = total.saturating_add(ws);
+                true
+            } else {
+                false
+            }
+        });
+        COMPANION.store(total, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn same_session(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+    }
+    let (mut ours, mut theirs) = (0, 0);
+    // SAFETY: each session output points to a live DWORD for this call.
+    unsafe {
+        ProcessIdToSessionId(std::process::id(), &mut ours) != 0
+            && ProcessIdToSessionId(pid, &mut theirs) != 0
+            && ours == theirs
+    }
+}
+
+impl Drop for CompanionSample {
+    fn drop(&mut self) {
+        COMPANION.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn companion_counts_once_for_eviction_only() {
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(same_session(std::process::id()));
+    let sample = CompanionSample::default();
+    let shell = 75_000_000;
+    let original = combined_resident(shell);
+    COMPANION.store(20_000_000, Relaxed);
+    assert_eq!(combined_resident(shell), original);
+    assert_eq!(budget_resident(shell), original + 20_000_000);
+    assert!(budget_resident(shell) > WS_LIMIT);
+    drop(sample);
+    assert_eq!(budget_resident(shell), original);
+}
+
 pub const WS_PREFERRED: u64 = 50_000_000;
 /// Whole Glass V2 at rest (owner budget); screens retire above it.
 // One cleanup after a burst. Keep the working set warm across quick reopens.

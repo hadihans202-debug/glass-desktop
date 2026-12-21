@@ -4,9 +4,9 @@
 
 Glass brings a Dock, menu bar, widgets and live activities to Windows 11. ModePicker is its companion for switching power plans on supported ASUS laptops running G-Helper. V2 is a native Rust rewrite. The [original C# version and its setup guide](README-V1.md) are still available.
 
-**[Download the Windows x64 installer](https://github.com/hadihans202-debug/glass-desktop/releases/download/v2.0.1-rc.2/GlassV2-2.0.1-rc.2-win-x64.zip)** · [Release notes and checksum](https://github.com/hadihans202-debug/glass-desktop/releases/tag/v2.0.1-rc.2) · [V2 source](GlassV2)
+**[Download the Windows x64 installer](https://github.com/hadihans202-debug/glass-desktop/releases/download/v2.0.1/GlassV2-2.0.1-win-x64.zip)** · [Release notes and checksum](https://github.com/hadihans202-debug/glass-desktop/releases/tag/v2.0.1) · [V2 source](GlassV2)
 
-> **First public preview · 2.0.1-rc.2**  
+> **Stable release · 2.0.1**  
 > The installer is an unsigned ZIP with a PowerShell setup script. Save your work and close games before switching desktop versions. Avoid switching during calls or screen sharing.
 
 ## Explore V2
@@ -28,7 +28,7 @@ Use **Windows 11 x64** and **64-bit PowerShell 7**. You need administrator appro
 2. From the download folder, run the following command and compare the result with the SHA-256 value on the release page. Stop if it differs.
 
    ```powershell
-   Get-FileHash .\GlassV2-2.0.1-rc.2-win-x64.zip -Algorithm SHA256
+   Get-FileHash .\GlassV2-2.0.1-win-x64.zip -Algorithm SHA256
    ```
 
 3. Extract the entire ZIP into a fresh folder. Keep the checksum file outside it. Open PowerShell 7 **as Administrator** in the folder containing `Setup.ps1`.

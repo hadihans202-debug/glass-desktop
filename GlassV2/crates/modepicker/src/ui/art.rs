@@ -84,6 +84,16 @@ pub(super) fn release() {
 pub(super) fn running() -> bool {
     SCENE.with_borrow(|s| s.as_ref().is_some_and(|s| s.live))
 }
+pub(super) fn wait_frame() -> windows::core::Result<()> {
+    if SCENE.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.live && s.gpu.wait())) {
+        return Ok(());
+    }
+    glass_ui::pacing::wait()
+}
+#[cfg(test)]
+pub(super) fn accepted() -> windows::core::Result<u32> {
+    SCENE.with_borrow(|slot| slot.as_ref().expect("live scene").gpu.accepted())
+}
 pub(super) fn tick() {
     SCENE.with_borrow_mut(|slot| {
         let Some(s) = slot.as_mut().filter(|s| s.live) else {

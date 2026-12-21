@@ -4,12 +4,13 @@ use glass_ui::Host;
 use windows::{
     UI::Composition::{ContainerVisual, SpriteVisual},
     Win32::{
-        Foundation::E_FAIL,
+        Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_FAILED},
         Graphics::{
             Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
+        System::Threading::WaitForSingleObject,
         System::WinRT::Composition::ICompositorInterop,
     },
     core::{Interface, Result},
@@ -35,6 +36,7 @@ pub(super) struct Fold {
     parent: ContainerVisual,
     sprite: SpriteVisual,
     swap: IDXGISwapChain1,
+    ready: Option<HANDLE>,
     immediate: ID3D11DeviceContext,
     commands: ID3D11CommandList,
     params: ID3D11Buffer,
@@ -63,22 +65,31 @@ impl Fold {
         // calls. No state is recorded on the host's immediate context.
         unsafe {
             let factory: IDXGIFactory2 = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-            let swap = factory.CreateSwapChainForComposition(
-                &dev,
-                &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: side,
-                    Height: side,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 3,
-                    SampleDesc: sample,
-                    Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    ..Default::default()
-                },
-                None,
-            )?;
+            let create = |flags| {
+                factory.CreateSwapChainForComposition(
+                    &dev,
+                    &DXGI_SWAP_CHAIN_DESC1 {
+                        Flags: flags,
+                        Width: side,
+                        Height: side,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 3,
+                        SampleDesc: sample,
+                        Scaling: DXGI_SCALING_STRETCH,
+                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            };
+            // Older drivers may reject a waitable composition chain.
+            let (swap, waitable) =
+                match create(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32) {
+                    Ok(chain) => (chain, true),
+                    Err(_) => (create(0)?, false),
+                };
             let back: ID3D11Texture2D = swap.GetBuffer(0)?;
             let aa = [4, 2]
                 .into_iter()
@@ -214,10 +225,24 @@ impl Fold {
             sprite.SetBrush(&brush)?;
             sprite.SetSize(parent.Size()?)?;
             parent.Children()?.InsertAtTop(&sprite)?;
+            // Per-chain limit. Never change buffering on the shared device.
+            let ready = if waitable {
+                swap.cast::<IDXGISwapChain2>().ok().and_then(|chain| {
+                    chain.SetMaximumFrameLatency(1).ok()?;
+                    let h = chain.GetFrameLatencyWaitableObject();
+                    (!h.is_invalid()).then_some(h)
+                })
+            } else {
+                None
+            };
+            if let Some(h) = ready {
+                let _ = WaitForSingleObject(h, 0);
+            }
             Ok(Self {
                 parent,
                 sprite,
                 swap,
+                ready,
                 immediate,
                 commands,
                 params,
@@ -229,6 +254,18 @@ impl Fold {
         self.side == extent(host)
             && host.layer(id).is_ok_and(|p| p == &self.parent)
             && self.sprite.Parent().is_ok_and(|p| p == self.parent)
+    }
+    // A timeout already paced this iteration. Avoid paying a second period.
+    pub(super) fn wait(&self) -> bool {
+        self.ready.is_some_and(|h| {
+            // SAFETY: the chain and its owned frame event outlive this wait.
+            unsafe { WaitForSingleObject(h, 18) != WAIT_FAILED }
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn accepted(&self) -> Result<u32> {
+        // SAFETY: self owns the live swap chain.
+        unsafe { self.swap.GetLastPresentCount() }
     }
     pub(super) fn draw(&mut self, constants: &[f32; 12]) -> Result<()> {
         // SAFETY: UpdateSubresource copies exactly 48 bytes; the command
@@ -243,7 +280,9 @@ impl Fold {
                 0,
             );
             self.immediate.ExecuteCommandList(&self.commands, true);
-            let result = self.swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            let result = self
+                .swap
+                .Present(u32::from(self.ready.is_some()), DXGI_PRESENT_DO_NOT_WAIT);
             if result == DXGI_ERROR_WAS_STILL_DRAWING {
                 return Ok(());
             }
@@ -254,6 +293,12 @@ impl Fold {
 
 impl Drop for Fold {
     fn drop(&mut self) {
+        if let Some(h) = self.ready.take() {
+            // SAFETY: DXGI transfers ownership of the frame event to the caller.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
         if let Ok(children) = self.parent.Children() {
             let _ = children.Remove(&self.sprite);
         }

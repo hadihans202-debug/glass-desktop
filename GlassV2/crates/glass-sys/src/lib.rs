@@ -44,7 +44,9 @@ pub fn handle_count() -> Result<u32> {
 }
 /// The shell owns the HUD child. Sample its existing handle without opening other processes.
 pub fn child_resident(child: &std::process::Child) -> Result<usize> {
-    use std::os::windows::io::AsRawHandle;
+    process_resident(child)
+}
+fn process_resident(child: &impl std::os::windows::io::AsRawHandle) -> Result<usize> {
     use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS;
     let mut mem = PROCESS_MEMORY_COUNTERS::default();
     // SAFETY: child owns this handle for the call and mem has the advertised size.

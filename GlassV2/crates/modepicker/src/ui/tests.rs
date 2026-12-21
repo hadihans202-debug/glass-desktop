@@ -1424,7 +1424,7 @@ fn watch(
     );
     loop {
         if super::art::running() {
-            glass_ui::pacing::wait()?;
+            super::art::wait_frame()?;
         } else {
             glass_ui::flush_frame()?;
         }
@@ -2409,13 +2409,13 @@ fn live_pulse_hero_200() -> R {
                     let mut peak = (0usize, 0u128, 0u128);
                     let mut over = 0;
                     let mut steps = 0;
-                    let mut next = Instant::now();
-                    let start = next;
+                    let start = Instant::now();
                     let (r, c) = composition_counts()?;
                     let (m0, d0) = presentation_counts()?;
                     // Never poll DWM once per scheduled tick. Some desktops
                     // advance the counters once per query and fake a perfect run.
                     while start.elapsed() < Duration::from_secs(3) {
+                        super::art::wait_frame()?;
                         let at = Instant::now();
                         while glass_ui::Input::pump(&mut [(&mut input, &mut host, &[][..])])?
                             .is_some()
@@ -2434,11 +2434,6 @@ fn live_pulse_hero_200() -> R {
                         worst = worst.max(work);
                         over += usize::from(work > step);
                         steps += 1;
-                        next += step;
-                        if next < Instant::now() {
-                            next = Instant::now();
-                        }
-                        std::thread::sleep(next.saturating_duration_since(Instant::now()));
                     }
                     let counts = composition_counts()?;
                     let elapsed = start.elapsed().as_secs_f64();
@@ -2476,7 +2471,11 @@ fn live_pulse_hero_200() -> R {
             }
             let mut obs = glass_ui::diagnostics::Observer::new(&host)?;
             watch(&mut host, &mut obs, 250., &[], |_, _| Ok(true))?;
+            let before = super::art::accepted()?;
             let run = watch(&mut host, &mut obs, 1600., &[], |_, _| Ok(true))?;
+            let accepted = super::art::accepted()?.wrapping_sub(before);
+            eprintln!("live hero DXGI accepted {accepted} frames in 1600 ms");
+            assert!(accepted > 1, "mesh did not submit new frames");
             // Record only this panel, outside the measured interval. Timestamps
             // alone also advance for a static image on some display drivers.
             if std::env::var_os("GLASS_PULSE_RECORD").is_some() {
@@ -2501,6 +2500,18 @@ fn live_pulse_hero_200() -> R {
             assert!(!run.gaps.is_empty(), "no motion captured");
             eprintln!("display interval {refresh:.2} ms");
             cadence("live hero", run, refresh);
+            drop(obs);
+            host.park();
+            super::app::retire_panel(&ui, &mut host)?;
+            assert!(host.layer(key).is_err(), "parked mesh still mounted");
+            let reopened = Instant::now();
+            host.set_tree(f.tree.clone())?;
+            f.install(&host)?;
+            host.layer(key)?;
+            eprintln!(
+                "live hero remount {:.2} ms",
+                reopened.elapsed().as_secs_f64() * 1000.
+            );
             return Ok(());
         }
         assert_eq!(f.marks.counts.len(), 4);

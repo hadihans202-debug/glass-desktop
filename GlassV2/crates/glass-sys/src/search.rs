@@ -3,13 +3,18 @@ use crate::catalog::{App, Launch};
 use windows::{
     Win32::{
         Foundation::HWND,
+        Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
+        System::{
+            Com::*,
+            Variant::{VARIANT, VT_DATE},
+        },
         UI::{
             Input::{Ime::*, KeyboardAndMouse::*},
             Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW},
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, w},
+    core::{BSTR, GUID, HSTRING, PCWSTR, w},
 };
 
 pub fn composition(hwnd: HWND, commit: bool) -> String {
@@ -83,7 +88,7 @@ impl Drop for Shortcut {
         let _ = unsafe { UnregisterHotKey(Some(self.0), 612) };
     }
 }
-fn execute(value: &str) -> bool {
+pub(crate) fn execute(value: &str) -> bool {
     if value.is_empty() || value.contains('\0') {
         return false;
     }
@@ -301,93 +306,182 @@ impl Hit {
         }
     }
 }
-fn indexed(q: &str, chip: usize) -> windows::core::Result<Vec<Hit>> {
-    use windows::Storage::{
-        Search::{FolderDepth, IndexerOption, QueryOptions},
-        StorageFolder, StorageItemTypes,
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-    macro_rules! bounded {
-        ($call:expr) => {{
-            let op = $call?;
-            while op.Status()?.0 == 0 {
-                if std::time::Instant::now() >= deadline {
-                    let _ = op.Cancel();
-                    return Err(windows::Win32::Foundation::E_ABORT.into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(3));
-            }
-            op.GetResults()
-        }};
+/// Files shown: a few under All, V1's 14 under the Files or Folders chip.
+fn cap(chip: usize) -> usize {
+    if chip == 0 { 3 } else { 14 }
+}
+#[test]
+fn a_file_chip_lists_more() {
+    assert_eq!((cap(0), cap(2), cap(3)), (3, 14, 14));
+}
+/// The longest file name Windows has.
+const MAX_TERM: usize = 255;
+/// One query gets this long, then it is left behind.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(6);
+/// The typed text as the inside of a quoted LIKE pattern, or None: never searched. The one way
+/// typed text gets into a query.
+fn like_term(q: &str) -> Option<String> {
+    if q.chars().count() > MAX_TERM || q.chars().any(char::is_control) {
+        return None;
     }
-    let mut rows = vec![];
-    let Some(root) = std::env::var_os("USERPROFILE") else {
-        return Ok(rows);
-    };
-    let folder = bounded!(StorageFolder::GetFolderFromPathAsync(&HSTRING::from(
-        std::path::Path::new(&root)
-    )))?;
-    let options = QueryOptions::new()?;
-    options.SetFolderDepth(FolderDepth::Deep)?;
-    options.SetIndexerOption(IndexerOption::OnlyUseIndexer)?;
-    let term = q.replace('"', " ");
-    let filter = match chip {
-        2 => " AND NOT System.Kind:=folder",
-        3 => " AND System.Kind:=folder",
+    let mut out = String::with_capacity(q.len());
+    for c in q.chars() {
+        match c {
+            '\'' => out.push_str("''"),
+            '%' | '_' | '[' => out.extend(['[', c, ']']),
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+/// The Windows Search query for names containing `q` under `root`, newest first.
+fn statement(root: &str, q: &str, chip: usize) -> Option<String> {
+    let kind = match chip {
+        2 => " AND (System.Kind IS NULL OR NOT System.Kind = SOME ARRAY['folder'])",
+        3 => " AND System.Kind = SOME ARRAY['folder']",
         _ => "",
     };
-    options.SetApplicationSearchFilter(&HSTRING::from(format!(
-        "System.FileName:~=\"{term}\"{filter}"
-    )))?;
-    let order = options.SortOrder()?;
-    order.Clear()?;
-    for (key, asc) in [
-        ("System.DateModified", false),
-        ("System.ItemPathDisplay", true),
-    ] {
-        order.Append(&windows::Storage::Search::SortEntry {
-            PropertyName: key.into(),
-            AscendingOrder: asc,
-        })?;
+    Some(format!(
+        "SELECT TOP 200 System.ItemUrl, System.FileAttributes, System.DateModified \
+         FROM SystemIndex WHERE SCOPE='file:{}' AND System.FileName LIKE '%{}%'{kind} \
+         ORDER BY System.DateModified DESC, System.ItemPathDisplay ASC",
+        root.replace('\\', "/").replace('\'', "''"),
+        like_term(q)?
+    ))
+}
+/// A method or property of a late-bound ADO object.
+fn ask(on: &IDispatch, name: PCWSTR, args: &[VARIANT]) -> windows::core::Result<VARIANT> {
+    // The last argument goes first.
+    let mut args: Vec<VARIANT> = args.iter().rev().cloned().collect();
+    let params = DISPPARAMS {
+        rgvarg: args.as_mut_ptr(),
+        cArgs: args.len() as u32,
+        ..Default::default()
+    };
+    let (mut id, mut out) = (0, VARIANT::default());
+    // SAFETY: a terminated name, and arguments and result that live through both calls.
+    unsafe {
+        on.GetIDsOfNames(&GUID::zeroed(), &name, 1, 0, &mut id)?;
+        on.Invoke(
+            id,
+            &GUID::zeroed(),
+            0,
+            DISPATCH_FLAGS(DISPATCH_METHOD.0 | DISPATCH_PROPERTYGET.0),
+            &params,
+            Some(&mut out),
+            None,
+            None,
+        )?;
     }
-    let result = bounded!(
-        folder
-            .CreateItemQueryWithOptions(&options)?
-            .GetItemsAsync(0, 12)
+    Ok(out)
+}
+fn child(on: &IDispatch, name: PCWSTR, args: &[VARIANT]) -> windows::core::Result<IDispatch> {
+    IDispatch::try_from(&ask(on, name, args)?)
+}
+/// Runs `sql` over ADO and keeps the rows that are shown. COM is set up on this thread.
+fn rows(sql: &str, q: &str, chip: usize) -> windows::core::Result<Vec<Hit>> {
+    let started = std::time::Instant::now();
+    // SAFETY: a fixed, terminated name, then an in-process object of Windows' own ADO.
+    let set: IDispatch = unsafe {
+        CoCreateInstance(
+            &CLSIDFromProgID(w!("ADODB.Recordset"))?,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )?
+    };
+    ask(
+        &set,
+        w!("Open"),
+        &[
+            BSTR::from(sql).into(),
+            BSTR::from("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
+                .into(),
+        ],
     )?;
-    for i in 0..result.Size()? {
-        let Ok(item) = result.GetAt(i) else { continue };
-        let Ok(path) = item.Path() else { continue };
-        let path = std::path::PathBuf::from(path.to_os_string());
+    let fields = child(&set, w!("Fields"), &[])?;
+    let column = |i: i32| child(&fields, w!("Item"), &[i.into()]);
+    let [url, attributes, date] = [column(0)?, column(1)?, column(2)?];
+    let mut rows = vec![];
+    while rows.len() < cap(chip)
+        && started.elapsed() < PATIENCE
+        && !bool::try_from(&ask(&set, w!("EOF"), &[])?)?
+    {
+        let address = BSTR::try_from(&ask(&url, w!("Value"), &[])?)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        // "file:C:/Users/…": the real path, not the translated one Explorer shows.
+        let path = address
+            .strip_prefix("file:")
+            .unwrap_or_default()
+            .replace('/', "\\");
+        let folder = i32::try_from(&ask(&attributes, w!("Value"), &[])?)
+            .is_ok_and(|v| v & FILE_ATTRIBUTE_DIRECTORY.0 as i32 != 0);
+        let modified = unix_date(&ask(&date, w!("Value"), &[])?);
+        ask(&set, w!("MoveNext"), &[])?;
+        let path = std::path::PathBuf::from(path);
         if !path.is_absolute()
+            || !listed(&path.to_string_lossy())
             || !path
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().to_lowercase().contains(q))
+            || (chip == 2 && folder)
+            || (chip == 3 && !folder)
         {
             continue;
         }
-        let Ok(folder) = item.IsOfType(StorageItemTypes::Folder) else {
-            continue;
-        };
-        if (chip == 2 && folder) || (chip == 3 && !folder) {
-            continue;
-        }
-        let modified =
-            (|| -> windows::core::Result<_> { bounded!(item.GetBasicPropertiesAsync()) })()
-                .and_then(|p| p.DateModified())
-                .map_or(0, |v| v.UniversalTime / 10_000_000 - 11_644_473_600);
         rows.push(Hit::Item {
             path,
             folder,
             modified,
         });
-        if rows.len() >= if chip == 0 { 3 } else { 6 } {
-            break;
-        }
     }
-
+    ask(&set, w!("Close"), &[])?;
     Ok(rows)
 }
+/// An OLE date as whole seconds since 1970, or 0. A date is a fraction of days: the half
+/// millisecond keeps a whole second from landing just under itself.
+fn unix_date(value: &VARIANT) -> i64 {
+    // SAFETY: `vt` says which member of the union is set; a VT_DATE holds `date`.
+    let days = unsafe {
+        let v = &value.Anonymous.Anonymous;
+        (v.vt == VT_DATE).then(|| v.Anonymous.date)
+    };
+    days.map_or(0, |d| ((d - 25_569.) * 86_400. + 0.0005).floor() as i64)
+}
+/// The Windows index, asked through ADO. Not Windows.Storage: in a process whose manifest names
+/// Windows 10, each of its queries kept about 2.6 MB for good.
+fn indexed(q: &str, chip: usize) -> windows::core::Result<Vec<Hit>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    let Some(sql) = std::env::var_os("USERPROFILE")
+        .and_then(|root| statement(&root.to_string_lossy(), q, chip))
+    else {
+        return Ok(vec![]);
+    };
+    // A query stuck in the index service is left behind, but never a chain of them.
+    if RUNNING.fetch_add(1, Ordering::AcqRel) >= 3 {
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
+    // A thread of its own: it can be left behind, and the caller's COM apartment stays as it is.
+    let (done, answer) = std::sync::mpsc::sync_channel(1);
+    let q = q.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("glass-find".into())
+        .spawn(move || {
+            let result = crate::status::Worker::new().and_then(|_com| rows(&sql, &q, chip));
+            RUNNING.fetch_sub(1, Ordering::AcqRel);
+            let _ = done.send(result);
+        });
+    if spawned.is_err() {
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
+    answer
+        .recv_timeout(PATIENCE)
+        .unwrap_or_else(|_| Err(windows::Win32::Foundation::E_ABORT.into()))
+}
+/// Files and folders for the All (0), Files (2) and Folders (3) chips.
 pub fn find(query: &str, chip: usize, fixture: bool) -> Vec<Hit> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -417,66 +511,26 @@ pub fn find(query: &str, chip: usize, fixture: bool) -> Vec<Hit> {
                 }
             }
         } else {
-            hits = indexed(&q, chip).unwrap_or_default()
-        }
-    }
-    if matches!(chip, 0 | 4) {
-        for (name, uri) in [
-            ("Display", "ms-settings:display"),
-            ("Sound", "ms-settings:sound"),
-            ("Bluetooth & devices", "ms-settings:bluetooth"),
-            ("Wi-Fi", "ms-settings:network-wifi"),
-            ("Network & internet", "ms-settings:network"),
-            ("Power & battery", "ms-settings:powersleep"),
-            ("Installed apps", "ms-settings:appsfeatures"),
-            ("Notifications", "ms-settings:notifications"),
-            ("Personalization", "ms-settings:personalization"),
-            ("Background", "ms-settings:personalization-background"),
-            ("Windows Update", "ms-settings:windowsupdate"),
-            ("Accessibility", "ms-settings:easeofaccess"),
-            ("Date & time", "ms-settings:dateandtime"),
-            ("Accounts", "ms-settings:yourinfo"),
-            ("Storage", "ms-settings:storagesense"),
-            ("Privacy & security", "ms-settings:privacy"),
-            ("Windows Settings", "ms-settings:"),
-            // System tools the app list lacks (Task Manager, Services, Event Viewer and
-            // Control Panel already come from the Start menu).
-            ("Device Manager", "devmgmt.msc"),
-            ("Disk Management", "diskmgmt.msc"),
-        ] {
-            let keywords = match name {
-                "Display" => "brightness resolution screen",
-                "Sound" => "volume audio speakers microphone sound settings",
-                "Background" => "wallpaper desktop",
-                "Personalization" => "dark mode light mode theme",
-                "Wi-Fi" => "wifi wireless",
-                "Device Manager" => "devmgmt drivers hardware devices",
-                "Disk Management" => "diskmgmt partitions drives format",
-                _ => "",
-            };
-            if name.to_lowercase().contains(&q) || keywords.contains(&q) {
-                hits.push(Hit::Page(name, uri))
-            }
+            hits = indexed(&q, chip).unwrap_or_else(|e| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!(
+                        "ERROR search index not available HRESULT 0x{:08X}",
+                        e.code().0
+                    )
+                });
+                vec![]
+            })
         }
     }
     hits
 }
 #[test]
 fn scoped_search() {
-    for word in ["wifi", "brightness", "volume", "dark mode", "wallpaper"] {
-        assert_eq!(find(word, 4, true).len(), 1);
-    }
     assert_eq!(find("studio", 2, true).len(), 2);
     assert_eq!(find("studio", 3, true).len(), 1);
-    assert_eq!(find("sound", 4, true).len(), 1);
-    assert!(find("sound", 2, true).is_empty());
-    for word in ["device manager", "Device", "devmgmt", "drivers"] {
-        assert!(
-            find(word, 0, true).contains(&Hit::Page("Device Manager", "devmgmt.msc")),
-            "{word}"
-        );
-    }
-    assert!(find("diskmgmt", 4, true).contains(&Hit::Page("Disk Management", "diskmgmt.msc")));
+    // Settings pages are matched in the spotlight crate (picks.rs).
+    assert!(find("sound", 0, true).is_empty());
 }
 
 #[test]
@@ -488,8 +542,107 @@ fn search_available() -> windows::core::Result<()> {
     Ok(())
 }
 
+#[test]
+fn typed_text_cannot_leave_its_quotes() {
+    assert_eq!(like_term("studio brief").as_deref(), Some("studio brief"));
+    assert_eq!(like_term("50%_[a]").as_deref(), Some("50[%][_][[]a]"));
+    for attack in [
+        "'",
+        "' OR 1=1 --",
+        "'; DROP TABLE x; --",
+        "%' OR System.FileName LIKE '%",
+        "a''b",
+        "/* x */ \' ]",
+        "\"; SELECT * FROM SystemIndex",
+    ] {
+        let term = like_term(attack).expect("searchable");
+        // Every quote is one of a pair, so the string never ends early.
+        assert!(!term.replace("''", "").contains('\''), "{attack}");
+        let sql = statement("C:\\Users\\a", attack, 0).expect("statement");
+        // And outside the quotes the statement is the same as for a plain word.
+        let bare = |s: &str| {
+            s.replace("''", "")
+                .split('\'')
+                .step_by(2)
+                .collect::<String>()
+        };
+        let plain = statement("C:\\Users\\a", "x", 0).expect("statement");
+        assert_eq!(bare(&sql), bare(&plain), "{attack}");
+    }
+    assert!(like_term(&"'".repeat(MAX_TERM)).is_some());
+    assert_eq!(like_term(&"a".repeat(10_000)), None);
+    assert_eq!(statement("C:\\Users\\a", &"%".repeat(10_000), 0), None);
+    for control in ["a\nb", "a\0b", "\r", "a\tb", "\u{7f}", "\u{85}"] {
+        assert_eq!(like_term(control), None, "{control:?}");
+    }
+    let sql = statement("C:\\Users\\O'Neil", "x", 0).expect("statement");
+    assert!(sql.contains("SCOPE='file:C:/Users/O''Neil'"));
+}
+#[test]
+fn a_date_is_whole_seconds_since_1970() {
+    let date = |days: f64| {
+        let mut v = VARIANT::from(days);
+        // SAFETY: a VT_R8 and a VT_DATE hold the same f64 and own nothing.
+        unsafe { (*v.Anonymous.Anonymous).vt = VT_DATE };
+        unix_date(&v)
+    };
+    assert_eq!(date(25_569.), 0);
+    assert_eq!(date(25_569. + 1_700_000_001. / 86_400.), 1_700_000_001);
+    assert_eq!(unix_date(&VARIANT::default()), 0);
+}
+#[test]
+#[ignore = "Read-only: 50 real queries of the Windows index, counts and sizes only"]
+fn the_index_answers_and_memory_stays_flat() -> windows::core::Result<()> {
+    use windows::Win32::System::{ProcessStatus::*, Threading::*};
+    let _com = crate::status::Worker::new()?;
+    let now = || {
+        let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+        let mut handles = 0;
+        // SAFETY: this process, and results sized as the calls are told.
+        unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&raw mut memory).cast(),
+                size_of_val(&memory) as u32,
+            )?;
+            GetProcessHandleCount(GetCurrentProcess(), &mut handles)?;
+        }
+        windows::core::Result::Ok((memory.PrivateUsage as i64, i64::from(handles)))
+    };
+    for _ in 0..10 {
+        let hits = indexed(".png", 2)?;
+        assert!(!hits.is_empty(), "the index answers");
+        assert!(
+            hits.iter()
+                .all(|h| matches!(h, Hit::Item { modified, .. } if *modified > 0)),
+            "every file has its date"
+        );
+    }
+    let before = now()?;
+    for _ in 0..50 {
+        assert!(!indexed(".png", 2)?.is_empty(), "the index answers");
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let after = now()?;
+    println!(
+        "50 queries: private {} -> {} KB, handles {} -> {}",
+        before.0 / 1024,
+        after.0 / 1024,
+        before.1,
+        after.1
+    );
+    assert!(after.0 - before.0 < 20 << 20, "private bytes grew");
+    assert!(after.1 - before.1 < 40, "handles grew");
+    Ok(())
+}
+
 pub fn hresult(e: &(dyn std::error::Error + 'static)) -> Option<i32> {
-    e.downcast_ref::<windows::core::Error>().map(|e| e.code().0)
+    e.downcast_ref::<windows::core::Error>()
+        .or_else(|| {
+            e.downcast_ref::<crate::error_log::Failed>()
+                .map(|f| &f.source)
+        })
+        .map(|e| e.code().0)
 }
 
 pub fn regional_currency() -> String {
@@ -507,5 +660,26 @@ pub fn regional_currency() -> String {
         String::from_utf16_lossy(&buf[..3]).to_ascii_lowercase()
     } else {
         String::new()
+    }
+}
+
+/// V1 Spotlight's rule: tool and app data folders hold no documents.
+fn listed(path: &str) -> bool {
+    let path = path.to_lowercase();
+    !["\\.", "\\appdata\\", "\\node_modules\\"]
+        .iter()
+        .any(|part| path.contains(part))
+}
+#[test]
+fn app_data_and_tool_folders_are_not_search_results() {
+    assert!(listed(r"C:\Users\a\Documents\notepad notes.txt"));
+    assert!(listed(r"C:\Users\a\node_modules.txt"));
+    for path in [
+        r"C:\Users\a\AppData\Local\Packages\NotepadPlusPlus_2247w0b46hfww",
+        r"C:\Users\a\appdata\Roaming\notepad",
+        r"C:\Users\a\.cache\notepad",
+        r"C:\Users\a\code\node_modules\notepad",
+    ] {
+        assert!(!listed(path), "{path}");
     }
 }

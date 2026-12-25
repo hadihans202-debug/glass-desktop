@@ -12,13 +12,16 @@ path = "src/main.rs"
 glass-core = { path = "../glass-core" }
 glass-ui = { path = "../glass-ui" }
 glass-sys = { path = "../glass-sys" }
-gemini = { path = "../gemini" }
 ai = { path = "../ai" }
 serde_json = "1"
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    # lid light: music starts and stops
+    "Media_Control",
+    # extras: the connected Wi-Fi's name without netsh
+    "Networking_Connectivity",
     # stats
     "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Power",
     "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation",
@@ -26,7 +29,7 @@ windows = { version = "=0.62.2", features = [
     # hw
     "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse",
     # planner
-    "Win32_Security_Credentials", "Win32_Networking_WinHttp", "Win32_Security_Authentication_Identity", "Win32_System_Com", "Win32_UI_Shell",
+    "Win32_Security_Credentials", "Win32_Security_Authentication_Identity", "Win32_System_Com", "Win32_UI_Shell",
     # ui app: tray window, Games signal, clipboard key paste
     "Win32_System_LibraryLoader", "Win32_Security_Authorization", "Win32_System_DataExchange", "Win32_System_Memory",
     "Win32_System_Ole",

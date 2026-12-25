@@ -13,11 +13,11 @@ fn main() -> Result<()> {
     let ui = Ui::new()?;
     let tree = panel(&ui)?;
     let mut host = ui.host(Kind::Panel, &tree, if live { 0 } else { 100 }, false)?;
-    let mut s = host.scale();
+    let s = host.scale();
     let mut scroll = Scroll::attach(&host, VIEW, CONTENT)?;
     let field = &tree.children()[1].children()[1];
     let y = 16 + field.origin().1 as i32;
-    let mut edit = TextBox::new(&mut host, "Test text", [16, y, 368, 32])?;
+    let edit = TextBox::new(&mut host, "Test text", [16, y, 368, 32])?;
     let motion = Motion::resolve(
         Preset::Snappy,
         "scroll",
@@ -29,7 +29,6 @@ fn main() -> Result<()> {
     let hwnd = edit.host().hwnd();
     if !live {
         assert!(!edit.host().visible());
-        assert!(!edit.sync_layout()?);
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(scroll.drag_to(bad).is_err());
             assert!(scroll.drag_by(bad, 1., motion).is_err());
@@ -69,10 +68,6 @@ fn main() -> Result<()> {
         assert!((scroll.position()? - 80.).abs() < 0.1);
         assert_eq!(scroll.limit(), 1680.);
         assert!(edit.text().is_empty());
-        edit.begin_motion(1005)?;
-        ui.simulate_replacement()?;
-        edit.sync_layout()?;
-        edit.end_motion()?;
         assert!(!edit.host().visible());
         println!("hidden controls ready");
         return Ok(());
@@ -85,7 +80,6 @@ fn main() -> Result<()> {
     let mut wheel = 0;
     let mut precise = 0;
 
-    let mut snapshot: Option<(Transform, Instant, bool)> = None;
     let mut context = 0;
     let mut changed = 0;
     let initial = windows::core::w!("Sample");
@@ -122,27 +116,6 @@ fn main() -> Result<()> {
                                     continue;
                                 }
                                 VK_ESCAPE => break 'run,
-                                VK_F2 if !editor && snapshot.is_none() => {
-                                    println!("snapshot=begin");
-                                    edit.begin_motion(1005)?;
-                                    let layer = edit.host().layer(1005)?;
-                                    let mut spring = Transform::new(layer)?;
-                                    spring.target(
-                                        [
-                                            (field.origin().0 as f32 + 12.) * s,
-                                            field.origin().1 as f32 * s,
-                                        ],
-                                        [1., 1.],
-                                        motion,
-                                    )?;
-                                    snapshot = Some((spring, Instant::now(), false));
-                                    continue;
-                                }
-                                VK_F3 if !editor => {
-                                    ui.simulate_replacement()?;
-                                    println!("replacement=requested");
-                                    continue;
-                                }
                                 VK_TAB => {
                                     edit.focus(!editor)?;
                                     continue;
@@ -243,13 +216,6 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            if edit.sync_layout()? {
-                let y = scroll.position()? / s;
-                s = edit.host().scale();
-                scroll.resize(edit.host(), VIEW, CONTENT)?;
-                scroll.drag_to(y * s)?;
-                drag = None;
-            }
             let focus = GetFocus();
             if focus != last_focus {
                 let current = if focus == hwnd {
@@ -290,20 +256,6 @@ fn main() -> Result<()> {
             if p != last_pos {
                 println!("scroll_px={p}");
                 last_pos = p
-            }
-            if let Some((spring, since, returning)) = &mut snapshot {
-                if !*returning && since.elapsed() >= Duration::from_millis(900) {
-                    spring.target(
-                        [field.origin().0 as f32 * s, field.origin().1 as f32 * s],
-                        [1., 1.],
-                        motion,
-                    )?;
-                    *returning = true;
-                } else if *returning && since.elapsed() >= Duration::from_millis(1800) {
-                    edit.end_motion()?;
-                    println!("snapshot=end");
-                    snapshot = None;
-                }
             }
             Input::wait(edit.host(), Duration::from_millis(200))?;
         }

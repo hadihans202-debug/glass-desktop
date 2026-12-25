@@ -1,12 +1,14 @@
 //! V1's look (Ui: colours, fonts, spacing) on glass-ui nodes: a canvas that places text, shapes and
 //! hit targets in card coordinates, and the glass card around them.
 use super::Act;
-use glass_ui::{Appear, Material, Node, Paint, Role, Ui};
+use glass_ui::{Appear, Material, Node, Paint, Role, Tone, Ui};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The card itself; stable across views so a page change resizes it in place.
 pub const SHELL: usize = 1;
+/// Its shadow.
+const SHADE: usize = 2;
 /// Shadow room around the card.
 pub const OUTER: u32 = 12;
 /// The whole window's tree (open and close animate it).
@@ -88,7 +90,8 @@ fn wallpaper_wash() -> Option<u32> {
 pub(super) fn load_glass() {
     let text = glass_sys::settings_text();
     glass_sys::tint::load_levels(&text);
-    glass_ui::glass_surface(Some(glass_ui::GlassSurface::Menus));
+    // The panel is a big one: it keeps the still picture taken as it opens.
+    glass_ui::glass_surface(Some(glass_ui::GlassSurface::PANEL));
     let value = |key: &str| {
         text.lines()
             .filter_map(|l| l.split_once('='))
@@ -96,38 +99,60 @@ pub(super) fn load_glass() {
             .map(|(_, v)| v.trim())
             .unwrap_or("")
     };
-    let on = |k: &str| matches!(value(k), "true" | "1" | "on");
     let wash = match value("glass_colour") {
         "wallpaper" => wallpaper_wash().unwrap_or(0),
         "permenu" => glass_core::glass_color("graphite"),
         name => glass_core::glass_color(name),
     };
-    MENU_MATERIAL.set((!on("solid_glass")).then_some(Material {
+    MENU_MATERIAL.set(Some(Material {
         wash,
         active: true,
-        squircle: on("iphone_style"),
+        squircle: matches!(value("iphone_style"), "true" | "1" | "on"),
         frosted: value("glass_material") == "frosted",
     }));
 }
 
+/// While held, what this thread mounts is live glass: the corner pop-ups share the panel's
+/// thread, the tray menu, note and palette have their own.
+// shortcut: a DPI change while a pop-up shows mounts it again as the panel's kind, when glass-ui
+// remembers a host's surface.
+pub(super) struct LiveGlass(Option<glass_ui::GlassSurface>);
+impl LiveGlass {
+    pub(super) fn on() -> Self {
+        Self(glass_ui::glass_surface(Some(glass_ui::GlassSurface::Menus)))
+    }
+}
+impl Drop for LiveGlass {
+    fn drop(&mut self) {
+        glass_ui::glass_surface(self.0);
+    }
+}
+
 impl Theme {
     pub(super) fn configured(light: bool, enabled: bool) -> Self {
+        // The switch itself, not the copy read at opening: it can change while the panel is open.
+        let glass = enabled && !glass_sys::tint::solid();
+        Self::dressed(light, MENU_MATERIAL.get().filter(|_| glass))
+    }
+    /// The same look in the tone of what lies behind its window (glass-ui decides it).
+    pub(super) fn toned(self, tone: Tone) -> Self {
+        Self::dressed(tone == Tone::Light, self.material)
+    }
+    fn dressed(light: bool, material: Option<Material>) -> Self {
         let mut t = Self::new(light);
-        t.material = MENU_MATERIAL.get().filter(|_| enabled);
+        t.material = material;
         if let Some(mat) = t.material {
-            let level = glass_sys::tint::glass_level(glass_ui::GlassSurface::Menus);
-            let floor = if light { 178 } else { 192 };
-            let a = floor + (230 - floor) * u32::from(level) / 100;
             if mat.wash & 0xffffff != 0 {
                 t.bg = mix(t.bg, mat.wash, 0.12);
             }
-            t.bg = alpha(t.bg, a as u8);
-            if light {
-                t.card = alpha(t.card, 104 + level / 2);
-                t.muted = 0xff393f50;
-            } else {
-                t.muted = 0xffe4e5ee;
-            }
+            t.bg = thin(t.bg);
+            t.card = thin(t.card);
+            // A hover keeps enough to show on a clear card.
+            t.card_hover = alpha(
+                t.card_hover,
+                (thin(t.card_hover) >> 24).max((t.card_hover >> 24).min(0x40)) as u8,
+            );
+            t.muted = if light { 0xff2b303b } else { 0xffe4e5ee };
         } else {
             t.bg |= 0xff00_0000;
         }
@@ -175,14 +200,79 @@ impl Theme {
             }
         }
     }
-    /// An accent used as text or a thin mark: V1's pastel accents are too pale on light glass.
-    pub fn ink(&self, accent: u32) -> u32 {
-        if self.light {
-            mix(accent, 0xff000000, 0.42)
-        } else {
+    /// A decorative accent, or the ink with "Colourful icons" off. Amber and red warnings
+    /// (status marks, the card kinds) keep theirs.
+    pub fn hue(&self, accent: u32) -> u32 {
+        if matches!(accent, AMBER | 0xffff_ae9f | 0xffff_d391) {
             accent
+        } else {
+            glass_sys::tint::hue(accent, self.text)
         }
     }
+
+    /// An accent used as text or a thin mark: V1's pastel accents are too pale on light glass.
+    pub fn ink(&self, accent: u32) -> u32 {
+        let accent = self.hue(accent);
+        if self.light && accent != self.text {
+            // Darker on glass, where a dark window can show through.
+            let deep = if self.material.is_some() { 0.62 } else { 0.42 };
+            self.legible(mix(accent, 0xff000000, deep))
+        } else {
+            self.legible(accent)
+        }
+    }
+    /// A colour moved toward the ink until it reads as words do on the plate and its cards,
+    /// over any window.
+    fn legible(&self, argb: u32) -> u32 {
+        if self.material.is_none() {
+            return argb;
+        }
+        (0..10)
+            .map(|part| mix(argb, self.text, part as f32 / 10.))
+            .find(|&c| self.contrast(c, &[0, self.card]) >= 4.5)
+            .unwrap_or(self.text)
+    }
+    /// The least contrast of `ink` on these fills of the plate, over a black and a white
+    /// window, beside the halo glass-ui bakes round words on glass.
+    fn contrast(&self, ink: u32, fills: &[u32]) -> f64 {
+        use glass_ui::over;
+        let light = |c| glass_core::luminance(c) + 0.05;
+        let plate = self.bg & 0xff_ffff | u32::from(glass_ui::plate_alpha(glass(), false)) << 24;
+        let halo = u32::from(glass_ui::halo_shade()) << 24 | if self.light { 0xff_ffff } else { 0 };
+        let mut least = f64::MAX;
+        for window in [0xff00_0000, 0xffff_ffff] {
+            for fill in fills {
+                let back = light(over(halo, over(*fill, over(plate, window))));
+                least = least.min(light(ink).max(back) / light(ink).min(back));
+            }
+        }
+        least
+    }
+}
+
+/// The tone for a window about to open with this frame at `origin` (physical, still hidden),
+/// from one look at the screen there; its rim picture is then cut from the same look.
+pub(super) fn tone_behind(t: Theme, f: &Frame, s: f32, origin: [i32; 2]) -> Tone {
+    // Tests never look at the screen; a solid plate goes with Windows.
+    if cfg!(test) || t.material.is_none() {
+        return Tone::windows();
+    }
+    let [x, y, w, h] = f.card.map(|v| (v as f32 * s).round() as i32);
+    glass_ui::tone_at([origin[0] + x, origin[1] + y, w, h], s)
+}
+/// The tone after Windows' look or the glass changed: from the window's own rim picture, from
+/// Windows on a solid plate, else as it was.
+pub(super) fn still_tone(seen: Option<Tone>, solid: bool, was: Tone) -> Tone {
+    seen.or(solid.then(Tone::windows)).unwrap_or(was)
+}
+/// The glass value, 0 to 100.
+fn glass() -> u8 {
+    (glass_ui::optical_mix() * 100.).round() as u8
+}
+
+/// A fill on the panel's glass: as designed when frosted, thinner toward 100.
+pub(super) fn thin(argb: u32) -> u32 {
+    glass_ui::inner(argb, glass())
 }
 
 /// One DIP of relief inside the icon box. Keep the face in the original ink
@@ -202,18 +292,205 @@ pub(super) fn relief(ui: &Ui, g: char, size: f32, ink: u32) -> Result<Node> {
     Ok(Node::leaf(w, h + 1, Paint::Empty)?.with_children(vec![(0, 1, under), (0, 0, face)])?)
 }
 
+/// Tests: this thread's saved look is plain glass.
+#[cfg(test)]
+pub(super) fn plain_glass() {
+    MENU_MATERIAL.set(Some(Material::default()));
+}
+/// `f` with the saved look a plain glass and the slider at `g`.
+#[cfg(test)]
+fn at_glass<T>(g: u8, f: impl FnOnce() -> T) -> T {
+    let old = MENU_MATERIAL.replace(Some(Material::default()));
+    glass_sys::tint::force_liquid(Some(g));
+    let out = f();
+    glass_sys::tint::force_liquid(None);
+    MENU_MATERIAL.set(old);
+    out
+}
 #[test]
 fn disabled_glass_stays_solid() {
-    let old = MENU_MATERIAL.replace(Some(Material::default()));
+    use glass_sys::tint;
     for light in [true, false] {
-        let solid = Theme::configured(light, false);
-        let glass = Theme::configured(light, true);
-        assert!(solid.material.is_none());
-        assert_eq!(solid.bg >> 24, 255);
-        assert!(glass.material.is_some());
-        assert!((178..=230).contains(&(glass.bg >> 24)));
+        let raw = Theme::new(light);
+        let (off, reduced) = at_glass(100, || {
+            let off = Theme::configured(light, false);
+            // "Reduce transparency" switched on while the panel is open.
+            tint::force_switches(Some(tint::SOLID));
+            let reduced = Theme::configured(light, true);
+            tint::force_switches(None);
+            (off, reduced)
+        });
+        for solid in [off, reduced] {
+            assert!(solid.material.is_none());
+            assert_eq!(solid.bg, raw.bg | 0xff00_0000);
+            assert_eq!((solid.card, solid.card_hover), (raw.card, raw.card_hover));
+        }
     }
-    MENU_MATERIAL.set(old);
+}
+#[test]
+fn cards_thin_with_the_one_glass_value() {
+    for light in [true, false] {
+        let raw = Theme::new(light);
+        let at = |g| at_glass(g, || Theme::configured(light, true));
+        for g in [0, 50, 100] {
+            let t = at(g);
+            assert!(t.material.is_some());
+            // The plate keeps its colour (the engine sets its strength); what is drawn on it
+            // in that colour thins like the cards.
+            assert_eq!(t.bg, glass_ui::inner(raw.bg, g), "{light} {g}");
+            assert_eq!(t.card, glass_ui::inner(raw.card, g), "{light} {g}");
+            assert!(t.card_hover >> 24 > t.card >> 24, "a hover still shows");
+            // The shade behind the plan's words thins too.
+            let shade = at_glass(g, || super::art::falloff(98, 40, t)).expect("shade");
+            let Paint::Image { bgra, .. } = shade.paint() else {
+                panic!("shade")
+            };
+            let peak = bgra.iter().skip(3).step_by(4).max().copied();
+            let want = glass_ui::inner(if light { 106 } else { 173 } << 24, g) >> 24;
+            assert!(
+                peak.is_some_and(|p| u32::from(p).abs_diff(want) <= 4),
+                "{light} {g} {peak:?}"
+            );
+        }
+        let (frosted, clear) = (at(0), at(100));
+        assert_eq!(frosted.card, raw.card, "as designed when frosted");
+        let most = |raw| glass_ui::inner(raw, 100) >> 24;
+        assert!(most(raw.card) <= raw.card >> 24 && most(raw.bg) < raw.bg >> 24);
+        assert!(
+            clear.card_hover >> 24 <= most(raw.card_hover).max(64),
+            "no white sheet under a hover"
+        );
+        assert_eq!(
+            clear.segment, raw.segment,
+            "a selected segment keeps its fill"
+        );
+    }
+}
+/// The halo the next test counts on is really drawn: the rows' words sit beside the plate.
+#[test]
+fn the_rows_words_carry_their_halo() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let f = at_glass(100, || {
+        let mut c = Canvas::new(&ui, Theme::new(false), None, 0);
+        c.text(16, 18, 160, "Balanced", ROW_TITLE, 0xffffffff)?;
+        c.finish(200, 100, 15., 154)
+    })?;
+    let body = f.tree.children().last().ok_or("rows")?;
+    let word = body.children()[0].key().ok_or("a keyed label")?;
+    let host = ui.host(glass_ui::Kind::Popup, &f.tree, 200, false)?;
+    let layer = host.layer(word)?;
+    assert!(layer.Children()?.First()?.Current()?.Size()?.X > layer.Size()?.X);
+    Ok(())
+}
+/// Words on the plate and its cards, over a black and a white window, at every glass value.
+#[test]
+fn words_read_on_clear_glass() {
+    let mut bad = vec![];
+    for light in [true, false] {
+        for g in [0, 25, 50, 75, 100] {
+            at_glass(g, || {
+                let t = Theme::configured(light, true);
+                let mut check = |what: &str, ink: u32, fills: &[u32]| {
+                    let got = t.contrast(ink, fills);
+                    if got < 4.5 {
+                        bad.push(format!("{light} {g} {what} {ink:x} {got:.2}"));
+                    }
+                };
+                // The plan card's tint, for every plan's colour.
+                let modes = ["Silent", "Balanced", "Turbo", "Work", "Max Battery"]
+                    .map(|n| super::mode_look(n).0);
+                let mut fills = vec![0, t.card, t.card_hover, t.card_on];
+                fills.extend(modes.map(|c| alpha(c, if light { 0x2a } else { 0x3c })));
+                check("ink", t.text, &fills);
+                check("muted", t.muted, &fills);
+                // Status words and marks, and the small tiles' icons.
+                for c in [AMBER, GREEN, 0xffff_ae9f, 0xffff_d391, 0xff65_dfba] {
+                    check("status", t.ink(c), &[0, t.card]);
+                }
+                for c in [
+                    0xffff_ad67,
+                    0xff64_e5be,
+                    0xff82_baff,
+                    0xffff_ce64,
+                    0xffc7_a7ff,
+                ] {
+                    check("icon", t.ink(c), &[0, t.card]);
+                }
+                modes.iter().for_each(|c| check("mode", t.ink(*c), &[0]));
+            });
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+/// What is behind a window picks dark or light, before its first frame; nothing here reads
+/// Windows' look or the wallpaper to choose.
+#[test]
+fn every_window_wears_the_shared_tone() {
+    let dark = at_glass(100, || Theme::configured(false, true));
+    let light = dark.toned(Tone::Light);
+    assert!(light.light && light.material == dark.material);
+    assert_eq!(light, at_glass(100, || Theme::configured(true, true)));
+    assert_eq!(light.toned(Tone::Dark), dark);
+    // While it is open it keeps the tone it has.
+    assert_eq!(still_tone(None, false, Tone::Light), Tone::Light);
+    assert_eq!(still_tone(Some(Tone::Dark), false, Tone::Light), Tone::Dark);
+    assert_eq!(still_tone(None, true, Tone::Light), Tone::windows());
+    for (name, source, shown) in [
+        ("open_panel", include_str!("app.rs"), "show_menu()"),
+        ("show_card", include_str!("app.rs"), "show_inactive()"),
+        ("run", include_str!("note.rs"), "show_menu()"),
+        ("run", include_str!("palette.rs"), "show_menu()"),
+        ("run", include_str!("tray_menu.rs"), "show_menu()"),
+    ] {
+        let body = &source[source.find(&format!("fn {name}(")).expect(name)..];
+        let asked = body.find("tone_behind(").expect(name);
+        let shows = body[asked..].find(shown).expect(name);
+        assert!(!body[asked..asked + shows].contains("wait"), "{name}");
+        assert!(!source.contains(concat!("AppsUse", "LightTheme")));
+    }
+}
+/// The panel is a big panel (one still picture); what pops up beside it, and every small
+/// window of its own thread, is live glass, named before the window is made.
+#[test]
+fn every_window_names_its_glass() {
+    let app = include_str!("app.rs");
+    let look = include_str!("look.rs");
+    assert!(look.contains(concat!("GlassSurface::", "PANEL")));
+    for f in ["fn show_card(", "fn redraw_popup("] {
+        let body = &app[app.find(f).expect(f)..];
+        let named = body.find("look::LiveGlass::on()").expect(f);
+        let drawn = body.find("card::render(").expect(f);
+        assert!(named < drawn, "{f}");
+    }
+    for (name, source) in [
+        ("note", include_str!("note.rs")),
+        ("palette", include_str!("palette.rs")),
+        ("tray menu", include_str!("tray_menu.rs")),
+    ] {
+        let run = &source[source.find("fn run(").expect(name)..];
+        let named = run.find("LiveGlass::on()").expect(name);
+        assert!(named < run.find("ui.host(").expect(name), "{name}");
+        // The app hands them its look: the colour, the solid switch and the glass value.
+        assert!(!run[..run.find("ui.host(").expect(name)].contains("Theme::new("));
+    }
+    let live = &app[..app.find("pub(super) mod tests").expect("tests")];
+    assert!(
+        !live.contains("Theme::new("),
+        "the app's own look everywhere"
+    );
+}
+#[test]
+fn one_soft_shadow_under_the_card() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let f = Canvas::new(&ui, Theme::new(false), None, 0).finish(200, 100, 15., 154)?;
+    let parts = f.tree.children();
+    assert_eq!(parts.len(), 3, "shadow, plate, rows: no stacked rings");
+    assert!(matches!(parts[0].paint(), Paint::Shadow { .. }));
+    let reach = glass_ui::SHADOW_REACH;
+    assert_eq!(parts[0].size(), (200 + 2 * reach, 100 + 2 * reach));
+    let at = (OUTER - reach, OUTER + 30 - reach + glass_ui::SHADOW_DROP);
+    assert_eq!(parts[0].origin(), at);
+    Ok(())
 }
 
 pub fn alpha(c: u32, a: u8) -> u32 {
@@ -237,7 +514,8 @@ pub struct Hit {
 }
 
 /// Page change (owner Settings pick): the old page leaves in 100 ms sliding 8 px left, the new
-/// one comes in from 16 px right in 220 ms, rows 30 ms apart.
+/// one comes in from 16 px right in 220 ms, rows 30 ms apart. Both go as one wave from the top
+/// down (`app::wave_top`): an old row waits (`lag`) until the new one in its place is due.
 pub const PAGE_OUT: Appear = Appear {
     ms: 100.,
     offset: [-8., 0.],
@@ -249,12 +527,111 @@ pub const PAGE_IN: Appear = Appear {
     scale: 1.,
     ..Appear::ENTER
 };
-/// Rows of a page that turns in start once the old page has mostly gone (80 ms), then 30 ms
-/// apart (at most 8 steps): no old text over the new page.
-pub fn page_in(y: u32) -> Appear {
-    Appear {
-        delay: 80. + (y / 48).min(8) as f32 * 30.,
-        ..PAGE_IN
+/// How long the wave takes down to `y` (DIP under its top, `app::wave_top`): 30 ms per 48 DIP at
+/// the top, closer together further down, 240 ms in all. No steps, so no row overtakes one above
+/// it, and no flat end, where the whole lower half would go blank at once.
+pub fn lag(y: i32) -> f32 {
+    let left = 1. - y.clamp(0, 800) as f32 / 800.;
+    240. * (1. - left * left)
+}
+/// How long an old row at `y` on its card waits; the next card's top lies `down` under its own. A
+/// card that grows adds room above it: nothing goes there first, so its top row goes at once.
+fn leaves_after(y: u32, down: i32) -> f32 {
+    lag(y as i32 - down.max(0))
+}
+#[test]
+fn the_old_page_leaves_at_once_when_the_card_grows() {
+    assert_eq!(leaves_after(0, -400), 0.);
+    assert_eq!(leaves_after(100, -400), lag(100));
+    assert_eq!(
+        leaves_after(300, 200),
+        lag(100),
+        "a shorter card: from its own top"
+    );
+}
+/// A new row starts this long after the old one in its place began to leave: that one is all but
+/// gone, so the two are never read on top of each other.
+pub const CROSS: f32 = 80.;
+/// From a page turn's start until its last old row is gone, and its last new row stands.
+pub const PAGE_GONE: f32 = 240. + PAGE_OUT.ms;
+pub const PAGE_DONE: f32 = 240. + CROSS + PAGE_IN.ms;
+/// Rows that move apart are clear of what comes between them after this long: the card's spring
+/// (350 ms) has under an eighth of its way left.
+pub const ROOM: f32 = 200.;
+/// A row on its way out in its page's band, and how long it waits (ms).
+pub type Leaving = (windows::UI::Composition::ContainerVisual, f32);
+/// Run after the tree changed. The engine lands the press and slide of a layer that is gone from
+/// the tree, and that ends its fade too: a row clicked or moved before stood at full strength
+/// until its whole band went. Such a row's fade starts again here, in the same frame.
+pub fn keep_leaving(rows: &[Leaving], motion: glass_ui::Motion) -> Result<()> {
+    use windows_core::h;
+    let ms = |ms: f32| windows::Foundation::TimeSpan {
+        Duration: (10_000. * ms / motion.speed.clamp(0.5, 2.)) as i64,
+    };
+    for (layer, delay) in rows {
+        if layer.TryGetAnimationController(h!("Opacity")).is_ok() {
+            continue;
+        }
+        let c = layer.Compositor()?;
+        let [x1, y1, x2, y2] = PAGE_OUT.curve.bezier().unwrap_or([0., 0., 1., 1.]);
+        // (Any Vector2 will do: this crate does not name the type.)
+        let [mut from, mut to] = [layer.Size()?; 2];
+        (from.X, from.Y, to.X, to.Y) = (x1, y1, x2, y2);
+        let ease = c.CreateCubicBezierEasingFunction(from, to)?;
+        let fade = c.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrame(0., 1.)?;
+        fade.InsertKeyFrame(delay / (delay + PAGE_OUT.ms), 1.)?;
+        fade.InsertKeyFrameWithEasingFunction(1., 0., &ease)?;
+        fade.SetDuration(ms(delay + PAGE_OUT.ms))?;
+        layer.StartAnimation(h!("Opacity"), &fade)?;
+    }
+    Ok(())
+}
+/// The band of a scrolling page stays until the last of its rows has left on its own
+/// (`app::band_out`).
+const BAND_OUT: Appear = Appear {
+    ms: 20.,
+    delay: PAGE_GONE - 20.,
+    offset: [0., 0.],
+    ..PAGE_OUT
+};
+/// A row at `y` (as for `lag`) that came with a render `since` ms after the page turned; `first`
+/// is the top one that came with it. None: it comes in at once, the engine's way.
+pub fn row_due(y: i32, first: i32, since: f32) -> Option<Appear> {
+    let step = lag(y) - lag(first);
+    if since < PAGE_DONE {
+        let delay = (CROSS + lag(y) - since).max(step);
+        Some(Appear { delay, ..PAGE_IN })
+    } else {
+        // Data that comes later: from its own top row down.
+        (step > 0.).then_some(Appear {
+            delay: step,
+            ..Appear::ENTER
+        })
+    }
+}
+#[test]
+fn a_late_row_never_overtakes_the_ones_above_it() {
+    let at = |y, first, since| row_due(y, first, since).map_or(0., |a| a.delay);
+    // The Fans page: its first row came with the page, the rest 90 ms later.
+    let first_row = at(150, 0, 0.);
+    for y in [214, 278, 342] {
+        assert!(90. + at(y, 214, 90.) > first_row, "{y}");
+    }
+    assert!(row_due(214, 214, 2000.).is_none(), "nothing to wait for");
+    assert!(at(278, 214, 2000.) > 0.);
+    // Old and new cross at every height: never both gone, never both readable.
+    for y in [0, 100, 300, 900] {
+        let old = lag(y);
+        let new = at(y, 0, 0.);
+        assert!((old..old + PAGE_OUT.ms).contains(&new), "{y}: {old} {new}");
+        for ms in 0..400 {
+            let ms = ms as f32;
+            let leaving = 1. - PAGE_OUT.curve.at((ms - old) / PAGE_OUT.ms);
+            let coming = PAGE_IN.curve.at((ms - new) / PAGE_IN.ms);
+            let both = leaving.min(coming);
+            assert!(both < 0.15, "{y} at {ms} ms: {leaving} over {coming}");
+        }
     }
 }
 
@@ -287,7 +664,7 @@ pub struct Slider {
     /// The knob at the fill's end, and the "42%" label.
     pub knob: Option<usize>,
     pub label: Option<usize>,
-    /// The speaker glyph (muted at 0).
+    /// The speaker glyph (crossed out while muted).
     pub glyph: Option<usize>,
     /// The track's left edge and width (content coordinates).
     pub x: u32,
@@ -311,6 +688,9 @@ impl Slider {
 #[derive(Clone, Debug, Default)]
 pub struct Marks {
     pub art: Option<(crate::core::Plan, u32, bool)>,
+    /// The fans' discs and the battery cell (`pictures::apply` moves them).
+    pub fans: Vec<super::pictures::Fan>,
+    pub cell: Option<super::pictures::Cell>,
     /// The four stat numbers: a count-up repaints only these.
     pub counts: Vec<usize>,
     pub sliders: Vec<Slider>,
@@ -323,12 +703,25 @@ pub struct Marks {
     pub tints: Vec<(usize, u32)>,
     /// Toggle rows: row id -> knob key (the knob stretches while pressed).
     pub knobs: Vec<(usize, usize)>,
-    /// The label beside the plan track: key, fixed width, text when no plan icon is hovered.
-    pub plan_label: Option<(usize, u32, &'static str)>,
-    /// The plan track's icon targets (hovering one names its plan in `plan_label`).
+    /// The plan card's lines and time, at rest and per hovered plan (`app::plan_hover`'s texts).
+    pub preview: super::panel::Preview,
+    /// The plan track's icon targets (hovering one says what it would set).
     pub plan_icons: Vec<usize>,
+    /// Where it went: "Looking… N of about M", swapped about once a second, and its bar.
+    pub space: Option<[usize; 2]>,
+    /// The map's line under its blocks, and what it says for each block.
+    pub block_line: Option<usize>,
+    pub blocks: Vec<(usize, String)>,
     /// Every top-level content node with its top (DIP): rows rise in 30 ms apart on first open.
     pub rows: Vec<(usize, u32)>,
+}
+
+impl Marks {
+    /// The words for the map's block under the pointer.
+    pub fn block(&self, id: Option<usize>) -> Option<&str> {
+        let said = self.blocks.iter().find(|b| Some(b.0) == id)?;
+        Some(&said.1)
+    }
 }
 
 #[derive(Clone)]
@@ -346,6 +739,8 @@ pub struct Frame {
     /// A page taller than the screen: the scrolling band's top (tree coordinates) and its
     /// viewport and content keys (`Input::viewport`).
     pub scroll: Option<(u32, usize, usize)>,
+    /// The fixed header's height on the card (0: none).
+    pub head: u32,
     /// Text that did not fit its room (an ellipsis) and nodes past the page's edges.
     #[cfg(test)]
     pub cut: Vec<String>,
@@ -355,12 +750,6 @@ pub struct Frame {
 impl Frame {
     pub fn act(&self, id: usize) -> Option<Act> {
         self.hits.iter().find(|h| h.id == id).map(|h| h.act.clone())
-    }
-    pub fn close_release(&self, id: usize, [x, y]: [f32; 2]) -> bool {
-        self.find(&Act::Close).is_some_and(|hit| {
-            let [l, t, w, h] = hit.r.map(|v| v as f32);
-            hit.id == id && (l..l + w).contains(&x) && (t..t + h).contains(&y)
-        })
     }
     pub fn keys(&self) -> Vec<usize> {
         self.hits.iter().map(|h| h.id).collect()
@@ -382,45 +771,10 @@ impl Frame {
         host.regions(&r)?;
         Ok(())
     }
-    /// The same frame with `d` empty DIP above it (a window taller than its page).
-    pub fn padded(&self, d: u32) -> Result<Self> {
-        if d == 0 {
-            return Ok(self.clone());
-        }
-        let (w, h) = self.tree.size();
-        let shift = |n: &Node| {
-            let (x, y) = n.origin();
-            (x, y + d, n.clone())
-        };
-        // The body stays at the origin (no FLIP) and grows; its rows move down inside it.
-        let kids = self
-            .tree
-            .children()
-            .iter()
-            .map(|n| match (n.origin(), n.size()) {
-                ((0, 0), size) if size == (w, h) => Ok((
-                    0,
-                    0,
-                    Node::leaf(w, h + d, Paint::Empty)?
-                        .keyed(BODY)
-                        .with_children(n.children().iter().map(shift).collect())?,
-                )),
-                _ => Ok(shift(n)),
-            })
-            .collect::<Result<_>>()?;
-        let mut f = self.clone();
-        f.tree = Node::leaf(w, h + d, Paint::Empty)?
-            .keyed(ROOT)
-            .transparent()
-            .with_children(kids)?;
-        f.card[1] += d;
-        if let Some(s) = &mut f.scroll {
-            s.0 += d;
-        }
-        for hit in &mut f.hits {
-            hit.r[1] += d;
-        }
-        Ok(f)
+    /// The card with the room its shadow takes: all of the window that may take clicks.
+    pub fn area(&self) -> [u32; 4] {
+        let [x, y, w, h] = self.card;
+        [x - OUTER, y - OUTER, w + 2 * OUTER, h + 2 * OUTER]
     }
     /// Only fills change between hovering `a` and `b`: tint them instead of re-rendering.
     pub fn fill_only(&self, a: Option<usize>, b: Option<usize>) -> bool {
@@ -439,9 +793,123 @@ pub fn unclip_body(host: &glass_ui::Host) -> Result<()> {
     Ok(())
 }
 
+/// How far a cut row (`cut_by_header`) may still draw past its sides (px): only its top is cut.
+const LOOSE: f32 = 256.;
+
+/// A header that stays slides with the card's top edge over rows that leave or arrive where they
+/// are: those show only below it, as if they scrolled under it. On the compositor, no per-frame
+/// work. `frame`'s rows that `other` has not are cut; bind the leaving ones before the tree
+/// changes, the arriving ones after, and `uncut_rows` once it all landed.
+pub fn cut_by_header(
+    host: &glass_ui::Host,
+    frame: &Frame,
+    other: &Frame,
+    leaving: bool,
+) -> Result<()> {
+    use windows_core::h;
+    let header = |f: &Frame| -> Vec<usize> {
+        let rows = f.marks.rows.iter().filter(|r| r.1 < f.head);
+        rows.map(|r| r.0).collect()
+    };
+    let stays = header(other);
+    if frame.card[1] == other.card[1] || !header(frame).iter().any(|k| stays.contains(k)) {
+        return Ok(());
+    }
+    let had = |k| other.marks.rows.iter().any(|r| r.0 == k);
+    let below = frame.marks.rows.iter().filter(|r| r.1 >= frame.head);
+    let mut rows: Vec<_> = below.map(|r| (r.0, 0)).filter(|r| !had(r.0)).collect();
+    if let Some((top, vp, content)) = frame.scroll {
+        // The band's rows ride in one layer, placed in the viewport under the header.
+        rows.clear();
+        if other.scroll.map(|s| s.1) != Some(vp) {
+            rows.extend([(content, top), (vp + 2, 0), (vp + 3, 0)]);
+        }
+    }
+    let shell = host.layer(SHELL)?;
+    let c = shell.Compositor()?;
+    for (k, base) in rows {
+        let layer = host.layer(k)?;
+        // A row that leaves changes size no more, so the engine's clip on it (a card that was
+        // resized once keeps one) gives way to this one.
+        // shortcut: an arriving row keeps the engine's; combine the two if one is ever seen over
+        // the tabs.
+        if !leaving && layer.Clip().is_ok() && !is_cut(layer) {
+            continue;
+        }
+        let mut size = layer.Size()?;
+        (size.X, size.Y) = (size.X + 2. * LOOSE, size.Y + 2. * LOOSE);
+        let open = c.CreateRectangleGeometry()?;
+        open.SetSize(size)?;
+        let top = c.CreateExpressionAnimationWithExpression(h!(
+            "Vector2(-loose, Max(-loose, s.Offset.Y + head - v.Offset.Y))"
+        ))?;
+        top.SetScalarParameter(h!("loose"), LOOSE)?;
+        top.SetScalarParameter(
+            h!("head"),
+            (frame.head.min(other.head) as f32 - base as f32) * host.scale(),
+        )?;
+        top.SetReferenceParameter(h!("s"), shell)?;
+        top.SetReferenceParameter(h!("v"), layer)?;
+        open.StartAnimation(h!("Offset"), &top)?;
+        layer.SetClip(&c.CreateGeometricClipWithGeometry(&open)?)?;
+    }
+    Ok(())
+}
+/// A leaving row that rides further down than the row under it: it shows only above that row's
+/// top edge. On the compositor, as `cut_by_header`; `uncut_rows` takes it off a row that returns.
+pub fn cut_at_row(
+    layer: &windows::UI::Composition::ContainerVisual,
+    under: &windows::UI::Composition::ContainerVisual,
+) -> Result<()> {
+    use windows_core::h;
+    let c = layer.Compositor()?;
+    let size = layer.Size()?;
+    let open = c.CreateRectangleGeometry()?;
+    let corner = c.CreateExpressionAnimationWithExpression(h!("Vector2(-loose, -loose)"))?;
+    corner.SetScalarParameter(h!("loose"), LOOSE)?;
+    open.StartAnimation(h!("Offset"), &corner)?;
+    let room = c.CreateExpressionAnimationWithExpression(h!(
+        "Vector2(wide, Max(0, u.Offset.Y - v.Offset.Y + loose))"
+    ))?;
+    room.SetScalarParameter(h!("wide"), size.X + 2. * LOOSE)?;
+    room.SetScalarParameter(h!("loose"), LOOSE)?;
+    room.SetReferenceParameter(h!("u"), under)?;
+    room.SetReferenceParameter(h!("v"), layer)?;
+    open.StartAnimation(h!("Size"), &room)?;
+    layer.SetClip(&c.CreateGeometricClipWithGeometry(&open)?)?;
+    Ok(())
+}
+/// The engine's own clips are rounded shapes and insets; a plain rectangle is one of the two
+/// above.
+pub(super) fn is_cut(layer: &windows::UI::Composition::ContainerVisual) -> bool {
+    use windows::UI::Composition::{CompositionGeometricClip, CompositionRectangleGeometry};
+    use windows_core::Interface;
+    let clip = (layer.Clip()).and_then(|c| c.cast::<CompositionGeometricClip>());
+    let shape = clip.and_then(|c| c.Geometry());
+    shape.is_ok_and(|g| g.cast::<CompositionRectangleGeometry>().is_ok())
+}
+/// The header rests: its page's rows are whole again.
+pub fn uncut_rows(host: &glass_ui::Host, frame: &Frame) -> Result<()> {
+    let band = frame.scroll.map(|(_, vp, rows)| [rows, vp + 2, vp + 3]);
+    let rows = frame.marks.rows.iter().map(|r| r.0);
+    for k in rows.chain(band.into_iter().flatten()) {
+        // (A row drawn inside another target has no layer of its own to cut.)
+        if let Ok(layer) = host.layer(k)
+            && is_cut(layer)
+        {
+            layer.SetClip(None::<&windows::UI::Composition::CompositionClip>)?;
+        }
+    }
+    Ok(())
+}
+
 /// Binds the card's content to the card's animated shape (the engine clips SHELL to a geometry
 /// that springs on a resize, but sizes its frosted backdrop to the end state at once, and our
 /// rows are not inside it). On the compositor, no per-frame work:
+/// - the plate's and the shadow's height is what is left between their moving top edge and the
+///   bottom that never moves. A plate the engine mounts afresh in mid-change (continuous
+///   corners, on every new size) has no height to spring from: it took the new one at once,
+///   and the panel's bottom jumped up and slid back down;
 /// - SHELL's size follows that geometry, so the backdrop shrinks with the plate (it used to
 ///   jump to the new size and ride the moving top edge, leaving the tint alone below it);
 /// - BODY is clipped to the same rounded shape at SHELL's moving offset, so old rows leaving
@@ -449,16 +917,39 @@ pub fn unclip_body(host: &glass_ui::Host) -> Result<()> {
 ///
 /// Bind during a resize and remove the body mask when all batches complete.
 /// shortcut: raw composition on engine layers until glass-ui offers it (motion-b-handoffs H-D2-1, H-D2-2).
-pub fn clip_to_plate(host: &glass_ui::Host) -> Result<()> {
+pub fn clip_to_plate(host: &glass_ui::Host, tree: &Node) -> Result<()> {
     use windows::UI::Composition::{CompositionGeometricClip, CompositionRoundedRectangleGeometry};
     use windows_core::{Interface, h};
+    for n in tree.children() {
+        let Some(id @ (SHELL | SHADE)) = n.key() else {
+            continue;
+        };
+        let layer = host.layer(id)?;
+        let Ok(clip) = layer
+            .Clip()
+            .and_then(|c| c.cast::<CompositionGeometricClip>())
+        else {
+            continue;
+        };
+        let bottom = ((n.origin().1 + n.size().1) as f32 * host.scale()).round();
+        let height = layer
+            .Compositor()?
+            .CreateExpressionAnimationWithExpression(h!("Max(1, bottom - v.Offset.Y)"))?;
+        height.SetScalarParameter(h!("bottom"), bottom)?;
+        height.SetReferenceParameter(h!("v"), layer)?;
+        clip.Geometry()?.StartAnimation(h!("Size.Y"), &height)?;
+    }
     let shell = host.layer(SHELL)?;
-    // A plate with a continuous outline has no geometric clip: leave it as it is.
+    // A plate with a continuous outline has no geometric clip: leave it as it is. Rows that ride
+    // out with the ones above them (`app::rows_out`) still end at its bottom, which never moves.
     let Ok(clip) = shell
         .Clip()
         .and_then(|c| c.cast::<CompositionGeometricClip>())
     else {
-        return Ok(());
+        let floor = (tree.rect_of(SHELL)).map_or(0, |r| tree.size().1 - r[1] - r[3]);
+        let mask = shell.Compositor()?.CreateInsetClip()?;
+        mask.SetBottomInset(floor as f32 * host.scale())?;
+        return Ok(host.layer(BODY)?.SetClip(&mask)?);
     };
     let plate: CompositionRoundedRectangleGeometry = clip.Geometry()?.cast()?;
     let c = shell.Compositor()?;
@@ -494,9 +985,8 @@ pub struct Canvas<'a> {
     hits: Vec<Hit>,
     next: usize,
     pub pulse: Option<usize>,
-    /// This render is a page turning in (see `page_in`) or the one about to turn out.
-    pub page_in: bool,
-    pub page_out: bool,
+    /// This page is about to turn out: how far under its top the next one's top lies (DIP).
+    pub page_out: Option<i32>,
     probed: std::cell::RefCell<Vec<usize>>,
     hovers: Vec<Hover>,
     pub marks: Marks,
@@ -521,8 +1011,7 @@ impl<'a> Canvas<'a> {
             // reuse them and the host refuses the tree (duplicate keys).
             next: base.max(100),
             pulse: None,
-            page_in: false,
-            page_out: false,
+            page_out: None,
             probed: Default::default(),
             hovers: Vec::new(),
             marks: Marks::default(),
@@ -537,6 +1026,16 @@ impl<'a> Canvas<'a> {
     pub fn key(&mut self) -> usize {
         self.next += 1;
         self.next
+    }
+    /// The next keys count from `n`: what is drawn before may come and go without handing its
+    /// keys to what follows (a key that changes parents flies in from the panel's corner).
+    pub fn section(&mut self, n: usize) {
+        debug_assert!(self.next <= self.base + n, "section {n} is already in use");
+        self.next = self.base + n;
+    }
+    /// The next keys count from `n`, outside this page's own; returns where they stood.
+    pub fn keys_from(&mut self, n: usize) -> usize {
+        std::mem::replace(&mut self.next, n)
     }
     /// The key `key()` gave last (the node a `text` or `rect` call just drew).
     pub fn last_key(&self) -> usize {
@@ -563,16 +1062,19 @@ impl<'a> Canvas<'a> {
     }
     /// The colour of the fill `key` (drawn by the caller) for hover on `id`, recorded like `hover_rect`.
     pub fn hover_fill(&mut self, id: usize, key: usize, off: u32, on: u32) -> u32 {
+        // A clear fill keeps the other's colour: a tween from clear black to white goes grey.
+        let clear = |c: u32, other: u32| if c >> 24 == 0 { alpha(other, 0) } else { c };
+        let (off, on) = (clear(off, on), clear(on, off));
         self.hovers.push(Hover { id, key, off, on });
         if self.hover == Some(id) { on } else { off }
     }
     pub fn put(&mut self, key: usize, x: u32, y: u32, node: Node) {
         let mut node = node.keyed(key);
-        if self.page_out {
-            node = node.leaving(PAGE_OUT);
-        }
-        if self.page_in {
-            node = node.entering(page_in(y));
+        if let Some(down) = self.page_out {
+            node = node.leaving(Appear {
+                delay: leaves_after(y, down),
+                ..PAGE_OUT
+            });
         }
         self.nodes.push((x, y, key, node));
     }
@@ -764,10 +1266,18 @@ impl<'a> Canvas<'a> {
         }
         Ok(lines.len() as u32 * line_h)
     }
+    /// A Segoe Fluent glyph; on glass the soft shadow glass-ui gives it is its relief (the
+    /// bevel's copy would get one of the opposite side, a pale smear round a pale icon).
+    pub fn icon(&self, g: char, size: f32, ink: u32) -> Result<Node> {
+        if self.t.material.is_some() {
+            return Ok(self.ui.symbol(g, size, ink)?);
+        }
+        relief(self.ui, g, size, ink)
+    }
     /// A Segoe Fluent glyph centred in the box.
     pub fn glyph(&mut self, [x, y, w, h]: [u32; 4], g: char, size: f32, argb: u32) -> Result<()> {
         let k = self.key();
-        let n = relief(self.ui, g, size, argb)?;
+        let n = self.icon(g, size, argb)?;
         let (nw, nh) = n.size();
         self.put(
             k,
@@ -839,8 +1349,19 @@ impl<'a> Canvas<'a> {
         name: &str,
         role: Role,
     ) -> Result<()> {
-        let n = Node::leaf(w.max(1), h.max(1), Paint::Empty)?.accessible(name, role);
         // What was drawn for this target since its key rides inside it: a press scales it as one.
+        let n = self.gather(id, [x, y, w, h])?.accessible(name, role);
+        self.put(id, x, y, n);
+        self.hits.push(Hit {
+            id,
+            r: [x, y, w, h],
+            act,
+        });
+        Ok(())
+    }
+    /// What was drawn inside the area since `id` came from `key()`, as one node.
+    fn gather(&mut self, id: usize, [x, y, w, h]: [u32; 4]) -> Result<Node> {
+        let n = Node::leaf(w.max(1), h.max(1), Paint::Empty)?;
         let (w, h) = n.size();
         let mut cut = self.nodes.len();
         while let Some((nx, ny, k, node)) = cut.checked_sub(1).map(|i| &self.nodes[i]) {
@@ -855,17 +1376,17 @@ impl<'a> Canvas<'a> {
             .drain(cut..)
             .map(|(nx, ny, _, node)| (nx - x, ny - y, node))
             .collect();
-        let n = if kids.is_empty() {
+        Ok(if kids.is_empty() {
             n
         } else {
             n.with_children(kids)?
-        };
+        })
+    }
+    /// What was drawn since `id` came from `key()` moves as one: other words in it swap in place,
+    /// wherever it is on its way.
+    pub fn group(&mut self, id: usize, [x, y, w, h]: [u32; 4]) -> Result<()> {
+        let n = self.gather(id, [x, y, w, h])?;
         self.put(id, x, y, n);
-        self.hits.push(Hit {
-            id,
-            r: [x, y, w, h],
-            act,
-        });
         Ok(())
     }
     pub fn image(&mut self, [x, y, w, h]: [u32; 4], pw: u32, ph: u32, bgra: Vec<u8>) -> Result<()> {
@@ -883,9 +1404,9 @@ impl<'a> Canvas<'a> {
         Ok(())
     }
 
-    /// The glass card of `w` x `h` with a soft shadow; `top` is empty room above it (a panel
-    /// shrinking towards the bottom of the screen keeps its old height for the animation).
-    pub fn finish(mut self, w: u32, full: u32, radius: f32, top: u32) -> Result<Frame> {
+    /// The glass card of `w` x `h` with a soft shadow, at the bottom of a window `room` high
+    /// (0: just the card's own room).
+    pub fn finish(mut self, w: u32, full: u32, radius: f32, room: u32) -> Result<Frame> {
         #[cfg(test)]
         let outside = self
             .nodes
@@ -902,26 +1423,18 @@ impl<'a> Canvas<'a> {
         } else {
             full
         };
+        let top = room.saturating_sub(h + 2 * OUTER);
         let (tw, th) = (w + 2 * OUTER, h + 2 * OUTER + top);
         let (cx, cy) = (OUTER, OUTER + top);
         let mut nodes = Vec::new();
-        for (i, spread) in [8u32, 5, 2].into_iter().enumerate() {
-            let s = spread.min(OUTER);
-            nodes.push((
-                cx - s,
-                cy + 2 - s.min(cy + 2),
-                Node::leaf(
-                    w + 2 * s,
-                    (h + 2 * s).min(th - (cy + 2 - s.min(cy + 2))),
-                    Paint::Rect {
-                        argb: 0x07000000 + i as u32 * 0x05000000,
-                        radius: radius + s as f32,
-                        border: None,
-                    },
-                )?
-                .keyed(2 + i),
-            ));
-        }
+        // Keyed among the card's own keys: rows count up past glass-ui's.
+        nodes.push((
+            cx - glass_ui::SHADOW_REACH,
+            cy - glass_ui::SHADOW_REACH + glass_ui::SHADOW_DROP,
+            Node::shadow(w, h, radius)?
+                .continuous(self.t.material.is_some_and(|m| m.squircle))
+                .keyed(SHADE),
+        ));
         let plate = Node::leaf(
             w,
             h,
@@ -932,7 +1445,7 @@ impl<'a> Canvas<'a> {
             },
         )?;
         let plate = if let Some(style) = self.t.material {
-            plate.material(style).menu_tint()
+            plate.material(style)
         } else {
             plate
         };
@@ -953,14 +1466,24 @@ impl<'a> Canvas<'a> {
             let content = Node::leaf(w, full - self.head, Paint::Empty)?
                 .with_children(band)?
                 .keyed(rows);
+            let leaving = |n: Node| match self.page_out {
+                Some(_) => n.leaving(BAND_OUT),
+                None => n,
+            };
             body.push((
                 cx,
                 cy + self.head,
-                content.viewport(h - self.head)?.keyed(vp),
+                leaving(content.viewport(h - self.head)?.keyed(vp)),
             ));
             // Soft edges: rows fade out under the header and towards the bottom.
-            body.push((cx, cy + self.head, fade(w, self.t.bg, true)?.keyed(vp + 2)));
-            body.push((cx, cy + h - FADE, fade(w, self.t.bg, false)?.keyed(vp + 3)));
+            // Between the plate's round corners: a strip that reached the edge stuck out square.
+            let inset = radius.ceil() as u32;
+            for (i, y) in [(0, cy + self.head), (1, cy + h - FADE)] {
+                let edge = fade(w - 2 * inset, self.t, i == 0)?.keyed(vp + EDGE + i);
+                let edge = Node::leaf(w - 2 * inset, FADE, Paint::Empty)?
+                    .with_children(vec![(0, 0, edge)])?;
+                body.push((cx + inset, y, leaving(edge.keyed(vp + 2 + i))));
+            }
             scroll = Some((cy + self.head, vp, rows));
         }
         nodes.push((
@@ -987,6 +1510,7 @@ impl<'a> Canvas<'a> {
             tree,
             hits,
             card: [cx, cy, w, h],
+            head: self.head,
             pulse: self.pulse,
             hovers: self.hovers,
             probed: self.probed.into_inner(),
@@ -1004,10 +1528,42 @@ impl<'a> Canvas<'a> {
 const SCROLL: usize = 2_000_000;
 /// The soft edge of a scrolling band, and the room rows keep from it at rest.
 pub const FADE: u32 = 12;
+/// A strip's picture, inside the node that enters and leaves with the page.
+const EDGE: usize = 4;
+/// Each soft edge shows only while rows go on past it, on the compositor: at rest at the top
+/// there is no line under the header.
+pub fn scroll_edges(host: &glass_ui::Host, scroll: Option<(u32, usize, usize)>) -> Result<()> {
+    use windows_core::h;
+    let Some((_, vp, rows)) = scroll else {
+        return Ok(());
+    };
+    let content = host.layer(rows)?;
+    let limit = (content.Size()?.Y - host.layer(vp)?.Size()?.Y).max(0.);
+    for (i, past) in [
+        (0, h!("Clamp(-rows.Offset.Y / reach, 0, 1)")),
+        (1, h!("Clamp((limit + rows.Offset.Y) / reach, 0, 1)")),
+    ] {
+        let edge = host.layer(vp + EDGE + i)?;
+        let show = edge
+            .Compositor()?
+            .CreateExpressionAnimationWithExpression(past)?;
+        show.SetReferenceParameter(h!("rows"), content)?;
+        show.SetScalarParameter(h!("reach"), FADE as f32 * host.scale())?;
+        show.SetScalarParameter(h!("limit"), limit)?;
+        edge.StartAnimation(h!("Opacity"), &show)?;
+    }
+    Ok(())
+}
 /// A strip of the plate's colour fading to clear (`down`: from the top edge), stretched to `w`.
-fn fade(w: u32, bg: u32, down: bool) -> Result<Node> {
+/// On glass no stronger than the plate's own tint: more is a dark band over a light window.
+fn fade(w: u32, t: Theme, down: bool) -> Result<Node> {
+    let bg = t.bg;
     let n = 2 * FADE;
-    let a = (bg >> 24) as f32 / 255.;
+    let a = if t.material.is_some() {
+        f32::from(glass_ui::plate_alpha(glass(), false)) / 255.
+    } else {
+        1.
+    };
     let bgra: Vec<u8> = (0..n)
         .flat_map(|i| {
             let t = (i as f32 + 0.5) / n as f32;

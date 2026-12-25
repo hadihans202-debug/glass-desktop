@@ -104,8 +104,8 @@ impl Advice {
         });
         Self::from_store(store, preview)
     }
-    fn from_store(store: core::State, preview: bool) -> Self {
-        let mut cloud = ::ai::Ai::live();
+    fn from_store(mut store: core::State, preview: bool) -> Self {
+        let mut cloud = ::ai::Ai::live(glass_sys::app_names::known);
         if let Some(u) = store.get("ai.usage").and_then(usage_parse) {
             cloud.restore(&u);
         }
@@ -121,6 +121,13 @@ impl Advice {
             .split(',')
             .filter_map(Feature::from_id)
             .collect();
+        // The list of what the owner switched off is lost: send nothing rather than guess.
+        if store.problem().is_some() {
+            s.off = adv::FEATURES.to_vec();
+            // Saved, so the next start (a clean file by then) keeps them off.
+            let off: Vec<&str> = s.off.iter().map(|f| f.id()).collect();
+            store.set("ai.off", off.join(","));
+        }
         s.cap = store
             .get("ai.cap")
             .and_then(|c| c.parse().ok())
@@ -214,6 +221,7 @@ impl App<'_> {
         if let Some(b) = self.advice.boot.take() {
             self.model.advice = b;
         }
+        self.model.settings_problem = self.more.store.problem().or(self.advice.store.problem());
         self.advice_usage();
     }
 
@@ -460,13 +468,12 @@ impl App<'_> {
                 }
             }
         }
-        // Wi-Fi every minute, on a thread (netsh), while the explainer is on.
-        if self.model.advice.settings.on(Feature::Wifi)
-            && self
-                .advice
-                .wifi_at
-                .is_none_or(|t| now - t >= Duration::from_secs(60))
-        {
+        // Wi-Fi every minute, on a thread, while the explainer is on.
+        if wifi_due(
+            self.model.advice.settings.on(Feature::Wifi),
+            self.in_game(),
+            self.advice.wifi_at.map(|t| now - t),
+        ) {
             self.advice.wifi_at = Some(now);
             let (tx, wake) = (self.advice.tx.clone(), self.wake);
             std::thread::spawn(move || {
@@ -515,7 +522,10 @@ impl App<'_> {
         if self.advice.running.is_some() || self.advice.queue.is_empty() {
             return;
         }
-        let f = self.advice.queue.remove(0);
+        let Some(i) = next_ask(&self.advice.queue, self.in_game()) else {
+            return;
+        };
+        let f = self.advice.queue.remove(i);
         if !self.model.advice.settings.on(f) {
             return;
         }
@@ -602,7 +612,7 @@ impl App<'_> {
     }
 
     /// Saves today's counts and cool-downs (a busy lock: next time).
-    fn advice_usage(&mut self) {
+    pub(super) fn advice_usage(&mut self) {
         let Ok(c) = self.advice.cloud.inner.try_lock() else {
             return;
         };
@@ -646,6 +656,7 @@ impl App<'_> {
         for it in a.items {
             if let Some((act, undo)) =
                 adv::automatic_action(&settings, &self.advice.learn, f, &it, day, facts)
+                && !(waits_for_game(f, &act) && self.in_game())
             {
                 let id = self.advice_id();
                 let done = AutoDone {
@@ -936,6 +947,36 @@ fn gather(f: &mut Facts, feature: Feature, per_day: Option<i64>) {
     }
 }
 
+/// Fully auto leaves these for after the game: the screen blanks on a refresh change, and a
+/// mode's keys would reach the game (Game prep's own mode change is meant for it). Cleanup and
+/// file moves would compete with the game for the disk.
+fn waits_for_game(f: Feature, a: &A) -> bool {
+    match a {
+        A::Refresh(_) | A::Gpu { .. } | A::CleanTemp | A::Move(_) => true,
+        A::Mode(_) => f != Feature::Game,
+        _ => false,
+    }
+}
+
+#[test]
+fn fully_auto_leaves_cleanup_and_file_moves_for_after_a_game() {
+    for a in [A::CleanTemp, A::Move(Default::default())] {
+        assert!(waits_for_game(Feature::Game, &a), "{a:?}");
+    }
+}
+
+/// Which queued ask may start now: in a game only Game prep and the owner's own question.
+fn next_ask(queue: &[Feature], in_game: bool) -> Option<usize> {
+    queue
+        .iter()
+        .position(|f| !in_game || matches!(f, Feature::Game | Feature::Ask))
+}
+
+/// The minute check of the Wi-Fi's name is due.
+fn wifi_due(on: bool, in_game: bool, since: Option<Duration>) -> bool {
+    on && !in_game && since.is_none_or(|t| t >= Duration::from_secs(60))
+}
+
 /// Performs one action off the UI thread; false when it didn't take.
 fn exec(a: &A, cmd: &mpsc::Sender<Cmd>, gate: Gate, tapped: bool) -> bool {
     let core_step = |p: planner::Action| {
@@ -1005,6 +1046,27 @@ mod tests {
         );
     }
     #[test]
+    fn advisor_unreadable_settings_keep_every_feature_off() {
+        let dir = std::env::temp_dir().join(format!("modepicker-aitxt-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ai.txt")).expect("a folder cannot be read");
+        let a = Advice::from_store(core::State::open_file(&dir, "ai.txt", false), true);
+        let s = a.boot.expect("board").settings;
+        assert!(adv::FEATURES.into_iter().all(|f| !s.on(f)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn advisor_damaged_settings_keep_every_feature_off_after_restart() {
+        let dir = std::env::temp_dir().join(format!("modepicker-aizero-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("ai.txt"), [0u8; 64]).expect("zeros");
+        for start in 0..2 {
+            let a = Advice::from_store(core::State::open_file(&dir, "ai.txt", false), true);
+            let s = a.boot.expect("board").settings;
+            assert!(adv::FEATURES.into_iter().all(|f| !s.on(f)), "{start}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn advisor_cap_changes_while_worker_holds_lock() {
         let a = Advice::from_store(core::State::memory(), true);
         let active = a.cloud.lock().expect("worker");
@@ -1026,6 +1088,53 @@ mod tests {
         assert_eq!(a.queue, vec![Feature::Drive]);
         assert!(flag.load(Relaxed));
         assert!(!board.asking);
+    }
+    #[test]
+    fn in_a_game_only_game_and_ask_start_and_wifi_waits() {
+        use Feature::{Ask, Drive, Game, Plan};
+        assert_eq!(next_ask(&[Plan, Drive, Game], true), Some(2));
+        assert_eq!(next_ask(&[Plan, Ask], true), Some(1));
+        assert_eq!(next_ask(&[Plan, Drive], true), None);
+        assert_eq!(next_ask(&[Plan], false), Some(0));
+        assert_eq!(next_ask(&[], false), None);
+        assert!(!wifi_due(true, true, None));
+        assert!(wifi_due(true, false, None));
+        assert!(!wifi_due(true, false, Some(Duration::from_secs(5))));
+    }
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn fully_auto_leaves_the_screen_and_mode_alone_in_a_game() {
+        let ui = glass_ui::Ui::new_proof().unwrap();
+        let mut app = super::super::tests::closing_home(&ui);
+        app.panel = None;
+        app.advice = Advice::from_store(core::State::memory(), true);
+        app.model.advice = Board::default();
+        app.model.advice.settings.mode = Mode::Auto;
+        let day = today();
+        app.advice.learn.since = Some(day - adv::LEARN_DAYS);
+        for kind in [adv::Kind::Refresh, adv::Kind::Mode] {
+            (0..3).for_each(|_| app.advice.learn.vote(kind, day, true));
+        }
+        app.model.status.game = true;
+        let item = |title: &str, action| adv::Item {
+            title: title.into(),
+            why: String::new(),
+            action: Some(action),
+        };
+        let answer = adv::Advice {
+            feature: Feature::Battery,
+            say: None,
+            items: vec![item("60 Hz", A::Refresh(60)), item("Silent", A::Mode(2))],
+            by: None,
+        };
+        let facts = Facts {
+            hz: 120,
+            slot: 0,
+            ..Facts::default()
+        };
+        app.advice_answer(Feature::Battery, Some(answer), &facts)
+            .unwrap();
+        assert_eq!(app.model.advice.waiting.len(), 2, "ran during the game");
     }
     /// The owner's notes and snippets never reach an advisor's facts or any prompt.
     #[test]

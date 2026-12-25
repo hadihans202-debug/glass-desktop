@@ -1,6 +1,6 @@
 //! The planner (V1 `ModePicker` plan flow + `Gemini.Validate`): what is running and how the
 //! laptop is set goes in; a list of steps comes out. Nothing changes until `apply` runs them.
-use super::ai::{Problem, clean_text};
+use super::ai::{Problem, plain_text};
 use super::{DOT, Hog, Machine, RunMode};
 use serde_json::Value;
 use std::time::Duration;
@@ -114,7 +114,7 @@ pub fn validate(json: &str, ok: &Allowed) -> Option<Answer> {
         }
     }
     if let Some(why) = root.get("why").and_then(Value::as_object) {
-        let w = |k| why.get(k).and_then(|v| clean_text(v, 110));
+        let w = |k| why.get(k).and_then(|v| plain_text(v, 110));
         a.why = Why {
             power: w("power"),
             gpu: w("gpu"),

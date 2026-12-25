@@ -147,6 +147,17 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                 )
             })
             .collect();
+        let (bw, bh) = ui::BANNER_TILE;
+        let banners: Vec<Bitmap> = (0..8)
+            .map(|i| {
+                art::cover(
+                    i + 3,
+                    (bw as f32 * scale) as u32,
+                    (bh as f32 * scale) as u32,
+                    12. * scale,
+                )
+            })
+            .collect();
         for bright in [true, false] {
             let wall = art::wallpaper(
                 bright,
@@ -170,10 +181,15 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                 filter: Filter::All,
                 now: NOW,
                 cover: &cover,
+                loading: &|_| false,
+                looking: false,
                 play: &|i| i == 2,
                 rows: 0..usize::MAX,
                 recent: &crate::model::recent(&all),
                 banner: hero.as_ref(),
+                problem: "",
+                query: "",
+                flying: None,
             };
             let first = visible
                 .iter()
@@ -187,7 +203,45 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                 ("grid-scrolled", None),
                 (
                     "cover-chooser",
-                    Some(ui::covers(&ui, &t, &first.name, &options, 1)?),
+                    Some(ui::covers(
+                        &ui,
+                        &t,
+                        &first.name,
+                        &options,
+                        1,
+                        false,
+                        ("", ""),
+                        "",
+                    )?),
+                ),
+                (
+                    "banner-chooser",
+                    Some(ui::covers(
+                        &ui,
+                        &t,
+                        &first.name,
+                        &banners,
+                        1,
+                        true,
+                        ("", ""),
+                        "",
+                    )?),
+                ),
+                (
+                    "banner-chooser-empty",
+                    Some(ui::covers(
+                        &ui,
+                        &t,
+                        &first.name,
+                        &[],
+                        0,
+                        true,
+                        (
+                            "No SteamGridDB key is set.",
+                            "Add one in Games settings, or choose a file.",
+                        ),
+                        "",
+                    )?),
                 ),
                 (
                     "add-game",
@@ -198,7 +252,8 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                             fields: ["Paper Comets", r"D:\Games\Paper Comets\PaperComets.exe", ""],
                             focus: Some(2),
                             cover: options.get(2),
-                            found: 6,
+                            chosen: None,
+                            editing: false,
                             error: "",
                         },
                     )?),
@@ -239,6 +294,8 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                             plans: &plans,
                             plan: Some(0),
                             now: NOW,
+                            flown: false,
+                            moments: None,
                         },
                     )?),
                 ),
@@ -257,6 +314,34 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                     &format!("{name}-{tone}-{percent}"),
                     percent,
                     scrolled,
+                )?);
+            }
+            let found: Vec<&Title> = visible.iter().copied().take(3).collect();
+            for (name, query, titles) in [
+                ("search", "a few letters", &found[..]),
+                (
+                    "search-empty",
+                    "a long search shows the letters typed last",
+                    &[],
+                ),
+            ] {
+                let grid = Grid {
+                    titles,
+                    query,
+                    rows: 0..usize::MAX,
+                    banner: None,
+                    flying: None,
+                    ..grid
+                };
+                saved.push(save(
+                    &ui,
+                    &wall,
+                    ui::window(&ui, &t, &grid, None)?.0,
+                    48,
+                    dir,
+                    &format!("{name}-{tone}-{percent}"),
+                    percent,
+                    0.,
                 )?);
             }
             let small = art::wallpaper(bright, (456. * scale) as u32, (232. * scale) as u32);
@@ -330,6 +415,18 @@ fn save(
     Ok(format!("{name}.png (flat)"))
 }
 
+/// Made-up captures for a game's page: no file behind them.
+pub fn moments(now: u64, scale: f32) -> Vec<crate::moments::Moment> {
+    let [w, h] = ui::MOMENT_SIZE.map(|v| (v as f32 * scale).round() as u32);
+    (0..crate::moments::MOST)
+        .map(|i| crate::moments::Moment {
+            path: Default::default(),
+            at: now - 90_000 * i as u64,
+            clip: i % 3 == 1,
+            thumb: art::cover(i, w, h, 8. * scale),
+        })
+        .collect()
+}
 /// Every text node fits untrimmed on one line and every child fits its parent; the
 /// scrolling viewport is the one parent allowed to be shorter than its content.
 pub fn check(n: &Node, path: &str) -> Option<String> {
@@ -351,29 +448,12 @@ pub fn check(n: &Node, path: &str) -> Option<String> {
     None
 }
 
-/// Bright or dark diagonal stripes: refraction and blur show as bent or soft edges.
+/// The shared proof stripes, as a cover-sized bitmap.
 fn stripes(bright: bool, width: u32, height: u32) -> Bitmap {
-    let colours: [[u8; 3]; 4] = if bright {
-        [
-            [255, 214, 92],
-            [92, 190, 255],
-            [255, 120, 160],
-            [250, 250, 250],
-        ]
-    } else {
-        [[40, 60, 150], [150, 40, 110], [20, 120, 120], [12, 14, 24]]
-    };
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let [r, g, b] = colours[((x + y) / 22 % 4) as usize];
-            bgra.extend([b, g, r, 255]);
-        }
-    }
     Bitmap {
         width,
         height,
-        bgra: bgra.into(),
+        bgra: glass_ui::diagnostics::stripes(bright, width, height).into(),
     }
 }
 /// The glass level sheet: Dock, Apps, Games and a bar pill at levels 0, 50 and 100 and as
@@ -384,8 +464,6 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
     use glass_ui::{Input, Kind, Material, diagnostics as dx};
     std::fs::create_dir_all(dir)?;
     let ui = Ui::new_proof()?;
-    // The owner's Control Center Glass slider (glass_tint=0).
-    tint::set(0);
     let all = sorted(titles(), Sort::Recent);
     let covers = covers(&all, 1.);
     let hero = crate::covers::banner("fixture:3", 1.);
@@ -424,7 +502,6 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
                     },
                 )?
                 .keyed(900)
-                .readable_tint()
                 .material(Material::default())
                 .with_children(icons)?
             }
@@ -444,7 +521,6 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
                         squircle: true,
                         active: true,
                     })
-                    .readable_tint()
                     .with_children(tiles)?
             }
             Surface::Games => {
@@ -457,10 +533,15 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
                     filter: Filter::All,
                     now: NOW,
                     cover: &cover,
+                    loading: &|_| false,
+                    looking: false,
                     play: &|_| false,
                     rows: 0..usize::MAX,
                     recent: &recent,
                     banner: hero.as_ref(),
+                    problem: "",
+                    query: "",
+                    flying: None,
                 };
                 ui::window(&ui, t, &grid, None)?.0
             }
@@ -485,37 +566,13 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
         })
     };
     let surfaces = [Surface::Dock, Surface::Apps, Surface::Games, Surface::Bar];
-    if std::env::var_os("GLASS_PROOF_LENS").is_some() {
-        let mut saved = Vec::new();
-        for bright in [true, false] {
-            let wall = stripes(bright, ui::W + 96, ui::H + 96);
-            let t = Theme::new(art::tone(&wall), 0, false);
-            for surface in [Surface::Apps, Surface::Games] {
-                tint::draw_as(Some(surface));
-                tint::set_glass_level(None, Some(0));
-                let name = format!("{surface:?}-{}", if bright { "light" } else { "dark" });
-                saved.push(save(
-                    &ui,
-                    &wall,
-                    tree(surface, &t)?,
-                    48,
-                    dir,
-                    &name,
-                    200,
-                    0.,
-                )?);
-            }
-        }
-        tint::draw_as(None);
-        return Ok(saved);
-    }
     let mut saved = vec![];
     for bright in [true, false] {
         let wall = stripes(bright, ui::W + 96, ui::H + 96);
         let t = Theme::new(art::tone(&wall), 0, false);
         let tone = if bright { "light" } else { "dark" };
         for level in [None, Some(0u8), Some(50), Some(100)] {
-            tint::set_glass_level(None, Some(level.unwrap_or(0)));
+            tint::force_liquid(Some(100 - level.unwrap_or(0)));
             for surface in surfaces {
                 tint::draw_as(level.map(|_| surface));
                 let name = format!(
@@ -540,7 +597,7 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
     let wall = stripes(true, 620, 174);
     let t = Theme::new(art::tone(&wall), 0, false);
     tint::draw_as(Some(Surface::Dock));
-    tint::set_glass_level(None, Some(0));
+    tint::force_liquid(Some(100));
     let mut host = ui.host(
         Kind::Bar,
         &scene(&wall, tree(Surface::Dock, &t)?, 48)?,
@@ -552,7 +609,7 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
         (100, "dock-live-0-to-100"),
         (50, "dock-live-100-to-50"),
     ] {
-        tint::set_glass_level(None, Some(level));
+        tint::force_liquid(Some(100 - level));
         host.set_tree(scene(&wall, tree(Surface::Dock, &t)?, 48)?)?;
         let path = dir.join(format!("{name}.png"));
         let end = std::time::Instant::now() + std::time::Duration::from_millis(400);
@@ -580,7 +637,7 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
         .enumerate()
     {
         tint::draw_as(level.map(|_| Surface::Dock));
-        tint::set_glass_level(None, Some(level.unwrap_or(0)));
+        tint::force_liquid(Some(100 - level.unwrap_or(0)));
         let before = glass_sys::gpu_bytes(&adapter)?.0;
         let dock = scene(&wall, tree(Surface::Dock, &t)?, 48)?;
         let hosts = (0..8)
@@ -603,6 +660,7 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
         );
     }
     tint::draw_as(None);
+    tint::force_liquid(None);
     std::fs::write(dir.join("gpu.txt"), &gpu)?;
     saved.push(gpu);
     Ok(saved)
@@ -615,4 +673,43 @@ fn glass_level_pictures() {
     for name in glass_levels(&dir).expect("glass level pictures") {
         println!("{name}");
     }
+}
+#[test]
+#[ignore = "hidden renders: GLASS_LENS_PICTURES=<folder>"]
+fn lens_pictures() -> Result<()> {
+    use glass_sys::tint;
+    let ui = Ui::new_proof()?;
+    let all = sorted(titles(), Sort::Recent);
+    let covers = covers(&all, 2.);
+    let hero = crate::covers::banner("fixture:3", 2.);
+    let visible = shown(&all, Filter::All, false);
+    let recent = crate::model::recent(&all);
+    let cover = |g: &Title| covers.get(&g.key);
+    let saved = glass_ui::diagnostics::lens_pictures(&ui, "games", |bright| {
+        tint::draw_as(Some(tint::Surface::Games));
+        let t = Theme::new(art::tone(&stripes(bright, ui::W, ui::H)), 0, false);
+        let grid = Grid {
+            compact: false,
+            pinned: "",
+            titles: &visible,
+            counts: [visible.len(), 4, 1],
+            sort: Sort::Recent,
+            filter: Filter::All,
+            now: NOW,
+            cover: &cover,
+            loading: &|_| false,
+            looking: false,
+            play: &|_| false,
+            rows: 0..usize::MAX,
+            recent: &recent,
+            banner: hero.as_ref(),
+            problem: "",
+            query: "",
+            flying: None,
+        };
+        Ok::<_, Box<dyn std::error::Error>>(ui::window(&ui, &t, &grid, None)?.0)
+    })?;
+    tint::draw_as(None);
+    saved.iter().for_each(|name| println!("{name}"));
+    Ok(())
 }

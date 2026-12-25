@@ -105,23 +105,46 @@ pub(crate) fn after_close(job: impl FnOnce() + Send + 'static) {
         job()
     })
 }
-/// The Glass slider: every glass surface follows at once; saved once it rests (V1: 600 ms).
-pub(crate) fn tint(level: u8) {
-    glass_sys::tint::set(level);
+/// The Liquid Glass slider: every surface in every Glass process follows at once; saved once
+/// it rests (V1: 600 ms).
+pub(crate) fn liquid(g: u8) {
+    glass_sys::tint::live(g);
     static SAVE: Mutex<Option<mpsc::Sender<u8>>> = Mutex::new(None);
     let Ok(mut tx) = SAVE.lock() else { return };
-    if tx.as_ref().is_some_and(|t| t.send(level).is_ok()) {
+    if tx.as_ref().is_some_and(|t| t.send(g).is_ok()) {
         return;
     }
     let (t, rx) = mpsc::channel();
-    let _ = t.send(level);
+    let _ = t.send(g);
     *tx = Some(t);
     run("cc-tint", move || {
-        while let Ok(mut v) = rx.recv() {
-            while let Ok(next) = rx.recv_timeout(Duration::from_millis(600)) {
-                v = next
-            }
-            save("glass_tint", &format!("{:.2}", f32::from(v) / 100.));
+        rest(rx, Duration::from_millis(600), save)
+    });
+}
+/// Saves the last value once no newer one came for `wait`.
+fn rest(rx: mpsc::Receiver<u8>, wait: Duration, save: impl Fn(&str, &str) -> bool) {
+    while let Ok(mut v) = rx.recv() {
+        while let Ok(next) = rx.recv_timeout(wait) {
+            v = next
         }
-    })
+        // This process writes it: its next look at the file takes nothing back.
+        glass_sys::tint::writing(v);
+        save("glass_liquid", &v.to_string());
+    }
+}
+#[test]
+fn a_drag_is_saved_once_it_rests_even_when_the_panel_closed() {
+    let (tx, rx) = mpsc::channel();
+    for v in [10, 55, 30] {
+        let _ = tx.send(v);
+    }
+    drop(tx);
+    let saved = Mutex::new(vec![]);
+    rest(rx, Duration::from_millis(20), |k, v| {
+        saved.lock().is_ok_and(|mut s| {
+            s.push(format!("{k}={v}"));
+            false
+        })
+    });
+    assert_eq!(saved.into_inner().unwrap_or_default(), ["glass_liquid=30"]);
 }

@@ -76,7 +76,11 @@ struct Scene {
     pose: Pose,
     last: Instant,
     live: bool,
+    /// Its page left: it stands still in the page's own fade.
+    left: Option<Instant>,
 }
+/// Longer than a page takes to leave.
+const LEAVES: std::time::Duration = std::time::Duration::from_millis(500);
 thread_local! {static SCENE:RefCell<Option<Scene>>=const{RefCell::new(None)};}
 pub(super) fn release() {
     SCENE.set(None)
@@ -108,14 +112,28 @@ pub(super) fn tick() {
     });
 }
 pub(super) fn loops(host: &Host, frame: &Frame, live: bool) {
+    super::pictures::apply(host, frame);
     let Some(mark) = frame.marks.art else {
-        return release();
+        // Dropping it takes the picture away at once: it fades with its page first, and goes
+        // with a later redraw.
+        SCENE.with_borrow_mut(|slot| {
+            if let Some(s) = slot.as_mut() {
+                s.live = false;
+                if s.left.get_or_insert_with(Instant::now).elapsed() > LEAVES {
+                    *slot = None;
+                }
+            }
+        });
+        return;
     };
     let goal = target(mark);
     SCENE.with_borrow_mut(|slot| {
         if let Some(s) = slot.as_mut().filter(|s| s.gpu.attached(host, KEY)) {
             s.pose.goal = goal;
             s.live = live;
+            if s.left.take().is_some() {
+                s.last = Instant::now();
+            }
             if !live {
                 s.pose = Pose::new(goal);
                 if s.gpu.draw(&goal).is_err() {
@@ -133,6 +151,7 @@ pub(super) fn loops(host: &Host, frame: &Frame, live: bool) {
                 pose: Pose::new(goal),
                 last: Instant::now(),
                 live,
+                left: None,
             });
         }
     });
@@ -140,8 +159,9 @@ pub(super) fn loops(host: &Host, frame: &Frame, live: bool) {
 
 // Darken the text side and leave the animated tint visible behind the sculpture.
 // A theme change swaps the mask. Plan changes animate the underlying solid fill.
-pub(super) fn falloff(w: u32, h: u32, light: bool) -> windows::core::Result<Node> {
+pub(super) fn falloff(w: u32, h: u32, t: super::look::Theme) -> windows::core::Result<Node> {
     use std::sync::{Arc, OnceLock};
+    let light = t.light;
     static MASKS: [OnceLock<Arc<[u8]>>; 2] = [OnceLock::new(), OnceLock::new()];
     let bgra = MASKS[light as usize].get_or_init(|| {
         let mut data = Vec::with_capacity(98 * 40 * 4);
@@ -163,13 +183,23 @@ pub(super) fn falloff(w: u32, h: u32, light: bool) -> windows::core::Result<Node
         }
         data.into()
     });
+    // On glass the shade thins like a card: the words' own halo takes over.
+    let peak = if light { 106 } else { 173 };
+    let shown = super::look::thin(peak << 24) >> 24;
+    let bgra = if t.material.is_none() || shown == peak {
+        bgra.clone()
+    } else {
+        bgra.iter()
+            .map(|b| (u32::from(*b) * shown / peak) as u8)
+            .collect()
+    };
     Node::leaf(
         w,
         h,
         Paint::Image {
             width: 98,
             height: 40,
-            bgra: bgra.clone(),
+            bgra,
         },
     )
 }

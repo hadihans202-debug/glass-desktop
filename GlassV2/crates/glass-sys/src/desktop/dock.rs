@@ -1,10 +1,15 @@
 //! Dock worker state. No titles, paths or IDs are written to disk.
 use super::*;
+mod drop;
 mod genie;
 pub mod jump;
 pub mod shell;
 mod trash;
-pub use genie::{Flight, recover_animation};
+pub use drop::{Carries, Carry, Tile, open_in, openers_of};
+pub use genie::{
+    Flight, MinimiseWatch, glass_flies, recover_animation, remember_front, take_minimised,
+    windows_animates,
+};
 pub use trash::*;
 
 use std::{
@@ -172,7 +177,7 @@ impl AppWindow {
                 if !std::path::Path::new(file).is_file() {
                     return None;
                 }
-                crate::pilot_data::icon(file).ok()
+                shell::icon(file).or_else(|| crate::pilot_data::icon(file).ok())
             })
             .or_else(|| {
                 if !matches_pid(hwnd, self.pid) {
@@ -213,6 +218,10 @@ fn matches_pid(hwnd: HWND, pid: u32) -> bool {
     let mut current = 0;
     // SAFETY: writable PID. Stale handles are rejected.
     unsafe { pid != 0 && GetWindowThreadProcessId(hwnd, Some(&mut current)) != 0 && current == pid }
+}
+/// Some app has a window on screen (not minimized).
+pub(crate) fn any_open_window() -> bool {
+    windows().is_ok_and(|all| all.iter().any(|w| !w.minimized && eligible(w.hwnd)))
 }
 fn eligible(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
@@ -285,8 +294,37 @@ fn installed_profile_check() -> Result<()> {
 #[derive(Default)]
 pub struct Tracker {
     seen: HashMap<isize, (Instant, AppWindow)>,
+    /// What the last full read saw; `None` while the next one may read more of the same windows.
+    last: Option<Vec<Sight>>,
+}
+/// All a slot takes from a window without opening its process: handle, process, minimised, front.
+type Sight = (isize, u32, bool, bool);
+/// An app may name its window (its taskbar id) a moment after it shows, with no event.
+const SETTLED: Duration = Duration::from_secs(4);
+/// The windows that can have a place in the Dock, front to back.
+fn listed(include_self: bool) -> Result<Vec<Window>> {
+    let mut all = windows()?;
+    all.retain(|w| include_self == (w.pid == std::process::id()) && eligible(w.hwnd));
+    Ok(all)
+}
+fn sights(all: &[Window]) -> Vec<Sight> {
+    // SAFETY: borrowed foreground HWND used only for comparison.
+    let fg = unsafe { GetForegroundWindow() };
+    (all.iter())
+        .map(|w| (w.hwnd.0 as isize, w.pid, w.minimized, w.hwnd == fg))
+        .collect()
 }
 impl Tracker {
+    /// The cheap look before `snapshot`: the same windows in the same order and state as at the
+    /// last one, the same one in front, and every app put away in the tray still there.
+    pub fn unchanged(&self) -> bool {
+        let Some(last) = &self.last else { return false };
+        // SAFETY: read-only visibility query on the last known handle.
+        let away = |id: isize| unsafe { !IsWindowVisible(HWND(id as _)).as_bool() };
+        (self.seen.iter())
+            .all(|(&id, (_, app))| !app.tucked || (matches_pid(HWND(id as _), app.pid) && away(id)))
+            && listed(false).is_ok_and(|now| sights(&now) == *last)
+    }
     /// Call on a COM worker after WindowEvents changes, never per animation frame.
     pub fn snapshot(&mut self) -> Result<Vec<Group>> {
         self.scan(false).map(groups)
@@ -297,12 +335,10 @@ impl Tracker {
         let mut visible = std::collections::HashSet::new();
         let mut hidden = Vec::new();
         let now = Instant::now();
-        // SAFETY: borrowed foreground HWND used only for comparison.
-        let fg = unsafe { GetForegroundWindow() };
-        for w in windows()? {
-            if (include_self != (w.pid == std::process::id())) || !eligible(w.hwnd) {
-                continue;
-            }
+        self.last = None;
+        let all = listed(include_self)?;
+        let sights = sights(&all);
+        for (w, &(.., foreground)) in all.into_iter().zip(&sights) {
             let Some(path) = paths
                 .entry(w.pid)
                 .or_insert_with(|| process_file(w.pid).ok())
@@ -316,7 +352,7 @@ impl Tracker {
                 path: path.clone(),
                 aumid: app_id(w.hwnd),
                 minimized: w.minimized,
-                foreground: fg == w.hwnd,
+                foreground,
                 tucked: false,
             };
             if !matches_pid(w.hwnd, w.pid) {
@@ -336,7 +372,7 @@ impl Tracker {
             }
             let hwnd = HWND(id as _);
 
-            if (!app.tucked && now.duration_since(*start) < Duration::from_secs(4))
+            if (!app.tucked && now.duration_since(*start) < SETTLED)
                 || !matches_pid(hwnd, app.pid)
                 // SAFETY: read-only visibility query on the last known handle.
                 || unsafe { IsWindowVisible(hwnd).as_bool() }
@@ -352,12 +388,51 @@ impl Tracker {
             hidden.push((*start, app.clone()));
             true
         });
+        let settled = |(start, _): &(Instant, AppWindow)| now.duration_since(*start) >= SETTLED;
+        self.last = self.seen.values().all(settled).then_some(sights);
         hidden.sort_by_key(|(time, w)| (std::cmp::Reverse(*time), w.id));
         result.extend(hidden.into_iter().map(|(_, w)| w));
         Ok(result)
     }
 }
 
+/// A window event that changes no slot costs a look at the handles, never another full read.
+#[test]
+fn the_same_windows_are_not_read_again() -> Result<()> {
+    let mut t = Tracker::default();
+    assert!(!t.unchanged(), "nothing read yet");
+    // (the desktop may change between two looks while this runs)
+    let held = (0..20).any(|_| {
+        let _ = t.scan(false);
+        for (start, _) in t.seen.values_mut() {
+            *start = start.checked_sub(SETTLED).unwrap_or(*start);
+        }
+        t.scan(false).is_ok() && t.unchanged()
+    });
+    assert!(held, "the same windows were read again");
+    // A window more, one gone, one minimised, another in front, another order: all differ.
+    let last = t.last.clone().unwrap_or_default();
+    t.last.get_or_insert_default().push((1, 1, false, false));
+    assert!(!t.unchanged());
+    // An app in the tray that ended: no window on the list changes, its dot must still go.
+    let gone = |tucked| AppWindow {
+        id: 1,
+        pid: 1,
+        path: String::new(),
+        aumid: None,
+        minimized: true,
+        foreground: false,
+        tucked,
+    };
+    t.last = Some(last);
+    t.seen.insert(1, (Instant::now(), gone(true)));
+    assert!(!t.unchanged());
+    // A window that just came is read again on the next event: it may only now have its name.
+    let mut young = Tracker::default();
+    young.scan(false)?;
+    assert!(young.seen.is_empty() || !young.unchanged());
+    Ok(())
+}
 /// A sign-in launch can start hidden, before the tracker ever sees the main window.
 pub fn pin_window(path: &str) -> Result<Option<AppWindow>> {
     let pids = image_pids(path)?;
@@ -470,6 +545,15 @@ impl AppWindow {
         }
         Ok(h)
     }
+    /// The window's title for a preview's label: read when asked, never kept or written.
+    pub fn title(&self) -> Option<String> {
+        let h = self.checked().ok()?;
+        let mut buf = [0u16; 256];
+        // SAFETY: reads the stored caption without messaging the window, so a hung app
+        // never stalls the caller.
+        let n = unsafe { InternalGetWindowText(h, &mut buf) };
+        clean_title(&String::from_utf16_lossy(&buf[..n.max(0) as usize]))
+    }
     pub fn hidden(&self) -> Result<bool> {
         let h = self.checked()?;
         // SAFETY: this is a read of a validated borrowed handle.
@@ -519,16 +603,49 @@ static SHELLHOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 pub fn take_flashed() -> Vec<isize> {
     std::mem::take(&mut *FLASHED.lock().unwrap_or_else(|e| e.into_inner()))
 }
-/// Listen for taskbar flashes (FlashWindowEx) once per process; `wake` runs after each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum News {
+    Flash,
+    Gone,
+}
+/// What a shell-hook code means to the Dock.
+fn shell_news(code: usize) -> Option<News> {
+    match code {
+        // HSHELL_FLASH = HSHELL_REDRAW | HSHELL_HIGHBIT.
+        0x8006 => Some(News::Flash),
+        HSHELL_WINDOWDESTROYED => Some(News::Gone),
+        _ => None,
+    }
+}
+const HSHELL_WINDOWDESTROYED: usize = 2;
+/// Listen for taskbar flashes (FlashWindowEx) and windows that go away with their app (one
+/// that is ended sends no window event) once per process; `wake` runs after each.
 pub fn watch_attention(wake: impl Fn() + Send + Sync + 'static) {
     if NOTIFY.set(Box::new(wake)).is_err() {
         return;
     }
     unsafe extern "system" fn hook(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        // HSHELL_FLASH = HSHELL_REDRAW | HSHELL_HIGHBIT.
-        if msg != 0 && msg == SHELLHOOK.load(std::sync::atomic::Ordering::Relaxed) && w.0 == 0x8006
-        {
-            FLASHED.lock().unwrap_or_else(|e| e.into_inner()).push(l.0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let news = if msg != 0 && msg == SHELLHOOK.load(Relaxed) {
+            shell_news(w.0)
+        } else {
+            (msg == WM_TIMER).then_some(News::Gone)
+        };
+        if let Some(news) = news {
+            // SAFETY: a one-shot timer on this thread's own hidden window. The shell tells of a
+            // window just before it is gone, so the Dock looks once more after it.
+            unsafe {
+                if news == News::Flash {
+                    FLASHED.lock().unwrap_or_else(|e| e.into_inner()).push(l.0);
+                } else {
+                    super::CHANGES.fetch_add(1, Relaxed);
+                    if msg == WM_TIMER {
+                        let _ = KillTimer(Some(h), 1);
+                    } else {
+                        SetTimer(Some(h), 1, 150, None);
+                    }
+                }
+            }
             if let Some(wake) = NOTIFY.get() {
                 wake()
             }
@@ -537,7 +654,7 @@ pub fn watch_attention(wake: impl Fn() + Send + Sync + 'static) {
         // SAFETY: default handling for this thread's own hidden window.
         unsafe { DefWindowProcW(h, msg, w, l) }
     }
-    std::thread::spawn(|| {
+    crate::named("dock-attention", || {
         // SAFETY: a hidden, never-shown window owned and pumped by this thread only.
         unsafe {
             let class = windows::core::w!("GlassV2DockAttention");
@@ -614,6 +731,10 @@ pub fn launch(pin: &Identity) -> Result<()> {
     }
     Ok(())
 }
+/// Windows lets us minimise or close this process's windows.
+pub fn may_control(pid: u32) -> bool {
+    crate::lyrics_server::script::elevated() == Some(true) || normal_access(pid)
+}
 fn normal_access(pid: u32) -> bool {
     use windows::Win32::{Security::*, System::Threading::*};
     // SAFETY: query-only handles are closed once, including when the token query fails.
@@ -680,6 +801,91 @@ fn short(s: &str) -> String {
     };
     s.replace('&', "&&")
 }
+/// One line, at most 80 chars; None when there is nothing to show.
+fn clean_title(raw: &str) -> Option<String> {
+    let line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        None
+    } else if line.chars().count() > 80 {
+        Some(line.chars().take(79).chain(['…']).collect())
+    } else {
+        Some(line)
+    }
+}
+/// Shows `menu` at `pt` and waits: the picked id, 0 for none. The front goes back after.
+///
+/// # Safety
+/// `menu` is live and `owner` is this thread's own window.
+unsafe fn track(owner: HWND, menu: HMENU, pt: POINT) -> i32 {
+    // SAFETY: the caller's contract; `previous` is checked before it is raised again.
+    unsafe {
+        let previous = GetForegroundWindow();
+        let _ = SetForegroundWindow(owner);
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            owner,
+            None,
+        );
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        if GetForegroundWindow() == owner && previous != owner && IsWindow(Some(previous)).as_bool()
+        {
+            let _ = SetForegroundWindow(previous);
+        }
+        selected.0
+    }
+}
+/// What the Trash tile's right-click menu picked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrashChoice {
+    /// [`open_trash`].
+    Open,
+    /// [`empty_trash`].
+    Empty,
+    /// Show in Dock, by index (as [`Choice::Fixed`]).
+    Fixed(usize),
+}
+fn append_trash(menu: HMENU, shown: [bool; 6]) -> Result<()> {
+    use windows::core::w;
+    // SAFETY: the caller's live popup, before tracking.
+    unsafe {
+        AppendMenuW(menu, MF_STRING, 40, w!("Open"))?;
+        AppendMenuW(menu, MF_STRING, 41, w!("Empty Trash…"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+    }
+    append_actions(menu, None, 0, false, shown)
+}
+fn trash_choice(id: i32) -> Option<TrashChoice> {
+    match id {
+        40 => Some(TrashChoice::Open),
+        41 => Some(TrashChoice::Empty),
+        10..=15 => Some(TrashChoice::Fixed((id - 10) as usize)),
+        _ => None,
+    }
+}
+/// The Trash tile's menu: Open, Empty Trash, then the Dock's list.
+pub fn trash_context(owner: HWND, shown: [bool; 6]) -> Result<Option<TrashChoice>> {
+    // SAFETY: menu lifetime is scoped to the modal call on the owning UI thread.
+    unsafe {
+        let mut pid = 0;
+        if GetWindowThreadProcessId(owner, Some(&mut pid)) == 0 || pid != std::process::id() {
+            return Err(E_INVALIDARG.into());
+        }
+        dark_menus();
+        let menu = CreatePopupMenu()?;
+        let result = (|| {
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt)?;
+            append_trash(menu, shown)?;
+            Ok(trash_choice(track(owner, menu, pt)))
+        })();
+        let _ = DestroyMenu(menu);
+        result
+    }
+}
 /// Win32 menus drawn dark, as Explorer's (uxtheme's unnamed SetPreferredAppMode, ordinal 135,
 /// ForceDark = 2, then FlushMenuThemes, 136). Once per process; without the exports they stay light.
 fn dark_menus() {
@@ -704,17 +910,19 @@ fn dark_menus() {
         }
     });
 }
+/// `hidden`: every window is closed to the tray, where Quit and New Window do nothing.
 fn append_actions(
     menu: HMENU,
     app: Option<&AppMenu>,
     count: usize,
+    hidden: bool,
     shown: [bool; 6],
 ) -> Result<()> {
     use windows::core::w;
     // SAFETY: called with the local popup before tracking. The parent owns attached submenus.
     unsafe {
         if let Some(app) = app {
-            if !app.open.is_empty() {
+            if !app.open.is_empty() && !(hidden && app.open == "New Window") {
                 AppendMenuW(menu, MF_STRING, 20, &windows::core::HSTRING::from(app.open))?;
             }
             if app.admin {
@@ -722,7 +930,9 @@ fn append_actions(
             }
             if count > 1 {
                 AppendMenuW(menu, MF_STRING, 21, w!("Minimize all"))?;
-                AppendMenuW(menu, MF_STRING, 22, w!("Quit"))?;
+                if !hidden {
+                    AppendMenuW(menu, MF_STRING, 22, w!("Quit"))?;
+                }
             }
             let options = CreatePopupMenu()?;
             if let Some(pinned) = app.keep {
@@ -833,38 +1043,24 @@ pub fn context(
                         w!("Minimize")
                     },
                 )?;
-                AppendMenuW(
-                    menu,
-                    flags,
-                    101 + i * 2,
-                    if targets.len() == 1 {
-                        w!("Quit")
-                    } else {
-                        w!("Close window")
-                    },
-                )?;
+                if !target.tucked {
+                    AppendMenuW(
+                        menu,
+                        flags,
+                        101 + i * 2,
+                        if targets.len() == 1 {
+                            w!("Quit")
+                        } else {
+                            w!("Close window")
+                        },
+                    )?;
+                }
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             }
-            append_actions(menu, app, targets.len(), shown)?;
-            let previous = GetForegroundWindow();
-            let _ = SetForegroundWindow(owner);
-            let selected = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                None,
-                owner,
-                None,
-            );
-            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-            if GetForegroundWindow() == owner
-                && previous != owner
-                && IsWindow(Some(previous)).as_bool()
-            {
-                let _ = SetForegroundWindow(previous);
-            }
-            Ok(match selected.0 {
+            let hidden = !targets.is_empty() && targets.iter().all(|t| t.tucked);
+            append_actions(menu, app, targets.len(), hidden, shown)?;
+            let selected = track(owner, menu, pt);
+            Ok(match selected {
                 id if id >= 100 => {
                     let i = (id as usize - 100) / 2;
                     targets.get(i).map(|target| {
@@ -925,7 +1121,7 @@ mod tests {
                 (None, 0, vec![0, 10, 11, 12, 13, 14, 15]),
             ] {
                 let menu = CreatePopupMenu()?;
-                append_actions(menu, app.as_ref(), count, [true; 6])?;
+                append_actions(menu, app.as_ref(), count, false, [true; 6])?;
                 let items: Vec<_> = (0..GetMenuItemCount(Some(menu)))
                     .map(|i| GetMenuItemID(menu, i))
                     .collect();
@@ -934,6 +1130,56 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn a_tray_hidden_app_has_no_quit_or_new_window() -> Result<()> {
+        // SAFETY: created and destroyed on this thread, never displayed.
+        unsafe {
+            for (open, expected) in [("New Window", vec![21, 25]), ("Open", vec![20, 21, 25])] {
+                let app = AppMenu {
+                    open,
+                    ..Default::default()
+                };
+                let menu = CreatePopupMenu()?;
+                append_actions(menu, Some(&app), 2, true, [true; 6])?;
+                let items: Vec<_> = (0..GetMenuItemCount(Some(menu)))
+                    .map(|i| GetMenuItemID(menu, i))
+                    .collect();
+                DestroyMenu(menu)?;
+                assert_eq!(items, expected);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn the_trash_menu_opens_empties_and_keeps_the_dock_list() -> Result<()> {
+        // SAFETY: created and destroyed on this thread, never displayed.
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            append_trash(menu, [true; 6])?;
+            let items: Vec<_> = (0..GetMenuItemCount(Some(menu)))
+                .map(|i| GetMenuItemID(menu, i))
+                .collect();
+            DestroyMenu(menu)?;
+            // (0: the separator, then the disabled "Show in Dock" header)
+            assert_eq!(items, [40, 41, 0, 0, 10, 11, 12, 13, 14, 15]);
+        }
+        assert_eq!(trash_choice(40), Some(TrashChoice::Open));
+        assert_eq!(trash_choice(41), Some(TrashChoice::Empty));
+        assert_eq!(trash_choice(15), Some(TrashChoice::Fixed(5)));
+        assert_eq!(trash_choice(0), None);
+        Ok(())
+    }
+    #[test]
+    fn preview_titles_are_one_clipped_line() {
+        assert_eq!(
+            clean_title(" Notes\r\n- draft\t"),
+            Some("Notes - draft".into())
+        );
+        assert_eq!(clean_title(" \t"), None);
+        let long = clean_title(&"x".repeat(200)).unwrap_or_default();
+        assert_eq!(long.chars().count(), 80);
+        assert!(long.ends_with('…'));
     }
     #[test]
     fn menu_labels_are_short_and_literal() {
@@ -1076,7 +1322,7 @@ mod tests {
                 }
             }
             let _com = Com;
-            let events = WindowEvents::subscribe(0)?;
+            let events = WindowEvents::subscribe(0, true)?;
             let before = events.generation();
             let fixture = Fixture(CreateWindowExW(
                 WS_EX_APPWINDOW,
@@ -1252,5 +1498,14 @@ mod tests {
             UnregisterClassW(class, None)?;
         }
         Ok(())
+    }
+}
+/// An app ended from outside sends the window events nothing; the shell hears it go.
+#[test]
+fn the_shell_reports_windows_that_flash_or_go() {
+    assert_eq!(shell_news(0x8006), Some(News::Flash));
+    assert_eq!(shell_news(2), Some(News::Gone));
+    for other in [1, 4, 5, 6, 0x8004] {
+        assert_eq!(shell_news(other), None);
     }
 }

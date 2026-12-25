@@ -9,16 +9,10 @@ use glass_ui::{Material, Node, Paint, Ui};
 pub fn theme(s: &Settings, r: Route) -> Theme {
     palette(s, r, s.enabled(LIGHT))
 }
-/// The bar's pill style is independent from Control Center and the Glass menu.
-/// Respect an immediate selection while its background save finishes. Auto
-/// follows Windows, including battery overrides applied by the desktop worker.
-pub fn panel_theme(s: &Settings, r: Route, cc: &State) -> Theme {
-    let light = match (cc.system_ready, cc.appearance) {
-        (true, 0) => false,
-        (true, 1) => true,
-        _ => glass_sys::theme::apps_light(),
-    };
-    palette(s, r, light)
+/// The bar's pill style is independent from Control Center and the Glass menu: those take the
+/// tone of what they open over.
+pub fn panel_theme(s: &Settings, r: Route, tone: glass_ui::Tone) -> Theme {
+    palette(s, r, tone == glass_ui::Tone::Light)
 }
 fn palette(s: &Settings, r: Route, light: bool) -> Theme {
     let mut t = Theme::new(
@@ -47,7 +41,7 @@ fn edge_panel_pictures() -> Result<()> {
     let ui = Ui::new_proof()?;
     let dir = std::path::PathBuf::from(std::env::var_os("GLASS_LEVEL_PICTURES").expect("output"));
     std::fs::create_dir_all(&dir)?;
-    tint::set_glass_level(None, Some(0));
+    tint::set_liquid(100);
     tint::draw_as(Some(tint::Surface::Menus));
     for (tone, base, looks) in [("light", 0xffe0e9fe, LIGHT), ("dark", 0xff142344, 0)] {
         let mut cc = sample();
@@ -92,6 +86,40 @@ fn edge_panel_pictures() -> Result<()> {
                 assert!(start.elapsed() < Duration::from_secs(3));
             }
         }
+    }
+    tint::draw_as(None);
+    Ok(())
+}
+#[test]
+#[ignore = "hidden renders: GLASS_LENS_PICTURES=<folder>"]
+fn lens_pictures() -> Result<()> {
+    use glass_sys::tint;
+    let ui = Ui::new_proof()?;
+    for panel in ["control-center", "notification-center", "wifi-menu"] {
+        let saved = glass_ui::diagnostics::lens_pictures(&ui, panel, |bright| {
+            tint::draw_as(Some(tint::Surface::Menus));
+            let settings = Settings {
+                looks: if bright { LIGHT } else { 0 },
+                ..Default::default()
+            };
+            if panel == "notification-center" {
+                let base = if bright { 0xffe0e9fe } else { 0xff142344 };
+                let (_, center) =
+                    crate::center::comparison(&ui, base, Material::default())?.remove(0);
+                return Ok(center);
+            }
+            let mut cc = sample();
+            let (page, route) = if panel == "wifi-menu" {
+                (Page::Wifi, Route::Wifi)
+            } else {
+                (Page::Center, Route::Center)
+            };
+            cc.open(page);
+            Ok::<_, Box<dyn std::error::Error>>(
+                render(&ui, &cc, theme(&settings, route), 756)?.tree,
+            )
+        })?;
+        saved.iter().for_each(|name| println!("{name}"));
     }
     tint::draw_as(None);
     Ok(())
@@ -164,7 +192,7 @@ pub fn pictures(dir: &std::path::Path) -> Result<usize> {
 use control_center::{
     calendar::Date,
     grid::Grid,
-    ui::{Action, Frame},
+    ui::{Action, Frame, Level},
 };
 use glass_sys::controls::{Command, Worker};
 use glass_ui::{Event, Host};
@@ -201,7 +229,7 @@ pub(crate) fn day(t: Time) -> Date {
 }
 pub(crate) fn initial(s: &Settings, time: Time) -> State {
     let mut state = State::new(
-        Grid::parse(s.options.get("cc_layout").map_or("", String::as_str)),
+        Grid::saved(s.options.get("cc_layout").map_or("", String::as_str)),
         day(time),
     );
     state.essentials = s.options.get("logo_essentials").is_some_and(|v| v == "1");
@@ -215,6 +243,8 @@ pub(crate) fn initial(s: &Settings, time: Time) -> State {
 pub(crate) fn same_style(a: &Settings, b: &Settings) -> bool {
     let keep = |(k, _): &(&String, &String)| {
         !matches!(k.as_str(), "cc_layout" | "cal_week" | "logo_essentials")
+            // A lyric timing fix, saved by the open music card itself.
+            && !k.starts_with("lyrics_offset_")
     };
     a.options
         .iter()
@@ -230,6 +260,85 @@ pub(crate) fn menu_labels(menus: &[glass_sys::app_menus::Menu]) -> Vec<String> {
         .take_while(|m| !m.children.is_empty())
         .map(|m| m.label.clone())
         .collect()
+}
+/// The titles that lead to the list at `path`.
+fn titles<'a>(mut menus: &'a [glass_sys::app_menus::Menu], path: &[usize]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for &i in path {
+        let Some(m) = menus.get(i) else { break };
+        out.push(m.label.as_str());
+        menus = &m.children;
+    }
+    out
+}
+/// An app that never answers opens its menu without its rows (ms).
+const MENU_WAIT: u64 = 1000;
+/// The app menu's rows are read at the click. It opens once they are here, at its final size;
+/// before, it opened empty and grew. Until then it holds the time it waits to.
+#[derive(Default)]
+pub(crate) struct MenuWait(Option<u64>);
+impl MenuWait {
+    /// `wanted`: its title was clicked and it is not up yet; `ask` starts the read (false: it
+    /// cannot be read).
+    pub(crate) fn step(&mut self, wanted: bool, now: u64, ask: impl FnOnce() -> bool) {
+        if !wanted {
+            self.0 = None;
+        } else if self.0.is_none() {
+            self.0 = Some(if ask() { now + MENU_WAIT } else { 0 });
+        }
+    }
+    fn answered(&mut self) {
+        self.0 = self.0.map(|_| 0);
+    }
+    /// Until when it stays closed; rows read ahead (`known`) open it at once.
+    pub(crate) fn until(&self, known: bool, now: u64) -> Option<u64> {
+        self.0.filter(|&t| !known && now < t)
+    }
+}
+#[test]
+fn the_app_menu_opens_with_its_rows_not_before() {
+    let mut w = MenuWait::default();
+    w.step(false, 10, || panic!("nobody clicked"));
+    assert_eq!(w.until(false, 10), None);
+    w.step(true, 10, || true);
+    assert_eq!(
+        w.until(false, 10),
+        Some(1010),
+        "it would open empty and grow"
+    );
+    assert_eq!(w.until(true, 10), None, "read ahead: at once");
+    w.step(true, 60, || panic!("asked once"));
+    w.answered();
+    assert_eq!(w.until(false, 60), None);
+    // It is up; the next click reads again. No answer: it opens all the same.
+    w.step(false, 90, || panic!("up"));
+    w.step(true, 100, || true);
+    assert!(w.until(false, 1099).is_some() && w.until(false, 1100).is_none());
+    // Nothing to read (one of our own windows has the front).
+    w.step(false, 2000, || true);
+    w.step(true, 2000, || false);
+    assert_eq!(w.until(false, 2000), None);
+}
+#[test]
+fn an_open_title_keeps_its_list_when_the_rows_are_read_again() {
+    use glass_sys::app_menus::Menu;
+    let menu = |label: &str, children| Menu {
+        label: label.into(),
+        enabled: true,
+        children,
+        command: None,
+    };
+    let rows = |last: &str| {
+        vec![
+            menu("File", vec![menu("Open", vec![])]),
+            menu("Window controls", vec![menu(last, vec![])]),
+        ]
+    };
+    let (before, after) = (rows("Maximize"), rows("Restore"));
+    assert!(before != after && titles(&before, &[0]) == titles(&after, &[0]));
+    assert_ne!(titles(&before, &[1, 0]), titles(&after, &[1, 0]));
+    assert_ne!(titles(&before, &[0]), titles(&after[1..], &[0]));
+    assert_ne!(titles(&before, &[0]), titles(&[], &[0]));
 }
 pub(crate) fn refresh(w: &Worker, s: &mut State, menu: bool, settings: &Settings) {
     s.busy = if menu { w.request_menus() } else { w.request() };
@@ -304,9 +413,21 @@ fn unpinned_tray_icons_wait_behind_the_chevron() {
         crate::tray_pin(&s, r"C:\A\steam.exe", true),
         ("steam.exe".into(), String::new())
     );
-    assert!(!crate::tray_dropped(3, 4) && crate::tray_dropped(0, 30));
 }
-pub(crate) fn sync(w: &Worker, s: &mut State, d: &mut Data, settings: &Settings) -> bool {
+/// The microphones a panel read came with (6).
+fn inputs(s: &mut State, update: &glass_sys::controls::Update) -> bool {
+    let list = update.inputs.as_ref();
+    list.is_some_and(|l| s.absorb_inputs(l.clone()))
+}
+pub(crate) fn sync(
+    w: &Worker,
+    s: &mut State,
+    d: &mut Data,
+    settings: &Settings,
+    open: bool,
+    wait: &mut MenuWait,
+) -> bool {
+    let now = std::time::Instant::now();
     if s.pressed.is_some() {
         return false;
     }
@@ -317,27 +438,36 @@ pub(crate) fn sync(w: &Worker, s: &mut State, d: &mut Data, settings: &Settings)
     };
     // A normal reopen keeps the last snapshot. Only the radio pages draw a busy
     // indicator, so identical background reads need no new tree for the others.
-    let mut changed = energy || !update.done.is_empty();
+    // A wheel step on a bar icon changes nothing here by itself; an open panel reads again so
+    // its slider follows.
+    let asked = || update.done.iter().filter(|(c, _)| !c.is_step());
+    let mut changed = energy || asked().next().is_some();
+    changed |= inputs(s, &update);
+    if open && update.done.iter().any(|(c, r)| c.is_step() && r.is_ok()) {
+        w.request();
+    }
     if let Some(snapshot) = update.data {
-        changed |= s.busy && matches!(s.page, Page::Wifi | Page::Bluetooth);
-        changed |= s.absorb(snapshot, std::time::Instant::now());
-        s.busy = false;
+        changed |= s.absorb(snapshot, now);
+        changed |= s.read_done() && matches!(s.page, Page::Wifi | Page::Bluetooth);
     }
     if let Some(networks) = update.networks {
-        changed |= s.data.networks != networks;
-        s.data.networks = networks;
+        changed |= s.take_rows(true, networks, now);
     }
     if let Some(devices) = update.devices {
-        changed |= s.data.devices != devices;
-        s.data.devices = devices;
+        changed |= s.take_rows(false, devices, now);
+    }
+    if let Some(on) = update.scanning {
+        changed |= s.search(on, now);
     }
     if let Some(status) = update.system {
-        changed |= s.absorb_system(status, std::time::Instant::now());
+        changed |= s.absorb_system(status, now);
     }
     if let Some(menus) = update.menus {
         changed = true;
+        wait.answered();
         d.menu_labels = menu_labels(&menus);
-        if s.menus != menus {
+        // (The open list stays while its titles do: "Maximize" may be "Restore" by now.)
+        if titles(&s.menus, &s.path) != titles(&menus, &s.path) {
             s.path.clear();
             s.scroll = 0;
         }
@@ -346,8 +476,13 @@ pub(crate) fn sync(w: &Worker, s: &mut State, d: &mut Data, settings: &Settings)
             s.busy = false
         }
     }
-    let failed = update.done.iter().any(|(_, r)| r.is_err());
-    for (command, result) in &update.done {
+    if asked().any(|(c, r)| tray_failed(c, r)) {
+        // The bar reads the icons again, so a dead one goes.
+        d.tray_rev = u64::MAX;
+        changed = true;
+    }
+    let failed = asked().any(|(c, r)| r.is_err() && !c.link());
+    for (command, result) in asked() {
         s.settle(command, *result);
     }
     if failed {
@@ -355,8 +490,18 @@ pub(crate) fn sync(w: &Worker, s: &mut State, d: &mut Data, settings: &Settings)
         let message = s.message;
         refresh(w, s, false, settings);
         s.message = message;
+    } else if asked().any(|(c, r)| r.is_err() && c.link()) {
+        // (A row's own failure is no search: only the real state is read again.)
+        w.request();
     }
     changed
+}
+/// What the radios' tile and rows show of a status snapshot.
+pub(crate) fn radios(d: &Data) -> impl PartialEq + use<> {
+    (
+        (d.wifi, d.wifi_enabled, d.wifi_local_only),
+        (d.bluetooth, d.bluetooth_clients),
+    )
 }
 /// The live list the open page needs, if any. Nothing watches while menus are closed.
 pub(crate) fn watching(s: &State) -> Option<glass_sys::controls::Watch> {
@@ -367,11 +512,51 @@ pub(crate) fn watching(s: &State) -> Option<glass_sys::controls::Watch> {
         _ => None,
     }
 }
+/// Whether Escape goes back a page instead of closing the menu.
+/// A menu opened from its bar title closes: the list above it was never shown.
+pub(crate) fn escape_backs(s: &State, title: Option<usize>) -> bool {
+    s.back() && !(s.page == Page::Apps && title.is_some_and(|i| s.path == [i]))
+}
+/// Opening a page that shows Focus reads its saved state again.
+pub(crate) fn reads_focus(live: bool, page: Page) -> bool {
+    live && matches!(page, Page::Center | Page::Focus)
+}
+/// A tray click that could not be sent: the icon is likely gone.
+pub(crate) fn tray_failed(
+    c: &Command,
+    r: &std::result::Result<(), glass_sys::controls::Failure>,
+) -> bool {
+    matches!(c, Command::Tray(..)) && r.is_err()
+}
+/// The names a status tooltip adds (V1 StatusTip).
+pub(crate) fn tip_detail(r: Route, d: &glass_sys::panel_data::Snapshot) -> String {
+    let list = match r {
+        Route::Wifi => &d.networks,
+        Route::Sound => &d.outputs,
+        Route::Bluetooth => &d.devices,
+        _ => return String::new(),
+    };
+    let names: Vec<String> = list
+        .iter()
+        .filter(|i| i.connected)
+        .take(4)
+        .map(|i| match i.level.filter(|_| r == Route::Bluetooth) {
+            Some(level) => format!("{} · {level}%", i.name),
+            None => i.name.clone(),
+        })
+        .collect();
+    names.join(", ")
+}
+/// What a slider shows now (None: unavailable).
+pub(crate) fn level_value(s: &State, level: Level) -> Option<u8> {
+    s.level_now(level)
+}
 pub(crate) enum Change {
     Menu(glass_sys::app_menus::Command),
     None,
     Close,
-    Drag,
+    /// True when the slider's whole percent changed.
+    Drag(bool),
     Act(Action),
 }
 pub(crate) fn input(
@@ -424,7 +609,7 @@ pub(crate) fn input(
             let Some(hit) = frame.find(id) else {
                 return Ok(Change::None);
             };
-            if matches!(hit.action, Action::Level(_)) {
+            if let Action::Level(level) = hit.action {
                 if !held && !press {
                     return Ok(Change::None);
                 }
@@ -436,9 +621,10 @@ pub(crate) fn input(
                     // A click jumps: glide there (H-B2-3); the re-render keeps the glide.
                     host.fill_track_to(id + 1, fraction, 120., glass_ui::Curve::Out, motion)?;
                 }
+                let before = level_value(state, level);
                 state.dispatch(hit.action, hit.level(x), submit);
                 return Ok(if drag || press {
-                    Change::Drag
+                    Change::Drag(level_value(state, level) != before)
                 } else {
                     Change::Act(hit.action)
                 });
@@ -573,4 +759,31 @@ fn shell_writes_by_default_previews_do_not() {
     assert!(!live(&with(None)), "tests are never the shell");
     assert!(page(Route::Logo) == Some(Page::Logo));
     assert!(page(Route::Tray) == Some(Page::Tray));
+}
+
+#[test]
+fn the_microphone_list_and_level_reach_the_panel() {
+    let mut s = State::new(
+        control_center::grid::Grid::parse(""),
+        control_center::calendar::Date::new(2026, 12, 1),
+    );
+    let mut update = glass_sys::controls::Update::default();
+    update.inputs = Some(vec![glass_sys::panel_data::Item {
+        id: "m".into(),
+        name: "Mic".into(),
+        connected: true,
+        level: Some(40),
+        ..Default::default()
+    }]);
+    assert!(inputs(&mut s, &update));
+    assert_eq!(level_value(&s, Level::Mic), Some(40));
+}
+#[test]
+fn a_lyric_timing_fix_does_not_rebuild_the_bar() {
+    let with = |key: &str, value: &str| {
+        crate::config::settings([(key.to_owned(), value.to_owned())].into())
+    };
+    let plain = crate::config::settings(Default::default());
+    assert!(same_style(&plain, &with("lyrics_offset_deadbeef", "-0.25")));
+    assert!(!same_style(&plain, &with("bar_light", "1")));
 }

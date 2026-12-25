@@ -23,6 +23,14 @@ pub enum Ctl {
     List(&'static str),
     /// A value kept in Windows Credential Manager under the row key (the target name).
     Secret,
+    /// An animation: its switch (the row key) and a speed stored under this second key.
+    Anim(&'static str),
+    /// A row in a list the owner reorders: the setting holding the order (comma ids), and the
+    /// default of the row's own switch when it has one.
+    Ordered {
+        list: &'static str,
+        switch: Option<bool>,
+    },
 }
 #[derive(Debug, PartialEq)]
 pub struct Row {
@@ -53,13 +61,6 @@ const fn sw(key: &'static str, title: &'static str, caption: &'static str, def: 
         ctl: Ctl::Switch(def),
     }
 }
-/// A surface's own glass level, or the Glass slider's.
-const LEVELS: &[(&str, &str)] = &[
-    ("Same as Glass", "follow"),
-    ("Liquid", "0"),
-    ("Between", "50"),
-    ("Frosted", "100"),
-];
 const fn ch(
     key: &'static str,
     title: &'static str,
@@ -76,6 +77,41 @@ const fn ch(
 }
 const fn anim(id: &'static str, title: &'static str, caption: &'static str) -> Row {
     sw(id, title, caption, true)
+}
+/// An animation whose motion reads `<id>_speed` (test `speed_rows_reach_a_reader`).
+macro_rules! speed {
+    ($id:literal, $title:expr, $caption:expr $(,)?) => {
+        Row {
+            key: $id,
+            title: $title,
+            caption: $caption,
+            ctl: Ctl::Anim(concat!($id, "_speed")),
+        }
+    };
+}
+/// The segments of an animation's speed (V1 Settings).
+pub const SPEEDS: [(&str, &str); 3] = [("Slower", "0.75"), ("Normal", "1"), ("Faster", "1.35")];
+const fn priority(key: &'static str, title: &'static str) -> Row {
+    Row {
+        key,
+        title,
+        caption: "",
+        ctl: Ctl::Ordered {
+            list: "live_order",
+            switch: None,
+        },
+    }
+}
+const fn source(key: &'static str, title: &'static str, caption: &'static str) -> Row {
+    Row {
+        key,
+        title,
+        caption,
+        ctl: Ctl::Ordered {
+            list: "lyrics_order",
+            switch: Some(true),
+        },
+    }
 }
 const fn slider(
     key: &'static str,
@@ -180,11 +216,24 @@ static BUILT_IN: &[Page] = &[
                 "",
                 &[
                     sw("autostart", "Start Glass when you sign in", "", true),
+                    ch(
+                        "keyboard_light",
+                        "Keyboard light",
+                        "G-Helper restores its own level on plug and wake",
+                        &[("Off", "0"), ("Low", "1"), ("Med", "2"), ("High", "3")],
+                        "0",
+                    ),
                     sw(
                         "volume_click",
                         "Volume click",
                         "A soft click when the volume changes",
                         false,
+                    ),
+                    sw(
+                        "mute_nudge",
+                        "Tell me when I talk while muted",
+                        "When you mute in the call itself, not with the mic key. Only loudness is read",
+                        true,
                     ),
                     sw(
                         "whats_new",
@@ -194,7 +243,27 @@ static BUILT_IN: &[Page] = &[
                     ),
                 ],
             ),
-            sec("Weather", &[info("weather_city", "Weather city", "")]),
+            sec(
+                "Files",
+                &[sw(
+                    "file_tools",
+                    "File tools",
+                    "Smaller, convert, zip and more, from the shelf, desktop stacks and Spotlight",
+                    true,
+                )],
+            ),
+            sec(
+                "Weather",
+                &[
+                    info("weather_city", "Weather city", ""),
+                    Row {
+                        key: "weather_search",
+                        title: "Change city",
+                        caption: "Type a city, then Enter",
+                        ctl: Ctl::Text(""),
+                    },
+                ],
+            ),
         ],
     },
     Page {
@@ -202,7 +271,7 @@ static BUILT_IN: &[Page] = &[
         glyph: '\u{e790}',
         color: 0xff0a84ff,
         group: false,
-        words: "dark light theme glass colour color tint material frosted liquid transparency",
+        words: "dark light theme glass colour color tint material frosted liquid refraction transparency",
         sections: &[
             sec(
                 "",
@@ -232,41 +301,11 @@ static BUILT_IN: &[Page] = &[
                         ctl: Ctl::Colours,
                     },
                     slider(
-                        "glass_level",
-                        "Glass",
-                        "0 liquid: clear, bent edges. 100 frosted: soft and milky",
-                        (0, 100, 0),
-                        "",
-                    ),
-                    sw(
-                        "glass_lens_big",
+                        crate::LIQUID,
                         "Liquid Glass",
-                        "Dock, menus, notifications and popups on AC",
-                        false,
-                    ),
-                    slider(
-                        "glass_lens_strength",
-                        "Glass strength",
-                        "Bending requires local sampling",
-                        (1, 100, 75),
+                        "100: most liquid, bends what is behind it. 0: frosted",
+                        (0, 100, 100),
                         "%",
-                    ),
-                    sw(
-                        "glass_lens_sample",
-                        "Sample behind panels locally",
-                        "Reopen panels to apply. Never saved. Pauses during sharing.",
-                        false,
-                    ),
-                    ch("glass_level_dock", "Dock glass", "", LEVELS, "follow"),
-                    ch("glass_level_apps", "Apps glass", "", LEVELS, "follow"),
-                    ch("glass_level_games", "Games glass", "", LEVELS, "follow"),
-                    ch("glass_level_bar", "Menu bar glass", "", LEVELS, "follow"),
-                    ch(
-                        "glass_level_menus",
-                        "Menus and panels glass",
-                        "",
-                        LEVELS,
-                        "follow",
                     ),
                     sw(
                         "iphone_style",
@@ -283,7 +322,7 @@ static BUILT_IN: &[Page] = &[
                     sw(
                         "solid_glass",
                         "Reduce transparency",
-                        "Solid panels instead of see-through glass",
+                        "Solid panels instead of see-through glass, everywhere",
                         false,
                     ),
                 ],
@@ -294,7 +333,7 @@ static BUILT_IN: &[Page] = &[
                     sw(
                         "icon_color",
                         "Colourful icons",
-                        "Off: every icon in one ink colour, as on a Mac",
+                        "Off: plain icons. App icons and warnings keep their colours",
                         true,
                     ),
                     sw(
@@ -359,30 +398,60 @@ static BUILT_IN: &[Page] = &[
             sec(
                 "Glass and Windows",
                 &[
-                    anim(
+                    speed!(
                         "anim_menus",
                         "Menus and dropdowns",
                         "Scale and fade from the top edge",
                     ),
-                    anim(
+                    speed!(
                         "anim_windows",
                         "Other windows",
                         "Settings, Games and prompts",
                     ),
                     anim(
+                        "anim_sheet_back",
+                        "Page behind a sheet",
+                        "Games steps back a little",
+                    ),
+                    speed!(
                         "anim_settings_page",
                         "Settings page change",
                         "The highlight glides, the page slides in",
                     ),
-                    anim("anim_switches", "Switches", "A stretchy knob"),
                     anim(
+                        "anim_glass_layers",
+                        "Glass preview",
+                        "The Appearance preview lifts apart",
+                    ),
+                    speed!("anim_switches", "Switches", "A stretchy knob"),
+                    speed!(
                         "anim_checkbox",
                         "Checkboxes",
                         "A bounce while the tick draws",
                     ),
-                    anim("anim_buttons", "Button press", "A spring press"),
-                    anim("anim_scroll", "Scrolling", "Momentum and soft edges"),
+                    speed!("anim_buttons", "Button press", "A spring press"),
                     anim(
+                        "anim_cover_tilt",
+                        "Game covers",
+                        "Covers turn toward your pointer",
+                    ),
+                    anim(
+                        "anim_cover_flight",
+                        "Game cover flight",
+                        "The cover flies into the game's page",
+                    ),
+                    anim(
+                        "anim_cover_wash",
+                        "Game colour wash",
+                        "The library takes a game's colour",
+                    ),
+                    anim(
+                        "anim_about3d",
+                        "3D laptop",
+                        "Opens and turns in About This Laptop",
+                    ),
+                    speed!("anim_scroll", "Scrolling", "Momentum and soft edges"),
+                    speed!(
                         "anim_glass_colour",
                         "Glass colour change",
                         "The glass crossfades to the new colour",
@@ -392,13 +461,13 @@ static BUILT_IN: &[Page] = &[
             sec(
                 "Menu Bar",
                 &[
-                    anim("anim_press", "Island press", "A spring press"),
+                    speed!("anim_press", "Island press", "A spring press"),
                     anim(
                         "anim_island",
                         "Island grows",
                         "A smooth morph, no overshoot",
                     ),
-                    anim(
+                    speed!(
                         "anim_live_bubbles",
                         "Activity bubbles",
                         "Bubbles fan out beside the island",
@@ -408,28 +477,38 @@ static BUILT_IN: &[Page] = &[
                         "Battery while charging",
                         "A gentle pulse while it charges (live)",
                     ),
-                    anim(
+                    speed!(
                         "anim_volume",
                         "Volume change",
                         "The speaker's waves step in",
                     ),
-                    anim(
+                    speed!(
                         "anim_brightness",
                         "Brightness change",
                         "The sun's rays spin and grow",
                     ),
                     anim(
+                        "anim_hud_keyboard",
+                        "Keyboard light pill",
+                        "Rises, and its keys light from the middle",
+                    ),
+                    anim(
+                        "anim_hud_roll",
+                        "Pill rolls between controls",
+                        "Volume rolls away, brightness rolls in",
+                    ),
+                    speed!(
                         "anim_wifi_search",
                         "Wi-Fi searching",
                         "The arcs light in turn (live)",
                     ),
-                    anim("anim_bt_on", "Bluetooth turning on", "Pops in"),
-                    anim(
+                    speed!("anim_bt_on", "Bluetooth turning on", "Pops in"),
+                    speed!(
                         "anim_bt_search",
                         "Bluetooth connecting",
                         "Two rings ripple out (live)",
                     ),
-                    anim(
+                    speed!(
                         "anim_bt_connected",
                         "Bluetooth connected",
                         "Turns blue with a pop",
@@ -439,12 +518,12 @@ static BUILT_IN: &[Page] = &[
                         "Battery colour",
                         "Crossfades green, orange and red",
                     ),
-                    anim(
+                    speed!(
                         "anim_power_mode",
                         "Power mode icon",
                         "Shrinks, turns and springs back",
                     ),
-                    anim(
+                    speed!(
                         "anim_cc_toggles",
                         "Control Center toggles",
                         "A spring press",
@@ -454,7 +533,7 @@ static BUILT_IN: &[Page] = &[
                         "Control Center editing",
                         "Tiles wobble while you arrange them",
                     ),
-                    anim(
+                    speed!(
                         "anim_clock",
                         "Clock minute change",
                         "Only the changed digits roll",
@@ -462,7 +541,7 @@ static BUILT_IN: &[Page] = &[
                     anim(
                         "anim_privacy",
                         "Mic and camera in use",
-                        "A glow ring around the dot (live)",
+                        "The dot breathes softly (live)",
                     ),
                     anim("anim_focus", "Focus", "The sun spins into the moon"),
                     anim(
@@ -475,16 +554,41 @@ static BUILT_IN: &[Page] = &[
                         "FRIDAY listening",
                         "A ring pulses around her island (live)",
                     ),
+                    anim(
+                        "anim_friday_rings",
+                        "Assistant rings",
+                        "Thin rings turn while an assistant listens, thinks and speaks (live)",
+                    ),
+                    anim(
+                        "anim_island_layers",
+                        "Island opens in layers",
+                        "Art, names and buttons arrive one after another",
+                    ),
+                    anim(
+                        "anim_art_flip",
+                        "Album art",
+                        "The cover turns over when the song changes",
+                    ),
+                    anim(
+                        "anim_island_moments",
+                        "Island moments",
+                        "Each island event moves in its own way",
+                    ),
                 ],
             ),
             sec(
                 "Dock",
                 &[
-                    anim("anim_layout", "Dock layout", "Icons glide to make room"),
+                    speed!("anim_layout", "Dock layout", "Icons glide to make room"),
                     anim(
                         "anim_dock_launch",
                         "App launch",
                         "A bounce until its window appears",
+                    ),
+                    anim(
+                        "anim_dock_squash",
+                        "Landing squash",
+                        "Icons squash a little when they land",
                     ),
                     anim(
                         "anim_dock_magnify",
@@ -497,6 +601,11 @@ static BUILT_IN: &[Page] = &[
                         "Genie into its Dock icon",
                     ),
                     anim(
+                        "anim_minimize_dive",
+                        "Minimise dive",
+                        "The window dives into its Dock icon",
+                    ),
+                    anim(
                         "anim_bell",
                         "New notification",
                         "The app's icon rings like a bell",
@@ -505,6 +614,11 @@ static BUILT_IN: &[Page] = &[
                         "anim_download",
                         "Downloads",
                         "A ring fills, then a green tick (live)",
+                    ),
+                    anim(
+                        "anim_dock_progress",
+                        "Download bar",
+                        "Moves on the app's icon, then one hop",
                     ),
                     anim(
                         "anim_trash",
@@ -516,39 +630,59 @@ static BUILT_IN: &[Page] = &[
             sec(
                 "Desktop and Notifications",
                 &[
-                    anim("anim_spotlight", "Spotlight", "Scales in with a fade"),
-                    anim(
+                    speed!("anim_spotlight", "Spotlight", "Scales in with a fade"),
+                    speed!(
                         "anim_apps_open",
                         "Apps grid opening",
                         "Icons grow in, row by row",
                     ),
-                    anim(
+                    speed!(
                         "anim_mission",
                         "Mission Control",
                         "Windows glide to the grid and back",
                     ),
-                    anim("anim_screenshot", "Screenshot", "A flash, then a thumbnail"),
-                    anim(
+                    speed!("anim_screenshot", "Screenshot", "A flash, then a thumbnail"),
+                    speed!(
                         "anim_banner",
                         "Notification banner",
                         "Springs in from the edge",
                     ),
                     anim(
+                        "anim_banner_stack",
+                        "Waiting banners",
+                        "The next one comes from behind",
+                    ),
+                    speed!(
                         "anim_nc_open",
                         "Notification Center",
                         "Slides in, rows follow",
                     ),
-                    anim("anim_nc_clear", "Clearing notifications", "Cards fold away"),
-                    anim("anim_widgets", "Widgets", "Month slides and today's glow"),
+                    anim(
+                        "anim_nc_stack",
+                        "Notification stacks",
+                        "An app's cards fan out from behind its front card",
+                    ),
+                    speed!("anim_nc_clear", "Clearing notifications", "Cards fold away"),
+                    speed!("anim_widgets", "Widgets", "Month slides and today's glow"),
                     anim(
                         "anim_widgets_in",
                         "Widgets appearing",
                         "One after another, rising",
                     ),
                     anim(
+                        "anim_weather",
+                        "Weather",
+                        "Clouds and rain move for a few seconds",
+                    ),
+                    anim(
                         "anim_widget_refresh",
                         "Widget refresh",
                         "The content dips as it updates",
+                    ),
+                    anim(
+                        "anim_widget_flip",
+                        "Widget flip",
+                        "Turns over to show its options",
                     ),
                 ],
             ),
@@ -606,8 +740,13 @@ static BUILT_IN: &[Page] = &[
                     ch(
                         "bar_spacing",
                         "Top spacing",
-                        "How far below the top edge maximised windows start",
-                        &[("Flush", "flush"), ("Small gap", "gap"), ("Tight", "tight")],
+                        "Where maximised windows start. Float over can cover their Close button",
+                        &[
+                            ("Flush", "flush"),
+                            ("Small gap", "gap"),
+                            ("Tight", "tight"),
+                            ("Float over", "float"),
+                        ],
                         "flush",
                     ),
                     ch(
@@ -627,9 +766,15 @@ static BUILT_IN: &[Page] = &[
                     ch(
                         "bar_fullscreen",
                         "Full-screen video and games",
-                        "Over full-screen video the time stays as a small pill; games always hide the bar",
+                        "Over full-screen video the time stays as a small pill; games hide the bar",
                         &[("Clock pill", "pill"), ("Hide", "hide")],
                         "pill",
+                    ),
+                    sw(
+                        "bar_winkey",
+                        "Show the menu bar when I press the Windows key in a game",
+                        "To switch Wi-Fi or Bluetooth on or off. Not in exclusive full screen",
+                        true,
                     ),
                     ch(
                         "bar_colour",
@@ -668,6 +813,12 @@ static BUILT_IN: &[Page] = &[
                         "",
                         &[("On hover", "hover"), ("Always", "always"), ("Off", "off")],
                         "hover",
+                    ),
+                    sw(
+                        "music_bars_sound",
+                        "Music bars move with the sound",
+                        "Off: the bars move whenever music plays, without listening to the sound",
+                        true,
                     ),
                 ],
             ),
@@ -786,6 +937,12 @@ static BUILT_IN: &[Page] = &[
                     sw("bar_battery", "Battery", "", true),
                     sw("bar_bt", "Bluetooth", "", true),
                     sw("bar_wifi", "Wi-Fi", "", true),
+                    sw(
+                        "bar_scroll",
+                        "Scroll to adjust",
+                        "Wheel on the sound icon changes volume, on the battery icon brightness",
+                        true,
+                    ),
                     sw("bar_song", "Now playing", "", true),
                     sw(
                         "bar_detail",
@@ -822,6 +979,12 @@ static BUILT_IN: &[Page] = &[
                         "bottom",
                     ),
                     sw("minimize_fx", "Minimise windows into the Dock", "", true),
+                    sw(
+                        "dock_file_drop",
+                        "Open files dropped on an app",
+                        "An app that opens the file lights up",
+                        true,
+                    ),
                     sw(
                         "hide_taskbar",
                         "Hide the Windows taskbar",
@@ -867,6 +1030,12 @@ static BUILT_IN: &[Page] = &[
                     true,
                 ),
                 sw("cal_week", "Calendar shows the week", "", false),
+                sw(
+                    "power_warnings",
+                    "Warn before a shut down cuts something off",
+                    "Shows downloads, calls, copies and recordings that Glass can see",
+                    true,
+                ),
                 button(
                     "cc_layout",
                     "Tile layout",
@@ -949,7 +1118,7 @@ static BUILT_IN: &[Page] = &[
                     Row {
                         key: glass_sys::spotify::auth::CLIENT_TARGET,
                         title: "Spotify client ID",
-                        caption: "Connect in the playerÃ¢â‚¬â„¢s Queue",
+                        caption: "Connect in the player\u{2019}s Queue",
                         ctl: Ctl::Secret,
                     },
                 ],
@@ -1029,6 +1198,12 @@ static BUILT_IN: &[Page] = &[
                     sw("live_timer", "Timers", "", true),
                     sw("live_stopwatch", "Stopwatch", "", true),
                     sw("live_download", "Downloads", "", true),
+                    sw(
+                        "steam_downloads",
+                        "Steam and Epic downloads",
+                        "Games Steam or Epic is downloading or updating, while Downloads is on",
+                        true,
+                    ),
                     sw("live_copy", "File copies", "", true),
                     sw("live_charging", "Charging", "", true),
                     sw("live_battery", "Low battery", "", true),
@@ -1039,9 +1214,96 @@ static BUILT_IN: &[Page] = &[
                     sw("live_game", "Game mode", "", true),
                     sw("live_copied", "Copied to clipboard", "", true),
                     sw("live_shelf", "File shelf", "", true),
+                    sw(
+                        "live_port",
+                        "Port you plugged into",
+                        "A side view shows the socket",
+                        true,
+                    ),
                     sw("live_rain", "Rain coming", "", true),
                     sw("live_vpn", "VPN", "", true),
                     sw("live_hotspot", "Hotspot", "", true),
+                ],
+            ),
+            sec(
+                "Priority",
+                &[
+                    priority("prio_call", "Calls"),
+                    priority("prio_timer_done", "Timer done"),
+                    priority("prio_recording", "Screen recording"),
+                    priority("prio_friday", "FRIDAY"),
+                    priority("prio_meeting", "Meeting soon"),
+                    priority("prio_battery", "Low battery"),
+                    priority("prio_timer", "Timer"),
+                    priority("prio_music", "Music (while playing)"),
+                    priority("prio_download", "Downloads"),
+                    priority("prio_lap", "Stopwatch"),
+                    priority("prio_charging", "Charging"),
+                    priority("prio_bluetooth", "Bluetooth"),
+                    priority("prio_rain", "Rain coming"),
+                    priority("prio_focus", "Focus"),
+                    priority("prio_game", "Game mode"),
+                    priority("prio_copied", "Copied"),
+                ],
+            ),
+            sec(
+                "Lyrics sources, asked from the top",
+                &[
+                    sw(
+                        "lyrics_src_folder",
+                        "Your folder",
+                        "\"Artist - Title\" .lrc or .txt files, always asked first",
+                        true,
+                    ),
+                    source(
+                        "lyrics_src_lrclib",
+                        "LRCLIB",
+                        "Synced; the exact song, then a search",
+                    ),
+                    source(
+                        "lyrics_src_lrcmux",
+                        "Lrcmux",
+                        "Synced (relays Musixmatch and others)",
+                    ),
+                    source("lyrics_src_genius", "Genius", "Plain text only"),
+                    source("lyrics_src_script", "Your script", "Set below"),
+                    source("lyrics_src_custom", "Your server", "Set below"),
+                ],
+            ),
+            sec(
+                "Your lyrics",
+                &[
+                    Row {
+                        key: "lyrics_folder",
+                        title: "Lyrics folder",
+                        caption: "Empty: the Lyrics folder in Music",
+                        ctl: Ctl::Text(""),
+                    },
+                    button(
+                        "lyrics_folder_browse",
+                        "Choose the lyrics folder",
+                        "",
+                        "Browse\u{2026}",
+                    ),
+                    button("lyrics_open", "Open the lyrics folder", "", "Open"),
+                    Row {
+                        key: "lyrics_script",
+                        title: "Your script",
+                        caption: "Full path to an .exe, .ps1, .py, .bat or .cmd file",
+                        ctl: Ctl::Text(""),
+                    },
+                    button(
+                        "lyrics_script_browse",
+                        "Choose your script",
+                        "",
+                        "Browse\u{2026}",
+                    ),
+                    Row {
+                        key: "lyrics_custom_url",
+                        title: "Your lyrics server",
+                        caption: "An https address with {title} after the \"?\"; {artist} and {duration} too",
+                        ctl: Ctl::Text(""),
+                    },
                 ],
             ),
         ],
@@ -1051,7 +1313,7 @@ static BUILT_IN: &[Page] = &[
         glyph: '\u{ea8f}',
         color: 0xffff3b30,
         group: false,
-        words: "banners do not disturb dnd focus preview alerts",
+        words: "banners do not disturb dnd focus preview alerts eye breaks rest presenter projector share",
         sections: &[sec(
             "",
             &[
@@ -1061,6 +1323,7 @@ static BUILT_IN: &[Page] = &[
                     "No banners; notifications wait in Notification Center",
                     false,
                 ),
+                button("sample_banner", "Preview", "Shows a sample banner", "Show"),
                 ch(
                     "banner_secs",
                     "Banners stay for",
@@ -1075,6 +1338,24 @@ static BUILT_IN: &[Page] = &[
                     &[("Always", "always"), ("Never", "never")],
                     "always",
                 ),
+                button(
+                    "win_notifications",
+                    "Which apps can notify you",
+                    "Set per app in Windows",
+                    "Windows Settings\u{2026}",
+                ),
+                sw(
+                    "eye_breaks",
+                    "Eye breaks",
+                    "Island pill every 20 min, not in calls, games, Focus or full screen",
+                    false,
+                ),
+                sw(
+                    "presenter_auto",
+                    "Presenter mode on a mirrored screen",
+                    "No pop-ups; they go to Notification Center. Calls too. Some Windows pop-ups can still show. Sharing in a call is not noticed: use the Control Center tile",
+                    true,
+                ),
             ],
         )],
     },
@@ -1087,13 +1368,21 @@ static BUILT_IN: &[Page] = &[
         sections: &[
             sec(
                 "",
-                &[ch(
-                    "focus",
-                    "Focus",
-                    "Banners wait in Notification Center",
-                    FOCUS,
-                    "",
-                )],
+                &[
+                    ch(
+                        "focus",
+                        "Focus",
+                        "Banners wait in Notification Center",
+                        FOCUS,
+                        "",
+                    ),
+                    button(
+                        "open_focus",
+                        "Allowed apps and timers",
+                        "In Control Center",
+                        "Open Focus\u{2026}",
+                    ),
+                ],
             ),
             sec(
                 "Schedules",
@@ -1132,6 +1421,12 @@ static BUILT_IN: &[Page] = &[
         sections: &[sec(
             "Your next meeting shows in the island and Notification Center",
             &[
+                sw(
+                    "google_calendar",
+                    "Google Calendar events",
+                    "Uses the Google sign-in saved on this PC, when there is one",
+                    true,
+                ),
                 info("calendar_links", "Google Calendar", ""),
                 Row {
                     key: crate::facts::CALENDAR,
@@ -1139,6 +1434,14 @@ static BUILT_IN: &[Page] = &[
                     caption: "Paste its secret address in iCal format (https://\u{2026}.ics); Enter adds it. Kept in Windows Credential Manager",
                     ctl: Ctl::Secret,
                 },
+                button("calendar_1", "Calendar 1", "", "Remove"),
+                button("calendar_2", "Calendar 2", "", "Remove"),
+                button("calendar_3", "Calendar 3", "", "Remove"),
+                button("calendar_4", "Calendar 4", "", "Remove"),
+                button("calendar_5", "Calendar 5", "", "Remove"),
+                button("calendar_6", "Calendar 6", "", "Remove"),
+                button("calendar_7", "Calendar 7", "", "Remove"),
+                button("calendar_8", "Calendar 8", "", "Remove"),
                 button("calendar_clear", "Remove all calendars", "", "Remove"),
             ],
         )],
@@ -1153,11 +1456,23 @@ static BUILT_IN: &[Page] = &[
             sec(
                 "",
                 &[
+                    button(
+                        "edit_widgets",
+                        "Widgets on the desktop",
+                        "Add, remove and resize them",
+                        "Edit Widgets\u{2026}",
+                    ),
                     sw(
                         "dim_widgets",
                         "Dim widgets",
                         "Widgets fade while an app is in front",
                         false,
+                    ),
+                    sw(
+                        "clock_rests_on_battery",
+                        "Clock second hand rests on battery",
+                        "It moves again when you plug in",
+                        true,
                     ),
                     sw(
                         "wallpaper_click",
@@ -1240,7 +1555,7 @@ static BUILT_IN: &[Page] = &[
         glyph: '\u{e721}',
         color: 0xff8e8e93,
         group: true,
-        words: "search web currency friday",
+        words: "search web currency friday open windows reminders notes",
         sections: &[sec(
             "",
             &[
@@ -1252,6 +1567,30 @@ static BUILT_IN: &[Page] = &[
                 ),
                 sw("spotlight_rates", "Currency conversion", "", true),
                 sw("spotlight_friday", "Ask FRIDAY", "", true),
+                sw(
+                    "spotlight_windows",
+                    "Open windows",
+                    "Switch to a window by its app or title",
+                    true,
+                ),
+                sw(
+                    "spotlight_reminders",
+                    "Add reminders",
+                    "Type \"remind me to call at 5pm\"",
+                    true,
+                ),
+                sw(
+                    "spotlight_note",
+                    "Add notes",
+                    "Type \"note buy milk\", saved to Quick Notes",
+                    true,
+                ),
+                sw(
+                    "spotlight_winsettings",
+                    "Settings pages",
+                    "Windows and Glass pages in results",
+                    true,
+                ),
             ],
         )],
     },
@@ -1276,6 +1615,12 @@ static BUILT_IN: &[Page] = &[
                     "recent",
                 ),
                 sw("games_showhidden", "Show hidden games", "", false),
+                sw(
+                    "games_moments",
+                    "Clips and screenshots",
+                    "On a game's page",
+                    true,
+                ),
                 info(
                     "games_window",
                     "Covers and launch options",
@@ -1299,6 +1644,19 @@ static BUILT_IN: &[Page] = &[
                 sw("key_shot", "Screenshot", "Ctrl+Shift+5", true),
                 sw("key_forcequit", "Force quit", "Ctrl+Alt+Esc", true),
                 sw("key_friday", "FRIDAY", "F13", true),
+                sw(
+                    "key_control",
+                    "Control Center",
+                    "Ctrl+Alt+C. Word and Docs use it too",
+                    false,
+                ),
+                sw(
+                    "key_center",
+                    "Notification Center",
+                    "Ctrl+Alt+M. Word and Docs use it too",
+                    false,
+                ),
+                sw("key_grab", "Grab", "Ctrl+Alt+Q", true),
             ],
         )],
     },
@@ -1421,6 +1779,7 @@ static BUILT_IN: &[Page] = &[
                 &[
                     info("about_glass", "Glass", "A macOS-style desktop for Windows"),
                     info("about_build", "Version", ""),
+                    button("show_whats_new", "What\u{2019}s new", "", "Show"),
                     button(
                         "open_folder",
                         "Settings folder",
@@ -1456,19 +1815,19 @@ static BUILT_IN: &[Page] = &[
                         "admin_dns",
                         "Flush DNS",
                         "Clear cached network addresses",
-                        "ReviewÃ¢â‚¬Â¦",
+                        "Review\u{2026}",
                     ),
                     button(
                         "admin_audio",
                         "Restart Windows Audio",
                         "Interrupts active calls and playback",
-                        "ReviewÃ¢â‚¬Â¦",
+                        "Review\u{2026}",
                     ),
                     button(
                         "admin_temp",
                         "Clean Windows Temp",
-                        "Old temporary files only Ã‚Â· permanent",
-                        "ReviewÃ¢â‚¬Â¦",
+                        "Old temporary files only \u{b7} permanent",
+                        "Review\u{2026}",
                     ),
                 ],
             ),
@@ -1478,13 +1837,13 @@ static BUILT_IN: &[Page] = &[
                     info(
                         "about_memory",
                         "Resident memory",
-                        "Glass and HUD together Ã‚Â· active goal 150 MB",
+                        "Glass and HUD together \u{b7} active goal 150 MB",
                     ),
                     info("about_pair", "Current files", "Glass and ModePicker"),
                     info(
                         "about_previous",
                         "Rollback files",
-                        "File presence only Ã‚Â· recovery requires confirmation",
+                        "File presence only \u{b7} recovery requires confirmation",
                     ),
                     info(
                         "about_check",
@@ -1501,7 +1860,7 @@ static BUILT_IN: &[Page] = &[
                         "rollback_pair",
                         "Restore previous build",
                         "Requires a successful check and Windows confirmation",
-                        "RestoreÃ¢â‚¬Â¦",
+                        "Restore\u{2026}",
                     ),
                     info("about_update", "Update", ""),
                     button(
@@ -1534,14 +1893,28 @@ static BUILT_IN: &[Page] = &[
 ];
 /// The built-in pages, with any extra pages (extra.rs) before About.
 pub fn pages() -> &'static [Page] {
+    #[cfg(test)]
+    if let Some(pages) = TEST_PAGES.get() {
+        return pages;
+    }
     static ALL: std::sync::OnceLock<Vec<Page>> = std::sync::OnceLock::new();
-    ALL.get_or_init(|| {
-        let (about, rest) = BUILT_IN.split_last().expect("About");
-        let mut all = rest.to_vec();
-        all.extend(crate::extra::load());
-        all.push(*about);
-        all
-    })
+    ALL.get_or_init(|| with_extra(crate::extra::load()))
+}
+fn with_extra(extra: Vec<Page>) -> Vec<Page> {
+    let (about, rest) = BUILT_IN.split_last().expect("About");
+    let mut all = rest.to_vec();
+    all.extend(extra);
+    all.push(*about);
+    all
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_PAGES: std::cell::Cell<Option<&'static [Page]>> = const { std::cell::Cell::new(None) };
+}
+/// This test thread's catalogue has these extra pages.
+#[cfg(test)]
+pub fn set_extra(extra: Vec<Page>) {
+    TEST_PAGES.set(Some(with_extra(extra).leak()));
 }
 #[cfg(test)]
 fn extra_key(key: &str) -> bool {
@@ -1593,6 +1966,7 @@ pub fn search(query: &str) -> Vec<Found> {
                 let options = match row.ctl {
                     Ctl::Choice(o, _) => o.iter().map(|o| o.0).collect::<Vec<_>>().join(" "),
                     Ctl::Colours => COLOURS.iter().map(|o| o.0).collect::<Vec<_>>().join(" "),
+                    Ctl::Anim(_) => "speed slower normal faster".into(),
                     _ => String::new(),
                 }
                 .to_lowercase();
@@ -1637,6 +2011,45 @@ pub fn title(f: Found) -> &'static str {
         row(f).title
     }
 }
+/// An ordered row's id in its list's setting.
+fn list_id(key: &str) -> &str {
+    let key = key.strip_prefix("prio_").unwrap_or(key);
+    key.strip_prefix("lyrics_src_").unwrap_or(key)
+}
+/// The rows of the list kept in `list`, as the saved comma list orders them: unknown ids are
+/// ignored and missing ones follow in catalogue order (bar activities.rs and lyrics.rs).
+pub fn ordered(list: &str, saved: Option<&str>) -> Vec<&'static Row> {
+    let mut rows: Vec<_> = pages()
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|s| s.rows)
+        .filter(|r| matches!(r.ctl, Ctl::Ordered { list: l, .. } if l == list))
+        .collect();
+    let saved: Vec<&str> = saved.map_or(vec![], |v| v.split(',').map(str::trim).collect());
+    rows.sort_by_key(|r| {
+        saved
+            .iter()
+            .position(|id| *id == list_id(r.key))
+            .unwrap_or(saved.len())
+    });
+    rows
+}
+/// The list setting and its new value after the row `key` moves up one place.
+pub fn moved_up(key: &str, get: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    let list = pages()
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|s| s.rows)
+        .find_map(|r| match r.ctl {
+            Ctl::Ordered { list, .. } if r.key == key => Some(list),
+            _ => None,
+        })?;
+    let mut rows = ordered(list, get(list).as_deref());
+    let at = rows.iter().position(|r| r.key == key).filter(|&i| i > 0)?;
+    rows.swap(at, at - 1);
+    let ids: Vec<_> = rows.iter().map(|r| list_id(r.key)).collect();
+    Some((list, ids.join(",")))
+}
 /// Keys the window may import from V1 (read-only) into its own V2 file.
 /// Older spellings the bar still honours are imported too; `live_controls` never is.
 pub fn known(key: &str) -> bool {
@@ -1653,7 +2066,16 @@ pub fn known(key: &str) -> bool {
         .flat_map(|p| p.sections)
         .flat_map(|s| s.rows)
         .any(|r| r.key == key && !matches!(r.ctl, Ctl::Button(_) | Ctl::Secret));
+    // Paths and addresses stay out of a new V2 file (bar/src/config.rs); hardware is not a setting.
+    const NEVER: [&str; 5] = [
+        "lyrics_folder",
+        "lyrics_script",
+        "lyrics_custom_url",
+        "keyboard_light",
+        "weather_search",
+    ];
     key != "live_controls"
+        && !NEVER.contains(&key)
         && (ours
             || LEGACY.contains(&key)
             || key.starts_with("anim_")
@@ -1661,13 +2083,11 @@ pub fn known(key: &str) -> bool {
                 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 /// Controls no V2 part reads: never shown (test `no_placeholder_rows`).
-/// `solid_glass` is read by this window itself; extra pages' keys by the program that ships them.
+/// Extra pages' keys are read by the program that ships them.
 #[cfg(test)]
 pub fn soon(key: &str) -> bool {
     let status = crate::store::status(key);
-    key != "solid_glass"
-        && (status.starts_with("coming") || status.starts_with("not read"))
-        && !extra_key(key)
+    (status.starts_with("coming") || status.starts_with("not read")) && !extra_key(key)
 }
 #[test]
 fn spotify_key_is_searchable_but_never_a_settings_value() {
@@ -1698,7 +2118,8 @@ fn search_matching() {
     // Options, captions and keywords are searchable; case and spacing are ignored.
     assert!(titles("  SHIMMER ").contains(&"Charging"));
     assert!(titles("ruby").contains(&"Glass colour"));
-    assert!(titles("frosted").contains(&"Glass"));
+    assert!(titles("frosted").contains(&"Liquid Glass"));
+    assert_eq!(titles("refraction")[0], "Appearance");
     assert!(titles("24-hour").contains(&"24-hour clock"));
     assert!(titles("zzz-none").is_empty() && titles("   ").is_empty());
     assert!(
@@ -1709,6 +2130,35 @@ fn search_matching() {
             && !known("x")
             && !known("live_controls")
     );
+}
+#[test]
+fn windows_key_row_sits_with_the_menu_bar_and_reaches_the_bar() {
+    let rows = pages()
+        .iter()
+        .flat_map(|p| p.sections)
+        .map(|s| s.rows)
+        .find(|r| r.iter().any(|r| r.key == "bar_fullscreen"))
+        .expect("menu bar section");
+    let at = rows
+        .iter()
+        .position(|r| r.key == "bar_fullscreen")
+        .expect("at");
+    let row = &rows[at + 1];
+    assert_eq!(row.key, "bar_winkey");
+    assert_eq!(
+        row.title,
+        "Show the menu bar when I press the Windows key in a game"
+    );
+    assert!(matches!(row.ctl, Ctl::Switch(true)));
+    assert!(
+        !rows[at].caption.contains("always"),
+        "games can show it now"
+    );
+    assert!(
+        crate::store::targets("bar_winkey")[0].1,
+        "written for the bar"
+    );
+    assert_eq!(crate::store::status("bar_winkey"), "live (bar reloads)");
 }
 #[test]
 fn parity_pages_keep_live_rows() {
@@ -1793,16 +2243,41 @@ fn velvet_opt_in_and_oled_defaults() {
 }
 
 #[test]
-fn lens_sample_defaults_off() {
-    assert!(
-        pages()
-            .iter()
-            .flat_map(|p| p.sections)
-            .flat_map(|s| s.rows)
-            .any(|row| row.key == "glass_lens_sample"
-                && matches!(row.ctl, Ctl::Switch(false))
-                && !soon(row.key))
+fn one_liquid_glass_slider_and_no_row_of_a_removed_key() {
+    let rows = || pages().iter().flat_map(|p| p.sections).flat_map(|s| s.rows);
+    let glass: Vec<_> = rows()
+        .map(|r| r.key)
+        .filter(|k| k.starts_with("glass_"))
+        .collect();
+    assert_eq!(glass, ["glass_colour", "glass_liquid"]);
+    let row = rows().find(|r| r.key == "glass_liquid").expect("slider");
+    assert_eq!(row.title, "Liquid Glass");
+    // 100 is no longer a clear plate: it has the frost of the old 40.
+    assert_eq!(
+        row.caption,
+        "100: most liquid, bends what is behind it. 0: frosted"
     );
+    assert!(matches!(
+        row.ctl,
+        Ctl::Slider {
+            min: 0,
+            max: 100,
+            def: 100,
+            unit: "%"
+        }
+    ));
+    assert_eq!(
+        crate::store::status("glass_liquid"),
+        "live (every open surface)"
+    );
+    for key in [
+        "iphone_style",
+        "highlights",
+        "solid_glass",
+        "anim_glass_colour",
+    ] {
+        assert!(rows().any(|r| r.key == key), "{key}");
+    }
 }
 /// Every row shown must work: no control may be one that no V2 part reads.
 #[test]
@@ -1817,5 +2292,330 @@ fn no_placeholder_rows() {
                 crate::store::status(r.key)
             );
         }
+    }
+}
+#[test]
+fn page_text_is_not_double_encoded() {
+    // UTF-8 read as Windows-1252 and saved again always leaves one of these.
+    let bad = |s: &str| s.contains(['\u{c2}', '\u{c3}']) || s.contains("\u{e2}\u{20ac}");
+    for p in pages() {
+        for s in p.sections {
+            for r in s.rows {
+                let text = match &r.ctl {
+                    Ctl::Button(t) | Ctl::Info(t) => t,
+                    _ => "",
+                };
+                for t in [p.name, s.header, r.title, r.caption, text] {
+                    assert!(!bad(t), "{}: {t}", r.key);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn every_built_in_button_has_a_handler() {
+    let handlers = [
+        include_str!("lib.rs"),
+        include_str!("apply.rs"),
+        include_str!("facts.rs"),
+    ];
+    for r in BUILT_IN
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|s| s.rows)
+    {
+        if !matches!(r.ctl, Ctl::Button(_)) {
+            continue;
+        }
+        // A match arm or an `Action::Button` pattern, not just any mention of the key.
+        let arms = ["\" =>", "\" |", "\" if ", "\")"].map(|end| format!("\"{}{end}", r.key));
+        // An arm rustfmt wrapped: `| "key"` at the start of a line.
+        let wrapped = format!("| \"{}\"", r.key);
+        assert!(
+            handlers.iter().any(|h| h.contains(&wrapped))
+                || arms
+                    .iter()
+                    .enumerate()
+                    .any(|(i, a)| handlers.iter().any(|h| if i == 3 {
+                        h.contains(&format!("Action::Button({a}"))
+                    } else {
+                        h.contains(a.as_str())
+                    })),
+            "{} has no handler",
+            r.key
+        );
+    }
+}
+#[test]
+fn restored_v1_rows_exist() {
+    for (page, keys) in [
+        ("General", &["keyboard_light", "weather_search"][..]),
+        ("Menu Bar", &["music_bars_sound"][..]),
+        (
+            "Island and Live Activities",
+            &[
+                "prio_call",
+                "prio_copied",
+                "lyrics_src_folder",
+                "lyrics_src_custom",
+                "lyrics_folder",
+                "lyrics_open",
+                "lyrics_script",
+                "lyrics_custom_url",
+            ][..],
+        ),
+        ("Notifications", &["win_notifications"][..]),
+        ("Focus", &["open_focus"][..]),
+        ("Calendar", &["calendar_1", "calendar_8"][..]),
+        ("Desktop and Widgets", &["edit_widgets"][..]),
+        ("About", &["show_whats_new"][..]),
+    ] {
+        let p = pages().iter().find(|p| p.name == page).expect("page");
+        for key in keys {
+            assert!(
+                p.sections
+                    .iter()
+                    .flat_map(|s| s.rows)
+                    .any(|r| r.key == *key),
+                "{page}: {key}"
+            );
+        }
+    }
+    let spacing = pages()
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|s| s.rows)
+        .find(|r| r.key == "bar_spacing")
+        .expect("spacing");
+    assert!(matches!(spacing.ctl, Ctl::Choice(o, _) if o.iter().any(|o| o.1 == "float")));
+}
+#[test]
+fn private_inputs_are_never_imported() {
+    for key in [
+        "lyrics_folder",
+        "lyrics_script",
+        "lyrics_custom_url",
+        "keyboard_light",
+        "weather_search",
+    ] {
+        assert!(!known(key), "{key}");
+    }
+    assert!(known("lyrics_src_genius") && known("anim_menus_speed"));
+}
+#[test]
+fn speed_rows_reach_a_reader() {
+    // The files whose motion is resolved from the saved settings.
+    let readers = [
+        include_str!("lib.rs"),
+        include_str!("../../bar/src/animations.rs"),
+        include_str!("../../bar/src/preview.rs"),
+        include_str!("../../bar/src/center/list.rs"),
+        include_str!("../../bar/src/center/mod.rs"),
+        include_str!("../../bar/src/center/gallery.rs"),
+        include_str!("../../control-center/src/motion.rs"),
+        include_str!("../../control-center/src/ui.rs"),
+        include_str!("../../games-window/src/app.rs"),
+        include_str!("../../glass/src/apps.rs"),
+        include_str!("../../glass/src/mission.rs"),
+        include_str!("../../glass/src/search.rs"),
+        include_str!("../../hud/src/look.rs"),
+        include_str!("../../hud/src/lib.rs"),
+        include_str!("../../dock/src/lib.rs"),
+    ];
+    let mut n = 0;
+    for r in pages().iter().flat_map(|p| p.sections).flat_map(|s| s.rows) {
+        let Ctl::Anim(speed) = r.ctl else { continue };
+        assert_eq!(speed, format!("{}_speed", r.key));
+        let id = format!("\"{}\"", r.key.strip_prefix("anim_").expect("anim id"));
+        assert!(
+            readers.iter().any(|f| f.contains(&id)),
+            "{}: no reader",
+            r.key
+        );
+        assert!(!soon(speed), "{speed}");
+        n += 1;
+    }
+    assert_eq!(n, 28);
+}
+/// Every animation switch must time some motion outside the Settings window. A source match
+/// on the resolve call (`Preset::X, "id")`, `fresh("id")`, `motion("id")`, `=> "id"`), not proof of use.
+#[test]
+fn every_animation_switch_has_a_reader() {
+    let readers: String = [
+        include_str!("../../bar/src/animations.rs"),
+        include_str!("../../bar/src/draw.rs"),
+        include_str!("../../bar/src/preview.rs"),
+        include_str!("../../bar/src/center/list.rs"),
+        include_str!("../../bar/src/center/mod.rs"),
+        include_str!("../../bar/src/center/gallery.rs"),
+        include_str!("../../bar/src/center/widgets.rs"),
+        include_str!("../../control-center/src/motion.rs"),
+        include_str!("../../control-center/src/ui.rs"),
+        include_str!("../../games-window/src/app.rs"),
+        include_str!("../../games-window/src/app/flight.rs"),
+        include_str!("../../glass/src/apps.rs"),
+        include_str!("../../glass/src/mission.rs"),
+        include_str!("../../glass/src/search.rs"),
+        include_str!("../../hud/src/look.rs"),
+        include_str!("../../hud/src/lib.rs"),
+        include_str!("../../dock/src/lib.rs"),
+        include_str!("../../desktop-extras/src/cli.rs"),
+        include_str!("lib.rs"),
+    ]
+    .concat()
+    .split_whitespace()
+    .collect();
+    // Gates that `Motion::resolve` itself reads for every animation.
+    let gates = [
+        "anim_follow_windows",
+        "anim_battery_simple",
+        "anim_game_pause",
+        "anim_live_fps",
+    ];
+    let dead: Vec<_> = pages()
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|s| s.rows)
+        .filter(|r| !gates.contains(&r.key))
+        .filter_map(|r| r.key.strip_prefix("anim_"))
+        .filter(|id| {
+            ![
+                format!(",\"{id}\")"),
+                format!(",\"{id}\",|"),
+                format!("fresh(\"{id}\")"),
+                format!("motion(\"{id}\")"),
+                // The Dock's `Motions::of` and Control Center's `bounce`.
+                format!("read(\"{id}\")"),
+                format!(",\"{id}\",["),
+                // Ids picked by a match or an `if` before the resolve call.
+                format!("=>\"{id}\""),
+                format!("{{\"{id}\""),
+                format!("\"{id}\"}}"),
+            ]
+            .iter()
+            .any(|call| readers.contains(call))
+        })
+        .collect();
+    assert!(dead.is_empty(), "no reader: {dead:?}");
+}
+#[test]
+fn priority_and_source_rows_match_their_readers() {
+    let ids = |list: &str, prefix: &str| {
+        pages()
+            .iter()
+            .flat_map(|p| p.sections)
+            .flat_map(|s| s.rows)
+            .filter(|r| matches!(r.ctl, Ctl::Ordered { list: l, .. } if l == list))
+            .map(|r| r.key.strip_prefix(prefix).expect("prefix"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("live_order", "prio_"), bar::activities::DEFAULT_ORDER);
+    let all = [
+        ("lyrics_network", "1"),
+        ("lyrics_script", r"C:\Fixture\lyrics.cmd"),
+        ("lyrics_custom_url", "https://example.invalid/?t={title}"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()));
+    let bar = bar::lyrics::Options::from_values(&all.into()).sources();
+    assert_eq!(ids("lyrics_order", "lyrics_src_"), bar);
+}
+/// The rows of the 25 Dec features: on until switched off, saved where their reader looks.
+#[test]
+fn new_feature_rows_are_on_and_live() {
+    for (key, title, status) in [
+        (
+            glass_sys::muted_talk::KEY,
+            "Tell me when I talk while muted",
+            "live (at once)",
+        ),
+        (
+            "steam_downloads",
+            "Steam and Epic downloads",
+            "live (bar reloads)",
+        ),
+        ("anim_nc_stack", "Notification stacks", "live (bar reloads)"),
+        ("anim_friday_rings", "Assistant rings", "live (bar reloads)"),
+        (
+            "google_calendar",
+            "Google Calendar events",
+            "live (bar reloads)",
+        ),
+        (
+            "clock_rests_on_battery",
+            "Clock second hand rests on battery",
+            "live (Notification Center reloads)",
+        ),
+    ] {
+        let mut rows = pages()
+            .iter()
+            .flat_map(|p| p.sections)
+            .flat_map(|s| s.rows)
+            .filter(|r| r.key == key);
+        let row = rows.next().unwrap_or_else(|| panic!("{key} row"));
+        assert!(rows.next().is_none(), "{key} twice");
+        assert_eq!(row.title, title);
+        assert!(matches!(row.ctl, Ctl::Switch(true) | Ctl::Anim(_)), "{key}");
+        assert_eq!(crate::store::status(key), status, "{key}");
+    }
+}
+#[test]
+fn bar_feature_rows_have_their_defaults_and_readers() {
+    let row = |key: &str| {
+        pages()
+            .iter()
+            .flat_map(|p| p.sections)
+            .flat_map(|s| s.rows)
+            .find(|r| r.key == key)
+            .unwrap_or_else(|| panic!("{key} row"))
+    };
+    let shell = include_str!("../../glass/src/keys.rs");
+    let bar = include_str!("../../bar/src/preview.rs");
+    let search = include_str!("../../glass/src/search.rs");
+    for (key, def, reader, status) in [
+        ("key_control", false, shell, "live (shell reloads)"),
+        ("key_center", false, shell, "live (shell reloads)"),
+        ("key_grab", true, shell, "live (shell reloads)"),
+        ("bar_scroll", true, bar, "live (bar reloads)"),
+        ("steam_downloads", true, bar, "live (bar reloads)"),
+        ("power_warnings", true, bar, "live (bar reloads)"),
+        ("presenter_auto", true, bar, "live (bar reloads)"),
+        (
+            "spotlight_windows",
+            true,
+            search,
+            "live (next Spotlight open)",
+        ),
+        (
+            "spotlight_reminders",
+            true,
+            search,
+            "live (next Spotlight open)",
+        ),
+        ("spotlight_note", true, search, "live (next Spotlight open)"),
+        (
+            "spotlight_winsettings",
+            true,
+            search,
+            "live (next Spotlight open)",
+        ),
+        (
+            "eye_breaks",
+            false,
+            include_str!("../../glass/src/main.rs"),
+            "live (within a second or two)",
+        ),
+        (
+            "file_tools",
+            true,
+            include_str!("../../glass-sys/src/file_tools/mod.rs"),
+            "live (next menu)",
+        ),
+    ] {
+        assert!(matches!(row(key).ctl, Ctl::Switch(d) if d == def), "{key}");
+        assert!(
+            reader.contains(&format!("\"{key}\"")),
+            "{key} has no reader"
+        );
+        assert_eq!(crate::store::status(key), status, "{key}");
     }
 }

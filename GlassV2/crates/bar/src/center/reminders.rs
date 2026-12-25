@@ -113,6 +113,23 @@ fn clock(token: &str, meridiem: Option<&str>) -> Option<(i64, i64, bool)> {
     }
     (h < 24 && m < 60).then_some((h, m, colon || suffix.is_some()))
 }
+/// "… in 20 min" / "… in 20min": how many words are the text, and the minutes from now.
+fn in_from_now(words: &[&str]) -> Option<(usize, i64)> {
+    let n = words.len();
+    let last = *words.last()?;
+    let split = last.find(|c: char| !c.is_ascii_digit())?;
+    let (count, unit, word) = if split > 0 {
+        (Some(&last[..split]), &last[split..], n.checked_sub(2))
+    } else {
+        (
+            words.get(n.wrapping_sub(2)).copied(),
+            last,
+            n.checked_sub(3),
+        )
+    };
+    let word = word.filter(|w| *w >= 1 && words[*w].eq_ignore_ascii_case("in"))?;
+    Some((word, count.and_then(number)? * minutes_of(unit)?))
+}
 /// "text [in N min|hours]", "text [tomorrow] [at] H[:MM][am|pm]" or "text tomorrow" as the text and
 /// its due time in .NET ticks (0: no time). A time already past today means tomorrow.
 pub fn parse(input: &str, now: Local) -> (String, i64) {
@@ -120,28 +137,8 @@ pub fn parse(input: &str, now: Local) -> (String, i64) {
     let words: Vec<&str> = s.split_whitespace().collect();
     let n = words.len();
     let text = |end: usize| words[..end].join(" ");
-    // "… in 20 min" / "… in 20min"
-    if let Some(split) = words
-        .last()
-        .and_then(|w| w.find(|c: char| !c.is_ascii_digit()))
-    {
-        let last = words[n - 1];
-        let (count, unit, word) = if split > 0 {
-            (Some(&last[..split]), &last[split..], n.checked_sub(2))
-        } else {
-            (
-                words.get(n.wrapping_sub(2)).copied(),
-                last,
-                n.checked_sub(3),
-            )
-        };
-        if let Some(word) = word
-            && word >= 1
-            && words[word].eq_ignore_ascii_case("in")
-            && let (Some(k), Some(per)) = (count.and_then(number), minutes_of(unit))
-        {
-            return (text(word), now.ticks() + k * per * MINUTE);
-        }
+    if let Some((end, minutes)) = in_from_now(&words) {
+        return (text(end), now.ticks() + minutes * MINUTE);
     }
     if n >= 2 {
         // "… [tomorrow] [at] 5[:30][pm]", the time as one word or "5 pm"
@@ -178,11 +175,58 @@ pub fn parse(input: &str, now: Local) -> (String, i64) {
             }
             return (text(at), due);
         }
-        if n >= 2 && words[n - 1].eq_ignore_ascii_case("tomorrow") {
-            return (text(n - 1), now.midnight() + DAY + 9 * 60 * MINUTE);
+        if words[n - 1].eq_ignore_ascii_case("tomorrow") {
+            let rest = text(n - 1);
+            // "call Sam at 5pm tomorrow": the clock time before "tomorrow" is tomorrow's.
+            if in_from_now(&words[..n - 1]).is_none() {
+                let (shorter, due) = parse(&rest, now);
+                if due != 0 {
+                    let of_day = (due - now.midnight()) % DAY;
+                    return (shorter, now.midnight() + DAY + of_day);
+                }
+            }
+            return (rest, now.midnight() + DAY + 9 * 60 * MINUTE);
         }
     }
     (s.to_owned(), 0)
+}
+
+/// The text after "remind me to", "remind me" or "remind"; None for anything else.
+pub fn command(q: &str) -> Option<&str> {
+    let q = q.trim();
+    let rest = ["remind me to ", "remind me ", "remind "]
+        .iter()
+        .find_map(|p| {
+            q.get(..p.len())
+                .filter(|s| s.eq_ignore_ascii_case(p))
+                .map(|_| q[p.len()..].trim())
+        })?;
+    // Half-typed commands save nothing.
+    (!["", "me", "me to", "to"]
+        .iter()
+        .any(|e| rest.eq_ignore_ascii_case(e)))
+    .then_some(rest)
+}
+/// The due time (ticks) as Spotlight shows it before Enter.
+pub fn when(due: i64, now: Local, hour24: bool) -> String {
+    if due == 0 {
+        return "No time set".into();
+    }
+    let since = due - now.midnight();
+    let minutes = since.rem_euclid(DAY) / MINUTE;
+    let (h, m) = (minutes / 60, minutes % 60);
+    let time = if hour24 {
+        format!("{h:02}:{m:02}")
+    } else {
+        let half = if h < 12 { "AM" } else { "PM" };
+        format!("{}:{m:02} {half}", (h + 11) % 12 + 1)
+    };
+    match since.div_euclid(DAY) {
+        ..=0 => format!("Today {time}"),
+        1 => format!("Tomorrow {time}"),
+        days @ 2..=999 => format!("In {days} days, {time}"),
+        _ => "In 999+ days".into(),
+    }
 }
 
 fn load(dir: &Path) -> io::Result<(glass_core::Settings, String)> {
@@ -321,6 +365,50 @@ mod tests {
         };
         assert_eq!(parse("test in 1 min", now).1, now.ticks() + MINUTE);
         assert_eq!(parse("test at 00:01", now).1, now.midnight() + DAY + MINUTE);
+    }
+    #[test]
+    fn a_time_before_tomorrow_is_tomorrows() {
+        let now = at(20, 0);
+        let day = |d: u32, h: i64, m: i64| Local { day: d, ..at(h, m) }.ticks();
+        for (input, text, due) in [
+            ("call Sam at 5pm tomorrow", "call Sam", day(4, 17, 0)),
+            ("call Sam at 11pm tomorrow", "call Sam", day(4, 23, 0)),
+            ("gym 9am tomorrow", "gym", day(4, 9, 0)),
+            ("walk tomorrow", "walk", day(4, 9, 0)),
+            ("walk in 5 min tomorrow", "walk in 5 min", day(4, 9, 0)),
+        ] {
+            assert_eq!(parse(input, now), (text.into(), due), "{input}");
+        }
+    }
+    #[test]
+    fn remind_prefixes() {
+        for (q, rest) in [
+            ("remind me to call Sam", Some("call Sam")),
+            ("Remind Me call Sam", Some("call Sam")),
+            ("  remind call Sam", Some("call Sam")),
+            ("remind me", None),
+            ("remind me to", None),
+            ("remind me to ", None),
+            ("remind to", None),
+            ("remind ", None),
+            ("remind", None),
+            ("reminder app", None),
+            ("remindé x", None),
+            ("é", None),
+        ] {
+            assert_eq!(command(q), rest, "{q}");
+        }
+    }
+    #[test]
+    fn shown_due_times() {
+        let now = at(20, 0);
+        let due = |d: u32, h: i64, m: i64| Local { day: d, ..at(h, m) }.ticks();
+        assert_eq!(when(0, now, false), "No time set");
+        assert_eq!(when(due(3, 21, 5), now, false), "Today 9:05 PM");
+        assert_eq!(when(due(4, 0, 0), now, false), "Tomorrow 12:00 AM");
+        assert_eq!(when(due(4, 17, 0), now, true), "Tomorrow 17:00");
+        assert_eq!(when(due(6, 14, 0), now, true), "In 3 days, 14:00");
+        assert_eq!(when(due(3, 14, 0) + 5000 * DAY, now, true), "In 999+ days");
     }
     #[test]
     fn v1_parse_cases() {

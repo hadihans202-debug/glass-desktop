@@ -1,6 +1,6 @@
 //! Windows glue: volume and brightness events, the hotkey and clipboard window, folder
 //! watchers, clipboard and file pictures, ShareX and the shell. Never logs a name or path.
-use crate::logic::{Kind, Level};
+use crate::logic::{Kind, Level, LightKey, Signs};
 use std::{
     cell::Cell,
     os::windows::ffi::OsStrExt,
@@ -26,7 +26,11 @@ use windows::{
             Variant::*,
             Wmi::*,
         },
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Input::{KeyboardAndMouse::*, *},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{BSTR, GUID, HSTRING, Interface, PCWSTR, PWSTR, Result, implement, w},
 };
@@ -34,6 +38,8 @@ use windows::{
 pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
 pub enum Ev {
     MicSource(std::time::Instant, bool),
+    /// He talks while muted in a call (true), or that has ended.
+    MutedTalk(glass_sys::muted_talk::Tell),
     Level(Level),
     /// The default output's name (for the caption only; never logged).
     Device(String),
@@ -109,6 +115,7 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     match msg {
         WM_HOTKEY => HOTKEY.set(HOTKEY.get() | 1 << (w.0 & 31)),
         WM_CLIPBOARDUPDATE => CLIPBOARD.set(true),
+        WM_INPUT => key_report(l),
         _ => {}
     }
     // SAFETY: default handling for our own message-only window on its thread.
@@ -159,6 +166,23 @@ impl Messages {
                 AddClipboardFormatListener(hwnd)?;
             }
             Ok(m)
+        }
+    }
+    /// The ASUS keyboard's own channel comes to this window as raw input: only its special keys,
+    /// never typing. No thread and no polling; a PC without one never sends any.
+    // shortcut: Windows may keep these back while an admin's window is in front, read the
+    // keyboard's HID channel directly if a key goes missing there.
+    pub fn light_keys(&self) {
+        let page = RAWINPUTDEVICE {
+            usUsagePage: 0xff31,
+            usUsage: 0,
+            dwFlags: RIDEV_PAGEONLY | RIDEV_INPUTSINK,
+            hwndTarget: self.0,
+        };
+        let size = size_of::<RAWINPUTDEVICE>() as u32;
+        // SAFETY: our own window; the registration ends with the process.
+        if let Err(e) = unsafe { RegisterRawInputDevices(&[page], size) } {
+            eprintln!("keyboard keys: {e}");
         }
     }
     /// Registered once; let go only for a fullscreen game (see logic::hold_f6).
@@ -418,21 +442,54 @@ unsafe fn volume_session(tx: &Sender<Ev>, wake: &Wake, mic: bool, flow: EDataFlo
 
 static POWER: std::sync::OnceLock<(Sender<Ev>, Wake, std::sync::atomic::AtomicU32)> =
     std::sync::OnceLock::new();
+const ACDC: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+/// The screen's state, the power plan and the energy saver: what makes Windows change the
+/// brightness by itself.
+const DISPLAY: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+const PLAN: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+const SAVER: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+static SIGNS: std::sync::Mutex<Signs> = std::sync::Mutex::new(Signs {
+    key: None,
+    dim: false,
+    woke: None,
+    plan: None,
+    shown: None,
+});
+fn signs() -> std::sync::MutexGuard<'static, Signs> {
+    SIGNS.lock().unwrap_or_else(|e| e.into_inner())
+}
 unsafe extern "system" fn power_changed(
     _: *const core::ffi::c_void,
     _: u32,
     setting: *const core::ffi::c_void,
 ) -> u32 {
     use windows::Win32::System::Power::POWERBROADCAST_SETTING;
-    // SAFETY: Windows passes a POWERBROADCAST_SETTING for GUID_ACDC_POWER_SOURCE whose data
-    // is one DWORD (0 charger, 1 battery, 2 UPS), valid for this call.
-    let source = unsafe {
+    // SAFETY: Windows passes a POWERBROADCAST_SETTING whose data is one DWORD (a plan's: a GUID,
+    // longer), valid for this call. ACDC: 0 charger, 1 battery, 2 UPS.
+    let (what, source) = unsafe {
         let s = setting.cast::<POWERBROADCAST_SETTING>();
         if s.is_null() || (*s).DataLength < 4 {
             return 0;
         }
-        std::ptr::read_unaligned(std::ptr::addr_of!((*s).Data).cast::<u32>())
+        (
+            std::ptr::read_unaligned(std::ptr::addr_of!((*s).PowerSetting)),
+            std::ptr::read_unaligned(std::ptr::addr_of!((*s).Data).cast::<u32>()),
+        )
     };
+    if what != ACDC {
+        let now = Some(std::time::Instant::now());
+        let mut signs = signs();
+        if what == DISPLAY {
+            // 0 off, 1 on, 2 dimmed.
+            if signs.dim && source == 1 {
+                signs.woke = now;
+            }
+            signs.dim = source != 1;
+        } else {
+            signs.plan = now;
+        }
+        return 0;
+    }
     if let Some((tx, wake, last)) = POWER.get() {
         // The first call (at registration) only reports the current source.
         let before = last.swap(source, std::sync::atomic::Ordering::Relaxed);
@@ -445,7 +502,6 @@ unsafe extern "system" fn power_changed(
 }
 pub fn watch_power(tx: Sender<Ev>, wake: Wake) {
     use windows::Win32::System::Power::*;
-    const ACDC: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
     if POWER
         .set((tx, wake, std::sync::atomic::AtomicU32::new(u32::MAX)))
         .is_err()
@@ -457,15 +513,17 @@ pub fn watch_power(tx: Sender<Ev>, wake: Wake) {
         Callback: Some(power_changed),
         Context: std::ptr::null_mut(),
     }));
-    let mut handle = std::ptr::null_mut();
-    // SAFETY: the parameters are leaked (static) and the callback only reads its argument.
-    unsafe {
-        let _ = PowerSettingRegisterNotification(
-            &ACDC,
-            DEVICE_NOTIFY_CALLBACK,
-            HANDLE(std::ptr::from_mut(params).cast()),
-            &mut handle,
-        );
+    for what in [ACDC, DISPLAY, PLAN, SAVER] {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the parameters are leaked (static) and the callback only reads its argument.
+        unsafe {
+            let _ = PowerSettingRegisterNotification(
+                &what,
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE(std::ptr::from_mut(params).cast()),
+                &mut handle,
+            );
+        }
     }
 }
 /// The battery level, None without a battery.
@@ -490,6 +548,68 @@ fn active_mode() -> Option<String> {
     plans.into_iter().find(|p| p.active).map(|p| p.name)
 }
 
+/// What config.json last said, to report only real changes.
+struct ConfigWatch {
+    last: [Option<u8>; 2],
+    mode: Option<String>,
+    saved: Option<std::time::SystemTime>,
+}
+impl ConfigWatch {
+    /// One wake of the folder watcher. `at` is config.json's modified time: nothing is read
+    /// while it stands still (G-Helper's logs change in the same folder).
+    fn step(
+        &mut self,
+        at: Option<std::time::SystemTime>,
+        levels: impl FnOnce() -> [Option<u8>; 2],
+        mode: impl FnOnce() -> Option<String>,
+        charging: bool,
+    ) -> Vec<Level> {
+        let mut out = Vec::new();
+        if at == self.saved {
+            return out;
+        }
+        self.saved = at;
+        let now = levels();
+        if let Some(lv) = crate::logic::keyboard_change(self.last, now, charging) {
+            out.push(Level {
+                kind: Kind::Keyboard,
+                value: f32::from(lv) / 3.,
+                flag: false,
+            });
+        }
+        if now != [None, None] {
+            self.last = now;
+        }
+        let new_mode = mode();
+        if let Some(value) = crate::logic::mode_change(self.mode.as_deref(), new_mode.as_deref()) {
+            out.push(Level {
+                kind: Kind::Mode,
+                value,
+                flag: false,
+            });
+        }
+        if new_mode.is_some() {
+            self.mode = new_mode;
+        }
+        out
+    }
+}
+
+/// G-Helper saves by renaming a temp file over config.json, which is only a name change.
+const CONFIG_EVENTS: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
+    FILE_NOTIFY_CHANGE_FILE_NAME.0 | FILE_NOTIFY_CHANGE_LAST_WRITE.0 | FILE_NOTIFY_CHANGE_SIZE.0,
+);
+/// A change notification on one folder; the caller closes it.
+fn config_events(dir: &Path) -> windows::core::Result<HANDLE> {
+    // SAFETY: a path that outlives the call.
+    unsafe { FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, CONFIG_EVENTS) }
+}
+
+/// The keyboard light last shown or saved, as `keyboard_levels` gives it.
+fn light() -> std::sync::MutexGuard<'static, [Option<u8>; 2]> {
+    static LIGHT: std::sync::Mutex<[Option<u8>; 2]> = std::sync::Mutex::new([None, None]);
+    LIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
 pub fn watch_keyboard(tx: Sender<Ev>, wake: Wake) {
     let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("GHelper")) else {
         return;
@@ -503,50 +623,26 @@ pub fn watch_keyboard(tx: Sender<Ev>, wake: Wake) {
     std::thread::spawn(move || {
         // SAFETY: one change notification on G-Helper's folder, closed when the loop ends.
         unsafe {
-            let Ok(h) = FindFirstChangeNotificationW(
-                &HSTRING::from(dir.as_os_str()),
-                false,
-                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
-            ) else {
+            let Ok(h) = config_events(&dir) else {
                 return;
             };
-            let mut last = read();
-            let mut mode = active_mode();
-            let mut saved = stamp();
+            *light() = read();
+            let mut watch = ConfigWatch {
+                last: *light(),
+                mode: active_mode(),
+                saved: stamp(),
+            };
             while WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 {
                 // One save is several write events.
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 let _ = FindNextChangeNotification(h);
-                // Other files in G-Helper's folder (its logs) change too: only config.json counts.
-                let at = stamp();
-                if at == saved {
-                    continue;
-                }
-                saved = at;
-                let now = read();
-                if let Some(lv) = crate::logic::keyboard_change(last, now, on_charger()) {
-                    let _ = tx.send(Ev::Level(Level {
-                        kind: Kind::Keyboard,
-                        value: f32::from(lv) / 3.,
-                        flag: false,
-                    }));
+                // A key's level was shown at the press; this is its save, 2 s later.
+                watch.last = *light();
+                let changes = watch.step(stamp(), read, active_mode, on_charger());
+                *light() = watch.last;
+                for level in changes {
+                    let _ = tx.send(Ev::Level(level));
                     wake();
-                }
-                if now != [None, None] {
-                    last = now;
-                }
-                let new_mode = active_mode();
-                if let Some(value) = crate::logic::mode_change(mode.as_deref(), new_mode.as_deref())
-                {
-                    let _ = tx.send(Ev::Level(Level {
-                        kind: Kind::Mode,
-                        value,
-                        flag: false,
-                    }));
-                    wake();
-                }
-                if new_mode.is_some() {
-                    mode = new_mode;
                 }
             }
             let _ = FindCloseChangeNotification(h);
@@ -562,16 +658,194 @@ pub fn watch_brightness(tx: Sender<Ev>, wake: Wake) {
         if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
             return;
         }
+        let mut last = None;
         // WMI can take 20 s+ to connect at sign-in, and drops out on driver changes.
         retry(|| {
             // SAFETY: COM objects used on this MTA worker only.
-            unsafe { brightness_session(&tx, &wake) }
+            unsafe {
+                wmi_events("WmiMonitorBrightnessEvent", w!("Brightness"), |raw| {
+                    let was = last.replace(raw);
+                    if !signs().news(was, raw, std::time::Instant::now()) {
+                        return;
+                    }
+                    let asked = |pause: u64| {
+                        std::thread::sleep(std::time::Duration::from_millis(pause));
+                        let (now, signs) = (std::time::Instant::now(), signs());
+                        (signs.asked(now), signs.sure(now))
+                    };
+                    // Windows may tell of a new plan or a dimmed screen just after the change.
+                    let show = match asked(0) {
+                        (true, false) => asked(150).0,
+                        (show, _) => show,
+                    };
+                    if show {
+                        show_brightness(&tx, &wake, raw.min(100) as f32 / 100.);
+                    }
+                })
+            }
         })
     });
 }
+fn show_brightness(tx: &Sender<Ev>, wake: &Wake, value: f32) {
+    signs().shown = Some(std::time::Instant::now());
+    let _ = tx.send(Ev::Level(Level {
+        kind: Kind::Brightness,
+        value,
+        flag: false,
+    }));
+    wake();
+}
+/// A light key as it came: over HID (true) or WMI, its number, Shift held, when.
+type KeyPress = (bool, u32, bool, std::time::Instant);
+static KEYS: std::sync::OnceLock<Sender<KeyPress>> = std::sync::OnceLock::new();
+/// When the last light key was pressed: these never count as Windows input.
+static PRESSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+fn key_code(hid: bool, code: u32) {
+    // SAFETY: a plain key-state read.
+    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } < 0;
+    if let Some(keys) = KEYS.get() {
+        let _ = keys.send((hid, code, shift, std::time::Instant::now()));
+    }
+}
+/// Time since the last light key; far in the past when there was none.
+pub fn since_light_key() -> std::time::Duration {
+    PRESSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map_or(std::time::Duration::MAX, |at| at.elapsed())
+}
+/// One raw-input message: every report in it.
+fn key_report(l: LPARAM) {
+    let mut buf = [0u64; 64];
+    let mut size = size_of_val(&buf) as u32;
+    // SAFETY: Windows writes at most `size` bytes into an aligned buffer that is large enough
+    // for the header; the reports are read only inside what it says it wrote.
+    unsafe {
+        let got = GetRawInputData(
+            HRAWINPUT(l.0 as _),
+            RID_INPUT,
+            Some(buf.as_mut_ptr().cast()),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        );
+        if got == u32::MAX || (got as usize) < size_of::<RAWINPUTHEADER>() + 8 {
+            return;
+        }
+        let input = buf.as_ptr().cast::<RAWINPUT>();
+        if (*input).header.dwType != RIM_TYPEHID.0 {
+            return;
+        }
+        let hid = std::ptr::addr_of!((*input).data.hid);
+        let (each, count) = ((*hid).dwSizeHid as usize, (*hid).dwCount as usize);
+        let from = std::ptr::addr_of!((*hid).bRawData).cast::<u8>();
+        let start = from.offset_from(buf.as_ptr().cast::<u8>()) as usize;
+        let end = (got as usize).min(size_of_val(&buf));
+        if each == 0 || start > end {
+            return;
+        }
+        let bytes = std::slice::from_raw_parts(from, end - start);
+        for report in bytes.chunks_exact(each).take(count) {
+            if let Some(code) = crate::logic::light_code(report) {
+                key_code(true, code);
+            }
+        }
+    }
+}
+/// The laptop's own light keys, each shown at the press and on a worker (a read can take a
+/// moment). They come from the ASUS keyboard itself (`Messages::light_keys`) or, on older
+/// laptops, as the firmware's WMI event; neither needs an administrator.
+pub fn watch_light_keys(tx: Sender<Ev>, wake: Wake) {
+    let (keys, pressed) = std::sync::mpsc::channel::<KeyPress>();
+    if KEYS.set(keys).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        // SAFETY: an MTA worker.
+        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+            return;
+        }
+        let mut once = crate::logic::Once::default();
+        for (hid, event, shift, at) in pressed {
+            if let Some(key) = crate::logic::light_key(event, shift)
+                && once.news(hid, event, at)
+            {
+                *PRESSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                light_key_pressed(key, &tx, &wake);
+            }
+        }
+    });
+    watch_firmware_keys();
+}
+/// The firmware's event, blocking on a worker. A PC without it has no such class: the worker ends.
+fn watch_firmware_keys() {
+    std::thread::spawn(move || {
+        // SAFETY: an MTA worker.
+        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+            return;
+        }
+        retry(|| {
+            // SAFETY: COM objects used on this MTA worker only.
+            let session = unsafe {
+                wmi_events("AsusAtkWmiEvent", w!("EventID"), |event| {
+                    key_code(false, event);
+                })
+            };
+            match session {
+                Err(e) if NEVER.contains(&e.code().0) => Ok(()),
+                other => other,
+            }
+        })
+    });
+}
+/// WMI's "invalid class" and "access denied": waiting changes neither.
+const NEVER: [i32; 3] = [
+    WBEM_E_INVALID_CLASS.0,
+    WBEM_E_ACCESS_DENIED.0,
+    E_ACCESSDENIED.0,
+];
+fn light_key_pressed(key: LightKey, tx: &Sender<Ev>, wake: &Wake) {
+    if key == LightKey::Screen {
+        let now = std::time::Instant::now();
+        let read = {
+            let mut signs = signs();
+            signs.key = Some(now);
+            signs.read(now)
+        };
+        if !read {
+            return;
+        }
+        // At its limit the key changes nothing and Windows sends no brightness event.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(Some(now)) = glass_sys::status::panel_brightness() {
+            show_brightness(tx, wake, now);
+        }
+        return;
+    }
+    let level = {
+        let mut last = light();
+        // Only G-Helper sets the light from these keys; without its file the level is unknown.
+        if *last == [None, None] {
+            return;
+        }
+        let own = &mut last[usize::from(!on_charger())];
+        // 1: its own start value, for a power source it has saved nothing for yet.
+        let Some(level) = crate::logic::light_after(key, own.unwrap_or(1)) else {
+            return;
+        };
+        *own = Some(level);
+        level
+    };
+    let _ = tx.send(Ev::Level(Level {
+        kind: Kind::Keyboard,
+        value: f32::from(level) / 3.,
+        flag: false,
+    }));
+    wake();
+}
+/// Every event of a ROOT\WMI `class`, as the number in its `property`, until an error.
 /// # Safety
 /// Call on an MTA thread.
-unsafe fn brightness_session(tx: &Sender<Ev>, wake: &Wake) -> Result<()> {
+unsafe fn wmi_events(class: &str, property: PCWSTR, mut each: impl FnMut(u32)) -> Result<()> {
     // SAFETY: one WMI enumerator; each event object is read once.
     unsafe {
         let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
@@ -597,7 +871,7 @@ unsafe fn brightness_session(tx: &Sender<Ev>, wake: &Wake) -> Result<()> {
         )?;
         let events = services.ExecNotificationQuery(
             &BSTR::from("WQL"),
-            &BSTR::from("SELECT * FROM WmiMonitorBrightnessEvent"),
+            &BSTR::from(format!("SELECT * FROM {class}")),
             WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
             None,
         )?;
@@ -607,21 +881,13 @@ unsafe fn brightness_session(tx: &Sender<Ev>, wake: &Wake) -> Result<()> {
             events.Next(-1, &mut row, &mut count).ok()?;
             let Some(item) = row[0].take() else { continue };
             let mut value = VARIANT::default();
-            item.Get(w!("Brightness"), 0, &mut value, None, None)?;
+            item.Get(property, 0, &mut value, None, None)?;
             let raw = if value.Anonymous.Anonymous.vt == VT_UI1 {
                 u32::from(value.Anonymous.Anonymous.Anonymous.bVal)
             } else {
                 u32::try_from(&value)?
             };
-            // Not Windows dimming an idle screen (V1's rule).
-            if idle_ms() < 20_000 {
-                let _ = tx.send(Ev::Level(Level {
-                    kind: Kind::Brightness,
-                    value: raw.min(100) as f32 / 100.,
-                    flag: false,
-                }));
-                wake();
-            }
+            each(raw);
         }
     }
 }
@@ -769,6 +1035,38 @@ impl ShareX {
         true
     }
 }
+/// Opens a screenshot for editing: ShareX's editor, else Snipping Tool's, else the picture app.
+pub fn edit(file: &Path) {
+    let name = file.to_string_lossy();
+    let sharex = ShareX::find();
+    let mut key = HKEY::default();
+    // SAFETY: a read-only existence check of a fixed key; an opened handle is closed at once.
+    let snip = unsafe {
+        let ok = RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            w!("ms-screensketch"),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+        .is_ok();
+        if ok {
+            let _ = RegCloseKey(key);
+        }
+        ok
+    };
+    match (crate::logic::editor(&name, sharex.is_some(), snip), sharex) {
+        (crate::logic::Editor::ShareX, Some(s)) => {
+            if !s.run(&["-ImageEditor", &name]) {
+                shell_open(&name);
+            }
+        }
+        (crate::logic::Editor::Open(target), _) => {
+            shell_open(&target);
+        }
+        _ => {}
+    }
+}
 pub fn shell_open(target: &str) -> bool {
     // SAFETY: a fixed verb on a caller-chosen absolute file or a fixed system URI.
     unsafe {
@@ -878,16 +1176,7 @@ pub fn read_clipboard(hwnd: HWND) -> Option<Clip> {
     // for the copy, and its size bounds the read.
     unsafe {
         let png = RegisterClipboardFormatW(w!("PNG"));
-        // The tool may still hold the clipboard open for a moment.
-        let mut open = false;
-        for _ in 0..5 {
-            if OpenClipboard(Some(hwnd)).is_ok() {
-                open = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-        if !open {
+        if !open_clipboard(hwnd) {
             return None;
         }
         let read = |format: u32| -> Option<Vec<u8>> {
@@ -1144,6 +1433,46 @@ pub fn drag_out(owner: HWND, file: &Path) -> bool {
     }
 }
 
+/// Another program often holds the clipboard open for a moment: five tries, 40 ms apart.
+fn try_open(mut open: impl FnMut() -> bool, mut wait: impl FnMut()) -> bool {
+    for left in (0..5).rev() {
+        if open() {
+            return true;
+        }
+        if left > 0 {
+            wait();
+        }
+    }
+    false
+}
+fn open_clipboard(hwnd: HWND) -> bool {
+    try_open(
+        // SAFETY: our own window; every successful open is closed by the caller.
+        || unsafe { OpenClipboard(Some(hwnd)) }.is_ok(),
+        || std::thread::sleep(std::time::Duration::from_millis(40)),
+    )
+}
+#[test]
+fn a_busy_clipboard_is_tried_again() {
+    let (mut tries, mut waits) = (0, 0);
+    assert!(try_open(
+        || {
+            tries += 1;
+            tries == 3
+        },
+        || waits += 1
+    ));
+    assert_eq!((tries, waits), (3, 2));
+    let mut tries = 0;
+    assert!(!try_open(
+        || {
+            tries += 1;
+            false
+        },
+        || {}
+    ));
+    assert_eq!(tries, 5);
+}
 /// Copy: the file and the picture (PNG bytes for modern apps, a DIB for the rest) to the
 /// clipboard, as V1's Copy did.
 pub fn copy_out(owner: HWND, file: &Path) -> bool {
@@ -1162,32 +1491,33 @@ pub fn copy_out(owner: HWND, file: &Path) -> bool {
     // SAFETY: the clipboard is opened and closed here; each global block is filled before it is
     // handed over, and freed by us only when SetClipboardData did not take it.
     unsafe {
-        if OpenClipboard(Some(owner)).is_err() {
+        if !open_clipboard(owner) {
             return false;
         }
         let _ = EmptyClipboard();
         let put = |format: u32, bytes: &[u8]| {
             let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
-                return;
+                return false;
             };
             let p = GlobalLock(g);
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast(), bytes.len());
                 let _ = GlobalUnlock(g);
                 if SetClipboardData(format, Some(HANDLE(g.0))).is_ok() {
-                    return;
+                    return true;
                 }
             }
             let _ = GlobalFree(Some(g));
+            false
         };
-        put(u32::from(CF_HDROP.0), &drop);
+        let mut copied = put(u32::from(CF_HDROP.0), &drop);
         if let Some(png) = &png {
-            put(RegisterClipboardFormatW(w!("PNG")), png);
+            copied |= put(RegisterClipboardFormatW(w!("PNG")), png);
         }
         if let Some(dib) = &dib {
-            put(u32::from(CF_DIB.0), dib);
+            copied |= put(u32::from(CF_DIB.0), dib);
         }
-        CloseClipboard().is_ok()
+        CloseClipboard().is_ok() && copied
     }
 }
 /// The picture as a bottom-up 32-bit DIB.
@@ -1282,4 +1612,56 @@ fn bmp_header_offsets() {
     dib[1..4].fill(0);
     dib[32..36].copy_from_slice(&0x4000_0000u32.to_le_bytes());
     assert!(bmp(&dib).is_none());
+}
+
+#[test]
+fn config_watch_reports_only_real_changes() {
+    use std::time::{Duration, SystemTime};
+    let at = |s| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+    let mut w = ConfigWatch {
+        last: [Some(1), Some(1)],
+        mode: Some("Silent".into()),
+        saved: at(0),
+    };
+    let turbo = || Some("Turbo".to_owned());
+    // The same stamp (a log file woke us): neither reader runs.
+    assert!(
+        w.step(at(0), || panic!("levels"), || panic!("mode"), true)
+            .is_empty()
+    );
+    let out = w.step(at(1), || [Some(1), Some(1)], turbo, true);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].kind, Kind::Mode);
+    assert_eq!(crate::logic::mode_of(out[0].value).0, "Turbo");
+    assert!(w.step(at(2), || [Some(1), Some(1)], turbo, true).is_empty());
+    let out = w.step(at(3), || [Some(3), Some(3)], turbo, true);
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].kind, out[0].value), (Kind::Keyboard, 1.));
+    // Unreadable: the baselines are kept, so the next good read still reports.
+    assert!(w.step(at(4), || [None, None], || None, true).is_empty());
+    assert_eq!(w.last, [Some(3), Some(3)]);
+    let out = w.step(at(5), || [Some(3), Some(3)], || Some("Silent".into()), true);
+    assert_eq!(out.len(), 1);
+    // A watcher that started unreadable only takes its baseline.
+    w.mode = None;
+    assert!(w.step(at(6), || [Some(3), Some(3)], turbo, true).is_empty());
+}
+
+#[test]
+fn a_save_by_rename_wakes_the_config_watcher() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-config-watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    // G-Helper's save: write config.json.tmp, then rename it over config.json.
+    std::fs::write(dir.join("config.json.tmp"), "{}")?;
+    let h = config_events(&dir).map_err(std::io::Error::other)?;
+    std::fs::rename(dir.join("config.json.tmp"), dir.join("config.json"))?;
+    // SAFETY: our own notification handle, closed once.
+    let woke = unsafe {
+        let woke = WaitForSingleObject(h, 2000);
+        let _ = FindCloseChangeNotification(h);
+        woke
+    };
+    std::fs::remove_dir_all(&dir)?;
+    assert_eq!(woke, WAIT_OBJECT_0);
+    Ok(())
 }

@@ -1,7 +1,8 @@
-//! Built-in online lyric sources (owner-approved): LRCLIB, NetEase, Megalobiz, Lrcmux, Genius. Ported from Glass V1.
+//! Built-in online lyric sources (owner-approved): LRCLIB, Lrcmux, Genius. Ported from Glass V1.
 //! Pure: the transport is `Http`. Only title, artist and length are ever put in a URL. Nothing here logs.
-use crate::{Source, Track, stamp};
+use crate::{Source, Track};
 use serde_json::Value;
+use std::fmt::Write;
 
 /// `Ok(None)` = the source answered 404 ("has none"); `Err` = it could not be asked or read (offline, HTTP error, odd page).
 #[allow(clippy::result_unit_err)]
@@ -12,24 +13,14 @@ pub trait Http {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Online {
     Lrclib,
-    Netease,
-    Megalobiz,
     Lrcmux,
     Genius,
 }
 impl Online {
-    pub const ALL: [Online; 5] = [
-        Self::Lrclib,
-        Self::Netease,
-        Self::Megalobiz,
-        Self::Lrcmux,
-        Self::Genius,
-    ];
+    pub const ALL: [Online; 3] = [Self::Lrclib, Self::Lrcmux, Self::Genius];
     pub fn id(self) -> &'static str {
         match self {
             Self::Lrclib => "lrclib",
-            Self::Netease => "netease",
-            Self::Megalobiz => "megalobiz",
             Self::Lrcmux => "lrcmux",
             Self::Genius => "genius",
         }
@@ -177,16 +168,6 @@ fn found(lrc: Option<&str>, plain: Option<&str>) -> Option<Hit> {
     let p = plain.unwrap_or("").trim();
     (!p.is_empty()).then(|| Hit::Plain(p.to_owned()))
 }
-fn strip_brackets(s: &str) -> String {
-    let (mut out, mut rest) = (String::new(), s);
-    while let Some(i) = rest.find('[') {
-        let Some(j) = rest[i..].find(']') else { break };
-        out.push_str(&rest[..i]);
-        rest = &rest[i + j + 1..];
-    }
-    out.push_str(rest);
-    out
-}
 /// Plain words are spread over the song later: "[Chorus]" style header lines are not words.
 pub fn clean_plain(plain: &str) -> String {
     plain
@@ -260,11 +241,6 @@ fn text(s: &str, repl: &str, br: bool) -> String {
     }
     out.push_str(rest);
     out
-}
-fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let key = format!("{name}=\"");
-    let at = tag.find(&key)? + key.len();
-    Some(&tag[at..at + tag[at..].find('"')?])
 }
 /// Bytes between `from` (just after an opening tag) and its own closing tag, nested same names counted.
 /// `lower` is the ASCII-lowercased page (same offsets).
@@ -458,81 +434,6 @@ fn romanized_only_accepts_aligned_editions() {
     );
 }
 
-/// NetEase search: the id of the first song that matches. A code other than 200 (-462: it wants a phone check) is a failure.
-fn netease_pick(body: &str, title: &str, artist: &str, secs: u32) -> Result<Option<u64>, ()> {
-    let v = json(body)?;
-    if v.get("code").is_some_and(|c| c.as_f64() != Some(200.)) {
-        return Err(());
-    }
-    for s in v["result"]["songs"].as_array().into_iter().flatten() {
-        let by = s["artists"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|a| a["name"].as_str().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let shown = format!("{} {by}", s["name"].as_str().unwrap_or(""));
-        let theirs = s["duration"].as_f64().map(|d| d / 1000.);
-        if let Some(id) = s["id"].as_u64()
-            && same(&shown, title, artist)
-            && fits(theirs, secs)
-        {
-            return Ok(Some(id));
-        }
-    }
-    Ok(None)
-}
-fn netease(body: &str) -> Result<Option<Hit>, ()> {
-    let v = json(body)?;
-    let lrc = v["lrc"]["lyric"].as_str();
-    Ok(found(lrc, lrc.map(strip_brackets).as_deref()))
-}
-/// Megalobiz search page: `<a href="/lrc/maker/Title-by-Artist.123">Title by Artist ... [03:20.00]</a>`.
-fn megalobiz_pick(html: &str, title: &str, artist: &str, secs: u32) -> Option<String> {
-    let mut rest = html;
-    while let Some(i) = rest.find("<a") {
-        let after = &rest[i + 2..];
-        let gt = after.find('>')?;
-        let tag = &after[..gt];
-        rest = &after[gt + 1..];
-        let Some(href) = attr(tag, "href").filter(|h| {
-            tag.starts_with(char::is_whitespace)
-                && h.starts_with("/lrc/maker/")
-                && h.bytes().all(|b| b.is_ascii_graphic() && b != b'"')
-        }) else {
-            continue;
-        };
-        let end = rest.find("</a>")?;
-        let shown = decode(&text(&rest[..end], " ", false));
-        rest = &rest[end + 4..];
-        let theirs = shown
-            .split('[')
-            .skip(1)
-            .find_map(|p| stamp(p.split_once(']')?.0))
-            .map(|ms| ms as f64 / 1000.);
-        if same(&shown, title, artist) && fits(theirs, secs) {
-            return Some(href.to_owned());
-        }
-    }
-    None
-}
-/// Megalobiz song page: `<div id="lrc_<id>_details">[00:01.00] ...<br>...</div>`. A page without it changed: a failure.
-fn megalobiz(html: &str, href: &str) -> Result<Option<Hit>, ()> {
-    let id = href
-        .rsplit('.')
-        .next()
-        .filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or(())?;
-    let at = html.find(&format!("id=\"lrc_{id}_details\"")).ok_or(())?;
-    let body = &html[at + html[at..].find('>').ok_or(())? + 1..];
-    let lrc = decode(&text(
-        &body[..body.find("</div>").unwrap_or(body.len())],
-        "",
-        true,
-    ));
-    Ok(found(Some(&lrc), Some(&strip_brackets(&lrc))))
-}
 /// Lrcmux /get: `{"track":{"duration":200},"lines":[{"text":"...","start":14075}]}` (start in ms).
 fn lrcmux(body: &str, secs: u32) -> Result<Option<Hit>, ()> {
     let v = json(body)?;
@@ -545,11 +446,13 @@ fn lrcmux(body: &str, secs: u32) -> Result<Option<Hit>, ()> {
     let (mut lrc, mut plain) = (String::new(), String::new());
     for l in lines {
         let t = l["text"].as_str().unwrap_or("").trim();
-        plain = format!("{plain}{t}\n");
+        plain.push_str(t);
+        plain.push('\n');
         if let Some(ms) = l["start"].as_f64() {
             let ms = ms.max(0.) as u64;
-            lrc = format!(
-                "{lrc}[{:02}:{:02}.{:02}] {t}\n",
+            let _ = writeln!(
+                lrc,
+                "[{:02}:{:02}.{:02}] {t}",
                 ms / 60000,
                 ms / 1000 % 60,
                 ms % 1000 / 10
@@ -684,36 +587,6 @@ pub fn ask(
             http.get(&url)?
                 .map_or(Ok(None), |b| lrclib_pick(&b, title, artist, secs))
         }
-        Online::Netease => {
-            let url = format!(
-                "https://music.163.com/api/search/pc?s={}&type=1&limit=10&offset=0",
-                escape(&format!("{title} {artist}"))
-            );
-            let Some(b) = http.get(&url)? else {
-                return Ok(None);
-            };
-            let Some(id) = netease_pick(&b, title, artist, secs)? else {
-                return Ok(None);
-            };
-            http.get(&format!(
-                "https://music.163.com/api/song/lyric?id={id}&lv=1"
-            ))?
-            .map_or(Ok(None), |b| netease(&b))
-        }
-        Online::Megalobiz => {
-            let url = format!(
-                "https://www.megalobiz.com/search/all?qry={}",
-                escape(&format!("{artist} {title}")).replace("%20", "+")
-            );
-            let Some(b) = http.get(&url)? else {
-                return Ok(None);
-            };
-            let Some(href) = megalobiz_pick(&b, title, artist, secs) else {
-                return Ok(None);
-            };
-            http.get(&format!("https://www.megalobiz.com{href}"))?
-                .map_or(Ok(None), |b| megalobiz(&b, &href))
-        }
         Online::Lrcmux => http
             .get(&format!(
                 "https://api.lrcmux.dev/get?artist={a}&title={q}&format=json&level=line"
@@ -800,89 +673,6 @@ mod tests {
         );
         let mut down = Mock(vec![("https://lrclib.net/", R::Fail)], vec![]);
         assert_eq!(ask(&mut down, Online::Lrclib, SUN.0, SUN.1, SUN.2), Err(()));
-    }
-    #[test]
-    fn netease_pick_refusal_and_lyric() {
-        let ne = r#"{"result":{"songs":[{"id":11,"name":"Blinding Lights","artists":[{"name":"Someone Else"}],"duration":200040},
-{"id":12,"name":"Blinding Lights (Remix)","artists":[{"name":"The Weeknd"}],"duration":260000},
-{"id":13,"name":"Blinding Lights","artists":[{"name":"The Weeknd"}],"duration":200040}]},"code":200}"#;
-        let lyric = r#"{"lrc":{"version":3,"lyric":"[00:00.000] by : x\n[00:12.340]one\n[00:15.000]two\n"},"code":200}"#;
-        let mut m = Mock(
-            vec![
-                ("https://music.163.com/api/search/pc?", R::Body(ne)),
-                (
-                    "https://music.163.com/api/song/lyric?id=13&lv=1",
-                    R::Body(lyric),
-                ),
-            ],
-            vec![],
-        );
-        assert!(
-            synced(
-                ask(
-                    &mut m,
-                    Online::Netease,
-                    "Blinding Lights",
-                    "The Weeknd",
-                    200
-                )
-                .expect("ok")
-            )
-            .contains("one")
-        );
-        assert!(m.1[0].contains("s=Blinding%20Lights%20The%20Weeknd&type=1"));
-        let mut refused = Mock(
-            vec![(
-                "https://music.163.com/",
-                R::Body(r#"{"code":-462,"data":{}}"#),
-            )],
-            vec![],
-        );
-        assert_eq!(ask(&mut refused, Online::Netease, "a", "b", 1), Err(()));
-    }
-    #[test]
-    fn megalobiz_pick_length_and_page() {
-        let mz = r#"<a class="entity_name" href="/lrc/maker/Other-Song.1">Other Song by The Weeknd [03:20.00]</a><a class="entity_name" href="/lrc/maker/Blinding-Lights-by-The-Weeknd.4242"><span>Blinding Lights</span> by The Weeknd ( lyrics ) [03:20.15]</a>"#;
-        let page = r#"<div class="lyrics_details" id="lrc_4242_details">[ar:The Weeknd]<br>[00:14.07] Yeah<br />[00:27.67] I&#39;ve been tryna call</div>"#;
-        let mut m = Mock(
-            vec![
-                (
-                    "https://www.megalobiz.com/search/all?qry=The+Weeknd+Blinding+Lights",
-                    R::Body(mz),
-                ),
-                (
-                    "https://www.megalobiz.com/lrc/maker/Blinding-Lights-by-The-Weeknd.4242",
-                    R::Body(page),
-                ),
-            ],
-            vec![],
-        );
-        let lrc = synced(
-            ask(
-                &mut m,
-                Online::Megalobiz,
-                "Blinding Lights",
-                "The Weeknd",
-                200,
-            )
-            .expect("ok"),
-        );
-        assert!(lrc.contains("I've been tryna call"));
-        let mut m = Mock(
-            vec![("https://www.megalobiz.com/search", R::Body(mz))],
-            vec![],
-        );
-        assert_eq!(
-            ask(
-                &mut m,
-                Online::Megalobiz,
-                "Blinding Lights",
-                "The Weeknd",
-                260
-            ),
-            Ok(None)
-        );
-        assert_eq!(megalobiz("<p>changed</p>", "/lrc/maker/x.4242"), Err(()));
     }
     #[test]
     fn lrcmux_times_and_length() {
@@ -975,11 +765,6 @@ mod tests {
                         "track_name",
                         "artist_name",
                         "duration",
-                        "s",
-                        "type",
-                        "limit",
-                        "offset",
-                        "qry",
                         "artist",
                         "title",
                         "format",
@@ -996,5 +781,7 @@ mod tests {
         assert!(m.1[0].contains("Ti%20tle%26x") && m.1[0].contains("Ar%2Ftist"));
         assert_eq!(Online::from_id("genius"), Some(Online::Genius));
         assert_eq!(Online::from_id("kugou"), None);
+        assert_eq!(Online::from_id("netease"), None);
+        assert_eq!(Online::from_id("megalobiz"), None);
     }
 }

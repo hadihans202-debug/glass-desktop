@@ -104,7 +104,7 @@ pub fn group(files: &[File], shortcuts: bool) -> Vec<(&'static str, Vec<usize>)>
     piles
 }
 pub fn colour(kind: &str) -> u32 {
-    match kind {
+    let own = match kind {
         "Images" => 0xffbf5af2,
         "Documents" => 0xff0a84ff,
         "Videos" => 0xffff453a,
@@ -114,7 +114,28 @@ pub fn colour(kind: &str) -> u32 {
         "Shortcuts" => 0xff64a0ff,
         "Folders" => 0xff32ade6,
         _ => 0xff8e8e93,
+    };
+    glass_sys::tint::hue(own, 0xff8e8e93)
+}
+#[test]
+fn mono_piles_and_badges_are_grey() -> Result<()> {
+    use glass_sys::tint;
+    tint::force_switches(Some(tint::MONO));
+    for kind in ["Images", "Documents", "Videos", "Audio", "Folders", "Other"] {
+        assert_eq!(colour(kind), 0xff8e8e93, "{kind}");
     }
+    let ui = glass_ui::Ui::new_proof()?;
+    let badge = crate::badge(&ui, 'x', 0xff0a84ff, 32, 1)?;
+    assert!(matches!(
+        badge.paint(),
+        glass_ui::Paint::Rect {
+            argb: 0xff8e8e93,
+            ..
+        }
+    ));
+    tint::force_switches(None);
+    assert_eq!(colour("Images"), 0xffbf5af2);
+    Ok(())
 }
 pub fn glyph(kind: &str) -> char {
     match kind {

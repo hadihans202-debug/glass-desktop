@@ -176,8 +176,36 @@ pub const ALERTS: &[Switch] = &[
     sw(
         "slash",
         "Sound and lights",
-        "Slash lighting",
-        "Lid lights react to charger, downloads, alerts",
+        "Lid light",
+        "Plays your patterns: Hardware › Lid light",
+        ON,
+    ),
+    sw(
+        "healthlog",
+        "Panel",
+        "Battery health graph",
+        "On the battery log, after 8 weeks of readings",
+        ON,
+    ),
+    sw(
+        "cleanblocks",
+        "Panel",
+        "Cleanup blocks",
+        "A bar showing what takes space",
+        ON,
+    ),
+    sw(
+        "modechips",
+        "Panel",
+        "Mode preview",
+        "Point at a mode to see what changes",
+        ON,
+    ),
+    sw(
+        "spacemap",
+        "Panel",
+        "Where the space went",
+        "Folder sizes on C:",
         ON,
     ),
 ];
@@ -352,6 +380,27 @@ pub const ANIMATIONS: &[Switch] = &[
         SPEED_DESC,
         Kind::Speed,
     ),
+    sw(
+        "anim_fans",
+        "3D pictures",
+        "Spinning fans",
+        "Two fans on the Fans page",
+        Kind::Anim,
+    ),
+    sw(
+        "anim_cell",
+        "3D pictures",
+        "Battery cell",
+        "A glass cell that fills with charge",
+        Kind::Anim,
+    ),
+    sw(
+        "anim_chip",
+        "3D pictures",
+        "Graphics chips",
+        "Shows the graphics mode on a small board",
+        Kind::Anim,
+    ),
 ];
 /// Keyboard light levels (G-Helper's 0-3); "keep" leaves it alone.
 pub const KB_NOW: &[(&str, &str)] = &[("Off", "0"), ("Low", "1"), ("Mid", "2"), ("High", "3")];
@@ -418,6 +467,13 @@ pub const HARDWARE: &[Switch] = &[
         "Hotkeys",
         "Change, record, cheat sheet",
         Kind::Page(crate::ui::View::Hotkeys),
+    ),
+    sw(
+        "lid",
+        "Lid light",
+        "Lid light",
+        "A pattern for each moment",
+        Kind::Page(crate::ui::View::Lid),
     ),
 ];
 pub fn switches(tab: Tab) -> &'static [Switch] {
@@ -534,6 +590,14 @@ pub enum Alert {
     Restart { days: u64 },
 }
 
+/// The CPU's temperature limit on this laptop, °C.
+pub const CPU_LIMIT: u8 = 95;
+
+/// "Very hot" from here: the heat alert and the footer's slow line agree.
+pub fn hot_at(limit: u8) -> u8 {
+    limit.saturating_sub(3).max(80)
+}
+
 #[derive(Clone, Debug)]
 pub struct Watch {
     pulses: u64,
@@ -588,7 +652,7 @@ impl Watch {
         let quiet = !s.busy && !s.fullscreen;
         // Heat: 4 ticks at the limit (2 min), re-armed 8° under it, 20 min apart, never in Turbo.
         if let Some(t) = s.temp.filter(|t| *t > 0) {
-            let hot = (s.temp_limit.saturating_sub(3)).max(80);
+            let hot = hot_at(s.temp_limit);
             if t < hot - 8 {
                 self.hot_armed = true;
             }
@@ -866,10 +930,30 @@ pub fn temp_targets(temp: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Bytes that cleaning `temp` would free: only what is older than `cut`, and the game clips
+/// older than `clips`.
+pub fn temp_size(temp: &Path, cut: SystemTime, clips: SystemTime) -> u64 {
+    temp_targets(temp)
+        .into_iter()
+        .map(|p| (p, cut))
+        .chain([(clips_dir(temp), clips)])
+        .map(|(p, cut)| match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => size_under(vec![p], Some(cut)),
+            Ok(m) if m.is_file() && old_file(&m, Some(cut)) => m.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Bytes of files under these folders; links are not followed (the tiles' sizes).
 pub fn folder_size(dirs: &[PathBuf]) -> u64 {
+    size_under(dirs.to_vec(), None)
+}
+fn old_file(m: &std::fs::Metadata, cut: Option<SystemTime>) -> bool {
+    matches!((m.created(), m.modified()), (Ok(c), Ok(w)) if is_old(c, w, cut))
+}
+fn size_under(mut pending: Vec<PathBuf>, cut: Option<SystemTime>) -> u64 {
     use std::os::windows::fs::MetadataExt;
-    let mut pending = dirs.to_vec();
     let mut total = 0;
     while let Some(dir) = pending.pop() {
         let Ok(list) = std::fs::read_dir(&dir) else {
@@ -882,7 +966,7 @@ pub fn folder_size(dirs: &[PathBuf]) -> u64 {
             }
             if m.is_dir() {
                 pending.push(e.path());
-            } else {
+            } else if cut.is_none() || old_file(&m, cut) {
                 total += m.len();
             }
         }
@@ -891,20 +975,8 @@ pub fn folder_size(dirs: &[PathBuf]) -> u64 {
 }
 // ---- Notes and snippets (V1 NoteForm, Snippets) ----
 
-pub const NOTES_FILE: &str = "Quick Notes.txt";
+pub use glass_core::notes::note_entry;
 pub const SNIPPETS_FILE: &str = "Text Snippets.txt";
-/// One saved note: "2026-12-19 14:05  text", later lines indented under the text. None when empty.
-pub fn note_entry(stamp: &str, text: &str) -> Option<String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let body = text
-        .lines()
-        .collect::<Vec<_>>()
-        .join(&format!("\r\n{}", " ".repeat(18)));
-    Some(format!("{stamp}  {body}\r\n"))
-}
 
 // ---- Hotkeys (V1 Hotkeys: Ctrl+Alt+N/T/F4/S) ----
 
@@ -951,8 +1023,11 @@ pub fn bt_short(name: &str) -> Option<String> {
         " Avrcp Transport",
         " Stereo",
     ] {
-        if n.len() >= tail.len() && n[n.len() - tail.len()..].eq_ignore_ascii_case(tail) {
-            n.truncate(n.len() - tail.len());
+        // `get`: the cut may fall inside a character such as a curly apostrophe.
+        if let Some(end) = n.len().checked_sub(tail.len())
+            && n.get(end..).is_some_and(|e| e.eq_ignore_ascii_case(tail))
+        {
+            n.truncate(end);
             break;
         }
     }
@@ -1086,9 +1161,40 @@ pub fn parse_curve(s: &str) -> Option<[u8; 16]> {
     let c: [u8; 16] = v.try_into().ok()?;
     crate::helper::curve_shape(&c).then_some(c)
 }
-/// Full speed at every point of `base`'s temperatures (or 30-100 °C).
-pub fn max_curve(base: Option<[u8; 16]>) -> [u8; 16] {
-    let mut c = base.unwrap_or([30, 40, 50, 60, 70, 80, 90, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+/// The curve to write for "Full speed" (`max`) or "G-Helper's fan curves".
+pub fn fan_target(max: bool, base: Option<[u8; 16]>) -> Option<[u8; 16]> {
+    if max {
+        // Its own temperatures: a saved or firmware curve may repeat some.
+        Some(max_curve())
+    } else {
+        base.map(rising)
+    }
+}
+/// Each temperature at least 1 °C over the one before, as writing needs. A very weak curve is
+/// still refused (the 40 % floor).
+fn rising(mut c: [u8; 16]) -> [u8; 16] {
+    for i in 1..8 {
+        c[i] = c[i].max(c[i - 1].saturating_add(1));
+    }
+    c
+}
+#[test]
+fn a_flat_silent_curve_can_still_be_written() {
+    // The factory Silent curve repeats temperatures; writing needs rising ones.
+    let flat = [30, 40, 40, 50, 60, 60, 80, 90, 0, 0, 10, 20, 30, 40, 50, 60];
+    assert!(crate::helper::curve_shape(&flat) && !crate::helper::curve_ok(&flat));
+    let max = fan_target(true, Some(flat)).expect("max");
+    assert!(crate::helper::curve_ok(&max));
+    assert_eq!(&max[..8], &[30, 40, 50, 60, 70, 80, 90, 100]);
+    let back = fan_target(false, Some(flat)).expect("restore");
+    assert!(crate::helper::curve_ok(&back));
+    assert_eq!(&back[..8], &[30, 40, 41, 50, 60, 61, 80, 90]);
+    assert_eq!(back[8..], flat[8..]);
+    assert_eq!(fan_target(false, None), None);
+}
+/// Full speed at every point, 30-100 °C.
+pub fn max_curve() -> [u8; 16] {
+    let mut c = [30, 40, 50, 60, 70, 80, 90, 100, 0, 0, 0, 0, 0, 0, 0, 0];
     c[8..].fill(100);
     c
 }
@@ -1361,6 +1467,13 @@ mod tests {
             temp_targets(&root),
             vec![root.join("a"), root.join("x.tmp")]
         );
+        // Just made: nothing is 3 days old yet; top-level files count once they are.
+        let now = std::time::SystemTime::now();
+        let minute = std::time::Duration::from_secs(60);
+        let past = now - minute * 60;
+        assert_eq!(temp_size(&root, past, past), 0);
+        assert_eq!(temp_size(&root, now + minute, past), 15);
+        assert_eq!(temp_size(&root, past, now + minute), 5, "old clips count");
         assert_eq!(folder_size(&[root.join("a")]), 10);
         assert_eq!(folder_size(&[root.clone(), root.join("nope")]), 20);
         assert!(temp_targets(&root.join("nope")).is_empty());
@@ -1368,6 +1481,14 @@ mod tests {
     }
     #[test]
     fn notes_round_trip() {
+        // What Spotlight adds, the Notes page reads.
+        let file = std::env::temp_dir().join(format!("mp-notes-{}.txt", std::process::id()));
+        std::fs::write(&file, "2026-01-01 10:00  old").expect("write");
+        glass_core::notes::save(&file, "from Spotlight").expect("save");
+        let text = std::fs::read_to_string(&file).expect("read");
+        let _ = std::fs::remove_file(&file);
+        let texts: Vec<_> = v2::parse_notes(&text).into_iter().map(|n| n.text).collect();
+        assert_eq!(texts, ["old", "from Spotlight"]);
         assert_eq!(note_entry("2026-12-19 14:05", "  "), None);
         assert_eq!(
             note_entry("2026-12-19 14:05", " buy milk\nand eggs "),
@@ -1499,9 +1620,8 @@ mod tests {
             parse_curve("1E-32-3C-41-46-4B-50-55-00-00-00-00-00-00-00-00"),
             None
         );
-        let m = max_curve(Some(g));
+        let m = max_curve();
         assert!(crate::helper::curve_ok(&m) && m[8..].iter().all(|s| *s == 100) && m[0] == 30);
-        assert!(crate::helper::curve_ok(&max_curve(None)));
         Ok(())
     }
 
@@ -1520,6 +1640,10 @@ mod tests {
             Some("A very long head")
         );
         assert_eq!(bt_short("  "), None);
+        assert_eq!(
+            bt_short("A\u{2019}s AirPods").as_deref(),
+            Some("A\u{2019}s AirPods")
+        );
         assert_eq!(gb(1_610_612_736), "1.5 GB");
         assert_eq!(count_text("0°C", "54°C", 1.), "54°C");
         assert_eq!(count_text("0%", "80%", 0.5), "70%");

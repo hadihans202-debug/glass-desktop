@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod dock;
+pub mod notes;
 pub fn linear(rgb: u32, n: u32) -> f64 {
     let v = ((rgb >> n) & 255) as f64 / 255.;
     if v <= 0.04045 {
@@ -14,8 +15,8 @@ pub fn luminance(rgb: u32) -> f64 {
 
 /// Shared foreground-safe material overlay. The backdrop shader supplies
 /// diffusion and the rim. Keep chroma independent of the wallpaper hue.
-/// Follows the Control Center's Glass slider ([`glass_sys::tint`]) on every surface, and the
-/// glass level of the surface this thread draws ([`glass_sys::tint::draw_as`]) over `frosted`.
+/// Follows the one Liquid Glass value ([`glass_sys::tint`]) between the liquid and the
+/// frosted colours. On a glass plate only the colour is used: glass-ui sets its strength.
 pub fn glass_fill(wash: u32, wallpaper: u32, frosted: bool) -> u32 {
     let level = glass_sys::tint::thread_level().unwrap_or(if frosted { 100 } else { 0 });
     glass_fill_level(wash, wallpaper, level)
@@ -26,7 +27,7 @@ pub fn glass_fill_level(wash: u32, wallpaper: u32, level: u8) -> u32 {
         u32::from(level.min(100)),
         designed_fill(wash, wallpaper, false),
     );
-    let fill = match k {
+    match k {
         0 => liquid,
         100 => designed_fill(wash, wallpaper, true),
         _ => {
@@ -36,23 +37,7 @@ pub fn glass_fill_level(wash: u32, wallpaper: u32, level: u8) -> u32 {
                 out | ((a * (100 - k) + b * k + 50) / 100) << n
             })
         }
-    };
-    tinted(fill, glass_sys::tint::level(), luminance(wallpaper) > 0.32)
-}
-/// The Glass slider over a fill (V1 `GlassWindow.Mix`): 0 clear, 50 as designed, 100 thicker:
-/// alpha up to 190 (glass-ui's readable cap) and a light look 25% whiter, a dark one 35% darker.
-pub fn tinted(fill: u32, level: u8, light: bool) -> u32 {
-    let (a, level) = (fill >> 24, u32::from(level.min(100)));
-    if level <= 50 {
-        return (fill & 0xffffff) | (a * level / 50) << 24;
     }
-    let k = level - 50;
-    let (to, share) = if light { (255, 25) } else { (0, 35) };
-    let mix = |v: u32| {
-        let v = (fill >> v) & 255;
-        ((v * (5000 - share * k) + to * share * k) / 5000) & 255
-    };
-    (a + 190u32.saturating_sub(a) * k / 50) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0)
 }
 fn designed_fill(wash: u32, wallpaper: u32, frosted: bool) -> u32 {
     let light = luminance(wallpaper) > 0.32;
@@ -100,7 +85,7 @@ pub fn glass_color(name: &str) -> u32 {
 
 pub use glass_sys::{Instance, ProcessSample, gpu_bytes, sample};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
@@ -368,21 +353,12 @@ pub use glass_sys::desktop::decode;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Event {
-    Started,
     SettingsUnavailable,
-    RenderFailed,
-    Fatal,
 }
 pub const LOG_LIMIT: u64 = 65536;
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn log(dir: &Path, event: Event) -> io::Result<()> {
-    let _guard = if matches!(event, Event::Fatal) {
-        WRITER
-            .try_lock()
-            .map_err(|_| io::Error::from(ErrorKind::WouldBlock))?
-    } else {
-        WRITER.lock().unwrap_or_else(|e| e.into_inner())
-    };
+    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join("glass-v2.log");
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -403,33 +379,10 @@ pub fn log(dir: &Path, event: Event) -> io::Result<()> {
         .open(path)?
         .write_all(line.as_bytes())
 }
-pub fn install_panic_hook(dir: PathBuf) {
-    std::panic::set_hook(Box::new(move |_| {
-        let _ = log(&dir, Event::Fatal);
-        std::process::exit(1)
-    }))
-}
-
-#[derive(Default)]
-pub struct Frames(VecDeque<Duration>);
-impl Frames {
-    pub fn record(&mut self, interval: Duration) {
-        if self.0.len() == 512 {
-            self.0.pop_front();
-        }
-        self.0.push_back(interval)
-    }
-    pub fn recent(&self) -> impl Iterator<Item = Duration> + '_ {
-        self.0.iter().copied()
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        env,
-        process::{self, Command},
-    };
+    use std::{env, process};
     #[test]
     fn concurrent_settings_preserve_other_panels() -> io::Result<()> {
         let dir = env::temp_dir().join(format!("glass-writers-{}", process::id()));
@@ -551,30 +504,16 @@ mod tests {
         assert_eq!(decode("a+%zz", 1), [["a+%zz"]])
     }
     #[test]
-    fn fatal_and_rotation() -> io::Result<()> {
-        if let Some(dir) = env::var_os("GLASS_TEST_FATAL") {
-            install_panic_hook(dir.into());
-            panic!("PRIVATE")
-        }
+    fn rotation() -> io::Result<()> {
         let dir = env::temp_dir().join(format!("glass-test-log-{}", process::id()));
         fs::create_dir(&dir)?;
-        {
-            let _held = WRITER.lock().map_err(|_| ErrorKind::Other)?;
-            assert!(matches!(log(&dir,Event::Fatal),Err(e) if e.kind()==ErrorKind::WouldBlock));
-        }
         let current = dir.join("glass-v2.log");
         for _ in 0..2 {
             fs::write(&current, vec![0; LOG_LIMIT as usize])?;
-            log(&dir, Event::Started)?;
+            log(&dir, Event::SettingsUnavailable)?;
             assert_eq!(fs::metadata(dir.join("glass-v2.old"))?.len(), LOG_LIMIT);
         }
-        let output = Command::new(env::current_exe()?)
-            .args(["--exact", "tests::fatal_and_rotation"])
-            .env("GLASS_TEST_FATAL", &dir)
-            .output()?;
-        assert_eq!(output.status.code(), Some(1));
-        let text = fs::read_to_string(current)?;
-        assert!(text.contains("Fatal") && !text.contains("PRIVATE"));
+        assert!(fs::read_to_string(current)?.contains("SettingsUnavailable"));
         fs::remove_dir_all(dir)
     }
     #[test]
@@ -584,12 +523,6 @@ mod tests {
         drop(first);
         assert!(Instance::acquire()?.is_some());
         let initial = sample()?;
-        let mut frames = Frames::default();
-        for i in 0..513 {
-            frames.record(Duration::from_millis(i))
-        }
-        assert_eq!(frames.recent().count(), 512);
-        assert_eq!(frames.recent().next(), Some(Duration::from_millis(1)));
         let end = sample()?;
         println!("{end:?}");
         assert!(
@@ -624,58 +557,6 @@ fn bounded_retry() {
     assert!(retry_replace(|| Err(ErrorKind::InvalidInput.into()), || panic!()).is_err())
 }
 
-/// Compare the bounded sample history to a display interval supplied by the caller.
-#[derive(Debug, PartialEq)]
-pub struct FrameSummary {
-    pub count: usize,
-    pub p99: Duration,
-    pub missed: u128,
-    pub consecutive: u128,
-}
-impl Frames {
-    pub fn summary(&self, refresh: Duration) -> Option<FrameSummary> {
-        let tick = refresh.as_nanos();
-        if tick == 0 || self.0.is_empty() {
-            return None;
-        }
-        let mut ordered = Vec::from(self.0.clone());
-        ordered.sort_unstable();
-        let mut missed = 0;
-        let mut consecutive = 0;
-        for t in &ordered {
-            let gap = ((t.as_nanos() + tick / 2) / tick).saturating_sub(1);
-            missed += gap;
-            consecutive = consecutive.max(gap);
-        }
-        let count = ordered.len();
-        Some(FrameSummary {
-            count,
-            p99: ordered[(count * 99).div_ceil(100) - 1],
-            missed,
-            consecutive,
-        })
-    }
-}
-#[test]
-fn frame_thresholds() {
-    let mut f = Frames::default();
-    let tick = Duration::from_micros(1000);
-    assert!(f.summary(tick).is_none());
-    for t in [1499, 1500, 2500] {
-        f.record(Duration::from_micros(t))
-    }
-    assert!(f.summary(Duration::ZERO).is_none());
-    assert_eq!(
-        f.summary(tick),
-        Some(FrameSummary {
-            count: 3,
-            p99: Duration::from_micros(2500),
-            missed: 3,
-            consecutive: 2
-        })
-    );
-}
-
 pub fn hue(rgb: u32) -> (f64, u8) {
     let [b, g, r, _] = rgb.to_le_bytes();
     let max = r.max(g).max(b);
@@ -695,32 +576,29 @@ pub fn hue(rgb: u32) -> (f64, u8) {
 }
 #[test]
 fn glass_level_mixes_liquid_and_frosted() {
+    use glass_sys::tint::force_liquid;
     for (wash, wall) in [(0, 0x101820), (0, 0xf0f0f0), (0x146ee6, 0x161a3a)] {
         let at = |l| glass_fill_level(wash, wall, l);
-        assert_eq!(at(0), glass_fill(wash, wall, false));
-        assert_eq!(at(100), glass_fill(wash, wall, true));
+        // The one value picks the mix, whatever the old `frosted` flag says.
+        force_liquid(Some(100));
+        assert_eq!(at(0), glass_fill(wash, wall, true));
+        force_liquid(Some(0));
+        assert_eq!(at(100), glass_fill(wash, wall, false));
         let mid = at(50);
         for n in [24, 16, 8, 0] {
             let [a, b, m] = [at(0), at(100), mid].map(|v| (v >> n) & 255);
             assert!(a.min(b) <= m && m <= a.max(b), "{wash:x} {wall:x} {n}");
         }
     }
-    glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Dock));
-    assert_eq!(
-        glass_fill(0, 0x101820, true),
-        glass_fill_level(0, 0x101820, 0)
-    );
-    glass_sys::tint::draw_as(None);
+    force_liquid(None);
 }
 #[test]
-fn glass_slider_scales_every_fill() {
-    let fill = 0xaa0c1016;
-    assert_eq!(tinted(fill, 50, false), fill);
-    assert_eq!(tinted(fill, 0, true) >> 24, 0);
-    assert_eq!(tinted(fill, 25, false), 0x550c1016);
-    let thick = tinted(fill, 100, false);
-    assert_eq!(thick >> 24, 190);
-    assert!((thick >> 16 & 255) < 0x0c && (thick & 255) < 0x16, "darker");
-    let milk = tinted(0x8cffffff & 0xff808080, 100, true);
-    assert!(milk >> 24 == 190 && (milk & 255) > 0x80, "whiter");
+fn the_old_tint_no_longer_scales_a_fill() {
+    // `glass_tint` was a second, hidden slider: the designed alpha stays at any value.
+    for g in [0, 30, 100] {
+        glass_sys::tint::force_liquid(Some(g));
+        assert_eq!(glass_fill_level(0, 0x101820, 0), 0xaa0c1016);
+        assert_eq!(glass_fill_level(0, 0x101820, 100), 0xbe393c42);
+    }
+    glass_sys::tint::force_liquid(None);
 }

@@ -27,6 +27,7 @@ fn wave(factors: &mut Vec<f32>, centers: &[f32], pointer: Option<f32>, pitch: f3
 }
 /// Match the animated slot boundaries, including the raised top and both
 /// overhanging ends. The wave itself always uses resting centres to avoid feedback.
+#[allow(clippy::too_many_arguments)]
 fn wave_hits(
     areas: &mut [(usize, [u32; 4])],
     factors: &[f32],
@@ -35,6 +36,7 @@ fn wave_hits(
     size: f32,
     peak: f32,
     edge: Edge,
+    foot: u32,
 ) -> bool {
     let mut changed = false;
     let rise = (peak * size).ceil() as u32;
@@ -43,7 +45,7 @@ fn wave_hits(
     } else {
         size as u32 + 12 - rise
     };
-    let depth = size as u32 + 18 + rise;
+    let depth = size as u32 + 18 + rise + foot;
     let mut pos = start;
     for ((_, area), factor) in areas.iter_mut().zip(factors) {
         let begin = pos.round() as u32;
@@ -92,6 +94,61 @@ fn away(edge: Edge) -> [f32; 2] {
         Edge::Right => [-1., 0.],
     }
 }
+/// (ms, scale along the Dock's edge, scale away from it). After the launch hop, at each
+/// of `HOPS`' landings.
+const LANDINGS: [(f32, f32, f32); 6] = [
+    (420., 1., 1.),
+    (450., 1.12, 0.86),
+    (540., 1., 1.),
+    (680., 1., 1.),
+    (705., 1.06, 0.93),
+    (780., 1., 1.),
+];
+/// A dropped tile is still flying to its slot on the layout spring: wait, then squash.
+const DROPPED: [(f32, f32, f32); 4] = [
+    (260., 1., 1.),
+    (340., 1.10, 0.88),
+    (420., 0.98, 1.03),
+    (500., 1., 1.),
+];
+#[test]
+fn squashes_start_on_the_hops_landings() {
+    let landed: Vec<f32> = HOPS.iter().filter(|h| h.1 == 0.).map(|h| h.0).collect();
+    for ms in &landed[..2] {
+        assert!(LANDINGS.contains(&(*ms, 1., 1.)), "{ms}");
+    }
+    for (pivot, keys) in [Edge::Bottom, Edge::Left, Edge::Right].map(|e| squash_keys(e, LANDINGS)) {
+        assert_eq!(keys[keys.len() - 1].0, [1., 1.]);
+        assert!(
+            keys.iter()
+                .flat_map(|k| k.0)
+                .all(|v| (0.8..=1.2).contains(&v))
+        );
+        // Flattened against the edge: thinner away from it, wider along it.
+        let squashed = keys[1].0;
+        if pivot == [0.5, 1.] {
+            assert!(squashed[0] > 1. && squashed[1] < 1.);
+        } else {
+            assert!(squashed[0] < 1. && squashed[1] > 1.);
+        }
+    }
+}
+/// The squash in layer axes, pivoting on the edge the icon lands on.
+fn squash_keys<const N: usize>(
+    edge: Edge,
+    keys: [(f32, f32, f32); N],
+) -> ([f32; 2], [([f32; 2], f32); N]) {
+    let pivot = match edge {
+        Edge::Bottom => [0.5, 1.],
+        Edge::Left => [0., 0.5],
+        Edge::Right => [1., 0.5],
+    };
+    let keys = keys.map(|(ms, along, up)| match edge {
+        Edge::Bottom => ([along, up], ms),
+        _ => ([up, along], ms),
+    });
+    (pivot, keys)
+}
 /// A pin change made by dragging a tile, saved by the worker that owns the model.
 pub(super) enum Edit {
     /// Put `key` right after `after` in the pins (None: first).
@@ -100,6 +157,17 @@ pub(super) enum Edit {
     Pin(Key, Option<Key>),
     /// Dragged off the Dock: no longer kept there.
     Unpin(Key),
+    /// Another part of the shell asked to keep this app (`pin_app`).
+    Keep(Key),
+}
+impl Edit {
+    /// The tile that stays on the Dock and lands in its new slot.
+    pub(super) fn kept(&self) -> Option<&Key> {
+        match self {
+            Edit::Move(key, _) | Edit::Pin(key, _) | Edit::Keep(key) => Some(key),
+            Edit::Unpin(_) => None,
+        }
+    }
 }
 /// Index for `Model::move_pin`: right after `after` once `key` is out of `pins`.
 pub(super) fn index_after(pins: &[Key], key: &Key, after: Option<&Key>) -> usize {
@@ -242,19 +310,45 @@ pub(super) struct MotionState {
     strength: f32,
     tiles: HashMap<usize, Pose>,
     /// Dividers ride between their two neighbours as they spread (slot id -> transform).
-    dividers: Vec<usize>,
+    pub(super) dividers: Vec<usize>,
     /// Running apps' dots move with their icon (slot id -> transform).
     dots: Vec<usize>,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
     /// Fixture pointer (DIP along the dock) in place of the real one.
     pub sweep: Option<f32>,
+    /// The middle of the tile a file drag lit: a drag over the Dock moves no pointer in it.
+    aim: Option<f32>,
     /// Tiles bouncing now; two apps can launch at once.
     launch: Vec<Launch>,
     drag: Option<Drag>,
     last: Option<(Option<i32>, Option<usize>)>,
 }
 impl MotionState {
+    /// Hopping: its squash owns the art layer's pivot, so no bell swings it.
+    pub(super) fn hopping(&self, id: usize) -> bool {
+        self.launch.iter().any(|l| l.id == id)
+    }
+    #[cfg(test)]
+    pub(super) fn magnified(&self) -> bool {
+        self.factors.iter().any(|f| *f > 1.)
+    }
+    /// Icons hop out over the plate.
+    pub(super) fn hops(&self) -> bool {
+        !self.launch.is_empty()
+    }
+    /// A tile is held by the pointer.
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+    #[cfg(test)]
+    pub fn launching(&self) -> bool {
+        !self.launch.is_empty()
+    }
+    #[cfg(test)]
+    pub fn strength(&self) -> f32 {
+        self.strength
+    }
     pub fn bind(
         &mut self,
         host: &Host,
@@ -280,7 +374,9 @@ impl MotionState {
             self.lift = Follow::default();
             self.last = None;
         }
-        self.hover = self.hover.filter(|id| self.tiles.contains_key(id));
+        // (a divider's strip goes by its tile)
+        let tile = |id: &usize| id.checked_sub(draw::SPLIT).unwrap_or(*id);
+        self.hover = self.hover.filter(|id| self.tiles.contains_key(&tile(id)));
         self.pressed = self.pressed.filter(|id| self.tiles.contains_key(id));
         // Reconciliation may replace a layer at identical dimensions.
         host.anchored(draw::PLATE, pivot)?;
@@ -325,9 +421,24 @@ impl MotionState {
     }
 }
 impl Scene<'_> {
+    /// A dropped tile squashes as it arrives ("Landing squash").
+    pub(super) fn land(
+        &self,
+        key: &Key,
+        motions: impl Into<super::Motions>,
+        edge: Edge,
+    ) -> Result<()> {
+        let Some(slot) = self.slots.iter().find(|s| s.item.key == *key) else {
+            return Ok(());
+        };
+        let (pivot, keys) = squash_keys(edge, DROPPED);
+        Ok(self
+            .host
+            .squash_keys(slot.id + 4, pivot, &keys, motions.into().squash)?)
+    }
     /// Each bouncing tile runs whole 900 ms cycles on the compositor (`Transform::hop`):
     /// the next cycle starts when the last one has landed, never mid-air.
-    fn bounce(&mut self, motion: Motion, edge: Edge) -> Result<Duration> {
+    fn bounce(&mut self, motion: Motion, squash: Motion, edge: Edge) -> Result<Duration> {
         let mut launches = std::mem::take(&mut self.fx.launch);
         let mut wait = Duration::from_secs(86400);
         // Art rides inside a scaled tile. Reserve 9 DIP of rim, including
@@ -356,7 +467,19 @@ impl Scene<'_> {
             let Some(t) = l.art.as_mut() else {
                 return false;
             };
-            match self.host.batched(|_| t.hop(&keys, motion)) {
+            let (pivot, landings) = squash_keys(edge, LANDINGS);
+            // Keeps pace with the hop's own speed.
+            let squash = Motion {
+                speed: motion.speed,
+                ..squash
+            };
+            match self.host.batched(|h| {
+                t.hop(&keys, motion)?;
+                if motion.live {
+                    h.squash_keys(art, pivot, &landings, squash)?;
+                }
+                Ok(())
+            }) {
                 Ok(done) => {
                     wait = wait.min(done.left());
                     l.done = Some(done);
@@ -476,27 +599,77 @@ impl Scene<'_> {
             .map(|s| s.item.key.clone());
         Some((slots, Edit::Move(key, after)))
     }
-    pub fn tick(&mut self, spring: Motion, magnify: bool, edge: Edge) -> Result<Duration> {
+    /// The app a file drag is over glows and grows, if it opens the files.
+    fn light(&mut self, grow: bool, vertical: bool, motion: Motion) -> Result<()> {
+        let lit = self.files.lit();
+        if lit != self.lit {
+            for (id, color, ms) in [(self.lit, 0x00ff_ffff, 200.), (lit, draw::GLOW, 100.)] {
+                if let Some(id) = id.map(|id| draw::LIT + id)
+                    && self.host.layer(id).is_ok()
+                {
+                    self.host.tint_to(id, color, ms, Curve::Out, motion)?;
+                }
+            }
+            self.lit = lit;
+        }
+        let at = lit.and_then(|id| self.targets.get(&id)).filter(|_| grow);
+        self.fx.aim = at.map(|t| {
+            let axis = usize::from(vertical);
+            (t[axis] - self.origin[axis]) as f32 / self.host.scale()
+                + t[2 + axis] as f32 / self.host.scale() / 2.
+        });
+        Ok(())
+    }
+    pub fn tick(
+        &mut self,
+        motions: impl Into<super::Motions>,
+        magnify: bool,
+        edge: Edge,
+    ) -> Result<Duration> {
+        let motions = motions.into();
+        let spring = motions.layout;
         let idle = Duration::from_secs(86400);
         let still = spring.instant || spring.fade;
-        let wait = if still {
+        let vertical = edge != Edge::Bottom;
+        self.grow = if magnify && !still { GROW } else { 0. };
+        if self.files.binned.take()
+            && let Some(slot) = self
+                .slots
+                .iter()
+                .find(|s| s.item.key == Key::Fixed(Fixed::Trash))
+        {
+            self.host.squash(slot.id + 4, motions.trash)?;
+        }
+        // An app that took dropped files hops: until its window shows, or once.
+        for id in self.files.took() {
+            match self.slots.iter().find(|s| s.id == id) {
+                Some(s) if s.item.windows.is_empty() => self.fx.start(id),
+                Some(_) => self.fx.attention(id),
+                None => {}
+            }
+        }
+        self.light(magnify && !still, vertical, spring)?;
+        let wait = if still || motions.launch.instant {
+            let land = if still { spring } else { motions.launch };
             for mut l in std::mem::take(&mut self.fx.launch) {
                 if let Some(t) = &mut l.art {
-                    t.hop(&[(l.rest, 1.)], spring)?;
+                    t.hop(&[(l.rest, 1.)], land)?;
                 }
             }
             idle
         } else {
-            self.bounce(spring, edge)?
+            self.bounce(motions.launch, motions.squash, edge)?
         };
-        let vertical = edge != Edge::Bottom;
         // Follow the pointer itself, not the tile under it (macOS magnification).
-        let pointer = self.fx.sweep.or_else(|| {
+        let pointer = self.fx.sweep.or(self.fx.aim).or_else(|| {
             self.fx
                 .hover
                 .filter(|_| magnify && !still)
                 .map(|_| self.input.position()[usize::from(vertical)])
         });
+        // A dragged tile and a finished layout change move the region without a new target.
+        self.clip_input()?;
+        let wait = cap_wait(wait, self.settle.map(|s| s.1), Instant::now());
         let target = (pointer.map(|p| (p * 4.).round() as i32), self.fx.pressed);
         let drag = self.fx.drag.as_ref().map(|d| (d.from, d.to));
         if drag.is_none() && self.fx.last == Some(target) {
@@ -507,11 +680,16 @@ impl Scene<'_> {
             .fx
             .frame
             .map_or(1. / 120., |t| now.duration_since(t).as_secs_f32());
-        let speed = if spring.preset == Preset::Gentle {
-            spring.speed * 0.75
-        } else {
-            spring.speed
+        let pace = |m: Motion| {
+            if m.preset == Preset::Gentle {
+                m.speed * 0.75
+            } else {
+                m.speed
+            }
         };
+        let speed = pace(spring);
+        // "Magnification" off: the wave jumps to the pointer (V1), everything else still eases.
+        let jump = still || motions.magnify.instant;
         let gain = if still { 1. } else { follow_gain(dt, speed) };
         let mut moving = false;
         let along = self
@@ -519,12 +697,13 @@ impl Scene<'_> {
             .sweep
             .unwrap_or(self.input.position()[usize::from(vertical)]);
         let strength = if pointer.is_some() { 1. } else { 0. };
-        if still {
+        if jump {
             self.fx.strength = strength;
             self.fx.crest = pointer;
             self.fx.travel = Follow::default();
             self.fx.lift = Follow::default();
         } else {
+            let speed = pace(motions.magnify);
             self.fx
                 .lift
                 .advance(&mut self.fx.strength, strength, dt, speed, &mut moving);
@@ -596,8 +775,8 @@ impl Scene<'_> {
         }
         pose(&self.host, draw::PLATE, [0.; 2], scale)?;
         let mut cursor = -extra / 2.;
-        if let Some(first) = self.centers.first()
-            && wave_hits(
+        let moved = self.centers.first().is_some_and(|first| {
+            wave_hits(
                 &mut self.areas,
                 &self.fx.factors,
                 first - self.pitch / 2. + cursor,
@@ -605,9 +784,12 @@ impl Scene<'_> {
                 self.size,
                 peak,
                 edge,
+                self.foot,
             )
-        {
-            self.host.regions(&self.areas)?;
+        });
+        self.clip_input()?;
+        if moved && !self.fx.dragging() {
+            self.host.regions(&self.spots())?;
         }
         let mut previous = 0.;
         // bind() stores these sparse layers in slot order. Walk each once,
@@ -700,9 +882,11 @@ fn magnified_areas_cover_end_icons_and_return_to_rest() {
         for pointer in [Some(97.), Some(213.), Some(155.), None] {
             let (extra, peak) = wave(&mut factors, &[97., 155., 213.], pointer, 58.);
             let start = 68. - extra / 2.;
-            assert!(wave_hits(&mut areas, &factors, start, 58., 48., peak, edge));
+            assert!(wave_hits(
+                &mut areas, &factors, start, 58., 48., peak, edge, 0
+            ));
             assert!(!wave_hits(
-                &mut areas, &factors, start, 58., 48., peak, edge
+                &mut areas, &factors, start, 58., 48., peak, edge, 0
             ));
             let along = usize::from(edge != Edge::Bottom);
             let cross = 1 - along;
@@ -824,4 +1008,20 @@ fn swept_peak_carries_velocity_across_a_reversal() {
         }
         assert!(!moving && x == 0.);
     }
+}
+/// Wake no later than the end of the old layout's flight.
+fn cap_wait(wait: Duration, until: Option<Instant>, now: Instant) -> Duration {
+    // A passed deadline stays until `clip_input` runs again (not while a tile is held).
+    until
+        .filter(|&t| t > now)
+        .map_or(wait, |t| wait.min(t - now))
+}
+#[test]
+fn a_held_tile_never_spins_the_dock() {
+    let (now, long) = (Instant::now(), Duration::from_secs(5));
+    let soon = Duration::from_millis(100);
+    assert_eq!(cap_wait(long, Some(now + soon), now), soon);
+    assert_eq!(cap_wait(long, None, now), long);
+    // Past and not yet cleared (a tile is held): no zero wait.
+    assert_eq!(cap_wait(long, Some(now), now + soon), long);
 }

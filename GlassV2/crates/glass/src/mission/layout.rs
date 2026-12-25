@@ -2,6 +2,7 @@ use super::*;
 use glass_ui::{Material, Node, Paint};
 
 pub(super) const ROOT: usize = 1;
+const COVER: usize = 12;
 pub(super) type Box4 = [i32; 4];
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
@@ -9,8 +10,9 @@ pub(super) struct Slot {
     pub bounds: [u32; 4],
     pub shelf: bool,
 }
-/// Everything a tile's look depends on (window id, hover parts, place, name, closable).
-pub(super) type TileKey = (usize, bool, [u32; 4], bool, usize, String, bool);
+/// Everything a tile's look depends on (window id, hover parts, place, name, closable, its
+/// icon has arrived).
+pub(super) type TileKey = (usize, bool, [u32; 4], bool, usize, String, bool, bool);
 pub(super) struct Frame {
     pub tree: Node,
     pub slots: Vec<Slot>,
@@ -281,7 +283,17 @@ fn tile(ui: &Ui, s: &Source, slot: Slot, fixture: bool, parts: bool, k: usize) -
             22u32.saturating_sub(b) / 2,
             mark,
         )])?;
-        children.push((0, 0, still(close)));
+        // DWM draws the live picture over everything of ours: beside the icon, under the picture,
+        // the button is seen whole.
+        let at = if slot.shelf {
+            (0, 0)
+        } else {
+            (
+                ((w.saturating_sub(n)) / 2).saturating_sub(16).min(6),
+                h + 10,
+            )
+        };
+        children.push((at.0, at.1, still(close)));
     }
     Ok(Node::leaf(w + 12, (y + lh + 1).max(h + 14), Paint::Empty)?
         .keyed(k)
@@ -320,6 +332,21 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
         }
     }
     nodes.push((0, 0, rect(w, h, 0x870c1424, 0., None)?.keyed(4)));
+    if model.loaded {
+        // The real windows lie under this one; their tiles stand for them now, so they are
+        // covered before the tiles have left them (and show again at the end of the close).
+        let cover = rect(w, h, 0xf00c1424, 0., None)?.keyed(COVER);
+        nodes.push((
+            0,
+            0,
+            cover.entering(glass_ui::Appear {
+                ms: 90.,
+                offset: [0.; 2],
+                scale: 1.,
+                ..glass_ui::Appear::ENTER
+            }),
+        ));
+    }
     let title = ui
         .label("Mission Control", 22., 650, 230, false, 0xffffffff)?
         .keyed(5);
@@ -345,7 +372,6 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
         23,
         rect(sw, 40, 0xab242e42, 20., Some(0x48ffffff))?
             .keyed(6)
-            .readable_tint()
             .material(Material::default())
             .with_children(vec![(18, 40u32.saturating_sub(field_h) / 2, field)])?,
     ));
@@ -353,7 +379,6 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
     if slots.iter().any(|s| s.shelf) {
         let plate = rect(w - 32, 122, 0x89303e51, 23., Some(0x45ffffff))?
             .keyed(8)
-            .readable_tint()
             .material(Material::default());
         nodes.push((16, h - 132, plate));
         nodes.push((
@@ -363,7 +388,7 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
                 .keyed(9),
         ));
     }
-    if slots.is_empty() {
+    if slots.is_empty() && model.loaded {
         let text = ui
             .label("No windows", 19., 600, w - 32, false, 0xffffffff)?
             .keyed(10);
@@ -384,6 +409,7 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
             i,
             s.name.clone(),
             s.interactive,
+            s.icon.is_some(),
         );
         let cached = model.tiles.borrow().get(&key).cloned();
         let node = match cached {
@@ -448,5 +474,23 @@ mod tests {
                 .iter()
                 .any(|s| s.index == 0)
         );
+    }
+    /// DWM draws the live picture over our own content: a button under it is not seen.
+    #[test]
+    fn the_close_button_is_clear_of_the_live_picture() -> Result<()> {
+        let ui = Ui::new()?;
+        let data = fixtures(4);
+        for w in [62, 74, 300] {
+            let slot = Slot {
+                index: 0,
+                bounds: [20, 20, w, 200],
+                shelf: false,
+            };
+            let node = tile(&ui, &data[0], slot, false, true, ROOT + 100)?;
+            let [x, y, close, _] = node.rect_of(ROOT + 101).expect("close button");
+            assert!(y >= 6 + 200, "under the picture");
+            assert!(x + close <= 6 + (w - 30) / 2, "beside the icon");
+        }
+        Ok(())
     }
 }

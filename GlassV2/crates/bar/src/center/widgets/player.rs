@@ -20,7 +20,6 @@ pub(crate) struct Player {
     pub position: u64,
     revision: u64,
     next: Option<Instant>,
-    saved: HashSet<(String, String)>,
     page: isize,
     offset: i64,
     baseline: i64,
@@ -61,7 +60,6 @@ impl Default for Player {
             position: 0,
             revision: 0,
             next: None,
-            saved: Default::default(),
             page: 0,
             offset: 0,
             baseline: 0,
@@ -130,19 +128,22 @@ impl Player {
         }
     }
     fn current(&self, now: Instant) -> u64 {
+        self.counted(now).min(self.duration)
+    }
+    /// The time counted so far, also while the song's length is not known yet.
+    fn counted(&self, now: Instant) -> u64 {
         let elapsed = if self.info.playing {
             (now.saturating_duration_since(self.anchor).as_secs_f64() * self.rate * 1000.) as u64
         } else {
             0
         };
-        self.info
-            .position_ms
-            .saturating_add(elapsed)
-            .min(self.duration)
+        self.info.position_ms.saturating_add(elapsed)
     }
     fn align(&mut self, s: &Song, changed: bool, now: Instant, clock: i64) {
-        let same = !changed && s.stamp == self.stamp && s.position_ms == self.raw;
-        let old = self.current(now);
+        // A title or length that came after its time report does not restart the count.
+        let kept = !changed || s.stamp > 0 && s.source == self.info.media_id;
+        let same = kept && s.stamp == self.stamp && s.position_ms == self.raw;
+        let old = self.counted(now);
         let rate = if s.rate.is_finite() && s.rate > 0. {
             s.rate.min(16.)
         } else {
@@ -160,7 +161,11 @@ impl Player {
         } else {
             s.position_ms.saturating_add(age as u64)
         };
-        self.info.position_ms = base.min(s.duration_ms);
+        self.info.position_ms = if s.duration_ms > 0 {
+            base.min(s.duration_ms)
+        } else {
+            base
+        };
         self.duration = s.duration_ms;
         self.info.duration = s.duration_ms.div_ceil(1000);
         self.anchor = now;
@@ -352,12 +357,6 @@ impl Player {
                 self.extras = false;
                 self.page = 0;
             }
-            505 => {
-                let k = (self.info.artist.clone(), self.info.title.clone());
-                if !self.saved.remove(&k) {
-                    self.saved.insert(k);
-                }
-            }
             506..=508 => {
                 let delta = match id {
                     506 => -250,
@@ -466,11 +465,25 @@ fn lyric(ui: &Ui, p: &mut Parts, s: &Player, y: u32, w: u32, size: f32) -> Resul
         };
         start += i + c.len_utf8();
     }
-    let full = ui.label(&line[start..], size, 600, max, false, 0xffb7c8df)?;
+    let full = ui.label(
+        &line[start..],
+        size,
+        600,
+        max,
+        false,
+        glass_sys::tint::hue(0xffb7c8df, MUTED),
+    )?;
     let width = full.size().0;
     p.push((x, y, full.keyed(710)));
     if !lit[start..].trim().is_empty() {
-        let glow = ui.label(lit[start..].trim_end(), size, 600, max, false, 0xffbef2ff)?;
+        let glow = ui.label(
+            lit[start..].trim_end(),
+            size,
+            600,
+            max,
+            false,
+            glass_sys::tint::hue(0xffbef2ff, WHITE),
+        )?;
         let left = if lyrics::rtl(&line) {
             x + width.saturating_sub(glow.size().0)
         } else {
@@ -562,6 +575,10 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
     };
     let left = 14 + side + if compact { 9 } else { 14 };
     let top = if large { 14 } else { 10 };
+    // Alive 4: paused, the cover shrinks a little and dims.
+    let paused = d.breathe && !s.info.playing && !s.info.title.is_empty();
+    let cover = if paused { side * 29 / 32 } else { side };
+    let edge = (side - cover) / 2;
     let art = if let Some(img) = &d.snapshot.cover {
         crate::draw::image(
             Some(&crate::Image {
@@ -569,14 +586,18 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
                 height: img.height,
                 pixels: img.pixels.clone(),
             }),
-            side,
+            cover,
             true,
             false,
         )?
     } else {
-        album(d, ui, side)?
+        album(d, ui, cover)?
     };
-    p.push((14, top, art.keyed(8)));
+    p.push((14 + edge, top + edge, art.keyed(8)));
+    if paused {
+        let dim = rect(cover, cover, 0x50000000, 10.)?;
+        p.push((14 + edge, top + edge, dim.keyed(9)));
+    }
     hit(p, 513, 14, top, side, side)?;
     let room = w - left - 45;
     p.push((
@@ -653,24 +674,6 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
     let more = w - 40;
     center(ui, p, more, y + 3, 28, "•••", 13., WHITE, 23)?;
     hit(p, 512, more, y, 28, diameter)?;
-    let liked = s
-        .saved
-        .iter()
-        .any(|(artist, title)| artist == &s.info.artist && title == &s.info.title);
-    if !compact && !s.extras {
-        center(
-            ui,
-            p,
-            more - 34,
-            y + 3,
-            28,
-            if liked { "♥" } else { "♡" },
-            16.,
-            0xffffdab4,
-            24,
-        )?;
-        hit(p, 505, more - 34, y, 28, diameter)?;
-    }
     let y = if compact {
         76
     } else if large {
@@ -684,16 +687,14 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
         let right = 14 + (w - 28) * (i + 1) / 32;
         let on = (i as f64) < played * 32.;
         let bh = if on { 5 + (i * 37 + i * i) % 13 } else { 4 };
+        let bw = (right - left - 2).max(2);
+        let color = if on { 0xffffdab4 } else { 0x75ffffff };
         p.push((
-            left,
-            y + 9 - bh / 2,
-            rect(
-                (right - left - 2).max(2),
-                bh,
-                if on { 0xffffdab4 } else { 0x75ffffff },
-                2.,
-            )?
-            .keyed(90 + i as usize),
+            left - 1,
+            y + 8 - bh / 2,
+            rect(bw + 2, bh + 2, crate::draw::behind(WHITE), 3.)?
+                .keyed(90 + i as usize)
+                .with_children(vec![(1, 1, rect(bw, bh, color, 2.)?)])?,
         ));
         hit(p, 520 + i as usize, left, y, right - left, 18)?;
     }
@@ -772,7 +773,6 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
     p.push((10, y - 3, rect(w - 20, 30, 0x38000000, 11.)?.keyed(48)));
     let loaded = l.is_loaded() && s.duration > 0;
     for (i, (title, id)) in [
-        (if liked { "♥" } else { "♡" }, 505),
         ("Lyrics", 503),
         if loaded {
             (
@@ -795,8 +795,8 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
     .iter()
     .enumerate()
     {
-        let x = [9, 34, 83, 134][i];
-        let span = [24, 48, 50, 42][i];
+        let x = [12, 68, 126][i];
+        let span = [52, 54, 48][i];
         center(
             ui,
             p,
@@ -804,8 +804,8 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
             y + 3,
             span,
             title,
-            if i == 0 { 15. } else { 11. },
-            if i == 1 && s.visible {
+            11.,
+            if i == 0 && s.visible {
                 0xff9ae6ff
             } else {
                 WHITE
@@ -816,7 +816,7 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
     }
     if let Some(level) = s.info.volume {
         let span = w - 193;
-        p.push((176, y + 10, rect(span, 4, 0x55ffffff, 2.)?.keyed(46)));
+        p.push((175, y + 9, crate::draw::rail(46, span, 4, WHITE)?));
         if level > 0 {
             p.push((
                 176,
@@ -834,6 +834,36 @@ pub(super) fn draw(ui: &Ui, p: &mut Parts, d: &Data, w: u32, h: u32) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_paused_cover_shrinks_and_dims_on_the_widget() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let art = |playing, breathe| -> Result<_> {
+            let mut d = Data {
+                sample: true,
+                breathe,
+                ..Default::default()
+            };
+            d.player.info.title = "Sea".into();
+            d.player.info.playing = playing;
+            let mut parts = Vec::new();
+            draw(&ui, &mut parts, &d, 360, 170)?;
+            let size = |id| {
+                parts
+                    .iter()
+                    .find(|p| p.2.key() == Some(id))
+                    .map(|p| (p.0, p.2.size().0))
+            };
+            Ok((size(8), size(9)))
+        };
+        let (full, none) = art(true, true)?;
+        assert!(none.is_none());
+        let (small, dim) = art(false, true)?;
+        let (full, small) = (full.ok_or("art")?, small.ok_or("art")?);
+        assert!(small.1 < full.1 && small.0 > full.0, "{small:?} {full:?}");
+        assert_eq!(dim, Some(small));
+        assert_eq!(art(false, false)?, (Some(full), None), "nothing may move");
+        Ok(())
+    }
     #[test]
     fn pause_resume_seek_and_rate() {
         let mut p = Player::default();
@@ -861,6 +891,28 @@ mod tests {
         s.stamp = 280_000_000;
         p.align(&s, false, base + Duration::from_secs(22), 280_000_000);
         assert_eq!(p.current(base + Duration::from_secs(22)), 400);
+    }
+    #[test]
+    fn a_late_title_or_length_keeps_the_count() {
+        let mut p = Player::default();
+        let base = Instant::now();
+        let mut s = Song {
+            position_ms: 1000,
+            stamp: 50_000_000,
+            rate: 1.,
+            playing: true,
+            source: "one".into(),
+            ..Default::default()
+        };
+        p.align(&s, true, base, 50_000_000);
+        p.info.media_id = "one".into();
+        assert_eq!(p.current(base), 0, "no length, no place on the line");
+        (s.title, s.duration_ms) = ("Sea".into(), 180_000);
+        p.align(&s, true, base + Duration::from_secs(2), 70_000_000);
+        assert_eq!(p.current(base + Duration::from_secs(2)), 3000);
+        s.source = "two".into();
+        p.align(&s, true, base + Duration::from_secs(3), 80_000_000);
+        assert_eq!(p.current(base + Duration::from_secs(3)), 1000);
     }
     #[test]
     fn local_file_and_track_change() -> Result<()> {
@@ -931,6 +983,27 @@ mod tests {
 }
 
 #[test]
+fn no_like_button_that_saves_nothing() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut d = Data::fixture();
+    let a = cue::Agenda::default();
+    for size in 0..3 {
+        for extras in [false, true] {
+            d.player.extras = extras;
+            let t = Tile {
+                kind: 11,
+                size,
+                x: 0,
+                y: 0,
+            };
+            let tree = tile(&ui, t, &d, &a, false, true)?;
+            let host = ui.host(Kind::Bar, &tree, 200, false)?;
+            assert!(host.layer(505).is_err(), "{size} {extras}");
+        }
+    }
+    Ok(())
+}
+#[test]
 fn refused_command_then_suspend_allows_controls_again() {
     let mut p = Player::fixture();
     p.warning = true;
@@ -943,6 +1016,13 @@ fn waveform_controls_survive_all_sizes() -> Result<()> {
     let ui = Ui::new_proof()?;
     let mut d = Data::fixture();
     let a = cue::Agenda::default();
+    fn find(n: &Node, key: usize) -> Option<&Node> {
+        if n.key() == Some(key) {
+            return Some(n);
+        }
+        n.children().iter().find_map(|c| find(c, key))
+    }
+    let mut rails = 0;
     for size in 0..3 {
         let t = Tile {
             kind: 11,
@@ -955,6 +1035,14 @@ fn waveform_controls_survive_all_sizes() -> Result<()> {
             d.player.extras = extras;
             let tree = tile(&ui, t, &d, &a, false, true)?;
             glass_ui::diagnostics::validate(&tree)?;
+            if let Some(rail) = find(&tree, 46) {
+                assert_eq!(rail.children().len(), 1, "the volume track has its edge");
+                rails += 1;
+            }
+            for bar in [0, 31] {
+                let bar = find(&tree, 90 + bar).expect("seek bar");
+                assert_eq!(bar.children().len(), 1, "each seek bar has its edge");
+            }
             let host = ui.host(Kind::Bar, &tree, 200, false)?;
             for id in [
                 4,
@@ -985,6 +1073,7 @@ fn waveform_controls_survive_all_sizes() -> Result<()> {
         glass_ui::diagnostics::validate(&tree)?;
         d.player.action(504);
     }
+    assert!(rails > 0);
     for (x, expected) in [(-20., 0), (174., 108000), (500., 216000)] {
         d.player.scrub(x, 348);
         assert_eq!(d.player.info.position_ms, expected);

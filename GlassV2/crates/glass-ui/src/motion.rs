@@ -215,6 +215,85 @@ impl Flight {
         )
     }
 }
+/// The same oscillator as linear keyframes, from `skip` seconds into it: how long they run
+/// (s) and the (progress, value) corners, within a thousandth of the swing. `start` and
+/// `speed` (per second) are where an interrupted flight is (`Flight::state`).
+fn baked(
+    [start, to, speed]: [f32; 3],
+    skip: f32,
+    period: f32,
+    damping: f32,
+) -> (f32, Vec<(f32, f32)>) {
+    let w = std::f32::consts::TAU / period;
+    let swing = (to - start).abs().max(speed.abs() / w);
+    // Turned round right at the target: measured from a hair beside it.
+    let least = swing * 1e-4;
+    let d = if (to - start).abs() < least {
+        least
+    } else {
+        to - start
+    };
+    let curve = crate::bake::bake(w * w, 2. * damping * w, speed / d, 1e-3 * swing / d.abs());
+    let skip = (skip / curve.duration).min(0.5);
+    let after = curve.frames.partition_point(|f| f.0 <= skip);
+    let [(t0, x0), (t1, x1)] = [curve.frames[after - 1], curve.frames[after]];
+    let first = (skip, x0 + (x1 - x0) * (skip - t0) / (t1 - t0));
+    let frames = std::iter::once(first)
+        .chain(curve.frames[after..].iter().copied())
+        .map(|(t, x)| ((t - skip) / (1. - skip), to + d * (x - 1.)))
+        .collect();
+    (curve.duration * (1. - skip), frames)
+}
+#[test]
+fn baked_press_is_the_same_spring() {
+    let (period, damping) = Preset::Press.params();
+    let go = |from: f32, to: f32, speed: f32| Flight {
+        start: Instant::now(),
+        from: Vector3::new(from, 0., 0.),
+        to: Vector3::new(to, 0., 0.),
+        velocity: Vector3::new(speed, 0., 0.),
+        period,
+        damping,
+    };
+    // What the keyframes show at `t`, against the spring itself.
+    let check = |f: &Flight, swing: f32| {
+        let (start, to) = (f.from.X, f.to.X);
+        let skip = 1. / 120.;
+        let (length, frames) = baked([start, to, f.velocity.X], skip, period, damping);
+        assert_eq!(frames[0].0, 0.);
+        assert!((0.05..0.6).contains(&length), "{length} s");
+        assert_eq!(frames.last(), Some(&(1., to)));
+        for i in 0..=600 {
+            let t = i as f32 / 1000.;
+            let mut a = frames[0];
+            let mut shown = to;
+            for &b in &frames[1..] {
+                if t / length <= b.0 {
+                    shown = a.1 + (b.1 - a.1) * (t / length - a.0) / (b.0 - a.0);
+                    break;
+                }
+                a = b;
+            }
+            let off = (shown - f.state(t + skip).0.X).abs();
+            assert!(
+                off < 1.2e-3 * swing,
+                "{off} off at {t} s from {start} to {to}"
+            );
+        }
+    };
+    let press = go(1., 0.94, 0.);
+    check(&press, 0.06);
+    // Released at any moment, and pressed again during that.
+    for ms in 1..250 {
+        let (p, v) = press.state(ms as f32 / 1000.);
+        let release = go(p.X, 1., v.X);
+        check(&release, 0.06);
+        let (p, v) = release.state(0.03);
+        check(&go(p.X, 0.94, v.X), 0.06);
+    }
+    // Turned round exactly at the target, still moving.
+    check(&go(0.97, 0.97, -0.8), 0.8 * period);
+}
 #[test]
 fn switching_refresh_mid_flight_preserves_motion_and_reversal() {
     for preset in [
@@ -317,6 +396,9 @@ pub struct Transform {
     offset: Option<Flight>,
     scale: Option<Flight>,
     size: Option<Flight>,
+    tilt: Option<Flight>,
+    /// When the running `Host::turn` lands.
+    pub(crate) turning: Option<Instant>,
     // The depth of a held press: a FLIP while held keeps it instead of ending it.
     held: Option<f32>,
 }
@@ -343,6 +425,10 @@ pub(crate) fn surface_owned(layer: &ContainerVisual) -> bool {
         .is_ok_and(|s| s == CompositionGetValueStatus::Succeeded)
 }
 impl Transform {
+    /// Its geometry was dropped with a remount: the next resize starts from the new one.
+    pub(crate) fn forget_size(&mut self) {
+        self.size = None;
+    }
     pub fn new(layer: &ContainerVisual) -> Result<Self> {
         layer.Properties()?.InsertScalar(OWN, 1.)?;
         Self::owned(layer)
@@ -355,8 +441,70 @@ impl Transform {
             offset: None,
             scale: None,
             size: None,
+            tilt: None,
+            turning: None,
             held: None,
         })
+    }
+    pub(crate) fn drives(&self, layer: &ContainerVisual) -> bool {
+        self.layer == *layer
+    }
+    /// Where the offset is heading (px).
+    pub(crate) fn aim(&self) -> [f32; 2] {
+        self.offset.as_ref().map_or([0.; 2], |f| [f.to.X, f.to.Y])
+    }
+    /// Spring the "RX" and "RY" angles of `Host::tilt`; `None` lays it flat at once.
+    pub(crate) fn lean(
+        &mut self,
+        props: &CompositionPropertySet,
+        to: Option<[f32; 2]>,
+        motion: Motion,
+    ) -> Result<()> {
+        let Some([rx, ry]) = to else {
+            self.tilt = None;
+            constant(&props.cast()?, h!("RX"), 0.)?;
+            return constant(&props.cast()?, h!("RY"), 0.);
+        };
+        // The angles are written here only, so with no track they are at rest at 0.
+        Self::channel(
+            &self.template,
+            &props.cast()?,
+            &mut self.tilt,
+            (Vector3::default(), Vector3::new(rx, ry, 0.)),
+            [h!("RX"), h!("RY")],
+            motion,
+            None,
+        )
+    }
+    /// Spring the "Over" of `Host::turn_over` (0 or 1), or take it as already there (`None`).
+    pub(crate) fn over(
+        &mut self,
+        props: &CompositionPropertySet,
+        to: f32,
+        motion: Option<Motion>,
+    ) -> Result<()> {
+        let at = |x| Vector3::new(x, 0., 0.);
+        let Some(motion) = motion else {
+            self.tilt = Some(Flight {
+                start: Instant::now(),
+                from: at(to),
+                to: at(to),
+                velocity: Vector3::default(),
+                period: 1.,
+                damping: 1.,
+            });
+            return Ok(());
+        };
+        let key = h!("Over");
+        Self::channel(
+            &self.template,
+            &props.cast()?,
+            &mut self.tilt,
+            (at(1. - to), at(to)),
+            [key, key],
+            motion,
+            None,
+        )
     }
     /// Estimate an interrupted spring at pointer-down without blocking for a GPU readback.
     pub fn moving_origin(&self) -> Option<[f32; 2]> {
@@ -643,7 +791,9 @@ impl Transform {
             (vec(first), vec(last)),
             [h!("Size.X"), h!("Size.Y")],
             motion,
-            None,
+            // A remounted plate (iPhone corners) is already at its end size: start the spring from
+            // the flight's own value, or the glass snaps while only its shadow travels.
+            Some(0.),
         )
     }
     fn channel(
@@ -669,6 +819,52 @@ impl Transform {
             Foundation::{IReference, PropertyValue},
             core::Interface,
         };
+        let flight = Flight {
+            start: now,
+            from,
+            to,
+            velocity,
+            period,
+            damping,
+        };
+        // Windows' own spring stands still for one refresh when it takes over from another
+        // motion. The spring under the finger plays the same curve as linear keyframes, from
+        // one refresh along, because its start is the picture that is already on screen.
+        // shortcut: only `Press`; bake the longer springs too if one is ever seen to stall.
+        if motion.preset == Preset::Press {
+            let c = v.Compositor()?;
+            let linear = c.CreateLinearEasingFunction()?;
+            let frame =
+                crate::diagnostics::refresh_grid().map_or(1. / 120., |(_, p, _)| p as f32 / 1e7);
+            let mut ready = None;
+            for (key, start, goal, speed) in [
+                (keys[0], from.X, to.X, velocity.X),
+                (keys[1], from.Y, to.Y, velocity.Y),
+            ] {
+                if start == goal && speed == 0. {
+                    continue;
+                }
+                let params = [start, goal, speed];
+                let shared = ready.take().filter(|(p, _)| *p == params);
+                let a = if let Some((_, a)) = shared {
+                    a
+                } else {
+                    let a = c.CreateScalarKeyFrameAnimation()?;
+                    let (length, frames) = baked(params, frame, period, damping);
+                    for (at, value) in frames {
+                        a.InsertKeyFrameWithEasingFunction(at, value, &linear)?;
+                    }
+                    a.SetDuration(TimeSpan {
+                        Duration: (length * 1e7) as i64,
+                    })?;
+                    a
+                };
+                v.StartAnimation(key, &a)?;
+                ready = Some((params, a));
+            }
+            *track = Some(flight);
+            return Ok(());
+        }
         // StartAnimation snapshots the template. Uniform press scales share
         // one setup, including the boxed target, even on rapid reversals.
         template.SetPeriod(TimeSpan {
@@ -699,14 +895,7 @@ impl Transform {
             }
             v.StartAnimation(key, template)?;
         }
-        *track = Some(Flight {
-            start: now,
-            from,
-            to,
-            velocity,
-            period,
-            damping,
-        });
+        *track = Some(flight);
         Ok(())
     }
 }
@@ -819,4 +1008,61 @@ pub(crate) fn constant(
     a.InsertKeyFrame(1., end)?;
     a.SetDuration(TimeSpan { Duration: 10000 })?;
     v.StartAnimation(key, &a)
+}
+/// Hidden compositor proof: a release halfway through a press turns round where the layer
+/// is, and what is drawn follows the spring the engine computes with.
+#[test]
+fn a_release_mid_press_turns_round_without_a_jump() -> Result<()> {
+    use crate::{Input, Kind, Node, Paint, diagnostics::Observer};
+    use std::time::Duration;
+    let ui = crate::Ui::new_proof()?;
+    let white = Paint::Rect {
+        argb: u32::MAX,
+        radius: 0.,
+        border: None,
+    };
+    let tree = Node::leaf(200, 40, Paint::Empty)?
+        .keyed(1)
+        .transparent()
+        .with_children(vec![(0, 0, Node::leaf(200, 40, white)?.keyed(2))])?;
+    let m = Motion {
+        preset: Preset::Press,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let mut host = ui.host(Kind::Bar, &tree, 100, false)?;
+    let mut observer = Observer::proof(&host)?;
+    // One clock for both watches: the first can run over its 45 ms on a busy machine.
+    let clock = Instant::now();
+    let mut watch = |host: &crate::Host, ms| -> Result<Vec<(f32, f32)>> {
+        let (mut out, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(1))?;
+            observer.inspect_press(|w, _, px| {
+                let row = &px[(20 * w * 4) as usize..(21 * w * 4) as usize];
+                let wide: u32 = row.as_chunks::<4>().0.iter().map(|p| p[3] as u32).sum();
+                out.push((clock.elapsed().as_secs_f32() * 1000., wide as f32 / 255.));
+            })?;
+        }
+        Ok(out)
+    };
+    watch(&host, 300)?;
+    host.press(2, true, 0.5, m)?;
+    let down = watch(&host, 45)?;
+    host.press(2, false, 1., m)?;
+    let mut all = down;
+    all.extend(watch(&host, 500)?);
+    eprintln!("press for 45 ms, then the release: {all:.1?}");
+    let turn = all.iter().map(|s| s.1).fold(200., f32::min);
+    assert!((102. ..195.).contains(&turn), "not halfway: {all:?}");
+    // The spring's top speed here is about 1.4 px per ms: a jump is far beyond it.
+    for w in all.windows(2) {
+        let room = 6. + 1.8 * (w[1].0 - w[0].0 + 8.4);
+        assert!((w[1].1 - w[0].1).abs() < room, "jumped at {w:?}: {all:?}");
+    }
+    assert!(all.last().is_some_and(|s| (s.1 - 200.).abs() < 0.5));
+    Ok(())
 }

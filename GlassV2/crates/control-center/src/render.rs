@@ -1,25 +1,37 @@
 use crate::{
+    calendar::Date,
     grid::{Edit, TILES, Tile},
+    links::Doing,
     state::{Energy, State, charge_limit_text, connected_text},
     ui::*,
 };
 use glass_sys::controls::Tool;
 use glass_ui::{Role, Ui};
 const X: u32 = OUTER;
-const TRAY_COLS: u32 = 6;
-const TRAY_WIDTH: u32 = TRAY_COLS * 40 + 20;
-fn page_width(page: Page) -> u32 {
-    if page == Page::Tray {
-        TRAY_WIDTH
+/// V1: 1 to 6 columns fitted to the icons; room for the hidden status row or the empty text.
+pub(crate) fn tray_cols(s: &State) -> u32 {
+    let least = if s.tray.is_empty() || !s.hidden.is_empty() || note_text(s).is_some() {
+        5
+    } else {
+        1
+    };
+    (s.tray.len() as u32).clamp(least, 6)
+}
+fn page_width(s: &State) -> u32 {
+    if s.page == Page::Tray {
+        tray_cols(s) * 40 + 16
     } else {
         WIDTH
     }
 }
+/// The page's title, alone or beside the Back arrow.
+pub(crate) const TITLE: usize = 910;
+pub(crate) const TITLE_BACK: usize = 911;
 pub const TOP: u32 = 56;
 pub const VIEWPORT: usize = 822;
 pub const ROWS: usize = 823;
 /// Wi-Fi rows show their signal bars; Bluetooth rows the device's kind.
-fn row_glyph(wifi: bool, item: &glass_sys::panel_data::Item) -> char {
+pub(crate) fn row_glyph(wifi: bool, item: &glass_sys::panel_data::Item) -> char {
     match (wifi, item.level) {
         (true, Some(0..=30)) => '\u{e872}',
         (true, Some(31..=55)) => '\u{e873}',
@@ -42,106 +54,130 @@ fn row_glyphs() {
     assert_eq!(row_glyph(false, &item(None, '\u{e765}')), '\u{e765}');
     assert_eq!(row_glyph(false, &item(None, '\0')), '\u{e702}');
 }
-/// Both Control Center and the Glass menu put text directly on this plate.
-/// Keep the slider inside the readable range allowed by Node::menu_tint.
-fn glass_alpha(glass: u8) -> u32 {
-    let t = u32::from(glass.min(100));
-    165 + (t * t * 40 + 5000) / 10000
-}
-// The glass plate already protects the type. A second 73% white layer
-// on every tile hid the backdrop even at the liquid end of the slider.
-fn tile_fill(tile: u32, frost: u8) -> u32 {
-    let alpha = tile >> 24;
-    let low = alpha.min(36);
-    let t = u32::from(frost.min(100));
-    let a = low + (alpha - low) * t * t / 10000;
-    (tile & 0x00ff_ffff) | (a << 24)
+/// A selected tile keeps enough colour to read as selected on clear glass.
+fn selected(tile: u32, g: u8) -> u32 {
+    tile & 0x00ff_ffff | (glass_ui::inner(tile, g) >> 24).max(0x59) << 24
 }
 #[test]
-fn liquid_tiles_leave_the_backdrop_visible() {
-    let light = Theme::new(true, glass_ui::Material::default()).tile;
-    assert_eq!(tile_fill(light, 100), light);
-    assert_eq!(tile_fill(light, 0) >> 24, 36);
-    assert!(tile_fill(light, 50) >> 24 < 80);
-    assert!(tile_fill(light, 50) > tile_fill(light, 0));
-}
-#[test]
-fn glass_slider_changes_the_tint() {
-    assert_eq!(
-        (glass_alpha(0), glass_alpha(100), glass_alpha(200)),
-        (165, 205, 205)
-    );
-    assert!(glass_alpha(13) < glass_alpha(98));
-}
-// The old plate ranged from 165 to 205 but the optical cap was 156.
-// Map the slider into the available range before the compositor clamps it.
-fn menu_plate(t: &mut Theme, level: u8, mix: f32) {
-    let liquid = 149 + (u32::from(level.min(100)) * 16 + 50) / 100;
-    let alpha = (glass_alpha(level) as f32 * (1. - mix) + liquid as f32 * mix).round() as u32;
-    let light = t.ink == 0xff1c1d23;
-    let fade = |v: u32, target: u32| (v as f32 * (1. - mix) + target as f32 * mix).round() as u32;
-    let color = [0, 8, 16].into_iter().fold(0, |out, n| {
-        out | (fade((t.background >> n) & 255, if light { 255 } else { 0 }) << n)
-    });
-    t.background = color | (alpha << 24);
-    // Neutral graphite over dark glass keeps the refracted colour in the tile.
-    // Blend the complete ARGB so disabling the lens restores the selected theme.
-    let tile = if light { 0x30ffffff_u32 } else { 0x3044536d };
-    t.tile = [0, 8, 16, 24].into_iter().fold(0, |out, n| {
-        out | (fade((t.tile >> n) & 255, (tile >> n) & 255) << n)
-    });
-    t.hover = (t.hover & 0xffffff) | (fade(t.hover >> 24, 6) << 24);
-}
-#[test]
-fn liquid_tiles_keep_the_selected_theme_when_frosted() {
+fn tiles_and_plate_follow_the_one_glass_value() -> Result<()> {
+    use glass_ui::{Node, Paint};
+    let ui = Ui::new_proof()?;
+    let s = crate::fixtures::sample();
+    fn fills(n: &Node, out: &mut Vec<u32>) {
+        if let Paint::Rect { argb, .. } = n.paint() {
+            out.push(*argb);
+        }
+        n.children().iter().for_each(|c| fills(c, out));
+    }
     for light in [false, true] {
-        let mut t = Theme::new(light, glass_ui::Material::default());
-        let base = t.tile;
-        menu_plate(&mut t, 50, 0.);
-        assert_eq!(t.tile, base);
-        menu_plate(&mut t, 50, 1.);
-        assert_eq!(t.tile >> 24, 48);
-        assert_eq!(glass_core::luminance(t.tile) > 0.5, light);
+        let t = Theme::new(light, glass_ui::Material::default());
+        for g in [0, 50, 100] {
+            glass_sys::tint::force_liquid(Some(g));
+            let f = render(&ui, &s, t, 760)?;
+            let mut all = vec![];
+            fills(&f.tree, &mut all);
+            // The tiles thin with the glass; the plate's colour stays, its strength is the engine's.
+            assert!(all.contains(&glass_ui::inner(t.tile, g)), "{light} {g}");
+            assert!(all.contains(&t.background), "{light} {g}");
+            assert!(g == 0 || !all.contains(&t.tile), "{light} {g}");
+        }
+        // Reduce transparency: the designed tiles.
+        glass_sys::tint::force_switches(Some(glass_sys::tint::SOLID));
+        let f = render(&ui, &s, t, 760)?;
+        glass_sys::tint::force_switches(None);
+        let mut all = vec![];
+        fills(&f.tree, &mut all);
+        assert!(all.contains(&t.tile));
     }
+    // The selected gauge's disc keeps its colour on clear glass.
+    let mut s = s;
+    s.open(Page::Logo);
+    let t = Theme::new(true, glass_ui::Material::default());
+    let f = render(&ui, &s, t, 760)?;
+    glass_sys::tint::force_liquid(None);
+    let mut all = vec![];
+    fills(&f.tree, &mut all);
+    assert!(all.contains(&selected(t.tile, 100)));
+    assert_eq!(selected(0x45616a79, 100), 0x59616a79);
+    Ok(())
 }
+/// The halo the next test counts on is really drawn: the panel's words sit beside its plate.
 #[test]
-fn liquid_slider_keeps_distinct_endpoints_under_the_menu_cap() {
-    let mut t = Theme::new(false, glass_ui::Material::default());
-    for (level, alpha) in [(0, 149), (50, 157), (100, 165)] {
-        menu_plate(&mut t, level, 1.);
-        assert_eq!(t.background >> 24, alpha);
+fn the_panel_s_words_carry_their_halo() -> Result<()> {
+    use glass_ui::{Node, Paint};
+    fn words(n: &Node, out: &mut Vec<usize>) {
+        if matches!(n.paint(), Paint::Text { .. }) {
+            out.extend(n.key());
+        }
+        n.children().iter().for_each(|c| words(c, out));
     }
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(false, glass_ui::Material::default());
+    let f = render(&ui, &crate::fixtures::sample(), t, 760)?;
+    let host = ui.host(glass_ui::Kind::Popup, &f.tree, 200, false)?;
+    let mut keys = vec![];
+    words(&f.tree, &mut keys);
+    assert!(keys.contains(&910) && keys.len() > 8, "title and tiles");
+    fn on_disc(n: &Node, key: usize) -> bool {
+        let solid = |argb: u32| argb >> 24 >= 0xc0;
+        (n.key() == Some(key) && matches!(n.paint(), Paint::Rect { argb, .. } if solid(*argb)))
+            || n.children().iter().any(|c| on_disc(c, key))
+    }
+    for key in keys {
+        let layer = host.layer(key)?;
+        let halo = layer.Children()?.First()?.Current()?.Size()?.X > layer.Size()?.X;
+        // A lit round button is opaque: its icon needs none.
+        assert_eq!(halo, !on_disc(&f.tree, key - 1), "{key}");
+    }
+    Ok(())
+}
+/// The battery is drawn in shapes, which get no halo: an edge behind it instead.
+#[test]
+fn the_battery_shows_on_clear_glass() -> Result<()> {
+    use glass_ui::{Material, Paint};
+    let ui = Ui::new_proof()?;
+    let s = crate::fixtures::sample();
+    let behind = |light, solid| -> Result<u32> {
+        glass_sys::tint::force_switches(solid);
+        let mut c = Canvas::new(&ui, Theme::new(light, Material::default()), None, None);
+        battery_icon(&mut c, &s, 2340, rect(20, 20, 38, 28))?;
+        glass_sys::tint::force_switches(None);
+        let first = &c.nodes[0].2;
+        Ok(match first.paint() {
+            Paint::Rect { argb, .. } if first.key() == Some(2349) => *argb,
+            _ => 0,
+        })
+    };
+    assert_eq!(behind(false, None)?, 0x94000000);
+    assert_eq!(behind(true, None)?, 0x94ffffff);
+    assert_eq!(behind(false, Some(glass_sys::tint::SOLID))?, 0, "solid");
+    Ok(())
 }
 #[test]
 fn menu_text_remains_readable_over_white_and_black() {
     fn over(bg: u32, fg: u32) -> u32 {
-        let a = fg >> 24;
-        [0_u32, 8, 16].into_iter().fold(0_u32, |rgb, n| {
-            let v = ((fg >> n & 255) * a + (bg >> n & 255) * (255 - a) + 127) / 255;
-            rgb | (v << n)
-        })
+        glass_ui::over(fg, bg | 0xff00_0000)
     }
     for light in [false, true] {
-        for (level, mix) in [0, 13, 50, 98, 100]
-            .into_iter()
-            .flat_map(|v| [0., 0.25, 0.5, 0.75, 1.].map(|m| (v, m)))
-        {
-            for frost in [0, 50, 100] {
-                let mut t = Theme::new(light, glass_ui::Material::default());
-                t.tile = tile_fill(t.tile, frost);
-                menu_plate(&mut t, level, mix);
-                for bg in [0, 0xffffff] {
-                    let plate = over(bg, t.background);
-                    let tile = over(plate, t.tile);
-                    for surface in [plate, tile, over(tile, t.hover), over(plate, t.hover)] {
-                        for ink in [t.ink, t.muted] {
-                            let a = glass_core::luminance(surface) + 0.05;
-                            let b = glass_core::luminance(ink) + 0.05;
-                            assert!(
-                                a.max(b) / a.min(b) >= 4.5,
-                                "{light} {level} {surface:x} {ink:x}"
-                            );
-                        }
+        let t = Theme::new(light, glass_ui::Material::default());
+        let halo = u32::from(glass_ui::halo_shade()) << 24 | if light { 0xffffff } else { 0 };
+        for g in [0u8, 25, 50, 75, 100] {
+            let strength = u32::from(glass_ui::plate_alpha(g, false));
+            let plate = t.background & 0xffffff | strength << 24;
+            let tile = glass_ui::inner(t.tile, g);
+            for bg in [0, 0xffffff] {
+                let plate = over(bg, plate);
+                let tile = over(plate, tile);
+                let on = over(plate, selected(t.tile, g));
+                for surface in [plate, tile, on, over(tile, t.hover), over(plate, t.hover)] {
+                    let edge = over(surface, halo);
+                    for ink in [t.ink, t.muted] {
+                        let a = glass_core::luminance(edge) + 0.05;
+                        let b = glass_core::luminance(ink) + 0.05;
+                        assert!(
+                            a.max(b) / a.min(b) >= 4.5,
+                            "{light} {g} {surface:x} {ink:x}"
+                        );
                     }
                 }
             }
@@ -149,12 +185,18 @@ fn menu_text_remains_readable_over_white_and_black() {
     }
 }
 pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
-    let frost = glass_sys::tint::thread_level().unwrap_or(if t.material.frosted { 100 } else { 0 });
-    t.tile = tile_fill(t.tile, frost);
-    menu_plate(&mut t, s.glass, glass_ui::optical_mix());
+    // The plate's own strength is the engine's: only the tiles on it thin here.
+    let g = (glass_ui::optical_mix() * 100.).round() as u8;
+    t.on = selected(t.tile, g);
+    t.tile = glass_ui::inner(t.tile, g);
     let mut c = Canvas::new(ui, t, s.hover, s.pressed);
-    let width = page_width(s.page);
     let back = s.back();
+    let out = leaving(back);
+    c.out = out;
+    let width = page_width(s);
+    // The tray panel has no header (V1): its icons start at the plate's edge.
+    let tray = s.page == Page::Tray;
+    let top = if tray { OUTER } else { TOP };
     if back {
         c.glyph_button(
             900,
@@ -171,15 +213,7 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
     let day_title;
     let title = if s.page == Page::Calendar && s.schedule.day.is_some() {
         let d = s.calendar.selected;
-        let weekday = [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-        ][d.weekday() as usize];
+        let weekday = WEEKDAYS[d.weekday() as usize];
         day_title = format!("{weekday}, {} {}", d.day, d.name());
         &day_title
     } else if s.selected_file.is_some() {
@@ -207,7 +241,12 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
     let header_width: u32 = if center { 142 } else { 260 };
     if logo {
         c.shape(912, rect(X + 5, 18, 36, 24), 0xff263044, 4.)?;
-        c.shape(913, rect(X + 7, 20, 32, 20), 0xff6861d9, 2.)?;
+        c.shape(
+            913,
+            rect(X + 7, 20, 32, 20),
+            glass_sys::tint::hue(0xff6861d9, 0xff6c7079),
+            2.,
+        )?;
         c.shape(914, rect(X + 3, 43, 40, 3), t.muted, 1.5)?;
         c.icon(915, rect(X + 7, 20, 32, 20), '\u{e9d9}', 13., 0xffffffff)?;
         c.text(
@@ -219,9 +258,11 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
             false,
         )?;
         c.text(910, rect(X + 49, 10, 182, 22), title, true, t.ink, false)?;
-    } else {
+    } else if !tray {
         c.text(
-            910,
+            // Another title in another place: the old one leaves before the arrow and the new
+            // one come, instead of sliding out from under the arrow.
+            if back { TITLE_BACK } else { TITLE },
             rect(x, 18, header_width.min(X + width - 40 - x), 30),
             title,
             true,
@@ -229,10 +270,19 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
             false,
         )?;
     }
+    let right = X + WIDTH - 64;
     if logo {
+        // The laptop card: the same place as its About button.
+        c.target(
+            935,
+            rect(X, 8, right - X - 8, 46),
+            Action::Launch(Launch::About),
+            "About this PC",
+            Role::Button,
+        )?;
         c.button(
             930,
-            rect(256, 20, 64, 26),
+            rect(right, 20, 64, 26),
             "About",
             false,
             Action::Launch(Launch::About),
@@ -241,7 +291,7 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
         if !s.editing && !s.grid.contains(Tile::Battery) {
             c.button(
                 920,
-                rect(174, 20, 76, 26),
+                rect(right - 82, 20, 76, 26),
                 "Battery",
                 false,
                 Action::Open(Page::Battery),
@@ -249,21 +299,13 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
         }
         c.button(
             930,
-            rect(256, 20, 64, 26),
+            rect(right, 20, 64, 26),
             if s.editing { "Done" } else { "Edit" },
             s.editing,
             Action::Edit,
         )?
     }
-    c.glyph_button(
-        940,
-        rect(X + width - 32, 18, 32, 30),
-        '\u{e711}',
-        "Close",
-        false,
-        Action::Close,
-    )?;
-    let room = max_h.saturating_sub(TOP + 18).max(210);
+    let room = max_h.saturating_sub(top + 18).max(210);
     let mut reveal = if s.page == Page::Center { s.scroll } else { 0 };
     let bottom = match s.page {
         _ if s.inline() => center_page(&mut c, s, &mut reveal, room)?,
@@ -276,6 +318,19 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
         Page::Join => join_page(&mut c, s)?,
         _ => details(&mut c, s, TOP)?,
     };
+    // The password page takes the place of the Wi-Fi page under its tile: that page's layer
+    // stays, empty, so its rows go as every page does and not as slowly as one that folds.
+    if s.page == Page::Join
+        && let Some((_, split)) = fold(&s.grid.pack(!s.song.is_empty()), s.page)
+    {
+        let was = glass_ui::Node::leaf(WIDTH + 2 * OUTER, 1, glass_ui::Paint::Empty)?.leaving(out);
+        c.node(
+            plate_id(TOP + split) + 100,
+            0,
+            (TOP + split).min(bottom - 1),
+            was,
+        );
+    }
     let bottom = note(&mut c, s, bottom)?;
     if let Some(id) = s.focus
         && let Some(hit) = c.hits.iter().find(|h| h.id == id)
@@ -300,48 +355,103 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
             )?,
         );
     }
-    // Page change (motion standard): the old page leaves in 100 ms, fading and drifting 8 px
-    // the way it goes (left into a sub-page, right on Back), so none of it lingers.
-    let out = glass_ui::Appear {
-        ms: 100.,
-        offset: [if back { 8. } else { -8. }, 0.],
-        scale: 1.,
-        ..glass_ui::Appear::EXIT
-    };
     c.nodes = c
         .nodes
         .drain(..)
-        .map(|(x, y, n)| (x, y, n.leaving(out)))
+        .map(|(x, y, n)| (x, y, part(n, s, out, center)))
         .collect();
-    let visible = bottom.min(TOP + room);
+    let visible = bottom.min(top + room);
     let scroll = bottom - visible;
     if scroll > 0 || s.root == Page::Center {
         // Keep the same parent across folding and unfolding, even before overflow.
         // Keep full tiles under one moving layer. The header never moves.
-        let (body, fixed): (Vec<_>, Vec<_>) = c.nodes.drain(..).partition(|(_, y, _)| *y >= TOP);
+        let (body, fixed): (Vec<_>, Vec<_>) = c.nodes.drain(..).partition(|(_, y, _)| *y >= top);
         c.nodes = fixed;
-        let rows = glass_ui::Node::leaf(width + 2 * OUTER, bottom - TOP, glass_ui::Paint::Empty)?
-            .with_children(body.into_iter().map(|(x, y, n)| (x, y - TOP, n)).collect())?
+        let rows = glass_ui::Node::leaf(width + 2 * OUTER, bottom - top, glass_ui::Paint::Empty)?
+            .with_children(body.into_iter().map(|(x, y, n)| (x, y - top, n)).collect())?
             .keyed(ROWS);
-        c.node(VIEWPORT, 0, TOP, rows.viewport(visible - TOP)?);
+        c.node(VIEWPORT, 0, top, rows.viewport(visible - top)?);
     }
     let mut frame = c.finish(width, visible - OUTER, scroll)?;
     frame.reveal = reveal.min(scroll);
+    frame.top = top;
     Ok(frame)
 }
+/// Page change (motion standard): the old page leaves in 100 ms, fading and drifting 8 px the way
+/// it goes (left into a sub-page, right on Back), so none of it lingers.
+pub(crate) fn leaving(back: bool) -> glass_ui::Appear {
+    glass_ui::Appear {
+        ms: 100.,
+        offset: [if back { 8. } else { -8. }, 0.],
+        scale: 1.,
+        // The new page starts at 75 ms (glass-ui's hand-over): on this curve the old one is
+        // below 5 % by then. The default exit still showed a third of it under the new text.
+        curve: glass_ui::Curve::Standard,
+        ..glass_ui::Appear::EXIT
+    }
+}
+/// The tile a sub-page opens from, and where the page starts under that tile's packed row.
+fn fold(slots: &[crate::grid::Slot], page: Page) -> Option<(&crate::grid::Slot, u32)> {
+    let anchor = slots.iter().find(|slot| Some(slot.tile) == page.source())?;
+    let mut split = anchor.y + anchor.h + 8;
+    for slot in slots {
+        if slot.y < split {
+            split = split.max(slot.y + slot.h + 8);
+        }
+    }
+    Some((anchor, split))
+}
+/// How a page under its tile folds away when a card below it is in sight: the tiles take most of
+/// its room in this time and cover it as they come, so it fades with them and no bare glass opens
+/// between. With none in sight nothing covers it, and it goes as every page does (`leaving`).
+pub(crate) const FOLD_MS: f32 = 260.;
+/// How a page's part arrives (its row's turn) and leaves.
+fn part(n: glass_ui::Node, s: &State, out: glass_ui::Appear, center: bool) -> glass_ui::Node {
+    // (A page's layer got its exit where it was built: `center_page`.)
+    let n = if n.key().is_some_and(|k| DRAWERS.contains(&k)) {
+        n
+    } else {
+        n.leaving(out)
+    };
+    if let Some(slide) = n
+        .key()
+        .and_then(|k| crate::motion::slide(k, out.offset[0] < 0.))
+    {
+        return n.entering(slide);
+    }
+    match n.key().and_then(|k| crate::motion::rise(k, s)) {
+        Some(rise) if !center => n.entering(rise),
+        _ => n,
+    }
+}
+/// The plate of a sub-page that starts at `top`: a page that opens in another place of the
+/// grid is another plate, so none flies across the tiles between. (Clear of every tile's keys.)
+fn plate_id(top: u32) -> usize {
+    29000 + (top.saturating_sub(TOP) / 72) as usize
+}
+/// The layer a sub-page lives in under its tile: only what the tiles leave free of it shows.
+pub(crate) const DRAWERS: std::ops::Range<usize> = 29_100..29_200;
 /// A result or hint under the page (the header has no second line): centred, muted, 12 DIP
 /// clear of the plate's edges. The logo page shows Windows' line there when nothing else.
-fn note(c: &mut Canvas<'_>, s: &State, bottom: u32) -> Result<u32> {
-    let text = match s.message {
-        "" | "Applied" => return Ok(bottom),
-        m => m,
-    };
-    if text.is_empty() {
-        return Ok(bottom);
+fn note_text(s: &State) -> Option<&str> {
+    match s.message {
+        // Answers on their way say nothing: a line for a blink made the panel jump.
+        ""
+        | "Applied"
+        | "Applying\u{2026}"
+        | "Turning on\u{2026}"
+        | "Turning off\u{2026}"
+        | "Opening\u{2026}" => None,
+        m => Some(m),
     }
+}
+fn note(c: &mut Canvas<'_>, s: &State, bottom: u32) -> Result<u32> {
+    let Some(text) = note_text(s) else {
+        return Ok(bottom);
+    };
     c.text(
         950,
-        rect(X + 12, bottom + 8, page_width(s.page) - 24, 20),
+        rect(X + 12, bottom + 8, page_width(s) - 24, 20),
         text,
         false,
         c.theme.muted,
@@ -384,8 +494,24 @@ fn list_row(
 ) -> Result<()> {
     let t = c.theme;
     let a = rect(34, y + (h - 30) / 2, 30, 30);
+    let on = on.map(|color| t.hue(color));
     c.disc(k + 2, a, on.unwrap_or(t.hover))?;
     c.icon(k + 3, a, glyph, 14., on.map_or(t.ink, on_ink))?;
+    list_words(c, k, y, h, name, detail, 180, t.muted)
+}
+/// A row's name and its second line, `room` wide.
+#[allow(clippy::too_many_arguments)]
+fn list_words(
+    c: &mut Canvas<'_>,
+    k: usize,
+    y: u32,
+    h: u32,
+    name: &str,
+    detail: &str,
+    room: u32,
+    ink: u32,
+) -> Result<()> {
+    let t = c.theme;
     if detail.is_empty() {
         c.text(k + 4, rect(76, y, 180, h), name, false, t.ink, false)
     } else {
@@ -399,18 +525,112 @@ fn list_row(
         )?;
         c.text(
             k + 7,
-            rect(76, y + h / 2 + 1, 180, 17),
+            rect(76, y + h / 2 + 1, room, 17),
             detail,
             false,
-            t.muted,
+            ink,
             false,
         )
     }
 }
+/// The colour of a warning in the panel's words.
+fn danger(t: Theme) -> u32 {
+    if t.ink == 0xff1c1d23 {
+        0xffaa1930
+    } else {
+        0xffffabb4
+    }
+}
+/// The number the Network Tools rows start at, clear of every network's.
+pub(crate) const TOOL_ROWS: usize = 9_000;
+/// What a tile says about its radio: what it is doing, what it is connected to, else its switch.
+pub(crate) fn radio_text(s: &State, i: usize) -> String {
+    let d = &s.data;
+    let value = [d.wifi, d.bluetooth][i];
+    if s.switching[i].is_some() {
+        return "◌  Switching".into();
+    } else if s.last_switch == Some((i, false)) {
+        return "Tap to retry".into();
+    } else if value != Some(true) {
+        let off = value.is_some();
+        return if off { "Off" } else { "Unavailable" }.into();
+    }
+    match s.links.any(i == 0) {
+        Some((doing, None)) => doing.text().into(),
+        Some((Doing::Connect, _)) => "Didn't connect".into(),
+        Some((Doing::Disconnect, _)) => "Still connected".into(),
+        Some((Doing::Pair, _)) => "Didn't pair".into(),
+        None => {
+            link_name(if i == 0 { &d.networks } else { &d.devices }).unwrap_or_else(|| "On".into())
+        }
+    }
+}
+/// "5 GHz · 866 Mbps · ↓ …  ↑ …": the live speed gets its own line, so nothing is cut off.
+fn traffic_line(detail: &str) -> (&str, Option<&str>) {
+    match detail.split_once(" · ↓") {
+        Some((link, _)) => (link, Some(&detail[link.len() + " · ".len()..])),
+        None => (detail, None),
+    }
+}
+/// The music tile's cover (the bar draws it at this size).
+pub const COVER: u32 = 44;
+/// What a radio is connected to: the one name, or how many. A headset Windows lists twice
+/// (classic and LE) is one device.
+fn link_name(items: &[glass_sys::panel_data::Item]) -> Option<String> {
+    let mut names: Vec<&str> = items
+        .iter()
+        .filter(|i| i.connected)
+        .map(|i| i.name.trim())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    match names[..] {
+        [] => None,
+        [""] => Some("Connected".into()),
+        [one] => Some(one.into()),
+        _ => Some(format!("{} devices", names.len())),
+    }
+}
+#[test]
+fn a_tile_names_what_it_is_connected_to() {
+    let item = |name: &str, connected| glass_sys::panel_data::Item {
+        name: name.into(),
+        connected,
+        ..Default::default()
+    };
+    assert_eq!(link_name(&[item("Loft", false)]), None);
+    let one = [item("Loft", false), item("Studio", true)];
+    assert_eq!(link_name(&one).as_deref(), Some("Studio"));
+    let two = [item("Mouse", true), item("Buds", true), item("Pad", false)];
+    assert_eq!(link_name(&two).as_deref(), Some("2 devices"));
+    // One headset in both of Bluetooth's lists.
+    let twice = [item("Buds", true), item("Buds", true)];
+    assert_eq!(link_name(&twice).as_deref(), Some("Buds"));
+    assert_eq!(link_name(&[item("", true)]).as_deref(), Some("Connected"));
+}
+/// How much taller (the Wi-Fi network in use) or shorter (an output, which has no slider) a
+/// sub-page's row is than the rest.
+fn row_extra(s: &State, i: usize) -> i32 {
+    let d = &s.data;
+    match s.page {
+        // (Kept free at once: the speed line follows a second after it connects.)
+        Page::Wifi if d.networks.get(i).is_some_and(|n| n.connected) => 16,
+        Page::Sound if i < d.outputs.len() => -12,
+        _ => 0,
+    }
+}
+/// In a network or device row, from its key: the turning mark while Windows works on it, and the
+/// tick once it is connected.
+pub(crate) const SPINNER: usize = 9;
+pub(crate) const TICK: usize = 11;
+/// The highlight behind the G-Helper mode in use.
+pub(crate) const PICKED: usize = 2999;
 /// A colour as a soft row highlight (the selected row, in its tile's colour).
 fn soft(color: u32) -> u32 {
     (color & 0x00ff_ffff) | 0x3000_0000
 }
+/// The layer that carries a tile, above its plate's own key.
+pub(crate) const TILE: usize = 999;
 pub(crate) fn tile_id(tile: Tile) -> usize {
     10000 + tile as usize * 1000
 }
@@ -436,6 +656,7 @@ fn accent(tile: Tile) -> u32 {
         Airplane => RED,
         Hotspot => SEA,
         Awake => BROWN,
+        Presenter => SLATE,
         _ => BLUE,
     }
 }
@@ -554,7 +775,8 @@ fn focus_toggle(s: &State) -> Action {
 fn glyph(tile: Tile) -> char {
     use Tile::*;
     match tile {
-        Focus | Night => '\u{e706}',
+        Focus => '\u{e708}',
+        Night => '\u{e706}',
         Power => '\u{e7e8}',
         Studio | Camera => '\u{e722}',
         Battery => '\u{e83f}',
@@ -563,6 +785,7 @@ fn glyph(tile: Tile) -> char {
         Captions => '\u{e7f0}',
         Airplane => '\u{e709}',
         Hotspot => '\u{e704}',
+        Presenter => '\u{e7f4}',
         _ => '\u{ec32}',
     }
 }
@@ -720,25 +943,19 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
                 false,
                 Action::Change(Tile::Focus, Edit::Reset),
             )?;
-            if !missing.is_empty() {
-                let tile = missing[s.local_index % missing.len()];
+            y += 34;
+            let rows = missing.len().div_ceil(2) as u32;
+            for (i, tile) in missing.into_iter().enumerate() {
+                let i = i as u32;
                 c.button(
-                    1110,
-                    rect(X + 72, y, 222, 26),
+                    1200 + 10 * i as usize,
+                    rect(X + i % 2 * 172, y + i / 2 * 34, 168, 26),
                     &format!("+  {}", tile.title()),
                     false,
                     Action::Change(tile, Edit::Add),
                 )?;
-                c.glyph_button(
-                    1120,
-                    rect(X + 302, y, 38, 26),
-                    '\u{e76c}',
-                    "Next tile",
-                    false,
-                    Action::NextTile,
-                )?;
             }
-            y += 34;
+            y += rows * 34;
         }
     }
     let slots = s.grid.pack(!s.song.is_empty() || s.editing);
@@ -763,21 +980,38 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
     let mut offset = 0;
     let mut split = u32::MAX;
     if s.inline()
-        && let Some(anchor) = slots.iter().find(|slot| Some(slot.tile) == s.page.source())
+        && let Some((anchor, below)) = fold(&slots, s.page)
     {
-        split = anchor.y + anchor.h + 8;
-        for slot in &slots {
-            if slot.y < split {
-                split = split.max(slot.y + slot.h + 8);
-            }
-        }
+        split = below;
         // Keep the opener under the pointer if there is room for at least one detail row.
         // Only scroll by the amount needed to expose the first controls.
         *reveal = s
             .scroll
             .max((y + split + 104).saturating_sub(TOP + room))
             .min(anchor.y);
-        offset = details(c, s, y + split)? + 8 - y - split;
+        let (from, top) = (c.nodes.len(), y + split);
+        let bottom = details(c, s, top)?;
+        let parts = c.nodes.split_off(from);
+        let parts = parts
+            .into_iter()
+            .map(|(x, y, n)| (x, y - top, part(n, s, c.out, false)))
+            .collect();
+        let drawer = glass_ui::Node::leaf(WIDTH + 2 * OUTER, bottom - top, glass_ui::Paint::Empty)?
+            .with_children(parts)?
+            .entering(glass_ui::Appear::NONE);
+        offset = bottom + 8 - y - split;
+        let edge = TOP + room + *reveal;
+        let covered = (slots.iter()).any(|t| t.y >= split && y + t.y + offset < edge);
+        let out = if covered {
+            glass_ui::Appear {
+                ms: FOLD_MS,
+                curve: glass_ui::Curve::Leave,
+                ..c.out
+            }
+        } else {
+            c.out
+        };
+        c.node(plate_id(top) + 100, 0, top, drawer.leaving(out));
     }
     for slot in slots {
         let tile = slot.tile;
@@ -788,22 +1022,37 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
             slot.w,
             slot.h,
         );
+        // One layer per tile, so its slider and words slide with its plate. The same layers in
+        // Edit and out of it: a tile glides between its two places and is never built again.
+        let from = c.nodes.len();
+        let argb = if s.editing && s.picked == Some(tile) {
+            0x660080ff
+        } else {
+            t.tile
+        };
+        let plate = glass_ui::Paint::Rect {
+            argb,
+            radius: 18.,
+            border: Some(0x45ffffff),
+        };
+        c.boxes.push((r, true));
+        c.node(k, r.x, r.y, glass_ui::Node::leaf(r.w, r.h, plate)?);
+        // (nothing on a tile takes a click in Edit)
+        c.editing = s.editing;
+        tile_content(c, s, tile, k, r, false)?;
+        c.editing = false;
+        let parts = c.nodes.split_off(from);
+        let parts = parts
+            .into_iter()
+            .map(|(x, y, n)| (x - r.x, y - r.y, n.leaving(c.out)))
+            .collect();
+        let face = glass_ui::Node::leaf(r.w, r.h, glass_ui::Paint::Empty)?;
+        c.node(k + TILE, r.x, r.y, face.with_children(parts)?);
         if s.editing {
-            let mut face = Canvas::new(c.ui, t, None, None);
-            face.editing = true;
-            tile_content(&mut face, s, tile, k, rect(0, 0, r.w, r.h), false)?;
-            let color = if s.picked == Some(tile) {
-                0x660080ff
-            } else {
-                t.tile
-            };
-            c.node(
-                k,
-                r.x,
-                r.y,
-                shape(r, color, 18.)?.with_children(face.nodes)?,
-            );
-            let badge = rect(r.x - 5, r.y - 5, 24, 24);
+            // Under the badge: the whole-tile target must not take the badge's click.
+            c.target(k + 93, r, Action::Pick(tile), tile.title(), Role::Button)?;
+            // Over the tile's corner, clear of its first icon or letter (10 DIP in).
+            let badge = rect(r.x - 11, r.y - 11, 24, 24);
             c.shape(k + 90, badge.inset(3, 3), t.ink, 9.)?;
             c.icon(k + 91, badge, '\u{e738}', 10., t.background | 0xff000000)?;
             c.target(
@@ -813,25 +1062,68 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
                 &format!("Remove {}", tile.title()),
                 Role::Button,
             )?;
-            c.target(k + 93, r, Action::Pick(tile), tile.title(), Role::Button)?;
-        } else {
-            c.shape(k, r, t.tile, 18.)?;
-            tile_content(c, s, tile, k, r, false)?
         }
     }
     Ok(y + rows * 72 - 8 + offset)
+}
+/// Edit: the minus takes its own click, the rest of the tile picks it, and the badge covers none
+/// of the tile's words or icons.
+#[test]
+fn the_minus_badge_removes_its_tile_and_covers_nothing() -> Result<()> {
+    use glass_ui::{Node, Paint};
+    fn marks(n: &Node, out: &mut Vec<usize>) {
+        if matches!(n.paint(), Paint::Text { .. } | Paint::Image { .. }) {
+            out.extend(n.key());
+        }
+        n.children().iter().for_each(|c| marks(c, out));
+    }
+    let ui = Ui::new_proof()?;
+    let mut s = crate::fixtures::sample();
+    s.editing = true;
+    for tile in TILES {
+        s.grid.edit(tile, Edit::Add);
+    }
+    let f = render(&ui, &s, Theme::new(true, Default::default()), 4000)?;
+    let keys: Vec<_> = f.hits.iter().map(|h| h.id).collect();
+    let mut all = vec![];
+    marks(&f.tree, &mut all);
+    let click = |x: u32, y: u32| {
+        let id = f.tree.hit(x as i32, y as i32, &keys);
+        id.and_then(|id| f.find(id)).map(|h| h.action)
+    };
+    for tile in TILES {
+        let k = tile_id(tile);
+        let [x, y, w, h] = f.tree.rect_of(k + 90).ok_or("badge")?;
+        for (x, y) in [(x + w / 2, y + h / 2), (x + w - 1, y + h - 1)] {
+            let got = click(x, y);
+            assert!(
+                matches!(got, Some(Action::Change(t, Edit::Remove)) if t == tile),
+                "{tile:?}"
+            );
+        }
+        let [tx, ty, tw, th] = f.tree.rect_of(k).ok_or("tile")?;
+        let got = click(tx + tw / 2, ty + th / 2);
+        assert!(
+            matches!(got, Some(Action::Pick(t)) if t == tile),
+            "{tile:?}"
+        );
+        for &key in all.iter().filter(|key| **key != k + 91) {
+            let [a, b, c, d] = f.tree.rect_of(key).ok_or("mark")?;
+            let over = a < x + w && x < a + c && b < y + h && y < b + d;
+            assert!(!over, "{tile:?}: the badge covers {key}");
+        }
+    }
+    Ok(())
 }
 fn battery_icon(c: &mut Canvas<'_>, s: &State, key: usize, r: Rect) -> Result<()> {
     let color = match s.charge {
         Some(0..=20) => 0xffff464f,
         Some(21..=40) => 0xffff922d,
-        Some(_) if s.charging => {
-            if c.theme.ink == 0xff1c1d23 {
-                0xff08783b
-            } else {
-                0xff23d762
-            }
-        }
+        Some(_) if s.charging => c.theme.hue(if c.theme.ink == 0xff1c1d23 {
+            0xff08783b
+        } else {
+            0xff23d762
+        }),
         Some(_) => c.theme.ink,
         None => c.theme.muted,
     };
@@ -843,12 +1135,21 @@ fn battery_icon(c: &mut Canvas<'_>, s: &State, key: usize, r: Rect) -> Result<()
         color,
     )?;
     let (w, h) = icon.size();
-    c.node(
-        key + 15,
+    let (x, y) = (
         r.x + r.w.saturating_sub(w) / 2,
         r.y + r.h.saturating_sub(h) / 2,
-        icon,
     );
+    // Shapes get no halo on clear glass: the tone opposite to the ink behind them, as the bar's.
+    if !glass_sys::tint::solid() {
+        let near = if glass_core::luminance(c.theme.ink) > 0.18 {
+            0x94000000
+        } else {
+            0x94ffffff
+        };
+        // The case and its tip, right of the bolt; 1 DIP round.
+        c.shape(key + 9, rect(x + w - 27, y + 1, 28, 14), near, 4.)?;
+    }
+    c.node(key + 15, x, y, icon);
     Ok(())
 }
 fn tile_content(
@@ -889,26 +1190,11 @@ fn tile_content(
                 if value.is_some() {
                     let color = if i == 0 { BLUE } else { INDIGO };
                     let disc = rect(x + 10, y + 13, 38, 38);
-                    c.disc_button(k, disc, symbol, name, on.then_some(color), action)?
+                    let on = on.then_some(c.theme.hue(color));
+                    c.disc_button(k, disc, symbol, name, on, action)?
                 } else {
                     c.icon(k, rect(x + 10, y + 13, 38, 38), symbol, 16., t.muted)?
                 }
-                let status = if s.switching[i].is_some() {
-                    "◌  Switching"
-                } else if s.last_switch == Some((i, false)) {
-                    "Tap to retry"
-                } else if value.is_none() {
-                    "Unavailable"
-                } else if !on {
-                    "Off"
-                } else if (if i == 0 { &d.networks } else { &d.devices })
-                    .iter()
-                    .any(|i| i.connected)
-                {
-                    "Connected"
-                } else {
-                    "On"
-                };
                 c.text(
                     k + 4,
                     rect(x + 56, y + 12, 86, 20),
@@ -920,16 +1206,7 @@ fn tile_content(
                 c.text(
                     k + 5,
                     rect(x + 56, y + 32, 84, 20),
-                    if s.last_switch == Some((i, true)) && s.switching[i].is_none() {
-                        if on { "✓ On" } else { "✓ Off" }
-                    } else if i == 0 && s.page == Page::Wifi && status == "Connected" {
-                        d.networks
-                            .iter()
-                            .find(|n| n.connected)
-                            .map_or(status, |n| n.name.as_str())
-                    } else {
-                        status
-                    },
+                    &radio_text(s, i),
                     false,
                     t.muted,
                     false,
@@ -955,15 +1232,10 @@ fn tile_content(
             // even when a custom plan changes the order of the reported list.
             let wide = r.w == WIDTH;
             let active = active_plan(s);
-            let label = if active == "Gaming" {
-                "Balanced"
-            } else {
-                active
-            };
             c.text(
                 k + 1,
                 rect(x + 12, y + 2, r.w - 42, 26),
-                label,
+                active,
                 true,
                 t.ink,
                 false,
@@ -983,15 +1255,15 @@ fn tile_content(
                 Role::Button,
             )?;
             let w = (r.w - 36) / 3;
-            for (i, (slot, label)) in [(2, "Silent"), (0, "Balanced"), (1, "Turbo")]
+            for (i, (slot, label)) in [(2, "Silent"), (0, "Gaming"), (1, "Turbo")]
                 .into_iter()
                 .enumerate()
             {
                 let key = k + 10 + i * 10;
                 let cell = rect(x + 12 + i as u32 * (w + 6), y + 31, w, 26);
-                let (color, glyph) = mode_look(if slot == 0 { "Gaming" } else { label });
+                let (color, glyph) = mode_look(label);
                 let plan = d.plans.iter().enumerate().find(|(_, p)| p.id == slot);
-                let on = plan.filter(|(_, p)| p.active).map(|_| color);
+                let on = plan.filter(|(_, p)| p.active).map(|_| c.theme.hue(color));
                 let action = plan.map_or(Action::None, |(index, _)| Action::Plan(index));
                 if wide {
                     c.chip(key, cell, label, on, action)?;
@@ -1002,19 +1274,21 @@ fn tile_content(
         }
         Sound | Display | Glass => {
             let (level, icon, value, page) = match tile {
-                Sound => (Level::Sound, '\u{e767}', d.volume, Some(Page::Sound)),
+                Sound => (Level::Sound, speaker(d.muted), d.volume, Some(Page::Sound)),
                 Display => (
                     Level::Display,
                     '\u{e706}',
                     d.brightness,
                     Some(Page::Display),
                 ),
-                _ => (Level::Glass, '\u{e91b}', Some(s.glass), None),
+                _ => (Level::Glass, '\u{e91b}', s.level_now(Level::Glass), None),
             };
             c.icon(k + 2, rect(x + 10, y + 5, 22, 24), icon, 14., t.ink)?;
+            // A small tile without a chevron gives that room to its name.
+            let edge = if page.is_none() && r.w < 200 { 48 } else { 70 };
             c.text(
                 k + 3,
-                rect(x + 36, y + 5, r.w - 104, 24),
+                rect(x + 36, y + 5, r.w - 34 - edge, 24),
                 title,
                 true,
                 t.ink,
@@ -1023,7 +1297,7 @@ fn tile_content(
             if let Some(v) = value {
                 c.text(
                     k + 4,
-                    rect(r.right() - 70, y + 5, 44, 24),
+                    rect(r.right() - edge, y + 5, 44, 24),
                     &format!("{v}%"),
                     false,
                     t.muted,
@@ -1056,18 +1330,42 @@ fn tile_content(
         }
         Media => {
             let accent = s.accent.unwrap_or(t.fill);
-            if let Some(cover) = s.cover.as_ref().filter(|n| n.size() == (32, 32)) {
-                c.node(k + 2, x + 14, y + 16, cover.clone());
+            if let Some(cover) = s.cover.as_ref().filter(|n| n.size() == (COVER, COVER)) {
+                c.node(k + 2, x + 10, y + 10, cover.clone());
             } else {
-                c.shape(k + 2, rect(x + 14, y + 16, 32, 32), t.hover, 7.)?;
-                c.icon(k + 3, rect(x + 14, y + 16, 32, 32), '\u{e8d6}', 16., t.ink)?;
+                let art = rect(x + 10, y + 10, COVER, COVER);
+                c.shape(k + 2, art, t.hover, 9.)?;
+                c.icon(k + 3, art, '\u{e8d6}', 20., t.ink)?;
             }
             let text = if s.song.is_empty() {
                 "Now Playing"
             } else {
                 &s.song
             };
-            c.text(k + 1, rect(x + 56, y, 110, 64), text, true, t.ink, false)?;
+            if s.song.is_empty() || s.artist.is_empty() {
+                c.text(k + 1, rect(x + 62, y, 104, 64), text, true, t.ink, false)?;
+            } else {
+                c.text(
+                    k + 1,
+                    rect(x + 62, y + 12, 104, 20),
+                    text,
+                    true,
+                    t.ink,
+                    false,
+                )?;
+                let by = rect(x + 62, y + 32, 104, 20);
+                c.text(k + 9, by, &s.artist, false, t.muted, false)?;
+            }
+            // The cover and the names bring the player forward.
+            if !s.song.is_empty() {
+                c.target(
+                    k + 50,
+                    rect(x, y, 170, r.h),
+                    Action::Launch(Launch::Player),
+                    "Open the player",
+                    Role::Button,
+                )?;
+            }
             for (i, h) in [10, 15, 12, 8].into_iter().enumerate() {
                 let h = if s.playing { h } else { 3 };
                 c.shape(
@@ -1133,6 +1431,7 @@ fn tile_content(
                     caption
                 };
                 let disc = rect(cell + 14, y + 6, 34, 34);
+                let on = on.map(|color| t.hue(color));
                 c.disc(k + 1, disc, on.unwrap_or(t.hover))?;
                 c.icon(k + 2, disc, glyph, 15., on.map_or(t.ink, on_ink))?;
                 // The caption and the disc are one accessible target.
@@ -1148,12 +1447,8 @@ fn tile_content(
             }
         }
         _ => {
-            // Sun while off, moon while on; the swap spins (motion.rs).
-            let icon = if tile == Focus && !s.focus_mode.is_empty() {
-                '\u{e708}'
-            } else {
-                glyph(tile)
-            };
+            // Focus is the moon, off or on; its disc carries the state and spins (motion.rs).
+            let icon = glyph(tile);
             let page = match tile {
                 Focus => Some(Page::Focus),
                 Studio => Some(Page::Studio),
@@ -1164,9 +1459,10 @@ fn tile_content(
             let value = switch.and_then(|t| s.system.get(t));
             let active = value == Some(true)
                 || (tile == Focus && !s.focus_mode.is_empty())
+                || (tile == Presenter && s.presenting)
                 || (tile == Studio && d.studio.contains(&Some(true)));
             let a = rect(x + 10, y + 14, 36, 36);
-            let on = accent(tile);
+            let on = c.theme.hue(accent(tile));
             c.disc(k + 1, a, if active { on } else { t.hover })?;
             if tile == Battery {
                 battery_icon(c, s, k + 60, a)?
@@ -1192,13 +1488,6 @@ fn tile_content(
                 _ if switch.is_some_and(|v| s.last_switch == Some((2 + v as usize, false))) => {
                     "Tap to retry"
                 }
-                _ if switch.is_some_and(|v| s.last_switch == Some((2 + v as usize, true))) => {
-                    if active {
-                        "✓ On"
-                    } else {
-                        "✓ Off"
-                    }
-                }
                 Studio if d.studio.iter().all(Option::is_none) => "View effects",
                 // V1: the one effect's name, or how many are on.
                 Studio => match d.studio.iter().filter(|v| **v == Some(true)).count() {
@@ -1219,6 +1508,8 @@ fn tile_content(
                 Camera => "Blocked",
                 Nearby if active => "My devices",
                 Saver if active && s.ac => "On battery",
+                // (A half tile has no room for what it hides.)
+                Presenter if active && r.w > 200 => "Pop-ups, widgets and song hidden",
                 _ if active => "On",
                 _ => "Off",
             };
@@ -1242,6 +1533,7 @@ fn tile_content(
             let action = match (page, switch) {
                 (Some(page), _) => Action::Open(page),
                 (None, Some(t)) if value.is_some() => Action::Toggle(t),
+                _ if tile == Presenter => Action::Presenter,
                 _ => Action::None,
             };
             // Split like macOS/V1: the disc switches it, the name and arrow open its page.
@@ -1290,8 +1582,15 @@ fn join_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
     let buttons = y + if message { 136 } else { 104 };
     let h = buttons + 30 + 14 - y;
     c.shape(tile_id(Tile::Connections), rect(X, y, 340, h), t.tile, 18.)?;
-    c.shape(2601, rect(32, y + 14, 30, 30), BLUE, 15.)?;
-    c.icon(2602, rect(32, y + 14, 30, 30), '\u{e72e}', 14., 0xffffffff)?;
+    let lock = t.hue(BLUE);
+    c.shape(2601, rect(32, y + 14, 30, 30), lock, 15.)?;
+    c.icon(
+        2602,
+        rect(32, y + 14, 30, 30),
+        '\u{e72e}',
+        14.,
+        on_ink(lock),
+    )?;
     c.text(
         2603,
         rect(72, y + 14, 272, 30),
@@ -1382,7 +1681,7 @@ fn focus_page(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
         let n = (a.names.len() - a.offset).min(PAGE);
         let paged = a.names.len() > PAGE;
         c.shape(
-            29000,
+            plate_id(top),
             rect(X, y, 340, if paged { 94 } else { 56 } + n as u32 * 38),
             t.tile,
             18.,
@@ -1451,7 +1750,7 @@ fn focus_page(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
         )?;
         return Ok(y + 48);
     }
-    c.shape(29000, rect(X, y, 340, 334), t.tile, 18.)?;
+    c.shape(plate_id(top), rect(X, y, 340, 334), t.tile, 18.)?;
     for (i, (key, name)) in FOCUS_MODES.iter().copied().enumerate() {
         let k = 30000 + i * 100;
         let on = s.focus_mode == key;
@@ -1548,11 +1847,10 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
     }
     let t = c.theme;
     let d = &s.data;
-    // (29000: clear of every tile's key range)
     let k = if s.root == Page::Center {
-        29000
+        plate_id(top)
     } else {
-        s.page.source().map_or(29000, tile_id)
+        s.page.source().map_or(plate_id(top), tile_id)
     };
     let mut y = top;
     let mut count = 0;
@@ -1581,6 +1879,7 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
         Page::Bluetooth => ("Devices", "Bluetooth Settings…"),
         Page::Power | Page::Battery => ("G-Helper modes", "Battery Settings…"),
         Page::Studio => ("Camera effects", "Camera Settings…"),
+        Page::Sound if !d.outputs.is_empty() => ("Output", "Sound Settings…"),
         Page::Sound => ("", "Sound Settings…"),
         Page::Display => ("", "Display Settings…"),
         _ => ("", ""),
@@ -1606,11 +1905,12 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
         }
         Page::Sound => {
             count = d.outputs.len() + d.apps.len();
-            header = 112;
+            // Under its own tile the master slider is already there: the mute buttons only.
+            header = if s.inline() { 48 } else { 112 };
             height = 56;
             empty = "No individual outputs or apps"
         }
-        Page::Display => header = 72,
+        Page::Display => header = if s.inline() { 0 } else { 72 },
         Page::Power | Page::Battery => {
             header = if limit.is_some() { 84 } else { 64 };
             height = 50;
@@ -1634,16 +1934,33 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
         }
         _ => {}
     }
+    // V1's Input section: the microphones, then the default one's level.
+    let mics = if s.page == Page::Sound {
+        s.inputs.len().min(8) as u32
+    } else {
+        0
+    };
+    let mic_level = s.inputs.iter().find(|i| i.connected).and_then(|i| i.level);
+    let input = if mics > 0 {
+        SECTION + mics * 34 + if mic_level.is_some() { 38 } else { 0 }
+    } else {
+        0
+    };
     // Bound a single retained list by the native surface extent.
     let count = count.min(((8192 - header - top) / height) as usize - tools);
     let rows = (count as u32).max((!empty.is_empty()) as u32);
     // V1's note under the Studio effects: they reach the camera only when an app next starts it.
     let note =
         (s.page == Page::Studio).then_some("Applies the next time an app turns the camera on");
+    let extra: i32 = (0..count).map(|i| row_extra(s, i)).sum();
+    // The Sound page's second heading.
+    let apps = s.page == Page::Sound && count > d.outputs.len();
     let h = header
-        + (rows + tools as u32) * height
+        + ((rows + tools as u32) * height).saturating_add_signed(extra)
+        + if apps { SECTION } else { 0 }
         + if note.is_some() { 34 } else { 0 }
         + if section.is_empty() { 0 } else { SECTION }
+        + input
         + if energy_rows > 0 {
             SECTION + energy_rows * 44
         } else {
@@ -1692,24 +2009,6 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
             if s.busy {
                 c.shape(2030, rect(36, y + 49, 304, 3), BLUE, 1.5)?;
                 c.pulse.push(2030);
-                for i in 0..2 {
-                    let size = 16;
-                    c.node(
-                        2040 + i,
-                        214 - size / 2,
-                        y + 27 - size / 2,
-                        glass_ui::Node::leaf(
-                            size,
-                            size,
-                            glass_ui::Paint::Rect {
-                                argb: 0,
-                                border: Some(0xaa1687ff),
-                                radius: 8.,
-                            },
-                        )?,
-                    );
-                    c.pulse.push(2040 + i)
-                }
             }
         }
         Page::Sound => {
@@ -1723,39 +2022,42 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
             } else {
                 "Mute mic"
             };
-            c.text(
-                2100,
-                rect(32, y + 6, 240, 26),
-                "Master volume",
-                true,
-                t.ink,
-                false,
-            )?;
-            if let Some(v) = d.volume {
+            if !s.inline() {
                 c.text(
-                    2101,
-                    rect(288, y + 6, 56, 26),
-                    &format!("{v}%"),
-                    false,
-                    t.muted,
+                    2100,
+                    rect(32, y + 6, 240, 26),
+                    "Master volume",
                     true,
-                )?
+                    t.ink,
+                    false,
+                )?;
+                if let Some(v) = d.volume {
+                    c.text(
+                        2101,
+                        rect(288, y + 6, 56, 26),
+                        &format!("{v}%"),
+                        false,
+                        t.muted,
+                        true,
+                    )?
+                }
+                c.slider(
+                    2110,
+                    rect(32, y + 32, 312, 30),
+                    Level::Sound,
+                    "Master volume",
+                    d.volume,
+                )?;
             }
-            c.slider(
-                2110,
-                rect(32, y + 32, 312, 30),
-                Level::Sound,
-                "Master volume",
-                d.volume,
-            )?;
+            let buttons = y + if s.inline() { 8 } else { 70 };
             if d.muted.is_some() {
-                c.button(2120, rect(32, y + 70, 144, 28), name, false, Action::Mute)?
+                c.button(2120, rect(32, buttons, 144, 28), name, false, Action::Mute)?
             }
             if d.mic_muted.is_some() {
-                c.button(2130, rect(186, y + 70, 158, 28), mic, false, Action::Mic)?
+                c.button(2130, rect(186, buttons, 158, 28), mic, false, Action::Mic)?
             }
         }
-        Page::Display => {
+        Page::Display if !s.inline() => {
             c.text(
                 2200,
                 rect(32, y + 6, 240, 26),
@@ -1783,6 +2085,7 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                     4 => s.system.awake_mode != 0,
                     _ => true,
                 };
+                let color = t.hue(color);
                 c.shape(
                     k + 2,
                     rect(34, y + 8, 30, 30),
@@ -1976,7 +2279,7 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
     for i in 0..count + tools {
         if i >= count {
             // Network Tools (V1): one row folds them; each tool's hint or result on the right.
-            let k = 30000 + i * 100;
+            let k = 30000 + (TOOL_ROWS + i - count) * 100;
             let r = rect(24, y, 328, height);
             c.shape(k + 1, rect(32, y, 312, 1), t.line, 0.)?;
             let (glyph, name, hint, action) = match (i - count).checked_sub(1) {
@@ -1998,10 +2301,27 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
             y += height;
             continue;
         }
-        let k = 30000 + i * 100;
+        if apps && i == d.outputs.len() {
+            c.shape(2152, rect(32, y, 312, 1), t.line, 0.)?;
+            let heading = rect(32, y + 10, 312, 18);
+            c.text(2153, heading, "Apps", true, t.muted, false)?;
+            y += SECTION;
+        }
+        // A network or device keeps its number (and its layers) while the list changes round it.
+        let slot = match s.page {
+            Page::Wifi => s.links.slot(true, &d.networks, i),
+            Page::Bluetooth => s.links.slot(false, &d.devices, i),
+            _ => i,
+        };
+        let k = 30000 + slot * 100;
+        let height = height.saturating_add_signed(row_extra(s, i));
         let r = rect(24, y, 328, height);
         // Rows led by a coloured disc need no rules between them (macOS).
-        if (i > 0 || header > 0) && matches!(s.page, Page::Sound | Page::Apps) {
+        if match s.page {
+            Page::Sound => i > d.outputs.len(),
+            Page::Apps => i > 0 || header > 0,
+            _ => false,
+        } {
             c.shape(k + 1, rect(32, y, 312, 1), t.line, 0.)?
         }
         match s.page {
@@ -2019,76 +2339,116 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                     (false, false) if item.paired => "Paired",
                     _ => "",
                 };
+                let (detail, traffic) = traffic_line(detail);
+                // What the last click on it is doing, or how it ended, in place of all that.
+                let link = s.links.of(wifi, item);
+                let detail = match link {
+                    Some((doing, None)) => doing.text(),
+                    Some((_, Some(Err(why)))) => why,
+                    Some((Doing::Disconnect, _)) => "Disconnected",
+                    Some((Doing::Connect, _)) if detail.is_empty() => "Connected",
+                    _ => detail,
+                };
+                let failed = matches!(link, Some((_, Some(Err(_)))));
                 let color = if wifi { BLUE } else { INDIGO };
                 let glyph = row_glyph(wifi, item);
-                list_row(
-                    c,
-                    k,
-                    y,
-                    height,
-                    glyph,
-                    item.connected.then_some(color),
-                    &item.name,
-                    detail,
-                )?;
-                let action = if wifi {
-                    Action::Network(i)
+                let words = height.min(50);
+                let on = item.connected.then_some(t.hue(color));
+                let disc = rect(34, y + (words - 30) / 2, 30, 30);
+                c.disc(k + 2, disc, on.unwrap_or(t.hover))?;
+                c.icon(k + 3, disc, glyph, 14., on.map_or(t.ink, on_ink))?;
+                // The reason why not has the whole row: its label moves up beside the name.
+                let (room, ink) = if failed {
+                    (268, danger(t))
                 } else {
-                    Action::Device(i)
+                    (180, t.muted)
+                };
+                list_words(c, k, y, words, &item.name, detail, room, ink)?;
+                if let Some(traffic) = traffic {
+                    let below = rect(76, y + 43, 180, 17);
+                    c.text(k + 8, below, traffic, false, t.muted, false)?;
+                }
+                let action = if wifi {
+                    Action::Network(slot)
+                } else {
+                    Action::Device(slot)
                 };
                 let label = match (wifi, item.connected, item.id.is_empty(), item.paired) {
-                    _ if wifi && s.pending.as_ref() == Some(&item.name) => "Joining…",
                     (_, true, ..) => "Disconnect",
                     (true, false, false, _) | (false, false, _, true) => "Connect",
                     (true, false, true, _) => "Join",
                     _ => "Pair",
                 };
-                right_text(c, k + 5, 336, y, height, label, t.muted)?;
+                let end = rect(314, y + (height - 22) / 2, 22, 22);
+                match link {
+                    Some((_, None)) => {
+                        // It turns inside its layer, so the layer can fade in and out.
+                        let ring = c.ui.symbol('\u{e895}', 14., t.ink)?;
+                        let (w, h) = ring.size();
+                        let ring = glass_ui::Node::leaf(w, h, glass_ui::Paint::Empty)?
+                            .with_children(vec![(0, 0, ring.keyed(k + SPINNER + 1))])?;
+                        let (x, y) = (end.x + (22 - w.min(22)) / 2, end.y + (22 - h.min(22)) / 2);
+                        c.node(k + SPINNER, x, y, ring);
+                        c.spin.push(k + SPINNER + 1);
+                    }
+                    Some((Doing::Connect, Some(Ok(())))) => {
+                        c.icon(k + TICK, end, '\u{e73e}', 14., t.ink)?
+                    }
+                    _ if failed => {
+                        right_text(c, k + 5, 336, y + height / 2 - 19, 20, "Try again", t.ink)?
+                    }
+                    _ => right_text(c, k + 5, 336, y, height, label, t.muted)?,
+                }
                 c.target(k + 6, r, action, label, Role::Button)?
             }
-            Page::Sound => {
-                let (name, level, value, image, fallback) = if i < d.outputs.len() {
-                    let item = &d.outputs[i];
-                    (&item.name, Level::Output(i), item.level, None, '\u{e767}')
-                } else {
-                    let j = i - d.outputs.len();
-                    let a = &d.apps[j];
-                    (
-                        &a.name,
-                        Level::App(j),
-                        Some(a.volume),
-                        a.icon.as_ref(),
-                        if a.pid == 0 { '\u{e770}' } else { '\u{e71d}' },
-                    )
+            // Click one and sound moves there; its level is the master slider above.
+            Page::Sound if i < d.outputs.len() => {
+                let item = &d.outputs[i];
+                let muted = item.connected && d.muted == Some(true);
+                let glyph = match glass_sys::panel_data::device_icon(&item.name) {
+                    icon if icon != '\0' && !muted => icon,
+                    _ => speaker(Some(muted)),
                 };
-                if let Some(img) = image {
+                let on = item.connected.then_some(t.hue(BLUE));
+                let disc = rect(34, y + (height - 30) / 2, 30, 30);
+                c.disc(k + 2, disc, on.unwrap_or(t.hover))?;
+                c.icon(k + 3, disc, glyph, 14., on.map_or(t.ink, on_ink))?;
+                let name = rect(76, y, 226, height);
+                c.text(k + 4, name, &item.name, false, t.ink, false)?;
+                if item.connected {
+                    c.icon(k + 5, rect(306, y, 30, height), '\u{e73e}', 13., t.ink)?;
+                }
+                c.target(k + 6, r, Action::Output(i), &item.name, Role::Button)?;
+            }
+            Page::Sound => {
+                let j = i - d.outputs.len();
+                let a = &d.apps[j];
+                let name = &a.name;
+                if let Some(img) = &a.icon {
                     c.node(k + 4, 32, y + 5, picture(img, 20)?);
                 } else {
-                    c.icon(k + 4, rect(32, y + 5, 20, 20), fallback, 15., t.ink)?;
+                    let glyph = if a.pid == 0 { '\u{e770}' } else { '\u{e71d}' };
+                    c.icon(k + 4, rect(32, y + 5, 20, 20), glyph, 15., t.ink)?;
                 }
-                if let Level::App(j) = level {
-                    let muted = d.apps[j].muted;
-                    c.disc_button(
-                        k + 5,
-                        rect(310, y + 1, 30, 28),
-                        if muted { '\u{e74f}' } else { '\u{e767}' },
-                        &format!("{} {name}", if muted { "Unmute" } else { "Mute" }),
-                        muted.then_some(BLUE),
-                        Action::AppMute(j),
-                    )?;
-                }
+                c.disc_button(
+                    k + 5,
+                    rect(310, y + 1, 30, 28),
+                    speaker(Some(a.muted)),
+                    &format!("{} {name}", if a.muted { "Unmute" } else { "Mute" }),
+                    a.muted.then_some(BLUE),
+                    Action::AppMute(j),
+                )?;
                 c.text(k + 2, rect(60, y + 3, 192, 24), name, false, t.ink, false)?;
-                if let Some(v) = value {
-                    c.text(
-                        k + 3,
-                        rect(252, y + 3, 56, 24),
-                        &format!("{v}%"),
-                        false,
-                        t.muted,
-                        true,
-                    )?
-                }
-                c.slider(k + 10, rect(32, y + 26, 312, 26), level, name, value)?
+                c.text(
+                    k + 3,
+                    rect(252, y + 3, 56, 24),
+                    &format!("{}%", a.volume),
+                    false,
+                    t.muted,
+                    true,
+                )?;
+                let track = rect(32, y + 26, 312, 26);
+                c.slider(k + 10, track, Level::App(j), name, Some(a.volume))?
             }
             Page::Buttons => {
                 let tile = quick_row(&s.grid)[i];
@@ -2149,7 +2509,7 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                 let plan = &d.plans[i];
                 let (color, glyph) = mode_look(&plan.name);
                 if plan.active {
-                    c.shape(2999, r.inset(4, 3), soft(color), 14.)?;
+                    c.shape(PICKED, r.inset(4, 3), soft(t.hue(color)), 14.)?;
                     c.icon(k + 5, rect(306, y, 30, height), '\u{e73e}', 13., t.ink)?
                 }
                 let gpu = gpu_text(plan.id, &plan.name);
@@ -2191,6 +2551,35 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
             _ => {}
         }
         y += height;
+    }
+    if mics > 0 {
+        c.shape(2150, rect(32, y, 312, 1), t.line, 0.)?;
+        c.text(
+            2151,
+            rect(32, y + 10, 312, 18),
+            "Input",
+            true,
+            t.muted,
+            false,
+        )?;
+        y += SECTION;
+        for (i, mic) in s.inputs.iter().take(mics as usize).enumerate() {
+            let k = 37000 + i * 10;
+            c.icon(k, rect(32, y + 5, 20, 24), '\u{e720}', 14., t.ink)?;
+            let name = rect(60, y + 5, 244, 24);
+            c.text(k + 1, name, &mic.name, false, t.ink, false)?;
+            if mic.connected {
+                c.icon(k + 2, rect(310, y + 5, 30, 24), '\u{e73e}', 12., t.ink)?;
+            }
+            let pick = rect(28, y + 2, 316, 30);
+            c.target(k + 3, pick, Action::Input(i), &mic.name, Role::Button)?;
+            y += 34;
+        }
+        if mic_level.is_some() {
+            let track = rect(32, y + 2, 312, 30);
+            c.slider(2160, track, Level::Mic, "Microphone level", mic_level)?;
+            y += 38;
+        }
     }
     if energy_rows > 0 {
         c.shape(2962, rect(32, y, 312, 1), t.line, 0.)?;
@@ -2298,9 +2687,16 @@ fn calendar(c: &mut Canvas<'_>, s: &State, room: u32) -> Result<(u32, u32)> {
             if let Some(e) = r.event {
                 c.shape(key + 1, rect(90, y, 260, 56), t.tile, 16.)?;
                 c.shape(key + 2, rect(98, y + 12, 3, 32), BLUE, 1.5)?;
+                let join = joinable(s, e);
+                let w = if join { 170 } else { 228 };
+                if join {
+                    let at = rect(286, y + 14, 56, 28);
+                    let go = Action::Launch(Launch::Join(e));
+                    c.button(52_000 + i * 10, at, "Join", false, go)?;
+                }
                 c.text(
                     key + 3,
-                    rect(110, y + 5, 228, 23),
+                    rect(110, y + 5, w, 23),
                     s.schedule.title(e),
                     true,
                     t.ink,
@@ -2310,15 +2706,15 @@ fn calendar(c: &mut Canvas<'_>, s: &State, room: u32) -> Result<(u32, u32)> {
                     "All day".to_owned()
                 } else {
                     format!(
-                        "{}–{} · {} min",
+                        "{}–{} · {}",
                         time(r.start),
                         time(r.end),
-                        r.end - r.start
+                        length(r.end - r.start)
                     )
                 };
                 c.text(
                     key + 4,
-                    rect(110, y + 28, 228, 23),
+                    rect(110, y + 28, w, 23),
                     &duration,
                     false,
                     t.muted,
@@ -2360,12 +2756,10 @@ fn calendar(c: &mut Canvas<'_>, s: &State, room: u32) -> Result<(u32, u32)> {
         let d = (row - 2).min(32);
         let face = rect(0, 0, d, d);
         let cap = shape(face, BLUE, d as f32 / 2.)?;
-        let lip = shape(rect(0, 0, d / 3, 1), 0x55ffffff, 0.5)?;
         let raised =
             glass_ui::Node::leaf(d, d + 2, glass_ui::Paint::Empty)?.with_children(vec![
                 (0, 2, shape(face, 0x80033270, d as f32 / 2.)?),
                 (0, 0, cap),
-                ((d - d / 3) / 2, 2, lip),
             ])?;
         c.node(4201, r.x + (48 - d) / 2, r.y + (row - d - 2) / 2, raised);
     }
@@ -2373,10 +2767,12 @@ fn calendar(c: &mut Canvas<'_>, s: &State, room: u32) -> Result<(u32, u32)> {
         let r = cell(i);
         let k = 4300 + i * 10;
         let picked = date == selected;
+        let busy = s.schedule.busy(date);
+        let dots = day_dots(date == s.today, busy);
         if date == s.today {
             c.shape(
                 4200,
-                rect(r.x + 22, r.y + row.min(36) / 2 + 8, 4, 3),
+                rect(r.x + dots.0, r.y + row.min(36) / 2 + 8, 4, 3),
                 if picked { 0xffffffff } else { RED },
                 1.5,
             )?;
@@ -2391,6 +2787,14 @@ fn calendar(c: &mut Canvas<'_>, s: &State, room: u32) -> Result<(u32, u32)> {
             true,
         )?;
         c.target(k + 2, r, Action::Date(date), &day, Role::Button)?;
+        if busy {
+            c.shape(
+                k + 3,
+                rect(r.x + dots.1, r.y + row.min(36) / 2 + 8, 4, 3),
+                if picked { 0xffffffff } else { BLUE },
+                1.5,
+            )?;
+        }
         bottom = r.bottom();
     }
     c.button(
@@ -2400,8 +2804,210 @@ fn calendar(c: &mut Canvas<'_>, s: &State, room: u32) -> Result<(u32, u32)> {
         false,
         Action::Today,
     )?;
-    Ok((bottom + 36, 0))
+    let y = google(c, s, bottom + 36)?;
+    Ok((agenda(c, s, y)?, 0))
 }
+/// "Add an event" for Google Calendar (V1's quick add): type it, see what was understood, Enter
+/// or Add. Without V1's sign-in only the line that says so.
+fn google(c: &mut Canvas<'_>, s: &State, mut y: u32) -> Result<u32> {
+    let t = c.theme;
+    let (signed_in, wrong) = s.google;
+    if signed_in {
+        let plate = glass_ui::Paint::Rect {
+            argb: t.hover,
+            radius: 10.,
+            border: None,
+        };
+        c.node(4960, 26, y + 10, glass_ui::Node::leaf(256, 32, plate)?);
+        let text = s.adding.text();
+        let (text, ink) = if text.is_empty() {
+            ("Quick add: lunch fri 1pm", t.muted)
+        } else {
+            (text, t.ink)
+        };
+        c.text(4961, rect(38, y + 10, 232, 32), text, false, ink, false)?;
+        let at = rect(290, y + 11, 60, 30);
+        c.button(
+            4965,
+            at,
+            "Add",
+            !s.adding.text().is_empty(),
+            Action::AddEvent,
+        )?;
+        let (line, failed) = s.adding.line(s.picked_day());
+        let ink = if failed { 0xffe5484d } else { t.muted };
+        c.text(4970, rect(30, y + 44, 316, 22), &line, false, ink, false)?;
+        y += 68;
+    }
+    if !wrong.is_empty() {
+        c.text(4975, rect(30, y + 8, 316, 24), wrong, false, t.muted, true)?;
+        y += 34;
+    }
+    Ok(y)
+}
+#[test]
+fn an_event_is_typed_only_with_a_google_sign_in() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut s = crate::fixtures::sample();
+    s.open(Page::Calendar);
+    s.google = (false, "Sign in from V1 Glass first");
+    assert!(s.key(b't'.into()).is_none() && s.adding.text().is_empty());
+    let theme = Theme::new(false, glass_ui::Material::default());
+    let plain = render(&ui, &s, theme, 900)?;
+    assert!(
+        !plain
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, Action::AddEvent))
+    );
+    s.google = (true, "");
+    for c in "tea sat 3pm".encode_utf16() {
+        assert!(matches!(s.key(c), Some(Action::None)));
+    }
+    assert_eq!(s.adding.text(), "tea sat 3pm");
+    let typed = render(&ui, &s, theme, 900)?;
+    assert!(
+        typed
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, Action::AddEvent))
+    );
+    Ok(())
+}
+fn speaker(muted: Option<bool>) -> char {
+    if muted == Some(true) {
+        '\u{e74f}'
+    } else {
+        '\u{e767}'
+    }
+}
+fn length(minutes: u16) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+#[test]
+fn long_events_read_in_hours() {
+    assert_eq!(length(45), "45 min");
+    assert_eq!(length(60), "1 h");
+    assert_eq!(length(961), "16 h 1 min");
+}
+/// Where a day's dots start (4 wide, in a 48 wide cell): today's, then the event's.
+fn day_dots(today: bool, busy: bool) -> (u32, u32) {
+    if today && busy { (19, 25) } else { (22, 22) }
+}
+#[test]
+fn day_dots_are_centred_alone_and_as_a_pair() {
+    for (today, busy) in [(true, false), (false, true), (true, true)] {
+        let (a, b) = day_dots(today, busy);
+        let left = if today { a } else { b };
+        let right = 4 + if busy { b } else { a };
+        assert_eq!(left + right, 48, "{today} {busy}");
+    }
+}
+/// A meeting not over yet, with a link: V1's Join.
+fn joinable(s: &State, index: usize) -> bool {
+    let now = glass_sys::notifications::now();
+    s.schedule
+        .event(index)
+        .is_some_and(|e| e.join.is_some() && e.end > now)
+}
+/// Under the grid (V1): Today, Coming up, and the world clocks.
+fn agenda(c: &mut Canvas<'_>, s: &State, mut y: u32) -> Result<u32> {
+    use glass_sys::widget_data::local_time;
+    let t = c.theme;
+    let mut row = 0;
+    if s.schedule.is_empty() {
+        y += 8;
+        let none = rect(30, y, 316, 24);
+        c.text(4910, none, "No upcoming events", false, t.muted, true)?;
+        c.button(
+            4920,
+            rect(58, y + 30, 260, 28),
+            "Calendar setup in Glass Settings\u{2026}",
+            false,
+            Action::Launch(Launch::Glass),
+        )?;
+        y += 58;
+    } else {
+        let (today, soon) = s.schedule.listed(s.today);
+        for (n, (heading, list)) in [("Today", today), ("Coming up", soon)]
+            .into_iter()
+            .enumerate()
+        {
+            if n == 1 && list.is_empty() {
+                continue;
+            }
+            y += 8;
+            let at = rect(30, y, 316, 20);
+            c.text(4930 + n, at, heading, true, t.muted, false)?;
+            y += 24;
+            if list.is_empty() {
+                let at = rect(30, y, 316, 24);
+                c.text(4940, at, "Nothing today", false, t.muted, false)?;
+                y += 28;
+            }
+            for i in list {
+                let Some(e) = s.schedule.event(i) else {
+                    continue;
+                };
+                let k = 51_000 + row * 10;
+                row += 1;
+                let join = joinable(s, i);
+                let w = if join { 244 } else { 310 };
+                c.text(
+                    k,
+                    rect(42, y, w, 22),
+                    s.schedule.title(i),
+                    false,
+                    t.ink,
+                    false,
+                )?;
+                c.shape(k + 1, rect(30, y + 5, 3, 30), BLUE, 1.5)?;
+                let time = if e.end - e.start >= 864_000_000_000 {
+                    "All day".to_owned()
+                } else {
+                    format!("{}\u{2013}{}", local_time(e.start), local_time(e.end))
+                };
+                let when = match glass_sys::widget_data::local_date(e.start) {
+                    Some((y, m, d)) if n == 1 => {
+                        let day = Date::new(y as u16, m as u16, d as u16);
+                        let name = WEEKDAYS[day.weekday() as usize];
+                        format!("{} {d} \u{b7} {time}", &name[..3])
+                    }
+                    _ => time,
+                };
+                c.text(k + 2, rect(42, y + 20, w, 18), &when, false, t.muted, false)?;
+                if join {
+                    let go = Action::Launch(Launch::Join(i));
+                    c.button(k + 3, rect(296, y + 6, 56, 28), "Join", false, go)?;
+                }
+                y += 44;
+            }
+        }
+    }
+    let utc = glass_sys::notifications::now() / glass_sys::notifications::SECOND - 11_644_473_600;
+    let clocks = crate::calendar::clocks_line(&s.cities, utc, |city| {
+        glass_sys::agenda::city_offset(city, utc)
+    });
+    if !clocks.is_empty() {
+        let at = rect(30, y + 6, 316, 24);
+        c.text(4950, at, &clocks, false, t.muted, true)?;
+        y += 30;
+    }
+    Ok(y)
+}
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
 
 // ---- the logo menu (V1 LogoMenu.cs), its Recent and confirm pages, and the tray's More icons ----
 
@@ -2484,7 +3090,7 @@ fn picture(img: &glass_sys::pilot_data::Image, size: u32) -> Result<glass_ui::No
 }
 // Keep imported media readable. Only shorten the standard timestamp suffix.
 // Full names remain on the accessible target, Quick Look and See all page.
-fn compact_recent(name: &str) -> Option<(&str, String)> {
+fn compact_recent(name: &str, h24: bool) -> Option<(&str, String)> {
     let (kind, stamp) = name.rsplit_once(" 20")?;
     if !matches!(kind, "WhatsApp Video" | "WhatsApp Image" | "WhatsApp Audio") {
         return None;
@@ -2515,15 +3121,21 @@ fn compact_recent(name: &str) -> Option<(&str, String)> {
     {
         return None;
     }
-    Some((kind, format!("{hour}:{minute:02} {period}")))
+    let hour = u16::from(hour % 12) + if period == "PM" { 12 } else { 0 };
+    let time = glass_sys::widget_data::clock_text(hour, minute.into(), h24);
+    Some((kind, time))
 }
 #[test]
 fn media_time_disambiguates_recent_imports() {
-    let a = compact_recent("WhatsApp Video 2026-12-20 at 3.30.37 PM.mp4");
-    let b = compact_recent("WhatsApp Video 2026-12-20 at 3.09.14 PM.mp4");
+    let name = "WhatsApp Video 2026-12-20 at 3.30.37 PM.mp4";
+    let a = compact_recent(name, false);
+    let b = compact_recent("WhatsApp Video 2026-12-20 at 3.09.14 PM.mp4", false);
     assert_ne!(a, b);
     assert_eq!(a, Some(("WhatsApp Video", "3:30 PM".into())));
-    assert!(compact_recent("WhatsApp Video draft.mp4").is_none());
+    // The other rows of the list follow the same Windows setting.
+    let day = compact_recent(name, true);
+    assert_eq!(day, Some(("WhatsApp Video", "15:30".into())));
+    assert!(compact_recent("WhatsApp Video draft.mp4", true).is_none());
 }
 pub(crate) fn gauge_id(i: usize) -> usize {
     9500 + 10 * i
@@ -2551,12 +3163,7 @@ fn logo_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
             if selected {
                 c.shape(9540, rect(disk.x, disk.y + 2, d, d), t.line, d as f32 / 2.)?;
             }
-            c.shape(
-                k + 1,
-                disk,
-                if selected { t.tile } else { 0 },
-                d as f32 / 2.,
-            )?;
+            c.shape(k + 1, disk, if selected { t.on } else { 0 }, d as f32 / 2.)?;
             // Host::ring draws both concentric arcs on these empty layers.
             for key in [k + 2, k + 3] {
                 c.node(
@@ -2643,8 +3250,9 @@ fn logo_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
         for (i, (glyph, color, name, _)) in tiles.iter().enumerate() {
             let x = PAD + i as u32 * CELL;
             let sq = rect(x + (CELL - 38) / 2, 5, 38, 38);
-            f.shape(k + i * 4, sq, *color, 10.)?;
-            f.icon(k + i * 4 + 1, sq, *glyph, 17., 0xffffffff)?;
+            let fill = t.hue(*color);
+            f.shape(k + i * 4, sq, fill, 10.)?;
+            f.icon(k + i * 4 + 1, sq, *glyph, 17., on_ink(fill))?;
             f.text(
                 k + i * 4 + 2,
                 rect(x, 46, CELL, 20),
@@ -2675,6 +3283,7 @@ fn logo_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
             // Each target's face at k + 4 j (j: its target's index), so its press finds it.
             f.text(k + 3, rect(PAD, 8, 200, 22), "Recent", true, t.ink, false)?;
             right_text(f, k, 340 - PAD, 8, 22, "See all \u{203a}", accent)?;
+            let h24 = glass_sys::preview::clock_24h();
             for (i, item) in st.recent.iter().take(5).enumerate() {
                 let cell = rect(PAD, 40 + i as u32 * 36, 24, 24);
                 match &item.icon {
@@ -2686,7 +3295,7 @@ fn logo_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
                     f.shape(base, rect(PAD + 34, cell.y - 6, 282, 1), t.line, 0.)?;
                 }
                 let name = rect(PAD + 32, cell.y, 174, 24);
-                let compact = compact_recent(&item.name);
+                let compact = compact_recent(&item.name, h24);
                 let (title, when) = compact
                     .as_ref()
                     .map_or((item.name.as_str(), item.when.as_str()), |(title, time)| {
@@ -2805,9 +3414,9 @@ fn logo_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
             let color = if *red {
                 danger
             } else if i == 0 {
-                if light { INDIGO } else { 0xffc5adff }
+                t.hue(if light { INDIGO } else { 0xffc5adff })
             } else {
-                accent
+                t.hue(accent)
             };
             f.shape(
                 k,
@@ -2842,7 +3451,11 @@ fn logo_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
         c.target(
             30000 + 100 * row + 60 + 3 * i,
             rect(X + i as u32 * 116, y, 108, power_h),
-            Action::Confirm(*p),
+            if p.confirms() {
+                Action::Confirm(*p)
+            } else {
+                Action::Power(*p)
+            },
             p.verb(),
             Role::Button,
         )?;
@@ -3003,6 +3616,8 @@ fn recent_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
     }
     Ok(y)
 }
+/// The "Also running" line's key on the confirm card, clear of the unsaved titles.
+const RUNNING: usize = 40;
 fn confirm_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
     let t = c.theme;
     let p = s.confirm;
@@ -3013,7 +3628,8 @@ fn confirm_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
         26 + 24 * unsaved.len() as u32
     };
     let two = p.plain() != p;
-    let h = 40 + list + if two { 86 } else { 48 };
+    let running = if s.running.is_empty() { 0 } else { 24 };
+    let h = 40 + list + running + if two { 86 } else { 48 };
     let y = TOP;
     card(c, 0, rect(X, y, 340, h), |f, k| {
         f.text(k, rect(16, 8, 308, 26), p.what(), false, t.ink, false)?;
@@ -3036,6 +3652,16 @@ fn confirm_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
                     false,
                 )?;
             }
+        }
+        if running > 0 {
+            f.text(
+                k + 1 + RUNNING,
+                rect(16, 40 + list, 308, 22),
+                &format!("Also running: {}", s.running),
+                false,
+                t.muted,
+                false,
+            )?;
         }
         Ok(())
     })?;
@@ -3089,26 +3715,22 @@ fn confirm_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
 fn tray_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
     let t = c.theme;
     let light = t.ink == 0xff1c1d23;
-    let mut y = TOP;
+    let mut y = OUTER;
+    let cols = tray_cols(s);
+    let width = page_width(s);
     // Keep the full overflow list. Each press owns its hit layer and its icon
     // in a separate key range from the status card and the detail-row animations.
     let icons = &s.tray;
     let target = |i: usize| (1 << 26) + 3 * i;
-    let rows = (icons.len() as u32).div_ceil(TRAY_COLS).max(1);
+    let rows = (icons.len() as u32).div_ceil(cols).max(1);
     let h = rows * 40 + 16;
-    let tray_cell = |i: usize| {
-        rect(
-            10 + i as u32 % TRAY_COLS * 40,
-            8 + i as u32 / TRAY_COLS * 40,
-            40,
-            40,
-        )
-    };
-    card(c, 0, rect(X, y, TRAY_WIDTH, h), |f, k| {
+    let tray_cell = |i: usize| rect(8 + i as u32 % cols * 40, 8 + i as u32 / cols * 40, 40, 40);
+    // No plate of its own: the panel is the box.
+    card_surface(c, 0, false, rect(X, y, width, h), |f, k| {
         if icons.is_empty() {
             f.text(
                 k,
-                rect(0, 8, TRAY_WIDTH, 40),
+                rect(4, 8, width - 8, 40),
                 "No app icons in the tray",
                 false,
                 t.muted,
@@ -3165,12 +3787,13 @@ fn tray_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
             Role::Button,
         )?;
     }
-    y += h + 8;
+    y += h;
     // Status icons with no room in the bar.
     if !s.hidden.is_empty() {
+        y += 8;
         let status_rows = (s.hidden.len() as u32).div_ceil(5);
         let status_height = status_rows * 48 + 12;
-        card(c, 1, rect(X, y, TRAY_WIDTH, status_height), |_, _| Ok(()))?;
+        card(c, 1, rect(X, y, width, status_height), |_, _| Ok(()))?;
         for (i, page) in s.hidden.iter().enumerate() {
             let glyph = match page {
                 Page::Wifi => '\u{e701}',
@@ -3214,7 +3837,7 @@ fn tray_all_icons_remain_reachable_after_five_rows() -> Result<()> {
     for hit in &frame.hits {
         if let Action::TrayIcon(i, false) = hit.action {
             assert_eq!(i, count);
-            assert_eq!(hit.r.y, TOP + 8 + (i as u32 / 6) * 40);
+            assert_eq!(hit.r.y, OUTER + 8 + (i as u32 / 6) * 40);
             assert!(
                 matches!(frame.find(hit.id).map(|h| h.action), Some(Action::TrayIcon(n, false)) if n == i)
             );
@@ -3284,4 +3907,133 @@ fn battery_energy_loads_without_blocking() -> Result<()> {
     let ready = look(&s)?;
     assert!(ready.0 > loading.0 && ready.1 > loading.1, "two app rows");
     Ok(())
+}
+
+#[test]
+fn mono_control_center_has_no_feature_colours() -> Result<()> {
+    use crate::ui::{
+        BROWN, INDIGO, MAGENTA, NAVY, OLIVE, ORANGE, PINK, PURPLE, SEA, SKY, SLATE, TEAL, Theme,
+    };
+    use glass_sys::tint;
+    fn fills(n: &glass_ui::Node, out: &mut Vec<u32>) {
+        if let glass_ui::Paint::Rect { argb, .. } = n.paint() {
+            out.push(*argb);
+        }
+        n.children().iter().for_each(|c| fills(c, out));
+    }
+    let ui = glass_ui::Ui::new_proof()?;
+    let hues = [
+        BROWN, INDIGO, MAGENTA, NAVY, OLIVE, ORANGE, PINK, PURPLE, SEA, SKY, SLATE, TEAL,
+    ];
+    let mut state = crate::fixtures::sample();
+    state.dispatch(Action::Open(Page::Buttons), 0, |_| false);
+    let coloured = |state: &State| -> Result<usize> {
+        let theme = Theme::new(false, Default::default());
+        let mut all = vec![];
+        fills(&render(&ui, state, theme, 900)?.tree, &mut all);
+        Ok(all.iter().filter(|c| hues.contains(c)).count())
+    };
+    assert!(coloured(&state)? > 0);
+    tint::force_switches(Some(tint::MONO));
+    let left = coloured(&state)?;
+    tint::force_switches(None);
+    assert_eq!(left, 0);
+    Ok(())
+}
+
+#[test]
+fn the_power_question_says_what_it_cuts_off() -> Result<()> {
+    use crate::fixtures::sample;
+    let ui = glass_ui::Ui::new()?;
+    // One row of buttons, then two (an update is staged), with and without unsaved windows.
+    for (staged, unsaved) in [(false, false), (true, false), (true, true)] {
+        let mut s = sample();
+        s.system.staged = staged;
+        if !unsaved {
+            s.system.unsaved.clear();
+        }
+        s.dispatch(
+            Action::Confirm(glass_sys::controls::Power::ShutDown),
+            0,
+            |_| false,
+        );
+        let theme = Theme::new(false, Default::default());
+        let quiet = render(&ui, &s, theme, 4000)?;
+        s.running = "2 downloads \u{b7} call".into();
+        let told = render(&ui, &s, theme, 4000)?;
+        assert_eq!(told.tree.size().1, quiet.tree.size().1 + 24);
+        let texts = |f: &Frame| f.boxes.iter().filter(|b| !b.1).count();
+        assert_eq!(texts(&told), texts(&quiet) + 1);
+        // The line stays clear of the buttons and of every other line.
+        let words: Vec<_> = told.boxes.iter().filter(|b| !b.1).map(|b| b.0).collect();
+        let line = words
+            .iter()
+            .find(|r| r.h == 22 && r.y == TOP + 40 + if unsaved { 50 } else { 0 });
+        let line = line.ok_or("no line")?;
+        for r in told
+            .hits
+            .iter()
+            .filter(|h| matches!(h.action, Action::Power(_) | Action::Back) && h.r.y > TOP)
+        {
+            assert!(r.r.y >= line.bottom(), "button over the line");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn the_presenter_tile_switches_itself() -> Result<()> {
+    let ui = glass_ui::Ui::new()?;
+    let mut s = crate::fixtures::sample();
+    let theme = Theme::new(false, Default::default());
+    let press = |s: &State| -> Result<Action> {
+        let f = render(&ui, s, theme, 4000)?;
+        let id = tile_id(Tile::Presenter) + 6;
+        Ok(f.hits.iter().find(|h| h.id == id).ok_or("no tile")?.action)
+    };
+    for on in [true, false] {
+        let action = press(&s)?;
+        s.dispatch(action, 0, |_| panic!("not a Windows switch"));
+        assert_eq!(s.presenting, on);
+    }
+    Ok(())
+}
+/// A page so long that no card below it is in sight is covered by none as it folds: it goes as
+/// every page does, or the cards' arrival would cut away what still showed of it.
+#[test]
+fn only_a_page_the_cards_cover_folds_slowly() -> Result<()> {
+    let ui = glass_ui::Ui::new()?;
+    let mut s = crate::fixtures::sample();
+    s.open(Page::Center);
+    s.dispatch(Action::Open(Page::Sound), 0, |_| false);
+    for (max_h, ms) in [(4000, FOLD_MS), (420, leaving(false).ms)] {
+        let f = render(&ui, &s, Theme::new(false, Default::default()), max_h)?;
+        let took = DRAWERS.clone().find_map(|k| f.tree.exit_ms(k));
+        assert_eq!(took, Some(ms), "{max_h}");
+    }
+    Ok(())
+}
+/// The Focus tile's icon turns the last used Focus on (or the one that is on off); the rest of
+/// the tile opens its page.
+#[test]
+fn the_focus_icon_turns_the_last_one_on_and_the_rest_opens_the_page() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut s = crate::fixtures::sample();
+    s.open(Page::Center);
+    s.last_focus = "gaming".into();
+    for (on, want) in [("", 2), ("sleep", 3)] {
+        s.focus_mode = on.into();
+        let f = render(&ui, &s, Theme::new(false, Default::default()), 4000)?;
+        let at = |key| {
+            let hit = f.hits.iter().find(|h| h.id == tile_id(Tile::Focus) + key);
+            hit.map(|h| h.action)
+        };
+        assert!(matches!(at(7), Some(Action::FocusMode(i)) if i == want));
+        assert!(matches!(at(6), Some(Action::Open(Page::Focus))));
+    }
+    Ok(())
+}
+#[test]
+fn focus_off_is_the_moon_not_the_brightness_sun() {
+    assert_eq!(glyph(Tile::Focus), '\u{e708}');
+    assert_eq!(glyph(Tile::Night), '\u{e706}');
 }

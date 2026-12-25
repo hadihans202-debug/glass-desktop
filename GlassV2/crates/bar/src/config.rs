@@ -7,9 +7,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 type Values = BTreeMap<String, String>;
-const KEYS: &str = "oled_protection bar_logo bar_search bar_status bar_cc bar_style islands bar_spacing bar_size bar_maximised bar_fullscreen bar_clock clock_date clock_seconds bar_24h bar_month bar_day bar_year bar_weekday bar_ampm bar_date_first bar_island_look bar_light bar_outlined bar_bubbles bar_album bar_bare bar_colour bar_light_follow bar_sound bar_wifi bar_bt bar_battery bar_battery_text battery_pct bar_battery_pct_at bar_battery_low bar_charge_anim bar_app_icon bar_app bar_left app_menus bar_tray bar_song bar_detail privacy_dots glass_colour glass_material iphone_style anim reduce_motion anim_live_fps bar_icon_wifi bar_icon_bt bar_icon_sound bar_battery_style cc_layout logo_essentials cal_week tray_pins tray_hidden";
-const ISLAND_KEYS: &str = "companion_position bar_idle island_song_icon island_song_colour island_song_details music_bars_sound live_style live_glow live_tint live_order live_music live_call live_recording live_friday friday_on friday_large_island friday_captions live_privacy live_timer live_stopwatch live_download live_copy live_charging live_battery live_calendar live_bluetooth live_earbuds live_focus live_game live_copied live_shelf live_rain live_scores live_vpn live_hotspot friday_look friday_listen friday_think friday_speak_look friday_down friday_answer friday_ask key_friday lyrics lyrics_order lyrics_folder lyrics_custom_url";
-fn island_key(key: &str) -> bool {
+const KEYS: &str = "oled_protection bar_logo bar_search bar_status bar_cc bar_style islands bar_spacing bar_size bar_maximised bar_fullscreen bar_winkey bar_clock clock_date clock_seconds bar_24h bar_month bar_day bar_year bar_weekday bar_ampm bar_date_first bar_island_look bar_light bar_outlined bar_bubbles bar_album bar_bare bar_colour bar_light_follow bar_sound bar_scroll bar_wifi bar_bt bar_battery bar_battery_text battery_pct bar_battery_pct_at bar_battery_low bar_charge_anim bar_app_icon bar_app bar_left app_menus bar_tray bar_song bar_detail privacy_dots glass_colour glass_material iphone_style anim reduce_motion anim_live_fps bar_icon_wifi bar_icon_bt bar_icon_sound bar_battery_style cc_layout logo_essentials cal_week tray_pins tray_hidden power_warnings presenter_auto";
+const ISLAND_KEYS: &str = "companion_position bar_idle island_song_icon island_song_colour island_song_details music_bars_sound live_style live_glow live_tint live_order live_music live_call live_recording live_friday friday_on friday_large_island friday_captions live_privacy live_timer live_stopwatch live_download steam_downloads live_copy live_charging live_battery live_calendar live_bluetooth live_earbuds live_focus live_game live_copied live_shelf live_port live_rain live_vpn live_hotspot friday_look friday_listen friday_think friday_speak_look friday_down friday_answer friday_ask key_friday lyrics lyrics_order lyrics_folder lyrics_custom_url";
+pub fn island_key(key: &str) -> bool {
     ISLAND_KEYS.split_whitespace().any(|k| k == key)
         || key
             .strip_prefix("lyrics_offset_")
@@ -31,7 +31,7 @@ fn known(key: &str) -> bool {
 }
 // Older profiles predate these keys. Only fill holes, in memory, including on V2 reload.
 // Never copy owner URLs or local paths into a newly created V2 file.
-fn island_defaults(path: &Path, values: &mut Values) {
+pub fn island_defaults(path: &Path, values: &mut Values) {
     use std::io::Read;
     let Ok(file) = std::fs::File::open(path) else {
         return;
@@ -207,6 +207,7 @@ pub fn settings(values: Values) -> Settings {
         animations: on("anim", true),
         reduce: on("reduce_motion", false),
         wallpaper: 0,
+        tone: None,
         wash: color(get("glass_colour")),
         frosted: get("glass_material") == "frosted",
         squircle: on("iphone_style", false),
@@ -215,6 +216,12 @@ pub fn settings(values: Values) -> Settings {
         options: values,
     }
     .followed()
+}
+/// The bar is solid black (Settings > OLED protection).
+pub fn black(values: &Values) -> bool {
+    values
+        .get("oled_protection")
+        .is_some_and(|v| !matches!(v.as_str(), "0" | "off" | "false"))
 }
 impl Settings {
     /// Settings > Menu Bar "Light pills follow light or dark mode" (V1 MenuBar.Look): the
@@ -231,6 +238,18 @@ impl Settings {
         }
         self.live.light = light;
     }
+    /// These settings for a surface in one tone: its light or dark plates and their ink.
+    pub fn toned(&self, tone: glass_ui::Tone) -> Self {
+        let mut s = self.clone();
+        s.tone = Some(tone);
+        s.live.light = tone == glass_ui::Tone::Light;
+        if s.live.light {
+            s.looks |= LIGHT
+        } else {
+            s.looks &= !LIGHT
+        }
+        s
+    }
     /// The theme read only when the follow switch is on (no registry read otherwise).
     fn followed(mut self) -> Self {
         if self
@@ -238,7 +257,7 @@ impl Settings {
             .get("bar_light_follow")
             .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on"))
         {
-            self.follow_theme(glass_sys::theme::apps_light())
+            self.follow_theme(glass_ui::Tone::windows() == glass_ui::Tone::Light)
         }
         self
     }
@@ -280,14 +299,22 @@ impl Preferences {
         let worker = std::thread::Builder::new()
             .name("panel-preferences".into())
             .spawn(move || {
-                while rx.recv().is_ok() {
-                    let changes = match pending.lock() {
-                        Ok(mut p) => std::mem::take(&mut *p),
-                        Err(_) => return,
+                let mut open = true;
+                while open {
+                    open = rx.recv().is_ok();
+                    // A copy: a change stays pending until it is on disk, so one that could not
+                    // be written goes out with the next save or when the shell ends.
+                    let Ok(changes) = pending.lock().map(|p| p.clone()) else {
+                        return;
                     };
                     if changes.is_empty() {
                         continue;
                     }
+                    let done = || {
+                        if let Ok(mut p) = pending.lock() {
+                            p.retain(|k, v| changes.get(k) != Some(v))
+                        }
+                    };
                     // A single publish avoids exposing a partially applied batch.
                     // Keep the retry on this worker, bounded even during shutdown.
                     for attempt in 0..6 {
@@ -295,10 +322,20 @@ impl Preferences {
                             file.set_many(changes.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                         });
                         match save {
-                            Ok(()) => break,
-                            Err(e)
-                                if e.kind() == std::io::ErrorKind::InvalidInput || attempt == 5 =>
-                            {
+                            Ok(()) => {
+                                done();
+                                break;
+                            }
+                            // No retry can write this value.
+                            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                                done();
+                                let _ =
+                                    glass_core::log(&path, glass_core::Event::SettingsUnavailable);
+                                break;
+                            }
+                            Err(_) if attempt == 5 => {
+                                let _ =
+                                    glass_core::log(&path, glass_core::Event::SettingsUnavailable);
                                 break;
                             }
                             Err(_) => std::thread::sleep(std::time::Duration::from_millis(
@@ -331,6 +368,33 @@ impl Drop for Preferences {
         }
     }
 }
+/// Hands a re-read to the bar; true when it must be woken.
+fn hand_over(read: Result<(Settings, Vec<String>)>, slot: &Mutex<Option<Settings>>) -> bool {
+    // A failed read (a locked or half-written file) changes nothing: defaults would replace the
+    // owner's bar, and the next pin would save over their lists.
+    let Ok((s, _)) = read else {
+        return false;
+    };
+    slot.lock().is_ok_and(|mut slot| slot.replace(s).is_none())
+}
+#[test]
+fn a_failed_settings_read_keeps_the_last_good_values() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-badread-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("glass-v2-settings.txt");
+    // Not UTF-8: the read fails the way a locked or half-written file does.
+    let bad: &[u8] = b"tray_pins=a\n\xff\xfe\n";
+    std::fs::write(&file, bad)?;
+    assert!(read(&dir, None, &Values::new()).is_err());
+    let slot = Mutex::new(None);
+    assert!(!hand_over(read(&dir, None, &Values::new()), &slot));
+    assert!(slot.lock().is_ok_and(|s| s.is_none()));
+    assert_eq!(std::fs::read(&file)?, bad);
+    std::fs::write(&file, "bar_cc=1\n")?;
+    assert!(hand_over(read(&dir, None, &Values::new()), &slot));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
 pub struct Profile {
     prefs: Preferences,
     _watch: preview::Changes,
@@ -343,10 +407,8 @@ fn read(dir: &Path, base: Option<&Path>, overrides: &Values) -> Result<(Settings
         legacy_key(key) || key == "games_manual"
     })?;
     let mut values = source.selected(known);
-    if let Some(script) = source
-        .get("lyrics_script")
-        .filter(|v| Path::new(v.trim()).is_absolute())
-    {
+    // Kept when empty too, or a removed script would be refilled from V1's file below.
+    if let Some(script) = source.get("lyrics_script") {
         values.insert("lyrics_script".into(), script.trim().to_owned());
     }
     if let Some(path) = base {
@@ -409,16 +471,12 @@ impl Profile {
         let path = dir.clone();
         let wake = preview::wake();
         let watch = preview::Changes::new(&dir, move || {
-            let s = read(
+            let new = read(
                 &path,
                 original.is_file().then_some(original.as_path()),
                 &overrides,
-            )
-            .map(|r| r.0)
-            .unwrap_or_default();
-            if let Ok(mut slot) = tx.lock()
-                && slot.replace(s).is_none()
-            {
+            );
+            if hand_over(new, &tx) {
                 wake()
             }
         })?;
@@ -442,11 +500,21 @@ impl Profile {
         self.prefs
             .save("logo_essentials", u8::from(value).to_string())
     }
+    /// V1's per-song lyric timing (`lyrics_offset_<hash>`, seconds).
+    pub fn save_lyric_offset(&self, (key, seconds): (String, String)) {
+        self.prefs.save(&key, seconds)
+    }
     pub fn save_week(&self, week: bool) {
         self.prefs.save("cal_week", u8::from(week).to_string())
     }
     pub fn take(&self) -> Option<Settings> {
-        self.rx.lock().ok()?.take()
+        let mut s = self.rx.lock().ok()?.take()?;
+        // A choice still on its way to the file is newer than what was read from it.
+        if let Ok(pending) = self.prefs.latest.lock() {
+            s.options
+                .extend(pending.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        Some(s)
     }
 }
 pub(crate) use glass_core::{linear, luminance};
@@ -642,4 +710,94 @@ mod tests {
         std::fs::remove_dir(dir)?;
         Ok(())
     }
+}
+/// Control Center > Edit, as the shell saves it and a restart reads it.
+#[test]
+fn an_edited_layout_comes_back_after_a_restart() -> Result<()> {
+    use control_center::{
+        grid::{Edit, Tile},
+        ui::Action,
+    };
+    let dir = std::env::temp_dir().join(format!("glass-layout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("glass-v2-settings.txt"),
+        "cc_layout=conn:s,focus:s,power:s,display:w\n",
+    )?;
+    let start = || -> Result<control_center::state::State> {
+        let s = read(&dir, None, &Values::new())?.0;
+        Ok(panels::initial(&s, Time::SAMPLE))
+    };
+    let mut cc = start()?;
+    assert!(cc.grid.contains(Tile::Presenter), "the new tile is offered");
+    for (tile, edit) in [
+        (Tile::Presenter, Edit::Remove),
+        (Tile::Night, Edit::Add),
+        (Tile::Display, Edit::Move(-1)),
+    ] {
+        cc.dispatch(Action::Change(tile, edit), 0, |_| false);
+        let prefs = Preferences::new(dir.clone())?;
+        prefs.save("cc_layout", cc.grid.text());
+        drop(prefs);
+        assert!(start()?.grid == cc.grid);
+    }
+    assert!(!start()?.grid.contains(Tile::Presenter), "removed for good");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn a_change_that_could_not_be_written_is_not_forgotten() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-unsaved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("glass-v2-settings.txt");
+    std::fs::write(&file, "half a li")?;
+    let prefs = Preferences::new(dir.clone())?;
+    prefs.save("cc_layout", "sound:w".into());
+    let start = std::time::Instant::now();
+    while !dir.join("glass-v2.log").exists() {
+        assert!(start.elapsed().as_secs() < 10, "the failure is logged");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::fs::write(&file, "bar_cc=1\n")?;
+    prefs.save("cal_week", "1".into());
+    drop(prefs);
+    let s = read(&dir, None, &Values::new())?.0;
+    assert_eq!(s.options["cc_layout"], "sound:w");
+    assert_eq!(s.options["cal_week"], "1");
+    assert_eq!(s.options["bar_cc"], "1");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn scroll_and_steam_switches_reach_the_bar() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-switches-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("glass-v2-settings.txt"),
+        "bar_scroll=0\nsteam_downloads=0\n",
+    )?;
+    let (s, _) = read(&dir, None, &Values::new())?;
+    for key in ["bar_scroll", "steam_downloads"] {
+        assert_eq!(s.options.get(key).map(String::as_str), Some("0"), "{key}");
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn a_removed_lyrics_script_stays_removed() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let v1 = dir.join("v1.txt");
+    std::fs::write(&v1, "lyrics_script=C:\\Fixture\\lyrics.py\n")?;
+    std::fs::write(dir.join("glass-v2-settings.txt"), "lyrics_script=\n")?;
+    let (s, _) = read(&dir, Some(&v1), &Values::new())?;
+    assert_eq!(s.options.get("lyrics_script").map(String::as_str), Some(""));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn the_windows_key_switch_is_a_bar_setting() {
+    assert!(legacy_key("bar_winkey"));
 }

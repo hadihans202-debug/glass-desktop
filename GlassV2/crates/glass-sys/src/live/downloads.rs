@@ -1,8 +1,8 @@
 //! Browser downloads (V1 Downloads.cs, browser part): Chrome/Edge `.crdownload` and Firefox
 //! `.part` files in the Downloads folder. A directory watch (names only) notices them; while
 //! one is in progress its size is read every 2 s (V1's fast rate), a stalled one every 12 s.
-//! Steam, Store, Epic and FDM downloads are not read (shortcut: browsers only; port the V1
-//! parsers in Downloads.cs if the owner wants them).
+//! Steam's are in launchers.rs, Epic's in ../epic.rs. Store and FDM downloads are not read
+//! (shortcut: port the V1 parsers in Downloads.cs if the owner wants them).
 use super::Download;
 use std::{
     collections::HashMap,
@@ -26,9 +26,13 @@ use windows::{
 
 const FAST: Duration = Duration::from_secs(2);
 const SLOW: Duration = Duration::from_secs(12);
+/// The look-up rate for a download nobody has written to for ten minutes (paused).
+const IDLE: Duration = Duration::from_secs(60);
 const STALL: Duration = Duration::from_secs(30);
-const KEEP_DONE: Duration = Duration::from_secs(8);
-const ABANDONED: Duration = Duration::from_secs(600);
+pub(super) const KEEP_DONE: Duration = Duration::from_secs(8);
+/// A partial file nobody writes: looked at rarely after this, given up after a day.
+const QUIET: Duration = Duration::from_secs(600);
+const ABANDONED: Duration = Duration::from_secs(86_400);
 
 pub(super) fn partial(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
@@ -89,15 +93,15 @@ pub fn eta(t: Duration) -> String {
 }
 
 #[derive(Clone)]
-struct Item {
-    d: Download,
-    alive: Instant,
+pub(super) struct Item {
+    pub(super) d: Download,
+    pub(super) alive: Instant,
     moved: Option<Instant>,
-    ended: Option<Instant>,
+    pub(super) ended: Option<Instant>,
     stamp: Option<SystemTime>,
 }
 impl Item {
-    fn new(part: &str, now: Instant) -> Self {
+    pub(super) fn new(part: &str, now: Instant) -> Self {
         Self {
             d: Download {
                 key: part.into(),
@@ -119,7 +123,7 @@ impl Item {
         }
     }
     /// The bytes so far: speed (smoothed) from the growth since the last change.
-    fn sample(&mut self, done: u64, now: Instant) {
+    pub(super) fn sample(&mut self, done: u64, now: Instant) {
         if let Some(moved) = self.moved
             && done > self.d.done
         {
@@ -163,6 +167,15 @@ impl Item {
 pub(super) enum Change {
     Added(String),
     Renamed(String, String),
+}
+impl Change {
+    /// A download began, got its name or ended.
+    fn partial(&self) -> bool {
+        match self {
+            Self::Added(p) => partial(p),
+            Self::Renamed(old, new) => partial(old) || partial(new),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -256,8 +269,10 @@ impl State {
     pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
         if self.items.values().any(|i| i.visible(now)) {
             Some(FAST)
-        } else if !self.items.is_empty() {
+        } else if self.items.values().any(|i| now - i.alive <= QUIET) {
             Some(SLOW)
+        } else if !self.items.is_empty() {
+            Some(IDLE)
         } else {
             None
         }
@@ -274,16 +289,22 @@ fn known_downloads() -> Option<PathBuf> {
     }
 }
 
-/// An overlapped ReadDirectoryChangesW on the Downloads folder.
-struct Watch {
+/// An overlapped ReadDirectoryChangesW on one folder.
+pub(super) struct Watch {
     dir: PathBuf,
+    subtree: bool,
+    filter: FILE_NOTIFY_CHANGE,
     handle: OwnedHandle,
-    event: OwnedHandle,
+    pub(super) event: OwnedHandle,
     overlapped: Box<OVERLAPPED>,
     buffer: Box<[u32; 4096]>,
 }
 impl Watch {
+    /// The Downloads folder: the whole tree, names only.
     fn new(dir: PathBuf) -> Option<Self> {
+        Self::with(dir, true, FILE_NOTIFY_CHANGE_FILE_NAME)
+    }
+    pub(super) fn with(dir: PathBuf, subtree: bool, filter: FILE_NOTIFY_CHANGE) -> Option<Self> {
         // SAFETY: an owned directory handle and an owned manual-reset event.
         let (handle, event) = unsafe {
             let h = CreateFileW(
@@ -302,6 +323,8 @@ impl Watch {
         };
         let mut w = Self {
             dir,
+            subtree,
+            filter,
             handle,
             event,
             overlapped: Box::default(),
@@ -324,8 +347,8 @@ impl Watch {
                 HANDLE(self.handle.as_raw_handle()),
                 self.buffer.as_mut_ptr().cast(),
                 (self.buffer.len() * 4) as u32,
-                true,
-                FILE_NOTIFY_CHANGE_FILE_NAME,
+                self.subtree,
+                self.filter,
                 None,
                 Some(&mut *self.overlapped),
                 None,
@@ -333,7 +356,7 @@ impl Watch {
             .is_ok()
         }
     }
-    fn take(&mut self) -> Vec<Change> {
+    pub(super) fn take(&mut self) -> Vec<Change> {
         let mut got = 0u32;
         // SAFETY: the request armed on this handle; no wait (the event already fired).
         let ok = unsafe {
@@ -447,13 +470,20 @@ impl Downloads {
     pub(super) fn due(&self) -> Option<Instant> {
         self.next
     }
-    pub(super) fn read(&mut self, changed: bool, now: Instant) -> Vec<Download> {
-        if changed && let Some(w) = &mut self.watch {
-            for c in w.take() {
+    /// The folder's event fired: takes what changed. True when a download is among it; any other
+    /// file (a build, an archive being unpacked) is nothing to anyone here.
+    pub(super) fn noticed(&mut self, now: Instant) -> bool {
+        let mut mine = false;
+        for c in self.watch.as_mut().map(Watch::take).unwrap_or_default() {
+            if c.partial() {
+                mine = true;
                 self.state
                     .apply(c, now, |p| std::fs::metadata(p).ok().map(|m| m.len()))
             }
         }
+        mine
+    }
+    pub(super) fn read(&mut self, now: Instant) -> Vec<Download> {
         self.state.sample(
             now,
             |p| {
@@ -502,7 +532,8 @@ mod tests {
             let event = feed.handle().expect("directory watch");
             // SAFETY: our watcher holds the event for this bounded wait.
             assert_eq!(unsafe { WaitForSingleObject(event, 2000) }, WAIT_OBJECT_0);
-            let rows = feed.read(true, Instant::now());
+            assert!(feed.noticed(Instant::now()));
+            let rows = feed.read(Instant::now());
             assert_eq!(rows.len(), 1);
             assert!(rows[0].name == name && rows[0].finished == finished);
         };
@@ -515,9 +546,37 @@ mod tests {
         expect("sample.zip", false);
         std::fs::rename(&named, &done)?;
         expect("sample.zip", true);
+        // Any other file in the folder is no news.
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, b"proof")?;
+        let event = feed.handle().expect("directory watch");
+        // SAFETY: as above.
+        assert_eq!(unsafe { WaitForSingleObject(event, 2000) }, WAIT_OBJECT_0);
+        assert!(!feed.noticed(Instant::now()));
         drop(feed);
+        std::fs::remove_file(other)?;
         std::fs::remove_file(done)?;
         std::fs::remove_dir(dir)
+    }
+    #[test]
+    fn a_download_paused_for_an_hour_comes_back() {
+        let t = Instant::now();
+        let at = |secs| t + Duration::from_secs(secs);
+        let file = r"C:\d\a.zip.crdownload";
+        let written = |len: u64, stamp: u64| {
+            move |_: &str| Some((len, SystemTime::UNIX_EPOCH + Duration::from_secs(stamp)))
+        };
+        let mut st = State::default();
+        st.apply(Change::Added(file.into()), t, |_| None);
+        st.sample(at(1), written(10, 1), |_| false);
+        st.sample(at(3600), written(10, 1), |_| false);
+        assert!(st.list(at(3600)).is_empty(), "stalled: hidden");
+        assert_eq!(st.wait(at(3600)), Some(IDLE), "and looked at rarely");
+        st.sample(at(3660), written(20, 2), |_| false);
+        assert_eq!(st.list(at(3660)).len(), 1);
+        // A day without a byte: given up.
+        st.sample(at(3660 + 86_401), written(20, 2), |_| false);
+        assert_eq!(st.wait(at(3660 + 86_401)), None);
     }
     #[test]
     fn browser_download_lifecycle() {

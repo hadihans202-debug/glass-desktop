@@ -138,6 +138,42 @@ pub fn transfer(id: &str) -> Reply<()> {
     Ok(())
 }
 
+/// Plays these tracks now, from the first (an Up next row and what follows it).
+pub fn play(uris: &[String]) -> Reply<()> {
+    let body = play_body(uris)?;
+    auth::request("PUT", "/me/player/play", Some(&body)).map_err(no_player)?;
+    Ok(())
+}
+/// The offset keeps shuffle from starting on another song of the list.
+fn play_body(uris: &[String]) -> Reply<Value> {
+    if uris.is_empty() || !uris.iter().all(|u| track_uri(u)) {
+        return Err("Choose a Spotify track");
+    }
+    Ok(json!({"uris": uris, "offset": {"position": 0}}))
+}
+fn no_player(e: &'static str) -> &'static str {
+    if e == "Spotify device or item unavailable" {
+        "Press play in Spotify first"
+    } else {
+        e
+    }
+}
+#[test]
+fn a_picked_song_plays_from_the_top_of_the_sent_list() {
+    let uri = format!("spotify:track:{}", "a".repeat(22));
+    assert_eq!(
+        play_body(std::slice::from_ref(&uri)),
+        Ok(json!({"uris": [uri], "offset": {"position": 0}}))
+    );
+    assert_eq!(play_body(&[]), Err("Choose a Spotify track"));
+    assert_eq!(play_body(&["x".into()]), Err("Choose a Spotify track"));
+    assert_eq!(
+        no_player("Spotify device or item unavailable"),
+        "Press play in Spotify first"
+    );
+    assert_eq!(no_player("other"), "other");
+}
+
 pub fn add(uri: &str) -> Reply<()> {
     if !track_uri(uri) {
         return Err("Choose a Spotify track");

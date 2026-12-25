@@ -10,6 +10,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use windows::Win32::Foundation::RECT;
 
 #[derive(Clone, Copy, Default)]
 struct Solar {
@@ -83,6 +84,31 @@ impl Solar {
         ]
     }
 }
+/// The wave height, 0 = a still picture (the shared reduce-motion / Windows-animations rule).
+fn amp<'a>(read: impl Fn(&str) -> Option<&'a str>, windows: bool) -> f32 {
+    use glass_ui::{Motion, Preset};
+    // Not live: the Animations switch is off, or motion is reduced.
+    if !Motion::resolve(Preset::Default, "velvet", &read, windows, false, false).live {
+        return 0.;
+    }
+    f32::from(
+        read("velvet_motion")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(42)
+            .min(100),
+    ) / 100.
+}
+#[test]
+fn velvet_follows_windows_animation_effects() {
+    assert_eq!(amp(|_| None, true), 0.42);
+    assert_eq!(amp(|_| None, false), 0.);
+    let ignore = |k: &str| (k == "anim_follow_windows").then_some("0");
+    assert_eq!(amp(ignore, false), 0.42);
+    let reduce = |k: &str| (k == "reduce_motion").then_some("1");
+    assert_eq!(amp(reduce, true), 0.);
+    let master = |k: &str| (k == "anim").then_some("0");
+    assert_eq!(amp(master, true), 0., "the Animations switch");
+}
 #[derive(Clone, Copy)]
 struct State {
     solar: Solar,
@@ -107,16 +133,7 @@ impl State {
         let ac = power.is_some_and(|p| p.ac == Some(true));
         let saver = power.is_none_or(|p| p.saver);
         let oled = !matches!(s.get("oled_protection"), Some("0" | "off" | "false"));
-        let amp = if matches!(s.get("reduce_motion"), Some("1" | "true" | "on")) {
-            0.
-        } else {
-            f32::from(
-                s.get("velvet_motion")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(42)
-                    .min(100),
-            ) / 100.
-        };
+        let amp = amp(|k| s.get(k), glass_ui::windows_motion().unwrap_or(true));
         // SAFETY: uptime counter only.
         let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
         let dim = oled
@@ -182,7 +199,6 @@ fn covers_work_area(
 
 #[test]
 fn velvet_holds_still_for_borderless_work_area_but_not_split_view() {
-    use windows::Win32::Foundation::RECT;
     let area = RECT {
         left: 0,
         top: 64,
@@ -285,6 +301,13 @@ impl Controller {
                     {
                         frame.fps = 0;
                     }
+                    // Also covered by windows that are not in front, alone or together.
+                    if frame.fps != 0
+                        && glass_sys::desktop::work_area()
+                            .is_ok_and(|area| covered(area, &over_the_wallpaper()))
+                    {
+                        frame.fps = 0;
+                    }
                 }
                 frame
             });
@@ -384,101 +407,6 @@ fn velvet_smooth_power_and_solar_updates() {
         0.
     );
 }
-// Like V1 Spectrum, release the renderer while the display is off.
-// Use a per-session callback because shell_corners has no HWND and the
-// wallpaper window itself is destroyed when suspending.
-mod display {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows::{
-        Win32::{
-            Foundation::HANDLE, System::Power::*, UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK,
-        },
-        core::GUID,
-    };
-    const SESSION: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
-    static OFF: AtomicBool = AtomicBool::new(false);
-
-    unsafe extern "system" fn changed(
-        _: *const core::ffi::c_void,
-        _: u32,
-        data: *const core::ffi::c_void,
-    ) -> u32 {
-        let setting = data.cast::<POWERBROADCAST_SETTING>();
-        // SAFETY: Windows provides the setting plus DataLength payload bytes for this callback.
-        unsafe {
-            if !setting.is_null()
-                && (*setting).PowerSetting == SESSION
-                && (*setting).DataLength == 4
-            {
-                let state = std::ptr::addr_of!((*setting).Data)
-                    .cast::<u32>()
-                    .read_unaligned();
-                OFF.store(state == 0, Ordering::Relaxed);
-            }
-        }
-        0
-    }
-    pub(super) fn off() -> bool {
-        OFF.load(Ordering::Relaxed)
-    }
-    pub(super) struct Watch {
-        token: HPOWERNOTIFY,
-        _params: Box<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>,
-    }
-    impl Drop for Watch {
-        fn drop(&mut self) {
-            // SAFETY: the registration is owned here and the parameters are still alive.
-            unsafe {
-                let _ = PowerSettingUnregisterNotification(self.token);
-            }
-        }
-    }
-    pub(super) fn watch() -> Option<Watch> {
-        OFF.store(false, Ordering::Relaxed);
-        let mut params = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
-            Callback: Some(changed),
-            Context: std::ptr::null_mut(),
-        });
-        let mut token = std::ptr::null_mut();
-        // SAFETY: stable boxed parameters live until unregister. Callback uses only static state.
-        unsafe {
-            PowerSettingRegisterNotification(
-                &SESSION,
-                DEVICE_NOTIFY_CALLBACK,
-                HANDLE(std::ptr::from_mut(params.as_mut()).cast()),
-                &mut token,
-            )
-            .ok()
-            .ok()?;
-        }
-        Some(Watch {
-            token: HPOWERNOTIFY(token as isize),
-            _params: params,
-        })
-    }
-    #[test]
-    fn screen_off_drops_surface_and_dim_resumes() {
-        #[repr(C)]
-        struct Packet {
-            id: GUID,
-            length: u32,
-            value: u32,
-        }
-        for (length, value, expected) in [(4, 0, true), (1, 1, true), (4, 2, false), (4, 1, false)]
-        {
-            let event = Packet {
-                id: SESSION,
-                length,
-                value,
-            };
-            // SAFETY: the aligned buffer contains a GUID, length and DWORD.
-            unsafe {
-                changed(std::ptr::null(), 0, std::ptr::from_ref(&event).cast());
-            }
-            assert_eq!(off(), expected);
-        }
-    }
-}
 #[test]
 fn explicit_wallpaper_disable_cancels_backoff() {
     let mut controller = Controller {
@@ -494,7 +422,6 @@ fn explicit_wallpaper_disable_cancels_backoff() {
 }
 fn run(rx: Receiver<Option<State>>, ready: &std::sync::atomic::AtomicBool) -> crate::Result<()> {
     let _worker = glass_sys::status::Worker::new()?;
-    let _display = display::watch();
     let path = glass_core::settings_dir()
         .ok_or("settings")?
         .join("Velvet.jpg");
@@ -526,7 +453,9 @@ fn run(rx: Receiver<Option<State>>, ready: &std::sync::atomic::AtomicBool) -> cr
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        let Some(s) = state.filter(|_| !display::off() && last.elapsed() < Duration::from_secs(4))
+        // Like V1 Spectrum, release the renderer while nobody can see it.
+        let Some(s) =
+            state.filter(|_| !glass_sys::screen::off() && last.elapsed() < Duration::from_secs(4))
         else {
             ready.store(false, std::sync::atomic::Ordering::Release);
             surface = None;
@@ -616,4 +545,132 @@ fn velvet_sunrise_rollover_and_power() {
     assert_eq!(rate(false, "gentle", 0.42, true, false), 0);
     assert_eq!(rate(false, "gentle", 0.42, false, true), 0);
     assert_eq!(rate(false, "normal", 0.42, false, true), 30);
+}
+
+/// True when the windows together leave no part of `area` showing.
+fn covered(area: RECT, windows: &[RECT]) -> bool {
+    let real = |r: &RECT| r.right > r.left && r.bottom > r.top;
+    if !real(&area) {
+        return false;
+    }
+    let mut showing = vec![area];
+    for w in windows {
+        showing = showing
+            .into_iter()
+            .flat_map(|r| {
+                if w.left >= r.right || w.right <= r.left || w.top >= r.bottom || w.bottom <= r.top
+                {
+                    return vec![r];
+                }
+                let (top, bottom) = (r.top.max(w.top), r.bottom.min(w.bottom));
+                [
+                    RECT { bottom: w.top, ..r },
+                    RECT { top: w.bottom, ..r },
+                    RECT {
+                        right: w.left,
+                        top,
+                        bottom,
+                        ..r
+                    },
+                    RECT {
+                        left: w.right,
+                        top,
+                        bottom,
+                        ..r
+                    },
+                ]
+                .into_iter()
+                .filter(real)
+                .collect()
+            })
+            .collect();
+        if showing.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+/// The frames of other apps' solid windows. Anything see-through, shaped, cloaked, minimized
+/// or part of the desktop or taskbar does not count, so a doubt keeps the wallpaper moving.
+/// Rectangles only: no names, titles or pixels.
+fn over_the_wallpaper() -> Vec<RECT> {
+    use windows::Win32::{
+        Graphics::{Dwm::*, Gdi::GetWindowRgnBox},
+        UI::WindowsAndMessaging::*,
+    };
+    let me = std::process::id();
+    let windows = glass_sys::desktop::windows().unwrap_or_default();
+    windows
+        .into_iter()
+        .filter(|w| !w.minimized && w.pid != me)
+        .filter_map(|w| {
+            // SAFETY: read-only queries on a borrowed handle with local outputs.
+            unsafe {
+                let ex = GetWindowLongPtrW(w.hwnd, GWL_EXSTYLE) as u32;
+                let mut class = [0u16; 32];
+                let n = GetClassNameW(w.hwnd, &mut class).max(0) as usize;
+                let shell = [
+                    "WorkerW",
+                    "Progman",
+                    "Shell_TrayWnd",
+                    "Shell_SecondaryTrayWnd",
+                ]
+                .iter()
+                .any(|name| class[..n].iter().copied().eq(name.encode_utf16()));
+                let mut cloak = 0u32;
+                let mut frame = RECT::default();
+                let solid = !shell
+                    && ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 == 0
+                    && GetWindowRgnBox(w.hwnd, &mut RECT::default()).0 == 0
+                    && DwmGetWindowAttribute(w.hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4)
+                        .is_ok()
+                    && cloak == 0
+                    // The drawn frame, without the invisible resize borders.
+                    && DwmGetWindowAttribute(
+                        w.hwnd,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&raw mut frame).cast(),
+                        size_of::<RECT>() as u32,
+                    )
+                    .is_ok();
+                solid.then_some(frame)
+            }
+        })
+        .collect()
+}
+#[test]
+fn velvet_stops_only_when_no_part_of_the_screen_shows() {
+    let r = |left, top, right, bottom| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let area = r(0, 0, 100, 100);
+    assert!(covered(area, &[r(-8, -8, 52, 108), r(50, -8, 108, 108)]));
+    assert!(covered(
+        area,
+        &[r(0, 0, 100, 40), r(0, 40, 60, 100), r(60, 40, 100, 100)]
+    ));
+    assert!(
+        !covered(area, &[r(0, 0, 50, 100), r(51, 0, 100, 100)]),
+        "one column shows"
+    );
+    assert!(!covered(
+        area,
+        &[r(0, 0, 100, 40), r(0, 40, 60, 100), r(60, 40, 100, 99)]
+    ));
+    assert!(!covered(area, &[]));
+    assert!(!covered(r(0, 0, 0, 0), &[r(0, 0, 9, 9)]), "no screen");
+    let src = include_str!("velvet.rs");
+    assert!(src.contains(concat!("covered(area, ", "&over_the_wallpaper())")));
+}
+#[test]
+fn velvet_uses_the_shared_screen_signal_and_the_low_power_gpu() {
+    let src = include_str!("velvet.rs");
+    assert!(src.contains(concat!("glass_sys::screen::", "off()")));
+    assert!(!src.contains(concat!("PowerSettingRegister", "Notification")));
+    assert!(
+        include_str!("velvet/gpu.rs").contains(concat!("DXGI_GPU_PREFERENCE_", "MINIMUM_POWER"))
+    );
 }

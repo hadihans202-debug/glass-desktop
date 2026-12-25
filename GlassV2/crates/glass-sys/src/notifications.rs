@@ -10,7 +10,7 @@ use windows::{
     core::Result,
 };
 pub mod actions;
-mod probe;
+pub(crate) mod probe;
 pub fn settings() -> Result<()> {
     use windows::{
         Win32::UI::{Shell::*, WindowsAndMessaging::*},
@@ -166,6 +166,19 @@ pub struct Note {
     pub body: String,
 }
 pub type Card = Arc<Note>;
+/// The last urgent toasts' ids (nothing else of them is kept).
+static URGENT: std::sync::Mutex<Vec<Id>> = std::sync::Mutex::new(Vec::new());
+fn keep_urgent(id: Id) {
+    if let Ok(mut list) = URGENT.lock() {
+        list.truncate(63);
+        list.insert(0, id);
+    }
+}
+/// A toast whose own `scenario` says call, alarm or reminder: its banner stays longer and
+/// shows its buttons at once. Known once its card arrived as fresh.
+pub fn urgent(id: Id) -> bool {
+    URGENT.lock().is_ok_and(|list| list.contains(&id))
+}
 pub fn fixtures(n: u32, at: i64) -> Vec<Card> {
     (0..n)
         .map(|i| {
@@ -344,7 +357,9 @@ impl History {
                 if self.recent.contains_key(&key) {
                     return false;
                 }
-                self.recent.insert(key, at + 30 * SECOND);
+                // (about as long as its banner stays: with Windows' own off, a message sent
+                // again later would show nowhere)
+                self.recent.insert(key, at + 8 * SECOND);
                 true
             })
             .cloned()
@@ -452,7 +467,7 @@ impl Source {
         let (tx, commands) = mpsc::channel();
         let (publish, rx) = mpsc::sync_channel(2);
         let signal = tx.clone();
-        std::thread::spawn(move || {
+        crate::named("notices", move || {
             let _worker = crate::status::Worker::new().ok();
             let mut history = History::default();
             let mut known = HashMap::new();
@@ -510,7 +525,11 @@ impl Source {
                             known.extend(b.cards.iter().map(|n| (n.id, n.clone())));
                             for fresh in b.fresh.iter_mut().take(32) {
                                 let n = Arc::make_mut(fresh);
-                                n.buttons = actions::read(n.id, &n.app);
+                                let (buttons, urgent) = actions::read(n.id, &n.app);
+                                n.buttons = buttons;
+                                if urgent {
+                                    keep_urgent(n.id);
+                                }
                             }
                         }
                         Some(b)
@@ -598,10 +617,7 @@ fn v1_reissue_is_silent_but_later_messages_and_other_apps_pass() {
     assert_eq!(second.cards.len(), 2);
     assert_eq!(second.fresh.len(), 1);
     assert_eq!(second.fresh[0].id.0, 3);
-    let later = history.apply(
-        vec![note(4, 0, false), note(5, 35, false)],
-        at + 35 * SECOND,
-    );
+    let later = history.apply(vec![note(4, 0, false), note(5, 9, false)], at + 9 * SECOND);
     assert_eq!(later.fresh.len(), 1);
     assert_eq!(later.fresh[0].id.0, 5);
 }
@@ -709,4 +725,14 @@ fn banner_pause_v1_key_and_deadlines() {
         pause_end(at, 0).and_then(pause_clock).as_deref(),
         Some("08:00")
     );
+}
+
+#[test]
+fn urgent_toasts_are_remembered_and_bounded() {
+    for i in 0..100 {
+        keep_urgent(Id(i, 5));
+    }
+    assert!(urgent(Id(99, 5)) && urgent(Id(36, 5)));
+    assert!(!urgent(Id(35, 5)), "only the newest 64");
+    assert!(!urgent(Id(99, 6)), "a reused number with another time");
 }

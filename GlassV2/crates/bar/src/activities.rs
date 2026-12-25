@@ -1,6 +1,10 @@
 //! Event-driven island state. Times are monotonic milliseconds from preview start.
 use crate::Data;
-use glass_sys::system_toasts::Toast as Change;
+use glass_sys::{
+    file_tools::View,
+    ports::{Plug, Plugs, Ports},
+    system_toasts::Toast as Change,
+};
 pub(crate) const TOAST_KEYS: &[&str] = &[
     "toast_mic",
     "toast_charger",
@@ -96,6 +100,12 @@ pub enum Kind {
     Undo,
     /// Rain coming within the hour (V1 WeatherWidget -> NowBar "rain"), told once a spell.
     Rain,
+    /// A line said once: the internet went or came back, or the day's first unlock.
+    Notice,
+    /// What was just plugged into the laptop, drawn on its side view.
+    Port,
+    /// A file tool that works or just ended (glass_sys::file_tools).
+    Job,
     Toast,
     /// Settings > Island "Middle island when idle": the date or the weather on an empty island.
     /// Never ranked or timed: added after ordering, only when nothing else shows.
@@ -104,9 +114,9 @@ pub enum Kind {
 use Kind::*;
 const ALL: &[Kind] = &[
     Music, Timer, Stopwatch, Charging, Battery, Focus, Calendar, Call, Download, Copy, Earbuds,
-    Bluetooth, Shelf, Copied, Vpn, Hotspot, Friday, Recording, Game, Undo, Rain,
+    Bluetooth, Shelf, Copied, Vpn, Hotspot, Friday, Recording, Game, Undo, Rain, Notice, Port, Job,
 ];
-const DEFAULT_ORDER: &[&str] = &[
+pub const DEFAULT_ORDER: &[&str] = &[
     "call",
     "timer_done",
     "recording",
@@ -131,6 +141,8 @@ impl Kind {
             Calendar => "meeting",
             Earbuds => "bluetooth",
             Copy => "download",
+            Port => "charging",
+            Job => "music",
             _ => self.name(),
         }
     }
@@ -157,6 +169,9 @@ impl Kind {
             Game => "game",
             Undo => "undo",
             Rain => "rain",
+            Notice => "notice",
+            Port => "port",
+            Job => "job",
             Toast => "toast",
             Idle => "idle",
         }
@@ -192,6 +207,8 @@ pub struct FridayLook {
     pub answer_below: bool,
     /// Ask in a card with a preview instead of chips in the island.
     pub ask_card: bool,
+    /// Three thin rings turn round her dot while she listens, thinks or speaks, or one still ring.
+    pub rings: bool,
 }
 impl FridayLook {
     fn from_values(v: &BTreeMap<String, String>) -> Self {
@@ -219,6 +236,10 @@ impl FridayLook {
             down_dot: is("friday_down", "dot"),
             answer_below: is("friday_answer", "below"),
             ask_card: is("friday_ask", "card"),
+            rings: !matches!(
+                v.get("anim_friday_rings").map(String::as_str),
+                Some("0" | "false" | "off")
+            ),
         }
     }
 }
@@ -234,6 +255,8 @@ pub struct Options {
     pub glow: u32,
     pub tint: u32,
     pub light: bool,
+    /// The bar under the island is solid black (OLED protection).
+    pub black: bool,
     /// What an empty island shows: nothing (hide), the date or the weather (`bar_idle`).
     pub idle: IdleLook,
     /// The mic / camera dots at the island's edge (`live_privacy`, V1 NowBar.ShowPrivacy).
@@ -272,11 +295,13 @@ impl Options {
                 order.push(key)
             }
         }
-        let rank = |key: &str| order.iter().position(|&k| k == key);
+        // Two apart: a file job goes right before the music it covers.
+        let rank = |key: &str| order.iter().position(|&k| k == key).map(|i| i * 2 + 1);
         let mut ranks = [0; ALL.len()];
         for (i, &k) in ALL.iter().enumerate() {
-            ranks[k as usize] = rank(k.priority()).unwrap_or(order.len() + i);
+            ranks[k as usize] = rank(k.priority()).unwrap_or(order.len() * 2 + 1 + i);
         }
+        ranks[Job as usize] -= 1;
         let friday = FridayLook::from_values(v);
         if friday.split {
             // Music keeps the island; FRIDAY becomes the first bubble beside it.
@@ -314,6 +339,7 @@ impl Options {
                 num("live_tint", 20, 45)
             },
             light: crate::config::island_look(&|k| v.get(k).map_or("", String::as_str)) == "light",
+            black: crate::config::black(v),
             idle: match v.get("bar_idle").map(String::as_str) {
                 Some("date") => IdleLook::Date,
                 Some("weather") => IdleLook::Weather,
@@ -352,10 +378,16 @@ pub struct Item {
     pub friday: Option<crate::friday::Phase>,
     /// Privacy dots at the island's edge: 1 mic (orange), 2 camera (green). Front item only.
     pub dots: u8,
+    /// `Kind::Port`: which socket is lit on the side view.
+    pub socket: Option<usize>,
 }
 impl Item {
     pub(super) fn call_meter(&self) -> bool {
         self.kind == Kind::Call && self.glyph == '\u{e717}'
+    }
+    /// A file tool that cannot say how far it is.
+    pub(super) fn working(&self) -> bool {
+        self.kind == Kind::Job && self.progress.is_none() && self.glyph == WORKING
     }
     fn new(
         kind: Kind,
@@ -364,28 +396,47 @@ impl Item {
         rgb: u32,
         progress: Option<f32>,
     ) -> Self {
+        // Warnings, recording, calls and an album's accent keep their colour with
+        // "Colourful icons" off.
+        let keep = matches!(kind, Kind::Recording | Kind::Call)
+            || matches!(rgb, 0xff453a | 0xffd60a)
+            || (kind == Kind::Toast && rgb == 0xff9f0a)
+            || (kind == Kind::Music && rgb != 0x30d158);
+        let color = 0xff000000 | rgb;
         Self {
             kind,
             label: label.into(),
             glyph,
-            color: 0xff000000 | rgb,
+            color: if keep {
+                color
+            } else {
+                glass_sys::tint::hue(color, 0xff8e8e93)
+            },
             progress,
             paused: false,
             countdown: None,
             friday: None,
             dots: 0,
+            socket: None,
         }
     }
 }
 /// The idle island's weather glyph: sun when clear, else a cloud.
-fn sky_glyph(code: i32) -> char {
-    if code <= 1 { '\u{e706}' } else { '\u{e753}' }
+// shortcut: night is 19:00 to 06:00; use the forecast's sunrise and sunset once the island's
+// weather carries them.
+fn sky_glyph(code: i32, hour: u16) -> char {
+    match code {
+        ..=1 if !(6..19).contains(&hour) => '\u{e708}',
+        ..=1 => '\u{e706}',
+        _ => '\u{e753}',
+    }
 }
 /// V1 NowBar idle: "Sun 20 Dec" (date) or "12°  Overcast" (weather; none until a report is in).
 fn idle_item(
     idle: IdleLook,
     weather: Option<glass_sys::live::Weather>,
     date: [u16; 3],
+    hour: u16,
 ) -> Option<Item> {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
@@ -409,7 +460,7 @@ fn idle_item(
             Item::new(
                 Kind::Idle,
                 format!("{}°  {}", w.temp, glass_sys::live::describe(w.code)),
-                sky_glyph(w.code),
+                sky_glyph(w.code, hour),
                 // (calm like the date: idle is not an activity, so no coloured glow)
                 0x8e8e93,
                 None,
@@ -462,11 +513,24 @@ impl Clock {
 }
 #[derive(Default, Clone)]
 pub struct Deck {
+    /// (line, glyph, colour, until).
+    notice: Option<(String, char, u32, u64)>,
+    /// The island's rim: (colour, until, which lighting).
+    edge: Option<(u32, u64, u32)>,
     timer: Option<(Clock, u64)>,
     timer_path: Option<std::path::PathBuf>,
+    /// The timer is a "focus 25" session.
+    session: bool,
+    /// The end (UTC .NET ticks) of the quiet that session turned on; 0: none of ours, it was
+    /// quiet already.
+    quiet_end: i64,
+    /// The session changed: its quiet must follow. True: it just began.
+    quiet_due: Option<bool>,
     // Never forward pause, +1 or chime to a Windows-owned countdown.
     mirrored_timer: Option<(Clock, u64)>,
     watch: Option<Clock>,
+    /// The stopwatch's time at each Lap.
+    laps: Vec<u64>,
     charging_until: u64,
     focus_until: u64,
     focus_label: &'static str,
@@ -478,14 +542,16 @@ pub struct Deck {
     moment: Option<(Kind, u64)>,
     since: [u64; ALL.len()],
     friday: Option<crate::friday::Friday>,
+    /// The door session he dismissed: its later lines stay away.
+    hushed: u64,
     /// FRIDAY's hint text and when it leaves.
     hint: Option<(String, u64)>,
     /// Real sources (glass_sys::live): calls, copies, downloads, VPN, hotspot, earbuds.
     live: glass_sys::live::Snapshot,
     /// A Bluetooth audio device just connected: shown until then.
     connected_until: u64,
-    /// Calendar meetings (start on this deck's clock, title), soonest first.
-    meetings: Vec<(u64, String)>,
+    /// Calendar meetings, soonest first.
+    meetings: Vec<Meeting>,
     /// The timer ran out and its alert went (until the next start).
     rang: bool,
     /// "Copied · …" until then.
@@ -497,12 +563,34 @@ pub struct Deck {
     /// The shown confirmation and when it leaves.
     confirm: Option<(glass_sys::live::Confirm, u64)>,
     /// V1's shelf: files dropped on the bar (paths only, nothing moved) and when (deck ms).
-    shelf: Vec<(std::path::PathBuf, u64)>,
+    /// Then: a folder, and its row's number, which stays with it while others come and go.
+    shelf: Vec<(std::path::PathBuf, u64, bool, usize)>,
+    shelf_rows_made: usize,
+    /// Files are held over the bar: the island says it takes them.
+    holding: bool,
     /// "Rain starting in ~25 min" and until when it shows (V1: 8 s).
     rain: Option<(String, u64)>,
+    plugs: Plugs,
+    /// What was plugged in, until when.
+    port: Option<(Plug, u64)>,
+    /// The file job on the island, and when its result leaves (0 while it runs).
+    job: Option<(View, u64)>,
+}
+/// Start on the deck's clock, title, and the call link if it has one.
+pub type Meeting = (u64, String, Option<String>);
+/// What a focus session wants of the notifications' quiet. `was`: the end it gave that quiet
+/// before (0: none of its own).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Quiet {
+    Begin { left_ms: u64, was: i64 },
+    Move { left_ms: u64, was: i64 },
+    End { was: i64 },
 }
 /// V1 NowBar.Rain: the alert shows 8 s.
 const RAIN_MS: u64 = 8000;
+const RIM_MS: u64 = 1000;
+const NET_MS: u64 = 4000;
+const GREET_MS: u64 = 8000;
 /// V1: files leave the shelf after a day.
 const SHELF_MS: u64 = 86_400_000;
 /// V1: "Copied" 1.5 s, "Saved" 3 s, "Played" 15 s, a confirmation 3 s.
@@ -510,6 +598,8 @@ const COPIED_MS: u64 = 1500;
 const SAVED_MS: u64 = 3000;
 const PLAYED_MS: u64 = 15000;
 const CONFIRM_MS: u64 = 3000;
+/// An eye break: 20 s looking at something far away.
+const EYES_MS: u64 = 20_000;
 /// V1 `Charge.Short`: "2 h 10 m", "45 m".
 fn played_text(minutes: u64) -> String {
     match (minutes / 60, minutes % 60) {
@@ -532,6 +622,11 @@ fn confirm_text(c: &glass_sys::live::Confirm) -> String {
         _ => format!("Copied {items} to the desktop"),
     }
 }
+/// The side view, as long as the scope says; a file job's result.
+const PORT_MS: u64 = 2000;
+const JOB_MS: u64 = 8000;
+/// The glyph of a file tool at work.
+const WORKING: char = '\u{e8b9}';
 /// How long a hint stays on her island, as in V1.
 const HINT_MS: u64 = 8000;
 impl Deck {
@@ -591,6 +686,7 @@ impl Deck {
                 Stopwatch => deck.start_stopwatch(now),
                 Focus => deck.focus_until = now.saturating_add(2000),
                 Charging => deck.charging_until = now.saturating_add(4000),
+                Port => deck.port = Some((Plug::Barrel, now.saturating_add(PORT_MS))),
                 Calendar => deck.meeting_at = Some(now.saturating_add(240000)),
                 _ => {}
             }
@@ -607,7 +703,7 @@ impl Deck {
             .item(Calendar, &Data::default(), 0)
             .expect("scheduled event");
         if !reminder && minutes > 1 {
-            item.color = 0xff68c8ff;
+            item.color = glass_sys::tint::hue(0xff68c8ff, 0xff8e8e93);
         }
         if reminder {
             item.label = "Reminder · Now".into();
@@ -632,6 +728,19 @@ impl Deck {
             self.since[Friday as usize] = now
         }
         if self.friday.is_some() {
+            self.hint = None
+        }
+        changed
+    }
+    /// What the assistant at the public door shows now; returns whether the island must redraw.
+    pub fn assistant(&mut self, said: glass_sys::rings_door::Said, now: u64) -> bool {
+        let fresh = self.friday.is_none();
+        let said = said.filter(|s| s.0 != self.hushed);
+        let changed = crate::friday::Friday::said(&mut self.friday, said);
+        if self.friday.is_some() {
+            if fresh {
+                self.since[Friday as usize] = now
+            }
             self.hint = None
         }
         changed
@@ -663,6 +772,7 @@ impl Deck {
         }
         let id = f.session;
         self.friday = None;
+        self.hushed = crate::friday::door_session(id).unwrap_or(self.hushed);
         Some(crate::friday::Command::Cancel(id))
     }
     /// F13, as in V1: pressed again while she is on the island it stops her and clears the
@@ -670,6 +780,7 @@ impl Deck {
     pub fn friday_key(&mut self) -> crate::friday::Command {
         match self.friday.take() {
             Some(f) if f.phase != crate::friday::Phase::Down => {
+                self.hushed = crate::friday::door_session(f.session).unwrap_or(self.hushed);
                 crate::friday::Command::Cancel(f.session)
             }
             f => {
@@ -733,6 +844,7 @@ impl Deck {
         } else {
             crate::friday::Phase::Thinking
         };
+        f.line.clear();
         Some(c)
     }
     // Only the live shell owns this numeric sidecar. A positive value is the
@@ -745,11 +857,19 @@ impl Deck {
             if let Ok(n) = f.read(&mut buf)
                 && n < buf.len()
                 && let Ok(text) = std::str::from_utf8(&buf[..n])
-                && let Some(timer) =
-                    Self::decode_timer(text, now, glass_sys::live::filetime_now() / 10000)
             {
-                self.timer = Some(timer);
-                self.rang = false;
+                // A focus session's record goes on with " focus <end of its quiet>".
+                let (text, end) = match text.split_once(" focus ") {
+                    Some((timer, end)) => (timer, Some(end.parse::<i64>().unwrap_or(0).max(0))),
+                    None => (text, None),
+                };
+                if let Some(timer) =
+                    Self::decode_timer(text, now, glass_sys::live::filetime_now() / 10000)
+                {
+                    self.timer = Some(timer);
+                    self.rang = false;
+                    (self.session, self.quiet_end) = (end.is_some(), end.unwrap_or(0));
+                }
             }
         }
         self.timer_path = Some(path);
@@ -778,7 +898,40 @@ impl Deck {
         ))
     }
     // Mutations only. The countdown and render paths never read or write disk.
-    fn save_timer(&self, now: u64) {
+    fn save_timer(&mut self, now: u64) {
+        self.session &= self.timer.is_some();
+        if self.quiet_end != 0 {
+            self.quiet_due.get_or_insert(false);
+        }
+        self.write_timer(now);
+    }
+    /// What the session's quiet needs now. The caller writes it and answers with
+    /// [`Self::quiet_is`].
+    pub(crate) fn take_quiet(&mut self, now: u64) -> Option<Quiet> {
+        let begin = self.quiet_due.take()?;
+        let was = self.quiet_end;
+        let timer = self.timer.as_ref().filter(|_| self.session);
+        let left_ms = timer.map_or(0, |(c, total)| total.saturating_sub(c.elapsed(now)));
+        match timer {
+            _ if left_ms == 0 => (was != 0).then_some(Quiet::End { was }),
+            _ if begin => Some(Quiet::Begin { left_ms, was }),
+            // Paused: the quiet keeps its end; Resume moves it.
+            Some((c, _)) if c.paused || was == 0 => None,
+            _ => Some(Quiet::Move { left_ms, was }),
+        }
+    }
+    pub(crate) fn quiet_is(&mut self, end: i64, now: u64) {
+        self.quiet_end = end;
+        self.write_timer(now);
+    }
+    pub(crate) fn in_session(&self) -> bool {
+        self.session
+    }
+    /// A session that was running (`was`) is over and its quiet is still to be turned off.
+    pub(crate) fn quiet_ended(&self, was: bool) -> bool {
+        was && !self.session && self.quiet_end != 0
+    }
+    fn write_timer(&self, now: u64) {
         let Some(path) = &self.timer_path else { return };
         let record = self.timer.as_ref().and_then(|(clock, total)| {
             let left = total.saturating_sub(clock.elapsed(now));
@@ -790,7 +943,11 @@ impl Deck {
             } else {
                 glass_sys::live::filetime_now() / 10000 + left as i64
             };
-            Some(format!("{total} {until}"))
+            Some(if self.session {
+                format!("{total} {until} focus {}", self.quiet_end)
+            } else {
+                format!("{total} {until}")
+            })
         });
         let Some(record) = record else {
             let _ = std::fs::remove_file(path);
@@ -806,7 +963,10 @@ impl Deck {
             let _ = std::fs::remove_file(temp);
         }
     }
+    // shortcut: one timer slot, so a focus session replaces a running timer and the other way
+    // round; add a second slot if the owner wants both.
     pub fn start_timer(&mut self, seconds: u32, now: u64) {
+        self.session = false;
         self.timer = Some((Clock::new(now), u64::from(seconds) * 1000));
         self.save_timer(now);
         self.rang = false;
@@ -828,6 +988,19 @@ impl Deck {
                 }
                 self.news(Stopwatch, now);
             }
+            R::Focus(seconds) => {
+                self.start_timer(seconds, now);
+                (self.session, self.quiet_due) = (true, Some(true));
+                self.write_timer(now);
+                self.news(Timer, now);
+            }
+            R::EyeBreak => self.tell(
+                "Look far away for 20 s".into(),
+                '\u{e7b3}',
+                0x64d2ff,
+                EYES_MS,
+                now,
+            ),
             R::Confirm(mut c) => {
                 if let Some((old, until)) = self.confirm.take()
                     && now < until
@@ -893,24 +1066,111 @@ impl Deck {
     pub fn shelve(&mut self, files: Vec<std::path::PathBuf>, now: u64) {
         self.shelf.retain(|f| now < f.1.saturating_add(SHELF_MS));
         for file in files.into_iter().filter(|f| f.is_absolute()).take(256) {
+            // Asked once here: a sleeping network drive must not stall every redraw.
+            // shortcut: a file deleted elsewhere is no longer greyed out; re-check off-thread
+            // if that matters.
+            let folder = file.is_dir();
             match self
                 .shelf
                 .iter_mut()
                 .find(|f| f.0.as_os_str().eq_ignore_ascii_case(file.as_os_str()))
             {
-                Some(f) => f.1 = now,
-                None => self.shelf.push((file, now)),
+                Some(f) => (f.1, f.2) = (now, folder),
+                None => {
+                    self.shelf.push((file, now, folder, self.shelf_rows_made));
+                    self.shelf_rows_made += 1;
+                }
             }
         }
         self.news(Shelf, now);
     }
+    /// Files are held over the bar, or no longer. True when that changed.
+    pub(crate) fn hold_files(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.holding, on) != on
+    }
+    /// The file tools have something new. Call it only while the island can be seen: a result
+    /// then stays [`JOB_MS`] from its first look, and its files go on top of the shelf once.
+    pub(crate) fn job(&mut self, view: Option<View>, options: &Options, now: u64) {
+        let Some(view) = view else {
+            self.job = None;
+            return;
+        };
+        let known = self.job.as_ref().filter(|(old, _)| old.id == view.id);
+        let ended = view.end.is_some();
+        let until = known.map_or(0, |k| k.1);
+        let first = ended && until == 0;
+        if known.is_none() || first {
+            self.news(Job, now);
+        }
+        if first && !view.made.is_empty() && options.enabled(Shelf) {
+            let mine = std::mem::take(&mut self.shelf);
+            self.shelve(view.made.clone(), now);
+            let new = |f: &std::path::Path| self.shelf.iter().any(|s| s.0 == f);
+            let rest: Vec<_> = mine.into_iter().filter(|f| !new(&f.0)).collect();
+            self.shelf.extend(rest);
+            self.news(Job, now);
+        }
+        let until = if first {
+            now.saturating_add(JOB_MS)
+        } else {
+            until
+        };
+        self.job = Some((view, until));
+    }
+    /// The result has been seen long enough: true once, then the caller clears it.
+    pub(crate) fn job_over(&mut self, now: u64) -> bool {
+        self.job
+            .take_if(|(_, until)| *until != 0 && now >= *until)
+            .is_some()
+    }
+    pub(crate) fn job_now(&self) -> Option<&View> {
+        self.job.as_ref().map(|j| &j.0)
+    }
+    /// A new reading of the laptop's sockets. `quiet`: after a game, a sleep or a dark screen it
+    /// is only remembered, never shown.
+    pub(crate) fn ports(&mut self, seen: Ports, quiet: bool, now: u64) {
+        if quiet {
+            self.plugs.rebase(seen);
+        } else if let Some(plug) = self.plugs.update(now, seen) {
+            self.port = Some((plug, now.saturating_add(PORT_MS)));
+            self.news(Port, now);
+            if self.charger_side(now) {
+                // Said once: neither comes back when the side view goes.
+                self.charging_until = 0;
+                self.toast
+                    .take_if(|(change, ..)| matches!(change, Change::Plugged(..)));
+            }
+        }
+    }
+    /// When the sockets must be read once more.
+    pub(crate) fn ports_retry(&self) -> Option<u64> {
+        self.plugs.retry_at()
+    }
+    /// The side view says it already: no "Charging" or "Plugged in" beside it.
+    fn charger_shows(&self, options: &Options, now: u64) -> bool {
+        options.enabled(Port) && self.charger_side(now)
+    }
+    fn charger_side(&self, now: u64) -> bool {
+        self.port
+            .is_some_and(|(plug, until)| now < until && matches!(plug, Plug::Barrel | Plug::UsbC))
+    }
     /// The shelf now, oldest first.
     pub fn shelf(&self, now: u64) -> Vec<&std::path::Path> {
+        self.shelf_rows(now).into_iter().map(|f| f.0).collect()
+    }
+    /// [`Self::shelf`] with "is a folder" and the row's number, for the card.
+    pub(crate) fn shelf_rows(&self, now: u64) -> Vec<(&std::path::Path, bool, usize)> {
         self.shelf
             .iter()
             .filter(|f| now < f.1.saturating_add(SHELF_MS))
-            .map(|f| f.0.as_path())
+            .map(|f| (f.0.as_path(), f.2, f.3))
             .collect()
+    }
+    /// The row of [`Self::shelf`] a card id names; `part` is SHELF_ROW, SHELF_X or SHELF_MORE.
+    pub(crate) fn shelf_index(&self, id: usize, part: usize, now: u64) -> Option<usize> {
+        let at = id.checked_sub(part)?;
+        let mut rows = self.shelf_rows(now).into_iter();
+        rows.position(|r| r.2 * crate::draw::SHELF_STEP == at)
     }
     /// Take row `index` of [`Self::shelf`] off it (x, or dragged out somewhere); all with None.
     /// Returns whether the shelf still holds anything.
@@ -922,6 +1182,12 @@ impl Deck {
             None => {}
         }
         !self.shelf(now).is_empty()
+    }
+    /// Files that no longer exist leave the shelf. True when one did.
+    pub(crate) fn drop_missing(&mut self, gone: &[std::path::PathBuf]) -> bool {
+        let n = self.shelf.len();
+        self.shelf.retain(|f| !gone.contains(&f.0));
+        n != self.shelf.len()
     }
     /// A click on the confirmation: what Undo puts back (and when that trash action began).
     pub(crate) fn expire_confirmation(&mut self, now: u64) -> bool {
@@ -959,19 +1225,125 @@ impl Deck {
         self.focus_until = now.saturating_add(2000);
         self.news(Focus, now);
     }
+    /// Each finished lap's own length in ms, oldest first (V1 LapWatch.Laps).
+    pub(crate) fn laps(&self) -> Vec<u64> {
+        let mut last = 0;
+        self.laps
+            .iter()
+            .map(|&at| at - std::mem::replace(&mut last, at))
+            .collect()
+    }
     pub fn start_stopwatch(&mut self, now: u64) {
+        self.laps.clear();
         self.watch = Some(Clock::new(now))
     }
     pub fn add_minute(&mut self, now: u64) {
+        self.add_minutes(1, now)
+    }
+    fn add_minutes(&mut self, minutes: u64, now: u64) {
         if let Some((clock, total)) = &mut self.timer {
             *total = (*total)
                 .max(clock.elapsed(now))
                 .saturating_div(1000)
-                .saturating_add(60)
+                .saturating_add(60 * minutes)
                 .saturating_mul(1000);
             self.rang = false;
             self.save_timer(now);
         }
+    }
+    /// A button of the timer or stopwatch card; false: the card closes.
+    pub(crate) fn clock_press(&mut self, kind: Kind, button: usize, now: u64) -> bool {
+        if kind == Stopwatch {
+            match (button, &mut self.watch) {
+                (0, Some(c)) => c.toggle(now),
+                (1, Some(c)) => {
+                    let at = c.elapsed(now);
+                    self.laps.push(at);
+                }
+                (2, _) => {
+                    self.watch = None;
+                    self.laps.clear();
+                    return false;
+                }
+                _ => {}
+            }
+            return self.watch.is_some();
+        }
+        match button {
+            0 => {
+                if let Some((clock, _)) = &mut self.timer {
+                    clock.toggle(now);
+                    self.save_timer(now);
+                }
+            }
+            1 => self.add_minutes(1, now),
+            2 => self.add_minutes(5, now),
+            3 => {
+                self.timer = None;
+                self.save_timer(now);
+                return false;
+            }
+            _ => {}
+        }
+        self.timer.is_some()
+    }
+    /// What the timer's or stopwatch's card shows: the time, whether it is paused, and the
+    /// timer's share left. None: nothing of ours to control (gone, or Windows Clock's timer).
+    pub(crate) fn clock_face(&self, kind: Kind, now: u64) -> Option<(String, bool, Option<f32>)> {
+        match kind {
+            Timer if !self.windows_timer(now) => {
+                let (c, total) = self.timer.as_ref()?;
+                let left = total.saturating_sub(c.elapsed(now));
+                Some((
+                    clock(left.div_ceil(1000)),
+                    c.paused,
+                    Some(left as f32 / (*total).max(1) as f32),
+                ))
+            }
+            Recording => {
+                let since = self.live.recording?;
+                Some((clock(since.elapsed().as_secs()), false, None))
+            }
+            Stopwatch => {
+                let c = self.watch.as_ref()?;
+                Some((clock(c.elapsed(now) / 1000), c.paused, None))
+            }
+            _ => None,
+        }
+    }
+    /// What a click on the download pill opens.
+    pub(super) fn download_target(&self, shown: &str) -> Option<crate::Outside> {
+        use crate::Outside;
+        if let Some(path) = self.completed_download(shown) {
+            return Some(Outside::Reveal(path.into()));
+        }
+        if self
+            .live
+            .downloads
+            .first()
+            .is_some_and(|d| d.key.starts_with("steam:"))
+        {
+            return Some(Outside::Steam);
+        }
+        if self
+            .live
+            .downloads
+            .first()
+            .is_some_and(|d| d.key.starts_with("epic:"))
+        {
+            return Some(Outside::Epic);
+        }
+        // A browser's running download is its part file; Steam's has no path to show.
+        let mut files = self
+            .live
+            .downloads
+            .iter()
+            .filter(|d| !d.finished && std::path::Path::new(&d.key).is_absolute());
+        let file = files.next()?;
+        Some(match files.next() {
+            None => Outside::Reveal(file.key.clone().into()),
+            Some(_) => Outside::Downloads,
+        })
     }
     pub fn news(&mut self, kind: Kind, now: u64) {
         if matches!(kind, Toast | Idle) {
@@ -1040,6 +1412,8 @@ impl Deck {
             (Copied, copied),
             (Rain, rain),
         ];
+        let net = new.internet.filter(|&n| old.internet != Some(n));
+        let joined = new.connected > old.connected;
         // (Listed most important first; the last news takes the front.)
         for (kind, yes) in news.into_iter().rev() {
             if yes {
@@ -1049,9 +1423,57 @@ impl Deck {
                 self.news(kind, now)
             }
         }
+        if let Some((_, online)) = net {
+            let (line, glyph, rgb) = if online {
+                ("Back online", '\u{e701}', 0x30d158)
+            } else {
+                ("No internet", '\u{eb5e}', 0xff9f0a)
+            };
+            self.tell(line.into(), glyph, rgb, NET_MS, now);
+        }
+        if joined {
+            self.light(0xff0a84ff, now);
+        }
     }
-    /// Upcoming meetings: (start on this deck's clock, title).
-    pub fn meetings(&mut self, mut list: Vec<(u64, String)>) {
+    /// What a shut down would cut off now, for the question before it ("2 downloads · call").
+    /// Words and counts only; empty when nothing is known.
+    // shortcut: browsers and Steam, Explorer's copies and ShareX only; add a source to
+    // glass-sys `live` when the owner misses one.
+    pub fn cut_off(&self) -> String {
+        let s = &self.live;
+        let many = |n: usize, one: &str, more: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {more}")),
+        };
+        let downloads = s.downloads.iter().filter(|d| !d.finished).count();
+        let copies = s.copy.as_ref().map_or(0, |c| c.jobs.max(1) as usize);
+        [
+            many(downloads, "download", "downloads"),
+            s.call.is_some().then(|| "call".into()),
+            many(copies, "file copy", "file copies"),
+            s.recording.is_some().then(|| "recording".into()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+    /// The call link of the meeting on the pill now, whatever the pill says about it.
+    pub(super) fn meeting_link(&self, now: u64) -> Option<&str> {
+        let (at, _) = self.meeting(now)?;
+        let shown = self.meetings.iter().find(|m| m.0 == at)?;
+        shown.2.as_deref()
+    }
+    /// The finished file a drag of this pill carries, once it went far enough (V1: 5 px).
+    pub(super) fn drag_file(&self, item: &Item, dx: i32, dy: i32) -> Option<std::path::PathBuf> {
+        if item.kind != Download || dx.abs().max(dy.abs()) < 5 {
+            return None;
+        }
+        self.completed_download(&item.label).map(Into::into)
+    }
+    /// Upcoming meetings.
+    pub fn meetings(&mut self, mut list: Vec<Meeting>) {
         list.sort_by_key(|m| m.0);
         self.meetings = list;
     }
@@ -1062,8 +1484,8 @@ impl Deck {
         }
         self.meetings
             .iter()
-            .find(|(at, _)| now < at.saturating_add(4000) && at.saturating_sub(now) <= 600000)
-            .map(|(at, t)| (*at, t.as_str()))
+            .find(|(at, ..)| now < at.saturating_add(4000) && at.saturating_sub(now) <= 600000)
+            .map(|(at, t, _)| (*at, t.as_str()))
     }
     pub fn rotate(&mut self, items: &[Item], delta: i16) {
         if items.len() < 2 || delta == 0 {
@@ -1104,16 +1526,67 @@ impl Deck {
                 }
             }
             Focus => self.focus_until = 0,
+            Notice => self.notice = None,
             _ => {}
         }
+    }
+    /// Alive 2: the colour the island's rim lights in, and which lighting this is.
+    pub fn rim(&self, now: u64) -> Option<(u32, u32)> {
+        self.edge.filter(|e| now < e.1).map(|e| (e.0, e.2))
+    }
+    fn light(&mut self, color: u32, now: u64) {
+        let seq = self.edge.map_or(1, |e| e.2.wrapping_add(1));
+        self.edge = Some((color, now.saturating_add(RIM_MS), seq));
+    }
+    fn tell(&mut self, line: String, glyph: char, rgb: u32, ms: u64, now: u64) {
+        let until = now.saturating_add(ms);
+        self.notice = Some((line, glyph, rgb, until));
+        self.since[Notice as usize] = now;
+        self.moment = Some((Notice, until));
+    }
+    /// Alive 12: the day's first unlock. No meeting title, place or song is in the line.
+    pub fn greet(&mut self, d: &Data, minute: u64, now: u64) {
+        let midnight = (24 * 60u64).saturating_sub(minute) * 60_000;
+        let mut today = self
+            .meetings
+            .iter()
+            .filter(|m| m.0 >= now && m.0 - now < midnight)
+            .map(|m| minute + (m.0 - now).div_ceil(60_000));
+        let hello = match minute / 60 {
+            ..12 => "Good morning",
+            12..18 => "Good afternoon",
+            _ => "Good evening",
+        };
+        let mut line = match today.next() {
+            None => format!("{hello} · no meetings"),
+            Some(at) => {
+                let time = format!("{:02}:{:02}", at / 60, at % 60);
+                match today.count() {
+                    0 => format!("{hello} · meeting at {time}"),
+                    n => format!("{hello} · {} meetings from {time}", n + 1),
+                }
+            }
+        };
+        if let Some((_, minutes)) = self.live.weather.and_then(|w| w.rain) {
+            line += &format!(" · rain in {minutes} min");
+        }
+        if let Some(percent) = d.battery {
+            line += &format!(" · {percent}%");
+        }
+        self.tell(line, '\u{e706}', 0x8e8e93, GREET_MS, now);
     }
     pub fn quiet(&mut self) {
         self.toast = None;
         self.charging_until = 0;
         self.moment = None;
+        self.notice = None;
+        self.edge = None;
+        self.port = None;
     }
     pub fn toast(&self, options: &Options, now: u64) -> Option<Item> {
-        self.shown_change(options, now).map(toast_item)
+        self.shown_change(options, now)
+            .filter(|c| !matches!(c, Change::Plugged(..)) || !self.charger_shows(options, now))
+            .map(toast_item)
     }
     fn shown_change(&self, options: &Options, now: u64) -> Option<Change> {
         let (change, until, osd) = self.toast?;
@@ -1134,6 +1607,13 @@ impl Deck {
         {
             self.toast = Some((change, now.saturating_add(1500), current.ghelper_running))
         }
+        // (The first real reading is not a change.)
+        if previous.battery.is_some() && current.battery.is_some() && previous.ac != current.ac {
+            self.light(if current.ac { 0xff30d158 } else { 0xffff9f0a }, now);
+        }
+        if previous.mode.is_some() && current.mode.is_some() && previous.mode != current.mode {
+            self.light(0xff64d2ff, now);
+        }
         if current.playing
             && !current.title.is_empty()
             && (!previous.playing
@@ -1150,7 +1630,8 @@ impl Deck {
         {
             self.news(Battery, now);
         }
-        if current.charging && !previous.charging {
+        // (Windows can say "charging" a while after the plug.)
+        if current.charging && !previous.charging && !self.charger_side(now) {
             self.news(Charging, now);
             self.charging_until = now.saturating_add(4000);
         }
@@ -1201,6 +1682,13 @@ impl Deck {
             self.played.as_ref().map(|p| p.2),
             self.confirm.as_ref().map(|c| c.1),
             self.rain.as_ref().map(|r| r.1),
+            self.notice.as_ref().map(|n| n.3),
+            self.port.map(|p| p.1),
+            self.ports_retry(),
+            self.job.as_ref().map(|j| j.1),
+            // Once the press is painted: the settings files can keep the caller waiting.
+            self.quiet_due.map(|_| now.saturating_add(1)),
+            self.edge.map(|e| e.1),
             self.live
                 .recording
                 .map(|since| now.saturating_add(1000 - since.elapsed().as_millis() as u64 % 1000)),
@@ -1223,8 +1711,16 @@ impl Deck {
             .copied()
             .filter(|&k| {
                 options.enabled(k)
+                    // Others see the screen: no copied text and no file names.
+                    && !(data.presenting
+                        && matches!(k, Copied | Shelf | Download)
+                        && !(k == Shelf && self.holding))
                     && !(k == Charging
-                        && matches!(self.shown_change(options, now), Some(Change::Plugged(..))))
+                        && (self.charger_shows(options, now)
+                            || matches!(
+                                self.shown_change(options, now),
+                                Some(Change::Plugged(..))
+                            )))
             })
             .filter_map(|k| self.item(k, data, now))
             .collect();
@@ -1233,8 +1729,15 @@ impl Deck {
             .map(|(clock, total)| total.saturating_sub(clock.elapsed(now)));
         let moment = self
             .moment
-            .filter(|(k, until)| now < *until && (*k != Music || data.playing))
-            .map(|(k, _)| k);
+            // A new song does not cover the job: its pill is the only Cancel.
+            .filter(|(k, until)| {
+                now < *until && (*k != Music || data.playing && self.job.is_none())
+            })
+            // The charger's side view stands for "Charging".
+            .map(|(k, _)| match k {
+                Charging if self.charger_shows(options, now) => Port,
+                k => k,
+            });
         items.sort_by_key(|item| {
             let k = item.kind;
             let rank = if k == Music && !data.playing {
@@ -1265,17 +1768,30 @@ impl Deck {
         }
         let urgent = left.is_some_and(|t| t > 0 && t <= 10000)
             && items.iter().any(|item| item.kind == Timer && !item.paused);
-        let front = if urgent { Some(Timer) } else { moment };
+        let front = if self.holding && options.enabled(Shelf) {
+            Some(Shelf)
+        } else if urgent {
+            Some(Timer)
+        } else {
+            moment
+        };
         if let Some(i) = items.iter().position(|item| Some(item.kind) == front) {
             items[..=i].rotate_right(1)
         }
         if let Some(item) = items.iter_mut().find(|i| i.kind == Friday) {
             use crate::friday::Phase;
             match item.friday {
-                Some(Phase::Listening) if !options.friday.listen_words => {
+                // Others see the screen: not what she heard, says or was told to show.
+                Some(Phase::Hint) if data.presenting => item.label = "FRIDAY".into(),
+                Some(Phase::Thinking | Phase::Ask | Phase::Down) if data.presenting => {
+                    if let Some(f) = &self.friday {
+                        item.label = f.plain()
+                    }
+                }
+                Some(Phase::Listening) if data.presenting || !options.friday.listen_words => {
                     item.label = "Listening…".into()
                 }
-                Some(Phase::Speaking) if options.friday.captions => {
+                Some(Phase::Speaking) if options.friday.captions && !data.presenting => {
                     if let Some(reply) = self
                         .friday
                         .as_ref()
@@ -1290,13 +1806,13 @@ impl Deck {
             }
         }
         if items.is_empty() && options.idle != IdleLook::Hide {
-            let date = if self.fixtures.is_empty() {
+            let (date, hour) = if self.fixtures.is_empty() {
                 let t = glass_sys::preview::time();
-                [t.wDayOfWeek, t.wDay, t.wMonth]
+                ([t.wDayOfWeek, t.wDay, t.wMonth], t.wHour)
             } else {
-                [0, 20, 12]
+                ([0, 20, 12], 12)
             };
-            items.extend(idle_item(options.idle, self.live.weather, date));
+            items.extend(idle_item(options.idle, self.live.weather, date, hour));
         }
         if options.privacy
             && let Some(front) = items.first_mut()
@@ -1353,9 +1869,21 @@ impl Deck {
                 let left = total.saturating_sub(clock.elapsed(now));
                 let secs = left.div_ceil(1000);
                 let t = left.min(60000) as u32;
-                let color = 0xff0000 | ((69 + 90 * t / 60000) << 8) | (58 - 48 * t / 60000);
+                let session = self.session && !self.windows_timer(now);
+                let color = if session {
+                    0x5e5ce6
+                } else {
+                    0xff0000 | ((69 + 90 * t / 60000) << 8) | (58 - 48 * t / 60000)
+                };
                 let text = if left == 0 {
-                    "Timer done".into()
+                    if session {
+                        "Take a break"
+                    } else {
+                        "Timer done"
+                    }
+                    .into()
+                } else if session && secs > 10 {
+                    format!("Focus · {}", clock_text(clock, secs))
                 } else {
                     clock_text(clock, secs)
                 };
@@ -1424,33 +1952,44 @@ impl Deck {
                     return None;
                 }
                 let left = at.saturating_sub(now);
-                let title = if title.is_empty() {
+                let title = if title.is_empty() || d.presenting {
                     "Meeting".into()
                 } else {
                     glass_sys::live::short(title, 16)
                 };
-                let label = if left == 0 {
-                    format!("{title} · Now")
+                let when = if left == 0 {
+                    "Now".into()
                 } else {
-                    format!("{title} · in {} min", left.div_ceil(60000))
+                    format!("in {} min", left.div_ceil(60000))
+                };
+                // The title gives way, so the warning fits.
+                // shortcut: fixed 30 %, add a setting if the owner asks.
+                let low = d.battery.filter(|&v| v <= 30 && !d.ac && !d.charging);
+                let (label, color) = match low {
+                    Some(pct) => (format!("{when} · {pct}% · plug in"), 0xffd60a),
+                    None => (format!("{title} · {when}"), 0xff375f),
                 };
                 Item::new(
                     Calendar,
                     label,
                     '\u{e787}',
-                    0xff375f,
+                    color,
                     Some(left.min(600000) as f32 / 600000.),
                 )
             }
             Call if fixture || self.live.call.is_some() => {
-                let (app, muted) = self
-                    .live
-                    .call
-                    .as_ref()
-                    .filter(|_| !fixture)
-                    .map_or(("Call".into(), false), |c| {
-                        (glass_sys::live::short(&c.app, 14), c.muted)
-                    });
+                let (app, muted) = self.live.call.as_ref().filter(|_| !fixture).map_or(
+                    ("Call".into(), false),
+                    |c| {
+                        // (A browser call's name can be the tab's title.)
+                        let app = if d.presenting {
+                            "Call".into()
+                        } else {
+                            glass_sys::live::short(&c.app, 14)
+                        };
+                        (app, c.muted)
+                    },
+                );
                 let time = clock(self.call_ms(now) / 1000);
                 Item::new(
                     Call,
@@ -1547,6 +2086,9 @@ impl Deck {
                     None,
                 )
             }
+            Shelf if self.holding => {
+                Item::new(Shelf, "Drop to keep here", '\u{e8b7}', 0x7d7aff, None)
+            }
             Shelf => {
                 let n = if fixture { 3 } else { self.shelf(now).len() };
                 if n == 0 {
@@ -1640,6 +2182,38 @@ impl Deck {
                 0x40c8e0,
                 None,
             ),
+            Notice => {
+                let (line, glyph, rgb, until) = self.notice.as_ref()?;
+                if now >= *until {
+                    return None;
+                }
+                Item::new(Notice, line.clone(), *glyph, *rgb, None)
+            }
+            Port => {
+                let (plug, until) = self.port?;
+                if now >= until {
+                    return None;
+                }
+                let mut item = Item::new(Port, plug.title(), '\u{e83e}', 0x30d158, None);
+                item.socket = plug.socket();
+                item
+            }
+            Job if fixture => Item::new(
+                Job,
+                "Making it smaller · 2 of 5",
+                WORKING,
+                0x0a84ff,
+                Some(0.4),
+            ),
+            Job => {
+                let (view, _) = self.job.as_ref()?;
+                let (glyph, rgb, progress) = match view.end {
+                    None => (WORKING, 0x0a84ff, view.fraction()),
+                    Some(_) if view.ready() => ('\u{e73e}', 0x30d158, Some(1.)),
+                    Some(_) => ('\u{e7ba}', 0xff9f0a, None),
+                };
+                Item::new(Job, view.line(), glyph, rgb, progress)
+            }
             Rain => {
                 let (text, until) = self.rain.as_ref()?;
                 if now >= *until {
@@ -1750,6 +2324,136 @@ fn clock_text(c: &Clock, seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::job;
+    use glass_sys::file_tools::Why;
+    fn kinds(deck: &Deck, o: &Options, d: &Data, now: u64) -> Vec<Kind> {
+        deck.ordered(o, d, now).iter().map(|i| i.kind).collect()
+    }
+    #[test]
+    fn a_file_job_stands_before_music_and_its_files_go_on_top_once() {
+        let o = Options::default();
+        let song = |title: &str| Data {
+            title: title.into(),
+            playing: true,
+            ..Default::default()
+        };
+        let (quiet, d) = (Data::default(), song("One"));
+        let mut deck = Deck::default();
+        deck.shelve(vec![r"C:\old.jpg".into(), r"C:\new.jpg".into()], 0);
+        deck.update(&quiet, &d, 1000);
+        deck.job(Some(job(1, None)), &o, 2000);
+        // Also after its own moment, and when the song changes meanwhile.
+        for now in [2000, 7000] {
+            assert_eq!(kinds(&deck, &o, &d, now)[..2], [Job, Music], "{now}");
+        }
+        deck.update(&d, &song("Two"), 7000);
+        assert_eq!(kinds(&deck, &o, &song("Two"), 7001)[0], Job);
+        let item = &deck.ordered(&o, &d, 7001)[0];
+        assert_eq!(
+            (item.label.as_str(), item.progress),
+            ("Making smaller · 3 of 5", Some(0.4))
+        );
+        // Others see the screen: the pill stays, the shelf goes.
+        let shared = Data {
+            presenting: true,
+            ..d.clone()
+        };
+        assert_eq!(kinds(&deck, &o, &shared, 7001), [Job, Music]);
+        // It ends: 8 s from its first look, its file first, once.
+        let mut done = job(1, Some(Ok(())));
+        done.made = vec![r"C:\new.jpg".into(), r"C:\made.jpg".into()];
+        deck.job(Some(done.clone()), &o, 60_000);
+        let shelf = |deck: &Deck| -> Vec<String> {
+            let files = deck.shelf(60_000).into_iter();
+            files.map(|f| f.display().to_string()).collect()
+        };
+        assert_eq!(shelf(&deck), [r"C:\new.jpg", r"C:\made.jpg", r"C:\old.jpg"]);
+        assert_eq!(deck.next(60_000 + 4000), Some(68_000));
+        deck.unshelve(Some(1), 60_000);
+        deck.job(Some(done.clone()), &o, 61_000);
+        assert_eq!(
+            shelf(&deck),
+            [r"C:\new.jpg", r"C:\old.jpg"],
+            "never put back"
+        );
+        assert!(!deck.job_over(67_999) && deck.job_over(68_000) && !deck.job_over(68_001));
+        assert!(deck.job_now().is_none());
+        // A failed one is told too; with no shelf nothing is put there.
+        let no_shelf = Options::from_values(&[("live_shelf".into(), "0".into())].into());
+        deck.job(Some(job(2, Some(Err(Why::Gone)))), &no_shelf, 70_000);
+        assert_eq!(kinds(&deck, &no_shelf, &d, 70_001)[0], Job);
+        (done.id, done.made) = (3, vec![r"C:\third.jpg".into()]);
+        deck.job(Some(done), &no_shelf, 71_000);
+        assert_eq!(shelf(&deck).len(), 2);
+    }
+    #[test]
+    fn a_plug_shows_for_two_seconds_in_place_of_the_charging_pill() {
+        let o = Options::default();
+        let read = |ac, usb_c, jack| Ports {
+            ac: Some(ac),
+            usb_c,
+            jack: Some(jack),
+            hdmi: Some(0),
+        };
+        let away = Data {
+            battery: Some(60),
+            title: "Song".into(),
+            playing: true,
+            ..Default::default()
+        };
+        let plugged = Data {
+            ac: true,
+            charging: true,
+            toast: Some(Change::Plugged(true, Some(60))),
+            ..away.clone()
+        };
+        let mut deck = Deck::default();
+        // The first reading is no news.
+        deck.ports(read(false, None, false), false, 0);
+        assert_eq!(kinds(&deck, &o, &away, 0), [Music]);
+        deck.update(&away, &plugged, 1000);
+        assert!(deck.toast(&o, 1000).is_some());
+        // The kind is not known yet: asked once more, 2 s later.
+        deck.ports(read(true, None, false), false, 1000);
+        assert_eq!(deck.ports_retry(), Some(3000));
+        deck.ports(read(true, Some(false), false), false, 1100);
+        let front = deck.ordered(&o, &plugged, 1100).remove(0);
+        assert_eq!((front.kind, front.socket), (Port, Some(0)));
+        assert!(!kinds(&deck, &o, &plugged, 1100).contains(&Charging));
+        assert!(deck.toast(&o, 1100).is_none());
+        // (Its light goes first.)
+        assert_eq!(deck.next(2600), Some(3100));
+        // Neither the "Charging" pill nor the toast comes back after it.
+        assert_eq!(kinds(&deck, &o, &plugged, 3100), [Music]);
+        assert!(deck.toast.is_none());
+        // Headphones hide nothing.
+        deck.charging_until = 5000;
+        deck.ports(read(true, Some(false), true), false, 3200);
+        assert_eq!(kinds(&deck, &o, &plugged, 3200)[..2], [Port, Music]);
+        assert!(kinds(&deck, &o, &plugged, 3200).contains(&Charging));
+        deck.quiet();
+        assert!(!kinds(&deck, &o, &plugged, 3201).contains(&Port));
+        // Changed during a game: only remembered.
+        deck.ports(read(true, Some(false), false), true, 9000);
+        deck.ports(read(true, Some(false), false), false, 9001);
+        assert!(!kinds(&deck, &o, &plugged, 9001).contains(&Port));
+        // Switched off: the usual pill and toast are back.
+        let off = Options::from_values(&[("live_port".into(), "0".into())].into());
+        deck.ports(read(false, None, false), false, 10_000);
+        deck.update(&plugged, &away, 10_000);
+        deck.update(&away, &plugged, 12_000);
+        assert!(deck.toast(&off, 12_000).is_some());
+        assert!(kinds(&deck, &off, &plugged, 13_600).contains(&Charging));
+        deck.ports(read(true, Some(true), false), false, 12_000);
+        assert!(deck.toast(&o, 12_100).is_none());
+        // Windows says "charging" only after the plug: the side view has said it.
+        let waiting = Data {
+            charging: false,
+            ..plugged.clone()
+        };
+        deck.update(&waiting, &plugged, 13_000);
+        assert_eq!(kinds(&deck, &o, &plugged, 14_100), [Music]);
+    }
     #[test]
     #[ignore = "needs the running Windows Clock timer deadline in FILETIME ticks"]
     fn real_clock_island_selection() {
@@ -1873,6 +2577,23 @@ mod tests {
         assert!(!d.timer_rang(61001));
     }
     #[test]
+    fn mono_items_are_neutral_but_warnings_and_recording_keep_theirs() {
+        use glass_sys::tint;
+        tint::force_switches(Some(tint::MONO));
+        let item = |kind, rgb| Item::new(kind, "x", 'x', rgb, None).color;
+        assert_eq!(item(Kind::Download, 0x0a84ff), 0xff8e8e93);
+        assert_eq!(item(Kind::Music, 0x30d158), 0xff8e8e93);
+        assert_eq!(item(Kind::Music, 0x123456), 0xff123456, "album accent");
+        assert_eq!(item(Kind::Recording, 0xff453a), 0xffff453a);
+        assert_eq!(item(Kind::Call, 0x30d158), 0xff30d158);
+        assert_eq!(item(Kind::Battery, 0xffd60a), 0xffffd60a);
+        assert_eq!(item(Kind::Earbuds, 0xffd60a), 0xffffd60a);
+        assert_eq!(item(Kind::Toast, 0xff9f0a), 0xffff9f0a);
+        tint::force_switches(None);
+        assert_eq!(item(Kind::Download, 0x0a84ff), 0xff0a84ff);
+    }
+
+    #[test]
     fn timer_pauses_adds_and_dismisses() {
         let mut deck = Deck::default();
         deck.start_timer(60, 100);
@@ -1891,6 +2612,273 @@ mod tests {
         assert_eq!(deck.next(150100), None);
         deck.tap(Timer, 150101);
         assert!(deck.item(Timer, &d, 150101).is_none());
+    }
+    #[test]
+    fn a_focus_session_asks_for_quiet_and_gives_it_back() {
+        use glass_sys::live::Request;
+        let d = Data::default();
+        let label = |deck: &Deck, now| deck.item(Timer, &d, now).map(|i| i.label);
+        let mut deck = Deck::default();
+        assert_eq!(deck.take_quiet(0), None);
+        deck.request(Request::Focus(1500), 0);
+        assert_eq!(label(&deck, 0).as_deref(), Some("Focus · 25:00"));
+        assert_eq!(deck.next(0), Some(1), "written after the pill is painted");
+        let begin = |left_ms, was| Some(Quiet::Begin { left_ms, was });
+        assert_eq!(deck.take_quiet(0), begin(1_500_000, 0));
+        deck.quiet_is(77, 0);
+        assert_eq!(deck.take_quiet(0), None, "once");
+        // Pause leaves the quiet alone; Resume and +1 move its end.
+        deck.clock_press(Timer, 0, 60_000);
+        assert_eq!(deck.take_quiet(60_000), None);
+        deck.clock_press(Timer, 0, 100_000);
+        let moved = |left_ms, was| Some(Quiet::Move { left_ms, was });
+        assert_eq!(deck.take_quiet(100_000), moved(1_440_000, 77));
+        deck.quiet_is(78, 100_000);
+        deck.add_minute(100_000);
+        assert_eq!(deck.take_quiet(100_000), moved(1_500_000, 78));
+        // A second session keeps hold of the first one's quiet.
+        deck.request(Request::Focus(60), 200_000);
+        assert_eq!(deck.take_quiet(200_000), begin(60_000, 78));
+        deck.quiet_is(79, 200_000);
+        assert_eq!(label(&deck, 251_000).as_deref(), Some("0:09"));
+        assert!(deck.timer_rang(260_000) && deck.in_session());
+        assert_eq!(deck.take_quiet(260_000), Some(Quiet::End { was: 79 }));
+        deck.quiet_is(0, 260_000);
+        assert_eq!(label(&deck, 260_000).as_deref(), Some("Take a break"));
+        deck.tap(Timer, 261_000);
+        assert!(!deck.in_session() && deck.take_quiet(261_000).is_none());
+        // Cancel, and a plain timer in its place, end it too.
+        for plain in [false, true] {
+            deck.request(Request::Focus(60), 300_000);
+            deck.take_quiet(300_000);
+            deck.quiet_is(80, 300_000);
+            if plain {
+                deck.request(Request::Timer(60), 301_000);
+                assert_eq!(label(&deck, 301_000).as_deref(), Some("1:00"));
+            } else {
+                deck.clock_press(Timer, 3, 301_000);
+            }
+            assert_eq!(deck.take_quiet(301_000), Some(Quiet::End { was: 80 }));
+            deck.quiet_is(0, 301_000);
+        }
+        // Quiet was on already (0): nothing of ours to move or end.
+        deck.request(Request::Focus(60), 400_000);
+        deck.take_quiet(400_000);
+        deck.quiet_is(0, 400_000);
+        deck.add_minute(400_000);
+        deck.clock_press(Timer, 3, 401_000);
+        assert_eq!(deck.take_quiet(401_000), None);
+    }
+    #[test]
+    fn a_stopped_session_is_known_before_its_quiet_is_written() {
+        use glass_sys::live::Request;
+        let mut deck = Deck::default();
+        deck.request(Request::Focus(1500), 0);
+        deck.take_quiet(0);
+        deck.quiet_is(77, 0);
+        assert!(!deck.quiet_ended(true), "still running");
+        deck.clock_press(Timer, 3, 20);
+        assert!(deck.quiet_ended(true) && !deck.quiet_ended(false));
+    }
+    #[test]
+    fn a_focus_session_survives_a_restart() {
+        use glass_sys::live::Request;
+        let path = std::env::temp_dir().join(format!(
+            "glass-focus-{}-{}",
+            std::process::id(),
+            glass_sys::live::filetime_now()
+        ));
+        let mut deck = Deck::default();
+        deck.resume_timer(path.clone(), 0);
+        deck.request(Request::Focus(86_400), 0);
+        let read = |path: &std::path::Path| {
+            let mut d = Deck::default();
+            d.resume_timer(path.into(), 0);
+            d
+        };
+        assert!(read(&path).in_session(), "before its quiet is written");
+        deck.take_quiet(0);
+        deck.quiet_is(639_021_312_000_000_000, 0);
+        let mut again = read(&path);
+        assert!(again.in_session() && again.take_quiet(0).is_none());
+        again.clock_press(Timer, 3, 10);
+        let was = 639_021_312_000_000_000;
+        assert_eq!(again.take_quiet(10), Some(Quiet::End { was }));
+        assert!(!path.exists());
+        // An older file has no such word.
+        deck.start_timer(60, 0);
+        let plain = read(&path);
+        assert!(!plain.in_session() && plain.timer_end(0).is_some());
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn a_meeting_soon_on_a_low_battery_says_plug_in_and_keeps_its_link() {
+        let link = "https://teams.live.com/meet/1";
+        let mut deck = Deck::default();
+        deck.meetings(vec![(480_000, "Design".into(), Some(link.into()))]);
+        let data = |battery, ac| Data {
+            battery,
+            ac,
+            ..Default::default()
+        };
+        let shown = |d: &Data, now| deck.item(Calendar, d, now).map(|i| (i.label, i.color));
+        let low = data(Some(18), false);
+        assert_eq!(
+            shown(&low, 0),
+            Some(("in 8 min · 18% · plug in".into(), 0xffffd60a))
+        );
+        assert_eq!(
+            shown(&low, 480_000).map(|i| i.0).as_deref(),
+            Some("Now · 18% · plug in")
+        );
+        for d in [
+            data(Some(31), false),
+            data(Some(18), true),
+            data(None, false),
+        ] {
+            assert_eq!(
+                shown(&d, 0).map(|i| i.0).as_deref(),
+                Some("Design · in 8 min")
+            );
+        }
+        // The link follows the meeting, not the words on the pill.
+        assert_eq!(deck.meeting_link(0), Some(link));
+        assert_eq!(deck.meeting_link(480_000), Some(link));
+        assert_eq!(deck.meeting_link(484_000), None);
+        deck.meetings(vec![(480_000, "Design".into(), None)]);
+        assert_eq!(deck.meeting_link(0), None);
+    }
+    #[test]
+    fn a_shut_down_says_what_it_cuts_off() {
+        let load = |finished| glass_sys::live::Download {
+            key: "private-key".into(),
+            name: "private.pdf".into(),
+            source: "Browser",
+            done: 1,
+            total: 2,
+            speed: 0.,
+            finished,
+        };
+        let line = |s| {
+            let mut deck = Deck::default();
+            deck.live(s, 0);
+            deck.cut_off()
+        };
+        use glass_sys::live::{Copying, Snapshot};
+        assert_eq!(line(Snapshot::default()), "");
+        let one = |finished| Snapshot {
+            downloads: vec![load(finished)],
+            ..Default::default()
+        };
+        assert_eq!(line(one(true)), "", "already there");
+        assert_eq!(line(one(false)), "1 download");
+        assert_eq!(
+            line(Snapshot {
+                downloads: vec![load(false), load(true), load(false)],
+                call: Some(glass_sys::live::Call {
+                    app: "private".into(),
+                    since: std::time::Instant::now(),
+                    muted: false,
+                }),
+                copy: Some(Copying {
+                    jobs: 1,
+                    percent: None,
+                }),
+                recording: Some(std::time::Instant::now()),
+                ..Default::default()
+            }),
+            "2 downloads · call · 1 file copy · recording"
+        );
+    }
+    #[test]
+    fn presenting_keeps_names_off_the_island() {
+        let mut deck = Deck::fixture(&[Music, Copied, Shelf, Download, Charging], 0);
+        deck.meetings(vec![(480_000, "Private plan".into(), None)]);
+        let shown = |presenting| {
+            let d = Data {
+                presenting,
+                ..Data::fixture(true)
+            };
+            let mut all: Vec<_> = deck
+                .ordered(&Options::default(), &d, 0)
+                .into_iter()
+                .map(|i| (i.kind.name(), i.label))
+                .collect();
+            all.sort();
+            all
+        };
+        let kinds = |all: &[(&'static str, String)]| all.iter().map(|i| i.0).collect::<Vec<_>>();
+        let open = shown(false);
+        let shut = shown(true);
+        assert!(open.iter().any(|i| i.1.contains("Private")));
+        assert_eq!(kinds(&shut), ["calendar", "charging", "music"]);
+        assert_eq!(shut[0].1, "Meeting · in 8 min");
+        assert_eq!(kinds(&open).len(), kinds(&shut).len() + 3);
+    }
+    #[test]
+    fn presenting_keeps_the_call_and_friday_words_off_the_island() {
+        use crate::friday::Event;
+        let options = Options::from_values(&[("friday_captions".into(), "1".into())].into());
+        let shows = |deck: &Deck, presenting, words: &str| {
+            let d = Data {
+                presenting,
+                ..Data::default()
+            };
+            let items = deck.ordered(&options, &d, 10);
+            assert_eq!(items.len(), 1);
+            items[0].label.contains(words)
+        };
+        let mut call = Deck::default();
+        call.live(
+            glass_sys::live::Snapshot {
+                call: Some(glass_sys::live::Call {
+                    app: "Dr Smith".into(),
+                    since: std::time::Instant::now(),
+                    muted: false,
+                }),
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(shows(&call, false, "Dr Smith") && !shows(&call, true, "Dr Smith"));
+        assert!(shows(&call, true, "Call · "));
+        let mut deck = Deck::default();
+        deck.friday(Event::Hint("Dr Smith".into()), 0);
+        assert!(shows(&deck, false, "Dr Smith") && !shows(&deck, true, "Dr Smith"));
+        deck.friday(Event::Woke(1), 1);
+        deck.friday(Event::Heard(1, "Dr Smith".into()), 2);
+        assert!(shows(&deck, false, "Dr Smith") && !shows(&deck, true, "Dr Smith"));
+        deck.friday(Event::Reply(1, "Dr Smith".into()), 3);
+        deck.friday(Event::Speaking(1), 4);
+        assert!(shows(&deck, false, "Dr Smith") && !shows(&deck, true, "Dr Smith"));
+    }
+    #[test]
+    fn only_a_finished_download_can_be_dragged_out() {
+        let deck = |finished| {
+            let mut deck = Deck::default();
+            deck.live(
+                glass_sys::live::Snapshot {
+                    downloads: vec![glass_sys::live::Download {
+                        key: r"C:\x\essay.pdf".into(),
+                        name: "essay.pdf".into(),
+                        source: "Browser",
+                        done: 1,
+                        total: 1,
+                        speed: 0.,
+                        finished,
+                    }],
+                    ..Default::default()
+                },
+                0,
+            );
+            let item = deck.item(Download, &Data::default(), 0).expect("download");
+            (deck, item)
+        };
+        let (done, item) = deck(true);
+        assert_eq!(done.drag_file(&item, -6, 0), Some(r"C:\x\essay.pdf".into()));
+        assert_eq!(done.drag_file(&item, 4, -4), None);
+        let (running, item) = deck(false);
+        assert_eq!(running.drag_file(&item, 60, 0), None);
     }
     #[test]
     fn requests_start_timers_and_ring_once() {
@@ -1920,10 +2908,42 @@ mod tests {
         assert!(deck.item(Timer, &d, 6000).is_none());
         deck.request(Request::Stopwatch, 0);
         deck.tap(Stopwatch, 3000);
+        // An eye break: 20 s, over in one tap, and the running timer is untouched.
+        deck.request(Request::Timer(60), 8000);
+        deck.request(Request::EyeBreak, 8000);
+        let shows = |deck: &Deck, now| {
+            deck.ordered(&Options::default(), &Data::default(), now)
+                .iter()
+                .any(|i| i.kind == Notice)
+        };
+        assert!(shows(&deck, 27_999) && !shows(&deck, 28_000));
+        assert_eq!(deck.timer_end(8000), Some(68_000));
+        deck.request(Request::EyeBreak, 8000);
+        deck.tap(Notice, 8001);
+        assert!(!shows(&deck, 8001));
         deck.request(Request::Stopwatch, 9000);
         assert_eq!(deck.item(Stopwatch, &d, 10000).expect("lap").label, "0:04");
         deck.context(Stopwatch, 10000);
         assert!(deck.item(Stopwatch, &d, 10000).is_none());
+    }
+    #[test]
+    fn the_shelf_card_never_asks_the_disk_again() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("glass-shelf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let mut deck = Deck::default();
+        deck.shelve(vec![dir.clone()], 0);
+        std::fs::remove_dir(&dir)?;
+        assert_eq!(deck.shelf_rows(1), [(dir.as_path(), true, 0)]);
+        Ok(())
+    }
+    #[test]
+    fn a_missing_file_leaves_the_shelf() {
+        let mut deck = Deck::default();
+        deck.shelve(vec![r"C:\a.txt".into(), r"C:\b.txt".into()], 0);
+        assert!(!deck.drop_missing(&[r"C:\c.txt".into()]));
+        assert!(deck.drop_missing(&[r"C:\a.txt".into()]));
+        let pill = deck.item(Shelf, &Data::default(), 0).expect("pill");
+        assert_eq!(pill.label, "1 file");
     }
     #[test]
     fn shelf_keeps_dropped_files_for_a_day() {
@@ -1951,6 +2971,34 @@ mod tests {
         assert!(deck.item(Shelf, &d, 1000).is_none());
     }
     #[test]
+    fn files_held_over_the_bar_bring_the_shelf_forward_until_they_leave() {
+        let (mut deck, o, d) = (Deck::default(), Options::default(), Data::fixture(true));
+        deck.start_timer(5, 0);
+        assert!(deck.hold_files(true) && !deck.hold_files(true));
+        let front = |deck: &Deck, d: &Data| deck.ordered(&o, d, 0)[0].label.clone();
+        assert_eq!(front(&deck, &d), "Drop to keep here");
+        let shown = Data {
+            presenting: true,
+            ..Data::fixture(true)
+        };
+        assert_eq!(front(&deck, &shown), "Drop to keep here", "names nothing");
+        // Switched off, nothing is promised.
+        let off = Options::from_values(&[("live_shelf".into(), "0".into())].into());
+        assert!(deck.ordered(&off, &d, 0).iter().all(|i| i.kind != Shelf));
+        assert!(deck.hold_files(false));
+        assert!(deck.ordered(&o, &d, 0).iter().all(|i| i.kind != Shelf));
+    }
+    #[test]
+    fn a_shelf_row_keeps_its_number_when_another_goes() {
+        let mut deck = Deck::default();
+        deck.shelve(vec![r"C:\a".into(), r"C:\b".into(), r"C:\c".into()], 0);
+        deck.unshelve(Some(0), 0);
+        deck.shelve(vec![r"C:\d".into()], 0);
+        deck.shelve(vec![r"C:\e".into()], 0);
+        let rows: Vec<_> = deck.shelf_rows(0).iter().map(|r| r.2).collect();
+        assert_eq!(rows, [1, 2, 3, 4], "and no number comes twice");
+    }
+    #[test]
     fn focus_feedback_respects_the_live_switch_and_expires() {
         let mut deck = Deck::default();
         let data = Data::default();
@@ -1965,6 +3013,14 @@ mod tests {
                 .iter()
                 .all(|i| i.kind != Focus)
         );
+        // Over a playing song: the word for two seconds, the song beside it, then the song.
+        let song = Data::fixture(true);
+        let shown = |now| -> Vec<Kind> {
+            let items = deck.ordered(&Options::default(), &song, now);
+            items.iter().map(|i| i.kind).collect()
+        };
+        assert_eq!(shown(101), [Focus, Music]);
+        assert_eq!(shown(2100), [Music]);
         deck.focus_changed("Focus off", 300);
         assert_eq!(
             deck.ordered(&Options::default(), &data, 301)[0].label,
@@ -2119,7 +3175,7 @@ mod tests {
                 .ordered(&Options::default(), &d, 0)
                 .is_empty()
         );
-        let date = idle_item(IdleLook::Date, None, [0, 20, 12]).expect("date");
+        let date = idle_item(IdleLook::Date, None, [0, 20, 12], 12).expect("date");
         assert_eq!((date.kind, date.label.as_str()), (Idle, "Sun 20 Dec"));
         // Weather: nothing until a report is in.
         let o = values(&[("bar_idle", "weather")]);
@@ -2710,4 +3766,106 @@ fn island_call_mute_chooses_glyph_over_meter() -> std::result::Result<(), &'stat
     deck.live(Snapshot::default(), 2);
     assert!(deck.active_call().is_none());
     Ok(())
+}
+#[cfg(test)]
+mod alive_tests {
+    use super::*;
+    fn front(deck: &Deck, now: u64) -> Option<String> {
+        deck.ordered(&Options::default(), &Data::default(), now)
+            .first()
+            .map(|i| i.label.clone())
+    }
+    #[test]
+    fn the_idle_island_shows_a_moon_at_night() {
+        assert_eq!(sky_glyph(0, 12), '\u{e706}');
+        assert_eq!(sky_glyph(0, 22), '\u{e708}');
+        assert_eq!(sky_glyph(1, 5), '\u{e708}');
+        assert_eq!(sky_glyph(3, 22), '\u{e753}', "cloud stays cloud");
+    }
+    #[test]
+    fn internet_lost_and_back_is_told_once_each() {
+        let mut deck = Deck::default();
+        let mut s = glass_sys::live::Snapshot::default();
+        deck.live(s.clone(), 100);
+        assert_eq!(front(&deck, 100), None);
+        s.internet = Some((1, false));
+        deck.live(s.clone(), 1000);
+        assert_eq!(front(&deck, 1000).as_deref(), Some("No internet"));
+        assert_eq!(front(&deck, 5000), None, "it says it once and leaves");
+        deck.live(s.clone(), 6000);
+        assert_eq!(front(&deck, 6000), None, "the same news again");
+        s.internet = Some((2, true));
+        deck.live(s, 7000);
+        assert_eq!(front(&deck, 7000).as_deref(), Some("Back online"));
+    }
+    #[test]
+    fn the_rim_lights_once_for_plug_mode_and_bluetooth() {
+        let mut deck = Deck::default();
+        let was = Data {
+            battery: Some(50),
+            mode: Some(2),
+            ..Default::default()
+        };
+        // The first real reading is not a change.
+        deck.update(&Data::default(), &was, 0);
+        assert_eq!(deck.rim(0), None);
+        let mut now = was.clone();
+        now.ac = true;
+        deck.update(&was, &now, 1000);
+        let plugged = deck.rim(1000).expect("plugged");
+        assert_eq!(plugged.0, 0xff30d158);
+        assert_eq!(deck.rim(2000), None);
+        deck.update(&now, &was, 3000);
+        assert_eq!(deck.rim(3000).map(|r| r.0), Some(0xffff9f0a));
+        let mut mode = was.clone();
+        mode.mode = Some(1);
+        deck.update(&was, &mode, 5000);
+        assert_eq!(deck.rim(5000).map(|r| r.0), Some(0xff64d2ff));
+        let s = glass_sys::live::Snapshot {
+            connected: 1,
+            ..Default::default()
+        };
+        deck.live(s, 7000);
+        let bt = deck.rim(7000).expect("bluetooth");
+        assert_eq!(bt.0, 0xff0a84ff);
+        assert_ne!(bt.1, plugged.1, "each lighting has its own number");
+        assert_eq!(deck.next(7000), Some(8000), "one wake takes the layer away");
+    }
+    #[test]
+    fn good_morning_counts_meetings_rain_and_battery() {
+        let mut deck = Deck::default();
+        let s = glass_sys::live::Snapshot {
+            weather: Some(glass_sys::live::Weather {
+                temp: 3,
+                code: 3,
+                rain: Some((1, 23)),
+            }),
+            ..Default::default()
+        };
+        deck.live(s, 0);
+        // 08:00 now: meetings at 09:30 and 11:00, and one tomorrow.
+        let minute = 8 * 60;
+        deck.meetings(vec![
+            (90 * 60_000 + 20_000, "Secret title".into(), None),
+            (180 * 60_000 + 20_000, "Other".into(), None),
+            (25 * 3_600_000, "Tomorrow".into(), None),
+        ]);
+        let d = Data {
+            battery: Some(82),
+            ..Default::default()
+        };
+        deck.greet(&d, minute, 20_000);
+        assert_eq!(
+            front(&deck, 20_000).as_deref(),
+            Some("Good morning · 2 meetings from 09:30 · rain in 23 min · 82%")
+        );
+        deck.meetings(Vec::new());
+        let mut quiet = Deck::default();
+        quiet.greet(&Data::default(), 13 * 60, 0);
+        assert_eq!(
+            front(&quiet, 0).as_deref(),
+            Some("Good afternoon · no meetings")
+        );
+        assert_eq!(front(&quiet, 8000), None);
+    }
 }

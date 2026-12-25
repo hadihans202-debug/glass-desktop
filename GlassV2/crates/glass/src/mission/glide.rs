@@ -1,5 +1,5 @@
 use super::*;
-use layout::{Box4, Frame};
+use layout::{Box4, Frame, Slot};
 
 /// Live DWM thumbnails are HWND registrations, not Composition surfaces.
 /// Retarget their bounds with the shared critical spring, preserving velocity.
@@ -101,6 +101,36 @@ fn lift([x, y, w, h]: Box4) -> Box4 {
     [x - w / 40, y - h / 40, w + w / 20, h + h / 20]
 }
 
+/// `stack`: every window, front to back. One not in it goes to the back.
+fn back_to_front<'a>(
+    slots: &'a [Slot],
+    stack: &[isize],
+    window: impl Fn(&Slot) -> isize,
+) -> Vec<&'a Slot> {
+    let mut order: Vec<_> = slots.iter().collect();
+    order.sort_by_key(|s| {
+        let depth = stack.iter().position(|h| *h == window(s));
+        std::cmp::Reverse(depth.unwrap_or(usize::MAX))
+    });
+    order
+}
+#[test]
+fn thumbnails_are_registered_rearmost_first() {
+    let slots: Vec<_> = (0..4)
+        .map(|index| Slot {
+            index,
+            bounds: [0; 4],
+            shelf: false,
+        })
+        .collect();
+    // Tiles are laid out by app; the windows 13, 10, 12 lie front to back; 11 just went.
+    let order = back_to_front(&slots, &[99, 13, 10, 12], |s| 10 + s.index as isize);
+    assert_eq!(
+        order.iter().map(|s| s.index).collect::<Vec<_>>(),
+        [1, 2, 0, 3]
+    );
+}
+
 #[derive(Default)]
 pub(super) struct Glides(HashMap<(isize, u32), Pose>);
 impl Glides {
@@ -123,7 +153,19 @@ impl Glides {
             p.leaving = true;
             p.goal[4] = 0.;
         }
-        for slot in &frame.slots {
+        // DWM draws a thumbnail over those registered before it: the rearmost window first, so
+        // they fly out and home stacked as the real windows are.
+        let new = |s: &Slot| {
+            let app = &model.sources[s.index].app;
+            !s.shelf && !model.fixture && !self.0.contains_key(&(app.id, app.pid))
+        };
+        let stack: Vec<isize> = if frame.slots.iter().any(new) {
+            let all = glass_sys::desktop::windows().unwrap_or_default();
+            all.iter().map(|w| w.hwnd.0 as isize).collect()
+        } else {
+            vec![]
+        };
+        for slot in back_to_front(&frame.slots, &stack, |s| model.sources[s.index].app.id) {
             let s = &model.sources[slot.index];
             let on = model.selected == Some(slot.index);
             let bounds = physical(slot.bounds, host.scale());

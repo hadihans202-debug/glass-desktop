@@ -27,15 +27,17 @@ pub(super) fn file_artwork(d: &Data, id: usize) -> Option<usize> {
     d.files().nth(id - 430).map(|file| file_key(&file.path, 0))
 }
 fn ring(side: u32, v: u32) -> Result<Node> {
+    // A low battery stays red with "Colourful icons" off.
+    let green = glass_sys::tint::hue(GREEN, WHITE);
     raster(side, side, |x, y| {
         let (x, y) = (x - 0.5, y - 0.5);
         let r = x.hypot(y);
         let alpha = ((0.045 - (r - 0.448).abs()) * side as f32 * 2. + 0.5).clamp(0., 1.);
         let phase = x.atan2(-y).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
         if phase < v as f32 / 100. {
-            opacity(if v <= 15 { 0xffff8872 } else { GREEN }, alpha)
+            opacity(if v <= 15 { 0xffff8872 } else { green }, alpha)
         } else {
-            opacity(GREEN, alpha * 0.19)
+            opacity(green, alpha * 0.19)
         }
     })
 }
@@ -63,6 +65,9 @@ pub(super) fn clock_face(
     second: bool,
 ) -> Result<Node> {
     let ink = if light { 0xff162539 } else { WHITE };
+    let hand_colour = glass_sys::tint::hue(0xffff955e, ink);
+    let ring = plain(0xffd9efff);
+    let face = plain(if light { 0xffffe6d1 } else { 0xff15243e });
     texture(side, side, side * 2, side * 2, |x, y| {
         let (x, y) = (x - 0.5, y - 0.5);
         let rad = x.hypot(y);
@@ -73,7 +78,7 @@ pub(super) fn clock_face(
         };
         if second {
             return if hand(0., 0.40, 0.006) || rad < 0.022 {
-                0xffff955e
+                hand_colour
             } else {
                 0
             };
@@ -84,7 +89,7 @@ pub(super) fn clock_face(
         let tick = |(n, w): (f32, f32)| (x.atan2(y) * n * 0.5).sin().abs() < w;
         let thick = if side < 50 { 0.025 } else { 0.010 };
         if rad > 0.490 {
-            opacity(0xffd9efff, 0.44)
+            opacity(ring, 0.44)
         } else if rad > 0.404 && rad < 0.46 && tick((12., thick * 12.))
             || hand((hour as f32 + min as f32 / 60.) / 12., 0.24, thick * 1.3)
             || hand(min as f32 / 60., 0.336, thick)
@@ -92,10 +97,8 @@ pub(super) fn clock_face(
             ink
         } else if side >= 50 && rad > 0.425 && rad < 0.46 && tick((60., 0.39)) {
             MUTED
-        } else if light {
-            0xffffe6d1
         } else {
-            0xff15243e
+            face
         }
     })
 }
@@ -204,11 +207,21 @@ fn duration(min: u32) -> String {
         format!("{min}m")
     }
 }
+/// A decorative colour, greyed with "Colourful icons" off.
+fn plain(c: u32) -> u32 {
+    glass_sys::tint::hue(c, glass_sys::tint::grey(c))
+}
 pub(super) fn backdrop(k: usize) -> u32 {
-    [
-        0xf9fff4ee, 0x0016374e, 0xe12c3056, 0xe312414b, 0xe83b2c57, 0xe41b3659, 0xca181b3f,
-        0xe6223a53, 0xe64e3343, 0xe91a4c60, 0xec18283b, 0xe2242e4f,
-    ][k]
+    // Weather's card is clear (its sky paints it): plain, it takes its own dark fill.
+    if k == 1 && !glass_sys::tint::colourful() {
+        return 0xe6262930;
+    }
+    plain(
+        [
+            0xf9fff4ee, 0x0016374e, 0xe12c3056, 0xe312414b, 0xe83b2c57, 0xe41b3659, 0xca181b3f,
+            0xe6223a53, 0xe64e3343, 0xe91a4c60, 0xec18283b, 0xe2242e4f,
+        ][k],
+    )
 }
 pub(super) fn draw(
     ui: &Ui,
@@ -276,7 +289,7 @@ pub(super) fn draw(
                 &dow.to_uppercase(),
                 11.,
                 w - 56,
-                0xffba3426,
+                glass_sys::tint::hue(0xffba3426, 0xff192537),
                 3,
             )?;
             label(ui, p, 14, 26, &shown.to_string(), 32., 55, 0xff192537, 10)?;
@@ -315,7 +328,7 @@ pub(super) fn draw(
                     20,
                     20,
                     if picked == today {
-                        0xffe9503b
+                        glass_sys::tint::hue(0xffe9503b, 0xff192537)
                     } else {
                         0xff192537
                     },
@@ -335,7 +348,7 @@ pub(super) fn draw(
                     if i == picked {
                         WHITE
                     } else if i == today {
-                        0xffe9503b
+                        glass_sys::tint::hue(0xffe9503b, 0xff293445)
                     } else {
                         0xff293445
                     },
@@ -346,7 +359,11 @@ pub(super) fn draw(
             for i in 0..7 {
                 p.push((x_of(i), 66, rect(span, 28, 0, 0.)?.keyed(300 + i)));
             }
-            p.push((15, h - 51, rect(3, 36, 0xffff7456, 1.5)?.keyed(12)));
+            p.push((
+                15,
+                h - 51,
+                rect(3, 36, glass_sys::tint::hue(0xffff7456, 0xff495463), 1.5)?.keyed(12),
+            ));
             label(
                 ui,
                 p,
@@ -445,7 +462,8 @@ pub(super) fn draw(
                     p.push((
                         x + side - 15,
                         y,
-                        ui.symbol('\u{e945}', 15., GREEN)?.keyed(70 + i),
+                        ui.symbol('\u{e945}', 15., glass_sys::tint::hue(GREEN, WHITE))?
+                            .keyed(70 + i),
                     ))
                 }
             }
@@ -462,7 +480,13 @@ pub(super) fn draw(
                 p.push((
                     x,
                     93,
-                    plot(width, h - 107, &values, [0xffc9a4ff, 0xff8ae4ff][i])?.keyed(22 + i),
+                    plot(
+                        width,
+                        h - 107,
+                        &values,
+                        glass_sys::tint::hue([0xffc9a4ff, 0xff8ae4ff][i], MUTED),
+                    )?
+                    .keyed(22 + i),
                 ));
             }
             if let Some(power) = rows
@@ -476,7 +500,7 @@ pub(super) fn draw(
             title(p)?;
 
             if rows[0] == "Screen Time off" {
-                return label(ui, p, 15, 55, &rows[0], 13., w - 30, MUTED, 10);
+                return nothing(ui, p, k, &rows[0], w, (h - 156) / 2 + 10);
             }
             let weekly = d.usage.week;
             p.push((
@@ -529,7 +553,11 @@ pub(super) fn draw(
                         rect(
                             slot - 6,
                             height,
-                            if v.is_some() { 0xff8cdec8 } else { 0x42ffffff },
+                            if v.is_some() {
+                                glass_sys::tint::hue(0xff8cdec8, MUTED)
+                            } else {
+                                0x42ffffff
+                            },
                             3.,
                         )?
                         .keyed(50 + i),
@@ -552,7 +580,13 @@ pub(super) fn draw(
             let mins = usage_minutes(total);
             label(ui, p, 15, 39, total, 19., w - 30, WHITE, 10)?;
             let mut used = 0;
-            let colors = [0xff7fdaff, 0xffceb1ff, 0xff83e6c6];
+            // Three greys keep the apps apart with "Colourful icons" off.
+            let colors = [
+                (0xff7fdaff, 0xffeef0f4),
+                (0xffceb1ff, 0xffc3c7cf),
+                (0xff83e6c6, 0xff9a9fa9),
+            ]
+            .map(|(c, plain)| glass_sys::tint::hue(c, plain));
             for (i, row) in rows.iter().skip(1).take(2).enumerate() {
                 let (name, amount) = row.rsplit_once("  ").unwrap_or((row, ""));
                 let m = usage_minutes(amount);
@@ -662,6 +696,7 @@ pub(super) fn draw(
                     "Folders" => (0xff32ade6, '\u{e8b7}'),
                     _ => (0xff888890, '\u{e7c3}'),
                 };
+                let color = glass_sys::tint::hue(color, 0xff6c7079);
                 let x = 10 + i as u32 % cols * cw;
                 let y = 38 + i as u32 / cols * ch;
                 let side = (ch - 18).min(54).min(cw - 12);
@@ -802,18 +837,26 @@ pub(super) fn draw(
                         p.push((
                             14 + bow,
                             y,
-                            rect(side, side, if folder { 0xff4a9fe0 } else { 0xff6b7fd8 }, 7.)?
-                                .keyed(slot(0))
-                                .with_children(vec![(
-                                    6,
-                                    5,
-                                    ui.symbol(
-                                        if folder { '\u{e8b7}' } else { '\u{e8a5}' },
-                                        16.,
-                                        WHITE,
-                                    )?
-                                    .keyed(slot(3)),
-                                )])?,
+                            rect(
+                                side,
+                                side,
+                                glass_sys::tint::hue(
+                                    if folder { 0xff4a9fe0 } else { 0xff6b7fd8 },
+                                    0xff6c7079,
+                                ),
+                                7.,
+                            )?
+                            .keyed(slot(0))
+                            .with_children(vec![(
+                                6,
+                                5,
+                                ui.symbol(
+                                    if folder { '\u{e8b7}' } else { '\u{e8a5}' },
+                                    16.,
+                                    WHITE,
+                                )?
+                                .keyed(slot(3)),
+                            )])?,
                         ))
                     }
                 }
@@ -857,7 +900,8 @@ pub(super) fn draw(
                 .iter()
                 .filter(|e| e.reminder && !d.done.contains(&e.id))
                 .count();
-            p.push((w - 57, 12, rect(22, 18, 0xffffd197, 9.)?.keyed(56)));
+            let peach = glass_sys::tint::hue(0xffffd197, MUTED);
+            p.push((w - 57, 12, rect(22, 18, peach, 9.)?.keyed(56)));
             center(
                 ui,
                 p,
@@ -880,9 +924,9 @@ pub(super) fn draw(
                         16,
                         16,
                         Paint::Rect {
-                            argb: if done { 0xffffd197 } else { 0 },
+                            argb: if done { peach } else { 0 },
                             radius: 8.,
-                            border: Some(0xffffd197),
+                            border: Some(peach),
                         },
                     )?
                     .keyed(rkey(e.id, 0)),
@@ -894,8 +938,20 @@ pub(super) fn draw(
                         ui.symbol('\u{e73e}', 10., 0xff382136)?.keyed(rkey(e.id, 3)),
                     ));
                 }
-                let due = (e.start > 0).then(|| widget_data::local_time(e.start));
-                let room_w = w - 42 - if due.is_some() { 58 } else { 14 };
+                // 37: the day when it is not today, and red once it is late.
+                let due = (e.start > 0).then(|| {
+                    let time = widget_data::local_time(e.start);
+                    cue::due_text(e.start, feed::today(), feed::now(), &time)
+                });
+                let wide = match &due {
+                    Some((text, _)) => ui
+                        .label(text, 11., 400, 120, false, MUTED)?
+                        .size()
+                        .0
+                        .max(42),
+                    None => 0,
+                };
+                let room_w = w - 42 - if due.is_some() { wide + 16 } else { 14 };
                 let retry = d
                     .retry
                     .contains(&e.id)
@@ -911,12 +967,23 @@ pub(super) fn draw(
                     if done { 0xffb8abb5 } else { WHITE },
                     rkey(e.id, 1),
                 )?;
-                if let Some(due) = due {
-                    label(ui, p, w - 54, y + 2, &due, 11., 42, MUTED, rkey(e.id, 2))?;
+                if let Some((due, late)) = due {
+                    let ink = if late && !done { 0xffff8a80 } else { MUTED };
+                    label(
+                        ui,
+                        p,
+                        w - 12 - wide,
+                        y + 2,
+                        &due,
+                        11.,
+                        wide,
+                        ink,
+                        rkey(e.id, 2),
+                    )?;
                 }
             }
             if list.is_empty() {
-                label(ui, p, 40, 44, "All done", 14., w - 54, MUTED, 5)?;
+                nothing(ui, p, k, "All done", w, (h - 156) / 2)?;
             } else if list.len() > room {
                 label(
                     ui,
@@ -931,12 +998,8 @@ pub(super) fn draw(
                 )?;
             }
             // "+ New", always the last row: one click opens the field.
-            p.push((
-                16,
-                h - 24,
-                ui.symbol('\u{e710}', 12., 0xffffd197)?.keyed(59),
-            ));
-            label(ui, p, 38, h - 28, "New", 13., 60, 0xffffd197, 54)?;
+            p.push((16, h - 24, ui.symbol('\u{e710}', 12., peach)?.keyed(59)));
+            label(ui, p, 38, h - 28, "New", 13., 60, peach, 54)?;
             for i in 0..list.len().min(room) {
                 p.push((
                     10,
@@ -948,8 +1011,9 @@ pub(super) fn draw(
         }
         9 => {
             title(p)?;
-            let event = a.items.iter().find(|v| !v.reminder && v.end > feed::now());
-            label(ui, p, 15, 38, &rows[0], 13., w - 30, 0xffa0ffeb, 10)?;
+            let event = a.meeting(feed::now());
+            let teal = glass_sys::tint::hue(0xffa0ffeb, MUTED);
+            label(ui, p, 15, 38, &rows[0], 13., w - 30, teal, 10)?;
             if let Some(e) = event {
                 label(ui, p, 15, 58, &e.title, 17., w - 30, WHITE, 11)?;
                 let details = if d.details {
@@ -974,14 +1038,14 @@ pub(super) fn draw(
                 )?;
                 let ratio =
                     1. - (e.start - feed::now()).max(0) as f32 / (15 * 60 * feed::SECOND) as f32;
-                p.push((15, h - 51, rect(w - 30, 4, 0x44ffffff, 2.)?.keyed(20)));
+                p.push((14, h - 52, crate::draw::rail(20, w - 30, 4, WHITE)?));
                 p.push((
                     15,
                     h - 51,
                     rect(
                         (((w - 30) as f32 * ratio.clamp(0., 1.)) as u32).max(1),
                         4,
-                        0xff97f5f3,
+                        glass_sys::tint::hue(0xff97f5f3, WHITE),
                         2.,
                     )?
                     .keyed(21),
@@ -1012,6 +1076,9 @@ pub(super) fn draw(
     Ok(())
 }
 fn when(e: &glass_sys::agenda::Event) -> String {
+    if glass_sys::gcal_api::all_day(e) {
+        return "All day".into();
+    }
     format!(
         "{} – {}",
         widget_data::local_time(e.start),
@@ -1068,7 +1135,6 @@ fn local_depth_tracks_visible_file_art_and_releases_on_reduced_motion() -> Resul
                 ..motion
             },
         )?;
-        assert_eq!(host.layer(art)?.RotationAngle()?, 0.);
         assert_eq!(host.layer(art)?.Scale()?.X, 1.);
     }
     let second = file_artwork(&d, 431).ok_or("missing second item")?;

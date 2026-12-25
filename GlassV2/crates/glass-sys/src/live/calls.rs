@@ -65,6 +65,29 @@ pub(super) fn friendly(exe: &str) -> Option<&'static str> {
 fn is_site(name: &str) -> bool {
     name == "Google Meet" || name == "Teams" || SITES.contains(&name)
 }
+/// Only a web page is searched for its mute button: a browser's call, or Teams (its mute may
+/// only show there). Desktop Discord, Zoom and the like are read from their mic.
+fn checks_web_mute(app: &str, path: &str) -> bool {
+    is_site(app) && (app == "Teams" || BROWSERS.contains(&stem(path).as_str()))
+}
+/// A program whose call page may have a mute button to press.
+pub(crate) fn has_web_mute(exe: &str) -> bool {
+    BROWSERS.contains(&stem(exe).as_str()) || friendly(exe) == Some("Teams")
+}
+/// The shown call is the only call app recording. With another one he may well be talking
+/// there, so the "You're muted" nudge must not be told of this one's mute.
+fn alone(found: &[(String, String)], selected: Option<&str>) -> bool {
+    found
+        .iter()
+        .all(|(_, path)| Some(path.as_str()) == selected)
+}
+#[test]
+fn a_second_call_keeps_the_nudge_quiet() {
+    let call = |p: &str| (String::new(), p.to_owned());
+    let found = [call("chrome.exe"), call("discord.exe")];
+    assert!(!alone(&found, Some("chrome.exe")));
+    assert!(alone(&found[..1], Some("chrome.exe")) && alone(&[], None));
+}
 fn word(title: &str, w: &str) -> bool {
     title.match_indices(w).any(|(i, _)| {
         let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
@@ -284,8 +307,14 @@ impl BrowserMute {
                 let Ok(_com) = crate::status::Worker::new() else {
                     return;
                 };
+                let mut button = None;
                 while weak.strong_count() != 0 {
-                    let off = !crate::desktop::game_foreground() && meet_mute(&path) == Some(true);
+                    // Nobody sees the mic mark with the screen off or locked.
+                    if !crate::screen::wait_on(Duration::from_secs(1)) {
+                        continue;
+                    }
+                    let off = !crate::desktop::game_foreground()
+                        && meet_mute(&path, &mut button, &mut None) == Some(true);
                     let Some(value) = weak.upgrade() else { return };
                     if value.swap(off, std::sync::atomic::Ordering::AcqRel) != off {
                         signal.mark(CALLS)
@@ -299,7 +328,32 @@ impl BrowserMute {
     }
 }
 
-fn meet_mute(exe: &str) -> Option<bool> {
+/// The buttons that say the microphone is on now.
+const LIVE_MIC: [&str; 3] = ["Turn off microphone", "Mute microphone", "Mute mic"];
+/// The button found last, so a live mic costs one read a second instead of a walk of the
+/// whole browser.
+type Button = Option<(Element, Instant)>;
+type Element = windows::Win32::UI::Accessibility::IUIAutomationElement;
+/// Only a button that still says "live", is on screen and was found lately stands for a new
+/// search. Never a "muted" one: a stale mute would hide a live mic.
+fn trusted(age: Duration, offscreen: bool, name: &str) -> bool {
+    age < Duration::from_secs(5) && !offscreen && LIVE_MIC.contains(&name)
+}
+/// Presses the page's own "microphone on" button: the owner asked for it ("Mute off"). Nothing
+/// is pressed while a button says the microphone is on.
+pub(crate) fn unmute_page(exe: &str) -> bool {
+    use windows::Win32::UI::Accessibility::*;
+    let mut off = None;
+    meet_mute(exe, &mut None, &mut off) == Some(true)
+        // SAFETY: the element was just found on this COM worker; one press of that button.
+        && off.is_some_and(|b| unsafe {
+            b.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .and_then(|p| p.Invoke())
+                .is_ok()
+        })
+}
+/// `off`: the button that says the microphone is off, when that is the answer.
+fn meet_mute(exe: &str, button_seen: &mut Button, off: &mut Option<Element>) -> Option<bool> {
     use windows::Win32::{System::Variant::VARIANT, UI::Accessibility::*};
     struct Targets<'a> {
         exe: &'a str,
@@ -321,8 +375,16 @@ fn meet_mute(exe: &str) -> Option<bool> {
         }
         true.into()
     }
-    // SAFETY: dedicated COM worker. Exact visible button matches only, no text reads or actions.
+    // SAFETY: dedicated COM worker. Exact visible button matches only; the one text read is
+    // that button's own label. No actions.
     unsafe {
+        if let Some((found, at)) = button_seen.take()
+            && let (Ok(off), Ok(name)) = (found.CurrentIsOffscreen(), found.CurrentName())
+            && trusted(at.elapsed(), off.as_bool(), &name.to_string())
+        {
+            *button_seen = Some((found, at));
+            return Some(false);
+        }
         let mut targets = Targets {
             exe,
             windows: vec![],
@@ -355,16 +417,18 @@ fn meet_mute(exe: &str) -> Option<bool> {
             ui.CreateOrCondition(&any, &condition(short)?)
         };
         let muted = actions("Turn on microphone", "Unmute microphone", "Unmute mic").ok()?;
-        let live = actions("Turn off microphone", "Mute microphone", "Mute mic").ok()?;
+        let live = actions(LIVE_MIC[0], LIVE_MIC[1], LIVE_MIC[2]).ok()?;
         let mut state = None;
         for h in targets.windows {
             let Ok(root) = ui.ElementFromHandle(h) else {
                 continue;
             };
-            if root.FindFirst(TreeScope_Descendants, &live).is_ok() {
+            if let Ok(found) = root.FindFirst(TreeScope_Descendants, &live) {
+                *button_seen = Some((found, Instant::now()));
                 return Some(false);
             }
-            if root.FindFirst(TreeScope_Descendants, &muted).is_ok() {
+            if let Ok(found) = root.FindFirst(TreeScope_Descendants, &muted) {
+                *off = Some(found);
                 state = Some(true)
             }
         }
@@ -399,7 +463,7 @@ fn live_meet_reports_app_mute() -> Result<()> {
         .iter()
         .filter_map(|(p, _)| p.as_deref())
         .filter(|p| friendly(p) == Some("Browser"))
-        .find_map(|p| meet_mute(p).map(|state| (p, state)))
+        .find_map(|p| meet_mute(p, &mut None, &mut None).map(|state| (p, state)))
         .ok_or(E_FAIL)?;
     assert_eq!(web, expected == "1");
     let (recording, muted) = mic_state(&active, Some(selected), web);
@@ -411,6 +475,8 @@ fn live_meet_reports_app_mute() -> Result<()> {
     Ok(())
 }
 pub(super) struct Calls {
+    /// At the last read: no other call app was recording.
+    pub(super) alone: bool,
     browser: Option<BrowserMute>,
     signal: Arc<Signal>,
     nudge: IUnknown,
@@ -436,6 +502,7 @@ impl Calls {
         }
         Self {
             signal,
+            alone: true,
             browser: None,
             nudge,
             devices,
@@ -595,8 +662,9 @@ impl Calls {
         let next = pick(self.shown.take(), &found, muted, now, &mut self.heard);
         self.shown = next.clone();
         let selected = next.as_ref().map(|(_, path)| path.as_str());
+        self.alone = alone(&found, selected);
         let web_muted = if let Some((call, path)) = &next
-            && is_site(&call.app)
+            && checks_web_mute(&call.app, path)
             && found.iter().any(|(_, active_path)| active_path == path)
         {
             if self.browser.as_ref().is_none_or(|b| b.exe != *path) {
@@ -686,6 +754,15 @@ impl Drop for Calls {
 mod tests {
     use super::*;
     #[test]
+    fn only_web_calls_and_teams_are_searched_for_a_mute_button() {
+        assert!(checks_web_mute("Google Meet", r"C:\x\chrome.exe"));
+        assert!(checks_web_mute("Discord", r"C:\x\msedge.exe"));
+        assert!(checks_web_mute("Teams", r"C:\x\ms-teams.exe"));
+        assert!(!checks_web_mute("Discord", r"C:\x\Discord.exe"));
+        assert!(!checks_web_mute("Zoom", r"C:\x\Zoom.exe"));
+        assert!(!checks_web_mute("Call", r"C:\x\chrome.exe"));
+    }
+    #[test]
     fn call_apps_and_tab_names() {
         assert_eq!(friendly(r"C:\x\Discord.exe"), Some("Discord"));
         assert_eq!(friendly(r"C:\x\ms-teams.exe"), Some("Teams"));
@@ -751,4 +828,19 @@ mod tests {
         assert!(kept.is_some());
         assert!(pick(kept, &[], false, later + GRACE, &mut heard).is_none());
     }
+}
+
+#[test]
+fn only_a_fresh_visible_live_button_is_trusted() {
+    let s = Duration::from_secs;
+    assert!(trusted(s(1), false, "Mute microphone"));
+    assert!(
+        !trusted(s(1), false, "Unmute microphone"),
+        "muted: search again"
+    );
+    assert!(!trusted(s(1), true, "Mute microphone"), "off screen");
+    assert!(
+        !trusted(s(5), false, "Mute microphone"),
+        "every few seconds"
+    );
 }

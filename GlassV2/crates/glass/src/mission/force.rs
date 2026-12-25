@@ -79,7 +79,7 @@ impl State {
                 450,
                 W - 48,
                 false,
-                if self.failed { 0xffffaba4 } else { 0xffd2dbea },
+                if self.failed { 0xffffaba4 } else { 0xffdfe3ea },
             )?
             .keyed(7),
         ));
@@ -130,7 +130,7 @@ impl State {
                 parts.push((
                     24,
                     482,
-                    ui.label(&pages, 13., 450, 100, false, 0xffd2dbea)?
+                    ui.label(&pages, 13., 450, 100, false, 0xffdfe3ea)?
                         .keyed(10),
                 ));
             }
@@ -183,7 +183,7 @@ impl State {
         Ok((
             rect(W, H, 0xe5242e40, 24., Some(0x5bffffff))?
                 .keyed(ROOT)
-                .readable_tint()
+                .transparent()
                 .material(Material::default())
                 .with_children(parts)?,
             keys,
@@ -215,7 +215,34 @@ pub fn proof() -> Result<()> {
     }
     Ok(())
 }
-pub fn run(fixture: bool) -> Result<()> {
+/// The hidden Force Quit window; its close waits for the exit animation.
+fn window<'a>(ui: &'a Ui, tree: &Node) -> Result<Host<'a>> {
+    let host = ui.host(Kind::Popup, tree, 0, false)?;
+    host.animate_close();
+    Ok(host)
+}
+/// What keeps Force Quit shut, or closes it.
+fn blocked(over_game: bool, full: bool, sharing: bool) -> bool {
+    sharing || (full && !over_game)
+}
+#[test]
+fn over_game_only_ignores_the_game() {
+    assert!(!blocked(true, true, false), "the hotkey's launch");
+    assert!(blocked(false, true, false), "every other launch");
+    assert!(blocked(true, true, true), "presentation or capture");
+    assert!(!blocked(false, false, false));
+}
+/// `over_game`: the owner's own shortcut asked, so a game on the screen does not stop it.
+pub fn run(fixture: bool, over_game: bool) -> Result<()> {
+    if over_game {
+        // Before the window exists, on the thread that shows it.
+        glass_ui::allow_over_game(true);
+    }
+    // Its own process (Reduce transparency, Colourful icons).
+    if !fixture {
+        glass_sys::tint::load();
+    }
+    glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
     let ui = Ui::new()?;
     // Production Force Quit is its own process beside the shell: its own claim, not the preview's.
     let watch = if fixture {
@@ -232,7 +259,8 @@ pub fn run(fixture: bool) -> Result<()> {
         bar::config::Profile::open(Default::default())?.games
     };
     let mut fullscreen = Fullscreen::default();
-    if fullscreen.active(&manual)? || glass_sys::notifications::sharing() {
+    let shut = |full| blocked(over_game, full, glass_sys::notifications::sharing());
+    if shut(fullscreen.active(&manual)?) {
         return Ok(());
     }
     let worker = (!fixture).then(|| sys::Worker::force(preview::wake()));
@@ -246,8 +274,7 @@ pub fn run(fixture: bool) -> Result<()> {
         motion()?
     };
     let (tree, mut keys) = state.render(&ui)?;
-    let mut host = ui.host(Kind::Popup, &tree, 0, false)?;
-    host.animate_close();
+    let mut host = window(&ui, &tree)?;
     let display = preview::display();
     host.place(
         [
@@ -257,7 +284,6 @@ pub fn run(fixture: bool) -> Result<()> {
         24.,
         0,
     )?;
-    host.exclude_capture()?;
     let mut input = Input::default();
     // A window: in from 0.96 with a 160 ms fade, out to 0.96 in 150 ms on `leave`.
     const OPEN: glass_ui::Appear = glass_ui::Appear {
@@ -281,7 +307,7 @@ pub fn run(fixture: bool) -> Result<()> {
         {
             event = Some(Event::Activate(CANCEL));
         }
-        if focus.lost() || fullscreen.active(&manual)? || glass_sys::notifications::sharing() {
+        if focus.lost() || shut(fullscreen.active(&manual)?) {
             break;
         }
         let mut dirty = false;
@@ -398,6 +424,17 @@ fn reused_pid_does_not_inherit_a_selection() {
     items[0].app.id += 200;
     s.update(items);
     assert_eq!(s.selected, None);
+}
+
+#[test]
+fn force_quit_close_waits_for_the_animation() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let (tree, _) = sample().render(&ui)?;
+    let mut host = window(&ui, &tree)?;
+    host.request_close();
+    let event = Input::default().poll(&mut host, &[])?;
+    assert_eq!(event, Some(Event::Close));
+    Ok(())
 }
 
 #[test]

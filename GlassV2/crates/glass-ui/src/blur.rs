@@ -6,8 +6,9 @@ use windows::{
         Foundation::*,
         Graphics::{
             Direct2D::{
-                CLSID_D2D1AlphaMask, CLSID_D2D1Blend, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation,
-                CLSID_D2D12DAffineTransform, Common::D2D1_BLEND_MODE_SOFT_LIGHT,
+                CLSID_D2D1AlphaMask, CLSID_D2D1Blend, CLSID_D2D1ColorMatrix,
+                CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, CLSID_D2D12DAffineTransform,
+                Common::D2D1_BLEND_MODE_SOFT_LIGHT,
             },
             Dwm::*,
         },
@@ -25,6 +26,7 @@ enum Filter {
     Gaussian(f32),
     Saturation,
     Wash,
+    Shine,
 }
 impl IGraphicsEffectSource_Impl for Blur_Impl {}
 impl IGraphicsEffect_Impl for Blur_Impl {
@@ -35,6 +37,7 @@ impl IGraphicsEffect_Impl for Blur_Impl {
             Filter::Gaussian(_) => h!("Blur"),
             Filter::Saturation => h!("Saturation"),
             Filter::Wash => h!("Wash"),
+            Filter::Shine => h!("Shine"),
         }
         .clone())
     }
@@ -50,6 +53,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Blur_Impl {
             Filter::Gaussian(_) => CLSID_D2D1GaussianBlur,
             Filter::Saturation => CLSID_D2D1Saturation,
             Filter::Wash => CLSID_D2D1Blend,
+            Filter::Shine => CLSID_D2D1ColorMatrix,
         })
     }
     fn GetNamedPropertyMapping(
@@ -64,7 +68,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Blur_Impl {
         // SAFETY: the synchronous effect callback provides a nul-terminated property and writable outputs.
         unsafe {
             let key = match self.1 {
-                Filter::Mask => return Err(E_INVALIDARG.into()),
+                Filter::Mask | Filter::Shine => return Err(E_INVALIDARG.into()),
                 Filter::Lens => w!("TransformMatrix"),
                 Filter::Gaussian(_) => w!("BlurAmount"),
                 Filter::Saturation => w!("Saturation"),
@@ -82,7 +86,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Blur_Impl {
         Ok(match self.1 {
             Filter::Mask => 0,
             Filter::Lens => 4,
-            Filter::Gaussian(_) => 3,
+            Filter::Gaussian(_) | Filter::Shine => 3,
             Filter::Saturation | Filter::Wash => 1,
         })
     }
@@ -97,9 +101,16 @@ impl IGraphicsEffectD2D1Interop_Impl for Blur_Impl {
                 _ => PropertyValue::CreateSingle(0.)?.cast(),
             };
         }
+        if let Filter::Shine = self.1 {
+            return match index {
+                0 => PropertyValue::CreateSingleArray(&SHINE)?.cast(),
+                1 => PropertyValue::CreateUInt32(1)?.cast(), // premultiplied
+                _ => PropertyValue::CreateBoolean(true)?.cast(), // clamped
+            };
+        }
         match index {
             0 => PropertyValue::CreateSingle(match self.1 {
-                Filter::Mask | Filter::Lens => unreachable!(),
+                Filter::Mask | Filter::Lens | Filter::Shine => unreachable!(),
                 Filter::Gaussian(v) => v,
                 Filter::Saturation => 1.42,
                 Filter::Wash => {
@@ -127,6 +138,19 @@ impl IGraphicsEffectD2D1Interop_Impl for Blur_Impl {
     }
 }
 
+/// White whose alpha is how bright the scene lighting made a pixel: a bevel may add light,
+/// never lay grey over what is behind.
+#[rustfmt::skip]
+const SHINE: [f32; 20] = [
+    0., 0., 0., 1., // red's part of R G B A
+    0., 0., 0., 0.,
+    0., 0., 0., 0.,
+    0., 0., 0., 0.,
+    1., 1., 1., 0., // constant
+];
+pub(super) fn shine(lit: &IGraphicsEffect) -> Result<IGraphicsEffect> {
+    Ok(Blur(lit.cast()?, Filter::Shine, None).into())
+}
 pub(super) fn enable(hwnd: HWND) -> Result<()> {
     let value = 1i32;
     // SAFETY: synchronous read of the attribute on this live host.
@@ -173,7 +197,7 @@ fn backdrop(
     root: &ContainerVisual,
 ) -> Result<()> {
     enable(hwnd)?;
-    let brush = materials.backdrop(c, &c.CreateHostBackdropBrush()?, 26, 0)?;
+    let brush = materials.backdrop(c, &c.CreateHostBackdropBrush()?.cast()?, 26, 0)?;
     let panel = c.CreateSpriteVisual()?;
     panel.SetRelativeSizeAdjustment(windows_numerics::Vector2::new(1., 1.))?;
     panel.SetBrush(&brush)?;

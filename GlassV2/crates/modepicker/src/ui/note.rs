@@ -23,14 +23,14 @@ pub fn showing() -> bool {
 }
 
 /// Opens the note card unless one is open already.
-pub fn open(file: PathBuf, light: bool, gate: Gate) {
+pub fn open(file: PathBuf, t: Theme, gate: Gate, spared: impl FnOnce() + Send + 'static) {
     if OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("modepicker-note".into())
         .spawn(move || {
-            let _ = run(&file, light, gate);
+            let _ = run(&file, t, gate, spared);
             OPEN.store(false, Ordering::SeqCst);
         });
 }
@@ -61,36 +61,43 @@ unsafe extern "system" fn paint(
     }
 }
 
-fn run(file: &std::path::Path, light: bool, gate: Gate) -> Result<()> {
-    let ui = Ui::new()?;
-    let t = Theme::new(light);
-    let mut c = Canvas::new(&ui, t, None, 0);
+/// Opaque, the edit control's own colour: its square never shows in the rounded field.
+fn field_fill(t: Theme) -> u32 {
+    if t.light { 0xfff4f5f9 } else { 0xff2a2c36 }
+}
+fn card(ui: &Ui, t: Theme) -> Result<Frame> {
+    let mut c = Canvas::new(ui, t, None, 0);
     c.text(16, 18, W - 32, "QUICK NOTE", OVERLINE, t.muted)?;
-    c.rect(16, 40, W - 32, 40, t.card, 12.)?;
+    c.rect(16, 40, W - 32, 40, field_fill(t), 12.)?;
     let foot = "Enter to save · Shift+Enter new line · Esc";
     c.text_mid(16, H - 40, W - 32, 22, foot, FOOTER, t.muted)?;
-    let f = c.finish(W, H, 15., 0)?;
+    c.finish(W, H, 15., 0)
+}
+
+fn run(file: &std::path::Path, t: Theme, gate: Gate, spared: impl FnOnce()) -> Result<()> {
+    let _live = LiveGlass::on();
+    let ui = Ui::new()?;
+    let mut f = card(&ui, t)?;
     let mut host = ui.host(Kind::Popup, &f.tree, 0, false)?;
     let s = host.scale();
     let px = |v: u32| (v as f32 * s).round() as i32;
     let wa = glass_sys::desktop::work_area()?;
     let (tw, th) = f.tree.size();
-    host.place(
-        [
-            wa.right - px(tw) - px(16) + px(OUTER),
-            wa.bottom - px(th) - px(16) + px(OUTER),
-        ],
-        0.,
-        0,
-    )?;
+    let at = [
+        wa.right - px(tw) - px(16) + px(OUTER),
+        wa.bottom - px(th) - px(16) + px(OUTER),
+    ];
+    host.place(at, 0., 0)?;
+    let t = t.toned(tone_behind(t, &f, s, at));
+    f = card(&ui, t)?;
+    host.set_tree(f.tree.clone())?;
+    let (bg, ink) = (field_fill(t), t.text);
     f.install(&host)?;
-    let _focus = host.show_menu()?;
-    // Opaque colours for the edit control: the field over the panel's glass.
-    let (bg, ink) = if light {
-        (0xfff4f5f9_u32, t.text)
-    } else {
-        (0xff2a2c36_u32, t.text)
-    };
+    let focus = host.show_menu()?;
+    // Refused (a game holds the screen): build no edit control over it.
+    if focus.lost() {
+        return Ok(());
+    }
     let field = [
         (OUTER + 28) as i32,
         (OUTER + 50) as i32,
@@ -170,11 +177,20 @@ fn run(file: &std::path::Path, light: bool, gate: Gate) -> Result<()> {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                // Alt+F4 in the box arrives here as a close of the note: nothing is saved.
+                if msg.message == WM_CLOSE && msg.hwnd == tb.host().hwnd() {
+                    break 'run false;
+                }
             }
             let front = GetForegroundWindow();
             if front != parent && front != tb.host().hwnd() {
                 break 'run false;
             }
+        }
+        // The card takes the keyboard a moment after it opens (show_menu queues it):
+        // whenever it holds it, the field gets it.
+        if focus.active() {
+            tb.focus(true)?;
         }
         Input::wait(tb.host(), Duration::from_millis(250))?;
     };
@@ -187,15 +203,83 @@ fn run(file: &std::path::Path, light: bool, gate: Gate) -> Result<()> {
         let _ = DeleteObject(font.into());
     }
     if save
+        && gate.allow()
         && let Some(entry) = crate::extras::note_entry(&crate::planner::sys::local_time(), &typed)
+        && save_note(file, &entry, |p, t| os::save_atomic(gate, p, t))
     {
-        // A notes file that can't be read is never written over.
-        let old = match std::fs::read_to_string(file) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => return Ok(()),
-        };
-        os::save_atomic(gate, file, &(old + &entry));
+        spared();
     }
     Ok(())
+}
+
+/// Adds `entry` to the notes file; when that can't be done, to a second file beside it.
+/// True when the second file took it: the writer has to be told where it went.
+fn save_note(
+    file: &std::path::Path,
+    entry: &str,
+    save: impl FnOnce(&std::path::Path, &str) -> bool,
+) -> bool {
+    // A notes file that can't be read is never written over.
+    let old = match std::fs::read_to_string(file) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    };
+    if old.is_some_and(|old| save(file, &(old + entry))) {
+        return false;
+    }
+    // Appended, so nothing there needs reading. If this fails too, nothing more can be done.
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file.with_file_name("Quick Notes (unsaved).txt"))
+        .and_then(|mut f| f.write_all(entry.as_bytes()))
+        .is_ok()
+}
+
+#[test]
+fn a_note_in_the_second_file_is_announced() {
+    let run = include_str!("note.rs");
+    // The code only: the asserts below would otherwise find themselves.
+    let run = &run[..run.find("#[test]").expect("tests")];
+    assert!(run.contains("&& save_note(file, &entry, |p, t| os::save_atomic(gate, p, t))"));
+    assert!(run.contains("        spared();"));
+    let app = include_str!("app/more.rs");
+    assert!(app.contains("Done::NoteSpared => self.show_card(card::note_spared())?,"));
+    assert_eq!(
+        app.matches("note::open(").count(),
+        1,
+        "one way in: it listens"
+    );
+}
+
+#[test]
+fn a_note_is_never_dropped() {
+    let dir = std::env::temp_dir().join(format!("modepicker-note-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let (file, spare) = (
+        dir.join("Quick Notes.txt"),
+        dir.join("Quick Notes (unsaved).txt"),
+    );
+    let write = |p: &std::path::Path, t: &str| std::fs::write(p, t).is_ok();
+    // Saved in another text format: kept as it is.
+    std::fs::write(&file, [0xff, 0xfe, b'a', 0]).expect("write");
+    assert!(
+        save_note(&file, "one\r\n", write),
+        "told it went to the spare"
+    );
+    assert_eq!(std::fs::read(&file).expect("kept"), [0xff, 0xfe, b'a', 0]);
+    assert_eq!(std::fs::read_to_string(&spare).expect("spare"), "one\r\n");
+    // A save that fails.
+    std::fs::remove_file(&file).expect("remove");
+    save_note(&file, "two\r\n", |_, _| false);
+    assert_eq!(
+        std::fs::read_to_string(&spare).expect("spare"),
+        "one\r\ntwo\r\n"
+    );
+    assert!(!save_note(&file, "three\r\n", write));
+    assert_eq!(std::fs::read_to_string(&file).expect("saved"), "three\r\n");
+    let _ = std::fs::remove_dir_all(&dir);
 }

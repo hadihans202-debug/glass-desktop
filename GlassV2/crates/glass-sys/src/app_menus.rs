@@ -1,4 +1,5 @@
 //! Read the active app's existing menus without invoking or expanding them.
+use crate::desktop::dock;
 use windows::{
     Win32::{
         Foundation::*,
@@ -87,6 +88,8 @@ enum Kind {
     },
     Expand(i32, String),
     Window(u32),
+    /// Close every window of the app, each asking to save.
+    Quit,
 }
 fn native(target: Target, menu: HMENU, depth: u8, left: &mut usize) -> Vec<Menu> {
     let mut out = Vec::new();
@@ -244,7 +247,67 @@ fn window_commands(target: Target) -> Vec<Menu> {
     if style.contains(WS_SYSMENU) {
         add("Window menu", SC_KEYMENU)
     }
+    let (exe, windows) = app_windows(target);
+    for (label, kind) in close_rows(style.contains(WS_SYSMENU), &exe, windows.len()) {
+        rows.push(Menu {
+            label,
+            enabled: true,
+            command: Some(Command { target, kind }),
+            children: vec![],
+        })
+    }
     rows
+}
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+/// V1's last rows: Close Window and Quit. Explorer (the shell) is never quit.
+fn close_rows(system_menu: bool, exe: &str, windows: usize) -> Vec<(String, Kind)> {
+    let mut rows = Vec::new();
+    if system_menu {
+        rows.push(("Close Window".to_owned(), Kind::Window(SC_CLOSE)));
+    }
+    if windows > 0 && !file_name(exe).eq_ignore_ascii_case("explorer.exe") {
+        let label = if windows > 1 {
+            format!("Quit ({windows})")
+        } else {
+            "Quit".to_owned()
+        };
+        rows.push((label, Kind::Quit));
+    }
+    rows
+}
+/// Which of `all` belong to the same app as `target`, itself included. A Store app's shared
+/// frame host without an app id stands only for itself.
+fn siblings(all: &[dock::AppWindow], target: isize) -> Vec<&dock::AppWindow> {
+    let Some(front) = all.iter().find(|w| w.id == target) else {
+        return Vec::new();
+    };
+    all.iter()
+        .filter(|w| {
+            w.id == target
+                || match (&front.aumid, &w.aumid) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => {
+                        w.path.eq_ignore_ascii_case(&front.path)
+                            && !file_name(&w.path).eq_ignore_ascii_case("ApplicationFrameHost.exe")
+                    }
+                    _ => false,
+                }
+        })
+        .collect()
+}
+/// The front app's exe and its open windows.
+fn app_windows(target: Target) -> (String, Vec<dock::AppWindow>) {
+    let exe = crate::desktop::process_file(target.pid).unwrap_or_default();
+    let all: Vec<_> = dock::Tracker::default()
+        .snapshot()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|g| g.windows)
+        .collect();
+    let mine = siblings(&all, target.hwnd).into_iter().cloned().collect();
+    (exe, mine)
 }
 fn native_rows(target: Target) -> Vec<Menu> {
     // SAFETY: no invocation. Query only the captured app's menu.
@@ -323,6 +386,16 @@ impl Command {
                     let _ = automation(target, Some((*index, name)));
                     return;
                 }
+                Kind::Quit => {
+                    if !available(&window_commands(target), &self) {
+                        return;
+                    }
+                    // Each window is re-checked by `perform` before it is asked to close.
+                    for w in app_windows(target).1 {
+                        let _ = w.perform(dock::Command::Close);
+                    }
+                    return;
+                }
             };
             if Target::capture() == Some(target) && target.valid() {
                 let _ = PostMessageW(Some(h), msg, WPARAM(arg as usize), LPARAM(value));
@@ -394,4 +467,52 @@ fn commands_require_enabled_ancestors_and_same_window() {
     let mut stale = command;
     stale.target.pid += 1;
     assert!(!available(&tree, &stale));
+}
+#[test]
+fn close_window_and_quit_rows() {
+    let labels = |menu, exe, n| {
+        close_rows(menu, exe, n)
+            .into_iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>()
+    };
+    let app = r"C:\Apps\one.exe";
+    assert_eq!(labels(true, app, 1), ["Close Window", "Quit"]);
+    assert_eq!(labels(true, app, 3), ["Close Window", "Quit (3)"]);
+    assert_eq!(
+        labels(true, r"C:\Windows\Explorer.EXE", 2),
+        ["Close Window"]
+    );
+    assert!(labels(false, "", 0).is_empty(), "nothing to close");
+    assert!(matches!(
+        close_rows(true, app, 1)[0].1,
+        Kind::Window(SC_CLOSE)
+    ));
+}
+#[test]
+fn quit_reaches_the_apps_windows_only() {
+    let window = |id, path: &str, aumid: Option<&str>| dock::AppWindow {
+        id,
+        pid: 1,
+        path: path.into(),
+        aumid: aumid.map(Into::into),
+        minimized: false,
+        foreground: false,
+        tucked: false,
+    };
+    let host = r"C:\Windows\System32\ApplicationFrameHost.exe";
+    let all = [
+        window(1, r"C:\a.exe", None),
+        window(2, r"C:\A.exe", None),
+        window(3, r"C:\b.exe", None),
+        window(4, host, Some("Calc!App")),
+        window(5, host, Some("calc!app")),
+        window(6, host, None),
+        window(7, host, None),
+    ];
+    let ids = |t| siblings(&all, t).iter().map(|w| w.id).collect::<Vec<_>>();
+    assert_eq!(ids(1), [1, 2]);
+    assert_eq!(ids(4), [4, 5]);
+    assert_eq!(ids(6), [6], "an unnamed Store frame never takes the others");
+    assert!(ids(99).is_empty());
 }

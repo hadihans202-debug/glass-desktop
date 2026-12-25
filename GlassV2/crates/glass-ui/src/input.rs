@@ -69,6 +69,8 @@ pub enum Event {
     Press(usize),
     Activate(usize),
     Context(usize),
+    /// A middle click on a target.
+    Middle(usize),
     Wheel(usize, i16),
     HorizontalWheel(usize, i16),
     Character(u16),
@@ -107,11 +109,16 @@ pub struct Input {
     composing: bool,
     command: Option<(u16, bool, bool)>,
     separate_space: bool,
+    release_clicks: bool,
     // Seen visible since the last Close: a hidden host reports Close once, not every pump.
     shown: bool,
     viewport: Option<(u32, u32, crate::Scroll)>,
     pointer: [f32; 2],
+    // The running wheel gesture: its target, where and when (`wheel_target`).
+    wheel: Option<(usize, [f32; 2], u32)>,
     hover: Option<usize>,
+    // What lay under the pointer when a press ended elsewhere than on its hovered item.
+    left: Option<Option<usize>>,
     focus: Option<usize>,
     pressed: Option<(usize, i32, i32, bool)>,
     // TME_LEAVE is armed once per pointer entry, not on every move.
@@ -163,6 +170,34 @@ impl Input {
     /// system focus. Keyboard activation still checks the current target list.
     pub fn set_navigation_focus(&mut self, target: Option<usize>) {
         self.focus = target;
+    }
+    /// Opt in: a press that moved past the click slop and is let go on its own target is
+    /// still a click (`Activate`, not `Release`). Not for a surface that drags on itself.
+    pub fn click_on_release(&mut self) {
+        self.release_clicks = true;
+    }
+    /// A mouse message another loop read (`type_in_with`): the same events and default
+    /// feedback as a pump, with `on` as the surface's turn.
+    pub fn pointer(
+        &mut self,
+        host: &mut Host,
+        targets: &[usize],
+        msg: &MSG,
+        on: impl FnOnce(&mut Host, Event) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(event) = self.handle(host, targets, msg)? {
+            self.noted(host, event);
+            on(host, event)?;
+            self.settle(host);
+        }
+        Ok(())
+    }
+    /// Escape closes; a search field is also told it was Escape (command 27).
+    fn escape(&mut self) -> Event {
+        if self.search {
+            self.command = Some((VK_ESCAPE.0, false, false));
+        }
+        Event::Close
     }
     pub fn separate_space(&mut self) {
         self.separate_space = true;
@@ -234,22 +269,35 @@ impl Input {
         signals: &[HANDLE],
         timeout: std::time::Duration,
     ) -> Result<()> {
+        Self::wait_timed(host, signals, timeout).map(drop)
+    }
+    /// [`Self::wait_events`] that says whether it woke because the time ran out: true means
+    /// no signal or message was taken, so an inner wait may simply carry on. It can run out
+    /// early (a host or a sampled plate with its own deadline).
+    pub fn wait_timed(
+        host: Option<&Host>,
+        signals: &[HANDLE],
+        timeout: std::time::Duration,
+    ) -> Result<bool> {
         let mut storage = [HANDLE::default(); 63];
         let handles = wait_handles(&mut storage, signals, host.map(|h| h.ui.removed_event()))?;
+        // Before the host: a sampled plate is re-checked even by a loop that has none
+        // (Notification Center with no banner, a blocked-screen wait).
+        let timeout = crate::liquid::sample::guard_wait(timeout);
         let timeout = host.map_or(timeout, |h| h.wait_limit(timeout));
         // SAFETY: the UI owns the removal event on this STA through the blocking wait.
-        unsafe {
-            if MsgWaitForMultipleObjectsEx(
+        let woke = unsafe {
+            MsgWaitForMultipleObjectsEx(
                 Some(handles),
                 timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
-            ) == WAIT_FAILED
-            {
-                return Err(windows::core::Error::from_thread());
-            }
+            )
+        };
+        if woke == WAIT_FAILED {
+            return Err(windows::core::Error::from_thread());
         }
-        Ok(())
+        Ok(woke == WAIT_TIMEOUT)
     }
 
     /// Dispatch the STA queue, including compositor work on the thread's message-only
@@ -259,6 +307,8 @@ impl Input {
             input.settle(host);
         }
         let event = Self::next(hosts)?;
+        // A slider may have moved: retained plates retune on this wake.
+        crate::liquid::follow();
         if let Some((i, e)) = event {
             let (input, host, _) = &mut hosts[i];
             input.noted(host, e);
@@ -278,10 +328,7 @@ impl Input {
             } else if !d.press
                 && now[1] == d.seen[1]
                 && matches!(host.feedback(d.id), Feedback::Engine(_))
-                && let Some(argb) = host.fill(d.id)
-                && host
-                    .tint_to(d.id, lift(argb), 100., crate::Curve::Out, feel())
-                    .is_ok()
+                && host.hover(d.id, true, feel()).is_ok_and(|tinted| tinted)
             {
                 self.lit = Some(d.id);
             }
@@ -334,10 +381,8 @@ impl Input {
         }
     }
     fn unlight(&mut self, host: &Host) {
-        if let Some(id) = self.lit.take()
-            && let Some(argb) = host.fill(id)
-        {
-            let _ = host.tint_to(id, argb, 200., crate::Curve::Out, feel());
+        if let Some(id) = self.lit.take() {
+            let _ = host.hover(id, false, feel());
         }
     }
     fn next(hosts: &mut [(&mut Input, &mut Host, &[usize])]) -> Result<Option<(usize, Event)>> {
@@ -381,6 +426,10 @@ impl Input {
             if let Some(event) = input.interrupted(host.visible(), captured) {
                 return Ok(Some((i, event)));
             }
+            if let Some(now) = input.left.take().filter(|now| *now != input.hover) {
+                input.hover = now;
+                return Ok(Some((i, Event::Hover(now))));
+            }
             host.sync_dpi()?
         }
         Ok(None)
@@ -390,6 +439,10 @@ impl Input {
     }
     fn handle(&mut self, host: &mut Host, targets: &[usize], msg: &MSG) -> Result<Option<Event>> {
         let hwnd = host.hwnd();
+        // An Escape nobody took must not answer a later `Cancel`.
+        if matches!(self.command, Some((27, ..))) {
+            self.command = None;
+        }
         // SAFETY: the pump matched this message to a live host on this STA.
         unsafe {
             let mut p = POINT {
@@ -407,6 +460,7 @@ impl Input {
                     | WM_LBUTTONDOWN
                     | WM_LBUTTONUP
                     | WM_RBUTTONUP
+                    | WM_MBUTTONUP
                     | WM_MOUSEWHEEL
                     | WM_MOUSEHWHEEL
             ) {
@@ -437,6 +491,9 @@ impl Input {
                     targets,
                 )
             };
+            if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN) {
+                self.left = None;
+            }
             match msg.message {
                 WM_MOUSEMOVE => {
                     if !self.tracking {
@@ -451,7 +508,9 @@ impl Input {
                     }
                     if let Some((id, start, y, drag)) = &mut self.pressed {
                         let dx = p.x - *start;
-                        if *drag || dx.abs() > 3 || (p.y - *y).abs() > 3 {
+                        // A hand moves a little as it clicks: 6 DIP before it is a drag.
+                        let slop = (6. * host.scale()).round() as i32;
+                        if *drag || dx.abs() > slop || (p.y - *y).abs() > slop {
                             *drag = true;
                             return Ok(Some(Event::Drag(*id, dx, p.y - *y)));
                         }
@@ -482,15 +541,27 @@ impl Input {
                         self.focus = Some(id);
                         return Ok(Some(Event::Press(id)));
                     }
+                    if host.catches_empty() {
+                        // Nothing is held or captured, so no `Activate` can follow.
+                        return Ok(Some(Event::Press(usize::MAX)));
+                    }
                 }
                 WM_LBUTTONUP => {
                     if let Some((id, _, _, drag)) = self.pressed.take() {
                         if GetCapture() == hwnd {
                             ReleaseCapture()?
                         }
-                        return Ok(Some(if drag {
+                        let now = hit();
+                        let on = now == Some(id);
+                        if !on && now != self.hover {
+                            // Windows says nothing more until the pointer moves again, and the
+                            // owner may wait before it pumps: wake that wait.
+                            self.left = Some(now);
+                            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                        }
+                        return Ok(Some(if drag && !(self.release_clicks && on) {
                             Event::Release(id)
-                        } else if hit() == Some(id) {
+                        } else if on {
                             Event::Activate(id)
                         } else {
                             Event::Cancel
@@ -500,6 +571,17 @@ impl Input {
                 WM_RBUTTONUP => {
                     if let Some(id) = hit() {
                         return Ok(Some(Event::Context(id)));
+                    }
+                    if host.catches_empty() {
+                        return Ok(Some(Event::Press(usize::MAX)));
+                    }
+                }
+                WM_MBUTTONUP => {
+                    if let Some(id) = hit() {
+                        return Ok(Some(Event::Middle(id)));
+                    }
+                    if host.catches_empty() {
+                        return Ok(Some(Event::Press(usize::MAX)));
                     }
                 }
                 WM_HOTKEY if self.search && msg.wParam.0 == 612 => {
@@ -523,7 +605,8 @@ impl Input {
                 }
                 WM_CHAR => return Ok(Some(Event::Character(msg.wParam.0 as u16))),
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                    if let Some(id) = hit().or_else(|| self.viewport.as_ref().map(|_| 0)) {
+                    let over = hit().or_else(|| self.viewport.as_ref().map(|_| 0));
+                    if let Some(id) = wheel_target(&mut self.wheel, over, self.pointer, msg.time) {
                         let d = (msg.wParam.0 >> 16) as i16;
                         return Ok(Some(if msg.message == WM_MOUSEWHEEL {
                             Event::Wheel(id, d)
@@ -535,22 +618,11 @@ impl Input {
                 WM_KEYDOWN if GetFocus() == hwnd => {
                     let key = VIRTUAL_KEY(msg.wParam.0 as u16);
                     if self.search && !self.composing {
+                        if held_enter(key, msg.lParam) {
+                            return Ok(None);
+                        }
                         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                        if matches!(
-                            key,
-                            VK_TAB
-                                | VK_RETURN
-                                | VK_UP
-                                | VK_DOWN
-                                | VK_SPACE
-                                | VK_BACK
-                                | VK_LEFT
-                                | VK_RIGHT
-                                | VK_DELETE
-                                | VK_HOME
-                                | VK_END
-                        ) || (ctrl && matches!(key, VK_A | VK_V))
-                        {
+                        if search_key(key, ctrl) {
                             self.command = Some((key.0, ctrl, GetKeyState(VK_SHIFT.0 as i32) < 0));
                             return Ok(Some(Event::Cancel));
                         }
@@ -559,7 +631,7 @@ impl Input {
                         return Ok(None);
                     }
                     if key == VK_ESCAPE {
-                        return Ok(Some(Event::Close));
+                        return Ok(Some(self.escape()));
                     }
                     if !targets.is_empty()
                         && matches!(key, VK_TAB | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT)
@@ -599,13 +671,98 @@ impl Input {
         Ok(None)
     }
 }
+/// A wheel gesture belongs to the control it started on until the wheel rests, so
+/// a slider scrolling under a still pointer is never turned by it.
+fn wheel_target(
+    held: &mut Option<(usize, [f32; 2], u32)>,
+    hit: Option<usize>,
+    at: [f32; 2],
+    time: u32,
+) -> Option<usize> {
+    // 400 ms covers the gap between two notches of one scroll; 6 DIP is the click slop.
+    let target = held
+        .filter(|(_, from, last)| {
+            time.wrapping_sub(*last) < 400
+                && (at[0] - from[0]).abs() <= 6.
+                && (at[1] - from[1]).abs() <= 6.
+        })
+        .map(|(id, ..)| id)
+        .or(hit);
+    *held = target.map(|id| (id, at, time));
+    target
+}
+#[test]
+fn a_scroll_keeps_its_first_target_until_it_rests() {
+    let mut held = None;
+    let at = [50., 50.];
+    assert_eq!(wheel_target(&mut held, Some(0), at, 1000), Some(0));
+    assert_eq!(wheel_target(&mut held, Some(7), at, 1100), Some(0));
+    assert_eq!(wheel_target(&mut held, Some(7), at, 1400), Some(0));
+    assert_eq!(
+        wheel_target(&mut held, Some(7), at, 1900),
+        Some(7),
+        "rested"
+    );
+    assert_eq!(
+        wheel_target(&mut held, Some(8), [50., 90.], 1950),
+        Some(8),
+        "moved"
+    );
+    assert_eq!(wheel_target(&mut None, None, at, 0), None);
+}
+/// A repeat of an Enter still held down: it would run what the first press opened.
+fn held_enter(key: VIRTUAL_KEY, lparam: LPARAM) -> bool {
+    key == VK_RETURN && lparam.0 & (1 << 30) != 0
+}
+#[test]
+fn a_held_enter_does_not_repeat_in_a_search_field() {
+    let (first, again) = (LPARAM(1), LPARAM(1 | 1 << 30));
+    assert!(!held_enter(VK_RETURN, first));
+    assert!(held_enter(VK_RETURN, again));
+    assert!(!held_enter(VK_DOWN, again), "arrows repeat");
+}
+/// Keys a search field takes as a command (the rest arrive as characters).
+fn search_key(key: VIRTUAL_KEY, ctrl: bool) -> bool {
+    matches!(
+        key,
+        VK_TAB
+            | VK_RETURN
+            | VK_UP
+            | VK_DOWN
+            | VK_SPACE
+            | VK_BACK
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_DELETE
+            | VK_HOME
+            | VK_END
+    ) || (ctrl && matches!(key, VK_A | VK_C | VK_P | VK_V | VK_X))
+}
 thread_local! {
     static FEEL: std::cell::Cell<Option<(std::time::Instant, crate::Motion)>> =
         const { std::cell::Cell::new(None) };
 }
+/// `key`'s value in the settings text.
+pub(crate) fn setting<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| {
+        l.trim_start_matches('\u{feff}')
+            .strip_prefix(key)?
+            .strip_prefix('=')
+    })
+}
+/// A test proves the animated path, whatever this PC runs now.
+#[cfg(test)]
+pub(crate) fn hold_feel(motion: crate::Motion) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    FEEL.set(Some((end, motion)));
+}
+#[cfg(test)]
+pub(crate) fn forget_feel() {
+    FEEL.set(None);
+}
 /// The default press and hover motion: the `Press` spring, re-read at most every 2 s so
 /// reduce motion, battery and games apply without a file read on every click.
-fn feel() -> crate::Motion {
+pub(crate) fn feel() -> crate::Motion {
     use std::time::{Duration, Instant};
     if let Some((at, m)) = FEEL.get()
         && at.elapsed() < Duration::from_secs(2)
@@ -613,19 +770,13 @@ fn feel() -> crate::Motion {
         return m;
     }
     let text = glass_sys::settings_text();
-    let m = crate::Motion::current(crate::Preset::Press, "buttons", |key| {
-        text.lines().find_map(|l| {
-            l.trim_start_matches('\u{feff}')
-                .strip_prefix(key)?
-                .strip_prefix('=')
-        })
-    });
+    let m = crate::Motion::current(crate::Preset::Press, "buttons", |key| setting(&text, key));
     FEEL.set(Some((Instant::now(), m)));
     m
 }
 /// Hover tint of a resting fill: a clear hit area gets a faint neutral wash (seen on light
 /// and dark glass), a tinted one a little more of its tint, an opaque one lightens.
-fn lift(argb: u32) -> u32 {
+pub(crate) fn lift(argb: u32) -> u32 {
     let a = argb >> 24;
     if a < 8 {
         0x1a80_8080
@@ -747,6 +898,209 @@ fn deferred_native_close_reaches_only_requested_host() -> Result<()> {
     assert!(!host.take_close());
     Ok(())
 }
+/// A press let go off its item, still inside the window (the wide menu bar): Windows sends no
+/// more mouse messages, so the item's highlight ends with the next pump, not the next move.
+#[test]
+fn a_release_off_the_item_ends_its_hover() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(crate::Kind::Bar, &target_tree()?, 0, false)?;
+    host.place([-32000, -32000], 0., 0)?;
+    host.show_inactive()?;
+    for (x, up) in [
+        (200, Event::Cancel),
+        (60, Event::Release(2)),
+        (20, Event::Activate(2)),
+    ] {
+        let mut input = Input {
+            hover: Some(2),
+            tracking: true,
+            fixture: true,
+            ..Default::default()
+        };
+        // Its own capture is Windows' real one: the release is what ends the press here.
+        let down = mouse(&host, WM_LBUTTONDOWN, 20, 20);
+        input.handle(&mut host, &[2], &down)?;
+        if matches!(up, Event::Release(_)) {
+            let moved = mouse(&host, WM_MOUSEMOVE, x, 20);
+            input.handle(&mut host, &[2], &moved)?;
+        }
+        let release = mouse(&host, WM_LBUTTONUP, x, 20);
+        assert_eq!(input.handle(&mut host, &[2], &release)?, Some(up));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.extend(Input::pump(&mut [(&mut input, &mut host, &[2])])?.map(|(_, e)| e));
+        }
+        let want = if x == 20 {
+            vec![]
+        } else {
+            vec![Event::Hover(None)]
+        };
+        assert_eq!(seen, want, "let go at {x}");
+    }
+    // Off the window, as Windows posts it, with the real leave tracking running too.
+    let mut input = Input {
+        hover: Some(2),
+        tracking: true,
+        ..Default::default()
+    };
+    for (message, y) in [
+        (WM_LBUTTONDOWN, 20),
+        (WM_MOUSEMOVE, 400),
+        (WM_LBUTTONUP, 400),
+    ] {
+        let m = mouse(&host, message, 20, y);
+        // SAFETY: a plain mouse message to this test's own window.
+        unsafe { PostMessageW(Some(host.hwnd()), message, m.wParam, m.lParam)? };
+    }
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        seen.extend(Input::pump(&mut [(&mut input, &mut host, &[2])])?.map(|(_, e)| e));
+    }
+    assert_eq!(seen.first(), Some(&Event::Press(2)));
+    assert_eq!(seen.last(), Some(&Event::Hover(None)), "{seen:?}");
+    Ok(())
+}
+/// A hidden bar host (never shown) with one 40-DIP target (key 2) at its top left.
+#[cfg(test)]
+fn target_tree() -> Result<Node> {
+    use crate::Paint;
+    Node::leaf(300, 80, Paint::Empty)?
+        .keyed(1)
+        .transparent()
+        .with_children(vec![(0, 0, Node::leaf(40, 40, Paint::Empty)?.keyed(2))])
+}
+/// A mouse message at a DIP point of the host, handled as the pump would.
+#[cfg(test)]
+fn mouse(host: &Host, message: u32, x: i32, y: i32) -> MSG {
+    let at = |v: i32| (v as f32 * host.scale()).round() as i32 + host.inset();
+    MSG {
+        hwnd: host.hwnd(),
+        message,
+        lParam: LPARAM(((at(y) << 16) | (at(x) & 0xffff)) as isize),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_click_that_moves_a_little_is_still_a_click() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    for percent in [100, 200] {
+        let mut host = ui.host(crate::Kind::Bar, &target_tree()?, percent, false)?;
+        let mut input = Input::default();
+        let go = |input: &mut Input, host: &mut Host, m, x| {
+            let msg = mouse(host, m, x, 20);
+            input.handle(host, &[2], &msg)
+        };
+        go(&mut input, &mut host, WM_LBUTTONDOWN, 10)?;
+        assert!(!matches!(
+            go(&mut input, &mut host, WM_MOUSEMOVE, 15)?,
+            Some(Event::Drag(..))
+        ));
+        assert_eq!(
+            go(&mut input, &mut host, WM_LBUTTONUP, 15)?,
+            Some(Event::Activate(2))
+        );
+        // Past the slop it is a drag, ending in a Release even on its own target.
+        go(&mut input, &mut host, WM_LBUTTONDOWN, 10)?;
+        assert!(matches!(
+            go(&mut input, &mut host, WM_MOUSEMOVE, 17)?,
+            Some(Event::Drag(2, ..))
+        ));
+        assert_eq!(
+            go(&mut input, &mut host, WM_LBUTTONUP, 17)?,
+            Some(Event::Release(2))
+        );
+        input.click_on_release();
+        for (x, up) in [(30, Event::Activate(2)), (60, Event::Release(2))] {
+            go(&mut input, &mut host, WM_LBUTTONDOWN, 10)?;
+            go(&mut input, &mut host, WM_MOUSEMOVE, x)?;
+            assert_eq!(go(&mut input, &mut host, WM_LBUTTONUP, x)?, Some(up));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_empty_press_reaches_only_the_catching_host() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(crate::Kind::Bar, &target_tree()?, 100, false)?;
+    let mut input = Input::default();
+    let down = mouse(&host, WM_LBUTTONDOWN, 200, 40);
+    assert_eq!(input.handle(&mut host, &[2], &down)?, None);
+    host.catch_empty();
+    assert_eq!(
+        input.handle(&mut host, &[2], &down)?,
+        Some(Event::Press(usize::MAX))
+    );
+    assert!(input.pressed.is_none(), "nothing is held");
+    let up = mouse(&host, WM_LBUTTONUP, 200, 40);
+    assert_eq!(input.handle(&mut host, &[2], &up)?, None, "no Activate");
+    for other in [WM_RBUTTONUP, WM_MBUTTONUP] {
+        let msg = mouse(&host, other, 200, 40);
+        assert_eq!(
+            input.handle(&mut host, &[2], &msg)?,
+            Some(Event::Press(usize::MAX))
+        );
+    }
+    assert_eq!(host.feedback(usize::MAX), Feedback::None);
+    Ok(())
+}
+
+#[test]
+fn a_middle_click_names_its_target() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(crate::Kind::Bar, &target_tree()?, 100, false)?;
+    let mut input = Input::default();
+    let on = mouse(&host, WM_MBUTTONUP, 20, 20);
+    assert_eq!(input.handle(&mut host, &[2], &on)?, Some(Event::Middle(2)));
+    assert_eq!(input.position(), [20., 20.]);
+    let off = mouse(&host, WM_MBUTTONUP, 200, 40);
+    assert_eq!(input.handle(&mut host, &[2], &off)?, None);
+    Ok(())
+}
+
+#[test]
+fn another_loop_can_hand_over_mouse_moves() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(crate::Kind::Bar, &target_tree()?, 100, false)?;
+    let mut input = Input::default();
+    let mut seen = None;
+    let msg = mouse(&host, WM_MOUSEMOVE, 20, 20);
+    input.pointer(&mut host, &[2], &msg, |_, e| {
+        seen = Some(e);
+        Ok(())
+    })?;
+    assert_eq!(seen, Some(Event::Hover(Some(2))));
+    Ok(())
+}
+
+#[test]
+fn a_search_field_marks_escape_until_the_next_message() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(crate::Kind::Bar, &target_tree()?, 100, false)?;
+    let mut input = Input::default();
+    assert_eq!(input.escape(), Event::Close);
+    assert_eq!(input.command(), None);
+    input.search_keys();
+    assert_eq!(input.escape(), Event::Close);
+    assert_eq!(input.command(), Some((27, false, false)));
+    // Not taken: it must not answer a later Cancel.
+    input.escape();
+    let next = mouse(&host, WM_MOUSEMOVE, 200, 40);
+    input.handle(&mut host, &[2], &next)?;
+    assert_eq!(input.command(), None);
+    Ok(())
+}
+
+#[test]
+fn search_fields_get_copy_cut_and_pin() {
+    for key in [VK_A, VK_V, VK_C, VK_X, VK_P] {
+        assert!(search_key(key, true), "{key:?}");
+        assert!(!search_key(key, false), "{key:?} types");
+    }
+    assert!(search_key(VK_RETURN, false));
+}
+
 // Score against the monitor, even if most captured frames are late.
 #[cfg(test)]
 fn missed_tick(gap: f64, frame: f64) -> bool {
@@ -1026,5 +1380,27 @@ fn default_press_and_hover_frames() -> Result<()> {
     input.held = Some((2, true));
     input.settle(&mut host);
     assert_eq!(input.held, None, "Enter is up: the press springs back");
+    Ok(())
+}
+
+#[test]
+fn a_timed_out_wait_is_told_from_a_signal() -> Result<()> {
+    use std::time::Duration;
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{CreateEventW, SetEvent},
+    };
+    // SAFETY: this test's own unnamed event, closed below.
+    let event = unsafe { CreateEventW(None, false, false, None)? };
+    let mut msg = MSG::default();
+    // SAFETY: drains this test thread's own queue.
+    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {}
+    let quiet = Input::wait_timed(None, &[event], Duration::from_millis(10))?;
+    // SAFETY: the event made above.
+    unsafe { SetEvent(event)? };
+    let signalled = Input::wait_timed(None, &[event], Duration::from_millis(10))?;
+    // SAFETY: the event made above.
+    unsafe { CloseHandle(event)? };
+    assert!(quiet && !signalled, "{quiet} {signalled}");
     Ok(())
 }

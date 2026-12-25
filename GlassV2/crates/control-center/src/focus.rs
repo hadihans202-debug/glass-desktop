@@ -54,6 +54,39 @@ pub fn until(ticks: i64, choice: usize, current: i64) -> i64 {
     }
 }
 
+/// The Focus used last, for the tile's icon after a restart.
+const LAST: &str = "focus_last";
+/// The saved one; Do Not Disturb when none is.
+pub fn last(settings: &str) -> &'static str {
+    let saved = glass_sys::quick::value(settings, LAST).unwrap_or_default();
+    (FOCUS_MODES.iter().find(|m| m.0 == saved)).map_or("dnd", |m| m.0)
+}
+/// A Focus was used: kept in the shared settings. Off and unknown names are not kept.
+pub fn used(mode: &str) {
+    if let Err(e) = glass_core::shared().and_then(|mut s| keep(&mut s, mode)) {
+        eprintln!("last focus: {e}");
+    }
+}
+fn keep(settings: &mut glass_core::Settings, mode: &str) -> std::io::Result<()> {
+    if FOCUS_MODES.iter().any(|m| m.0 == mode) && settings.get(LAST) != Some(mode) {
+        settings.set(LAST, mode)?;
+    }
+    Ok(())
+}
+#[test]
+fn the_last_focus_survives_a_restart() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-focus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    for mode in ["gaming", "", "junk", "work"] {
+        keep(&mut glass_core::Settings::open(&dir, None)?, mode)?;
+        let text = std::fs::read_to_string(dir.join("glass-v2-settings.txt"))?;
+        assert_eq!(last(&text), if mode == "work" { mode } else { "gaming" });
+    }
+    assert_eq!((last(""), last("focus_last=junk")), ("dnd", "dnd"));
+    std::fs::remove_dir_all(&dir)
+}
+
 pub struct Apps {
     pub lists: [String; 4],
     pub editing: Option<usize>,

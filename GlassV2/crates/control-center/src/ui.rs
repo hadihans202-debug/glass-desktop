@@ -6,7 +6,7 @@ use crate::{
 use glass_ui::{Material, Node, Paint, Role, Ui};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub const SHELL: usize = 800;
-/// Key base of the panel's shadow rings and glass plate (plus 8 x panel height + part).
+/// Key base of the panel's shadow and glass plate (plus 8 x panel height + part).
 const SHADOW: usize = 1 << 24;
 pub const WIDTH: u32 = 340;
 pub const OUTER: u32 = 18;
@@ -33,7 +33,8 @@ pub const OLIVE: u32 = 0xff5f7a1a;
 pub const NAVY: u32 = 0xff23408e;
 /// Glyph ink on a coloured disc: dark on yellow (V1 SegInk), white on the rest.
 pub fn on_ink(color: u32) -> u32 {
-    if color == YELLOW {
+    // The dark theme's ink fills the discs there with "Colourful icons" off.
+    if color == YELLOW || color == 0xfffafbff {
         0xff1c1d23
     } else {
         0xffffffff
@@ -86,6 +87,10 @@ pub enum Launch {
     RevealFile,
     CopyPath,
     SelectedFile,
+    /// Bring the Control Center's player to the front.
+    Player,
+    /// Join the meeting of the calendar page's event (by index).
+    Join(usize),
     /// V1's Screenshot and Cast chips (Windows' own keys, sent once the CC has closed).
     Shot(glass_sys::quick::Shot),
     /// Cast (Win+K), or Project (Win+P) when true.
@@ -132,7 +137,8 @@ pub enum Level {
     Sound,
     Display,
     Glass,
-    Output(usize),
+    /// The default microphone, on the Sound page.
+    Mic,
     App(usize),
 }
 #[derive(Clone, Copy)]
@@ -140,7 +146,6 @@ pub enum Action {
     Essentials,
     Gauge(usize),
     FileOptions(usize),
-    NextTile,
     Open(Page),
     Back,
     Close,
@@ -159,6 +164,7 @@ pub enum Action {
     Plans,
     Plan(usize),
     Studio(usize),
+    /// A network by its row's number ([`crate::links::Links::slot`]).
     Network(usize),
     /// The join page: join with the typed password; show or hide it.
     Join,
@@ -166,6 +172,7 @@ pub enum Action {
     /// Fold or unfold the Wi-Fi page's network tools; run one.
     Tools,
     Tool(glass_sys::controls::Tool),
+    /// A Bluetooth device by its row's number.
     Device(usize),
     Scan,
     Media(usize),
@@ -176,6 +183,8 @@ pub enum Action {
     FocusApps(usize),
     FocusAllow(usize),
     FocusMore(bool),
+    /// Presenter mode on or off (Glass's own flag, no Windows switch).
+    Presenter,
     /// Appearance by [`glass_sys::quick::APPEARANCE`] index; keyboard light 0 off ..= 3 high.
     Appearance(usize),
     Keyboard(u8),
@@ -187,6 +196,11 @@ pub enum Action {
     /// A tray icon by index in `State::tray`; true: right click.
     TrayIcon(usize, bool),
     AppMenu(usize),
+    /// Make this output / microphone (by index) the default one.
+    Output(usize),
+    Input(usize),
+    /// Put the calendar page's typed event in Google Calendar.
+    AddEvent,
     Week,
     Today,
     Date(Date),
@@ -199,6 +213,7 @@ impl Action {
         match self {
             Self::Wifi | Self::Bluetooth => "switches",
             Self::Studio(_) => "checkbox",
+            Self::Presenter => "cc_toggles",
             Self::Toggle(_) | Self::Appearance(_) | Self::Keyboard(_) | Self::KeepAwake(_) => {
                 "cc_toggles"
             }
@@ -245,6 +260,8 @@ pub struct Theme {
     pub material: Material,
     pub background: u32,
     pub tile: u32,
+    /// A selected tile.
+    pub(crate) on: u32,
     pub ink: u32,
     pub muted: u32,
     pub hover: u32,
@@ -253,12 +270,17 @@ pub struct Theme {
     pub line: u32,
 }
 impl Theme {
+    /// A feature's own colour, or the ink with "Colourful icons" off.
+    pub fn hue(&self, color: u32) -> u32 {
+        glass_sys::tint::hue(color, self.ink)
+    }
     pub fn new(light: bool, material: Material) -> Self {
         if light {
             Self {
                 material,
                 background: 0xf2f3f4f9,
                 tile: 0xbaffffff,
+                on: 0xbaffffff,
                 ink: 0xff1c1d23,
                 muted: 0xff232630,
                 hover: 0x18001f54,
@@ -271,6 +293,7 @@ impl Theme {
                 material,
                 background: 0xf40b0e15,
                 tile: 0x45616a79,
+                on: 0x45616a79,
                 ink: 0xfffafbff,
                 muted: 0xffeff3ff,
                 hover: 0x0fffffff,
@@ -355,8 +378,12 @@ pub struct Frame {
     pub tree: Node,
     pub hits: Vec<Hit>,
     pub pulse: Vec<usize>,
+    /// Marks that turn while their row waits for Windows.
+    pub spin: Vec<usize>,
     pub max_scroll: u32,
     pub reveal: u32,
+    /// Where the scrolled rows start: everything above stays put.
+    pub top: u32,
     /// Read by the margin test only.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) boxes: Vec<(Rect, bool)>,
@@ -369,7 +396,7 @@ impl Frame {
         let mut regions: Vec<_> = self
             .hits
             .iter()
-            .filter(|h| self.max_scroll == 0 || h.r.y < crate::render::TOP)
+            .filter(|h| self.max_scroll == 0 || h.r.y < self.top)
             .map(|Hit { id, r, .. }| (*id, [r.x, r.y, r.w, r.h]))
             .collect();
         let (w, h) = self.tree.size();
@@ -400,8 +427,11 @@ pub struct Canvas<'a> {
     pub pressed: Option<usize>,
     pub(crate) nodes: Vec<(u32, u32, Node)>,
     pub(crate) editing: bool,
+    /// How this page's parts leave.
+    pub(crate) out: glass_ui::Appear,
     pub hits: Vec<Hit>,
     pub pulse: Vec<usize>,
+    pub spin: Vec<usize>,
     /// Every text box and plate drawn (true: plate), in panel coordinates: the margin test.
     pub(crate) boxes: Vec<(Rect, bool)>,
 }
@@ -414,8 +444,10 @@ impl<'a> Canvas<'a> {
             pressed,
             nodes: Vec::new(),
             editing: false,
+            out: glass_ui::Appear::EXIT,
             hits: Vec::new(),
             pulse: Vec::new(),
+            spin: Vec::new(),
             boxes: Vec::new(),
         }
     }
@@ -423,10 +455,11 @@ impl<'a> Canvas<'a> {
         self.nodes.push((x, y, node.keyed(key)))
     }
     pub fn shape(&mut self, key: usize, r: Rect, color: u32, radius: f32) -> Result<()> {
-        if color == self.theme.tile {
+        let tile = color == self.theme.tile || color == self.theme.on;
+        if tile {
             self.boxes.push((r, true));
         }
-        let node = if color == self.theme.tile {
+        let node = if tile {
             Node::leaf(
                 r.w,
                 r.h,
@@ -649,28 +682,18 @@ impl<'a> Canvas<'a> {
         let w = width + 2 * OUTER;
         let h = height + 2 * OUTER;
         let mut nodes = Vec::new();
-        // A page of another height swaps the plate and its shadow at once (keyed by height, no
-        // motion). FLIPped, the glass layer took the new size at once while the plate's tint and
-        // shadow sprang from the old one: a ghost of the previous page under the new one.
-        // shortcut: swap, not spring, until glass-ui's material follows the FLIP geometry.
-        let key = |i: usize| SHADOW + 8 * h as usize + i + if width == WIDTH { 0 } else { 1 << 20 };
-        for (i, spread) in [8, 6, 4, 2].into_iter().enumerate() {
-            let r = rect(
-                10 - spread,
-                12 - spread,
-                w - 20 + spread * 2,
-                h - 20 + spread * 2,
-            );
-            nodes.push((
-                r.x,
-                r.y,
-                shape(r, 0x08000000 + i as u32 * 0x05000000, 22. + spread as f32)?
-                    .keyed(key(i))
-                    .entering(glass_ui::Appear::NONE)
-                    .leaving(glass_ui::Appear::NONE),
-            ))
-        }
+        // One plate across page heights, so it springs to its new size with its glass. Only
+        // another width swaps it at once.
+        let key = |i: usize| SHADOW + i + if width == WIDTH { 0 } else { 1 << 20 };
         let r = rect(10, 10, w - 20, h - 20);
+        nodes.push((
+            r.x - glass_ui::SHADOW_REACH,
+            r.y - glass_ui::SHADOW_REACH + glass_ui::SHADOW_DROP,
+            Node::shadow(r.w, r.h, 22.)?
+                .keyed(key(0))
+                .entering(glass_ui::Appear::NONE)
+                .leaving(glass_ui::Appear::NONE),
+        ));
         nodes.push((
             10,
             10,
@@ -689,7 +712,6 @@ impl<'a> Canvas<'a> {
                 },
             )?
             .material(self.theme.material)
-            .menu_tint()
             .keyed(key(4))
             .entering(glass_ui::Appear::NONE)
             .leaving(glass_ui::Appear::NONE),
@@ -703,8 +725,10 @@ impl<'a> Canvas<'a> {
             tree,
             hits: self.hits,
             pulse: self.pulse,
+            spin: self.spin,
             max_scroll,
             reveal: 0,
+            top: crate::render::TOP,
             boxes: self.boxes,
         })
     }
@@ -750,4 +774,39 @@ fn level_and_contrast() {
         let brightness = |v: u32| ((v >> 16 & 255) * 3 + (v >> 8 & 255) * 6 + (v & 255)) / 10;
         assert!(brightness(t.track).abs_diff(brightness(t.fill)) > 90);
     }
+}
+#[test]
+fn one_soft_shadow_under_the_plate() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(false, Material::default());
+    let f = Canvas::new(&ui, t, None, None).finish(WIDTH, 200, 0)?;
+    let below = f.tree.children();
+    let shadows = below
+        .iter()
+        .filter(|n| matches!(n.paint(), Paint::Shadow { .. }))
+        .count();
+    let (plate, w, h) = (f.tree.children().last().ok_or("plate")?, WIDTH + 16, 216);
+    assert_eq!((shadows, below.len()), (1, 2), "no stacked rings");
+    assert_eq!((plate.size(), plate.origin()), ((w, h), (10, 10)));
+    // Inside the window: 8 round the plate, 2 lower.
+    assert_eq!(below[0].size(), (w + 16, h + 16));
+    assert_eq!(below[0].origin(), (2, 4));
+    assert!(4 + h + 16 <= f.tree.size().1);
+    Ok(())
+}
+#[test]
+fn the_glass_tile_is_named_in_full_at_both_sizes() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let title = Tile::Glass.title();
+    assert_eq!((title, Tile::Glass.key()), ("Liquid Glass", "glass"));
+    for wide in ["w", "s"] {
+        let mut s = crate::fixtures::sample();
+        s.grid = crate::grid::Grid::parse(&format!("glass:{wide}"));
+        let f = crate::render::render(&ui, &s, Theme::new(false, Material::default()), 760)?;
+        let key = crate::render::tile_id(Tile::Glass) + 3;
+        let [_, _, w, _] = f.tree.rect_of(key).ok_or("title")?;
+        let full = ui.label(title, 13., 600, 8192, true, 0xffffffff)?.size().0;
+        assert!(w >= full, "{wide}: {w} < {full}");
+    }
+    Ok(())
 }

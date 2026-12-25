@@ -11,6 +11,7 @@ use crate::extras::os;
 use crate::extras::v2::{self, AWAKE_FOR, AwakeRun, Clean, Net, QUIET, Until};
 use crate::extras::{self as x, HOTKEYS, Hotkey};
 use crate::ui::pages2 as p2;
+use glass_sys::space::{Said, Scan};
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
@@ -31,6 +32,8 @@ pub(super) enum Got {
     EqSet(usize, bool),
     Clips(bool),
     SnippetUsed(String),
+    /// A word from the look at C: (its number, what it says).
+    Space(u64, glass_sys::space::Said),
 }
 
 #[derive(Default)]
@@ -77,6 +80,10 @@ impl App<'_> {
     pub(super) fn v2_stop(&mut self) {
         os::unregister_hotkeys(self.hwnd, &self.more.v2.keys);
         self.more.v2.keys.clear();
+        // The list of paused apps is only in memory: none stays frozen behind us.
+        for name in std::mem::take(&mut self.model.more.v2.paused) {
+            live::pause(self.more.gate, &name, false, "");
+        }
         live::hold_awake(self.more.gate, false, false);
     }
 
@@ -115,10 +122,10 @@ impl App<'_> {
         let Some(h) = self.more.v2.recording else {
             return Ok(());
         };
-        if live::escape_down() || self.panel.is_none() {
-            self.more.v2.recording = None;
-            self.keys_register();
-            return self.redraw_panel();
+        // Esc arrives as the panel's Close, which stops the recording and stays on the page.
+        if self.panel.is_none() {
+            self.stop_recording();
+            return Ok(());
         }
         let Some((mods, vk)) = live::keys_down().filter(|k| v2::hotkey_ok(k.0, k.1)) else {
             return Ok(());
@@ -131,6 +138,19 @@ impl App<'_> {
             self.show_card(p2::hotkey_taken(&text))?;
         }
         self.redraw_panel()
+    }
+    #[cfg(test)]
+    pub(super) fn record_for_test(&mut self) {
+        self.more.v2.recording = Some(Hotkey::Note);
+        self.model.more.v2.recording = self.more.v2.recording;
+    }
+    /// Gives up a hotkey recording and puts the hotkeys back; false: none was running.
+    pub(super) fn stop_recording(&mut self) -> bool {
+        if self.more.v2.recording.take().is_none() {
+            return false;
+        }
+        self.keys_register();
+        true
     }
     pub(super) fn v2_recording(&self) -> bool {
         self.more.v2.recording.is_some()
@@ -150,7 +170,8 @@ impl App<'_> {
             .map(str::to_owned)
             .collect();
         let (back, wake) = (self.back_tx.clone(), self.wake);
-        super::super::palette::open(list, recent, light(), self.more.gate, move |code| {
+        super::super::look::load_glass();
+        super::super::palette::open(list, recent, self.theme(), self.more.gate, move |code| {
             let _ = back.send(Back::More(Done::V2(Got::SnippetUsed(code))));
             wake.now();
         });
@@ -254,12 +275,17 @@ impl App<'_> {
         let log = v2::log_add(self.more.store.get("alert_log").unwrap_or(""), now, title);
         self.model.more.v2.alert_log = v2::log_parse(&log);
         self.more.store.set("alert_log", log);
+        !self.quiet()
+    }
+    /// Snoozed, or inside the quiet hours.
+    pub(super) fn quiet(&self) -> bool {
+        let now = hw::now_ms();
         let snoozed = self.model.more.v2.snoozed_until.is_some_and(|u| u > now);
         let quiet = v2::quiet_now(
             self.model.more.settings.get("quiet_hours").unwrap_or(""),
             live::local_minute(),
         );
-        !snoozed && !quiet
+        snoozed || quiet
     }
 
     // ---- From the controls worker: outputs, mic, Bluetooth ----
@@ -380,11 +406,8 @@ impl App<'_> {
                         / 1_048_576.
                         / (now.saturating_sub(t) as f64 / 1000.).max(1.)
                 });
-                let video = hw::game_screen() && os::playing();
-                Got::Auto(
-                    v2::auto_reason(live::call_now(), video, mbps, ac, pct),
-                    bytes,
-                )
+                let video = || hw::game_screen() && os::playing();
+                Got::Auto(v2::auto_reason(live::call_now, video, mbps, ac, pct), bytes)
             });
         } else if self.more.v2.auto_on {
             self.more.v2.auto_on = false;
@@ -451,14 +474,17 @@ impl App<'_> {
     pub(super) fn v2_view(&mut self, v: View) {
         let gate = self.more.gate;
         match v {
-            View::Cleanup => self.v2_job(|| {
-                Got::Sizes(
-                    Clean::ALL
-                        .iter()
-                        .map(|c| (*c, live::clean_size(*c)))
-                        .collect(),
-                )
-            }),
+            View::Cleanup if !self.model.more.v2.sizes_running => {
+                self.model.more.v2.sizes_running = true;
+                self.v2_job(|| {
+                    Got::Sizes(
+                        Clean::ALL
+                            .iter()
+                            .map(|c| (*c, live::clean_size(*c)))
+                            .collect(),
+                    )
+                });
+            }
             View::Outputs => {
                 self.sound_request();
                 self.v2_job(|| {
@@ -486,11 +512,93 @@ impl App<'_> {
         let _ = gate;
     }
 
+    // ---- Where the space went ----
+
+    /// Page `v` opens: its look at C: starts, every other page stops the one that runs.
+    pub(super) fn space_view(&mut self, v: View) {
+        if v != View::Space || !self.model.more.settings.feature("spacemap") {
+            return self.space_look(None);
+        }
+        // Its own tab again: the look goes on.
+        let runs = self.panel.as_ref().is_some_and(|p| p.space.is_some());
+        if !(runs && self.model.view == v) {
+            let folder = self.model.more.v2.space.open();
+            self.space_look(folder);
+        }
+    }
+    /// Stops the running look and starts one of `folder`. Preview never reads the disk.
+    pub(super) fn space_look(&mut self, folder: Option<std::path::PathBuf>) {
+        let map = &mut self.model.more.v2.space;
+        map.stopped();
+        // A folder's size is known from the look above it, the drive's from Windows.
+        if folder.is_some() {
+            let drive = || crate::advisor::os::space(r"C:\").map(|(free, all)| all - free);
+            let of = map.here().map(|h| h.size).or_else(drive);
+            self.model.more.v2.space_of = of.unwrap_or(0);
+        }
+        let Some(p) = self.panel.as_mut() else {
+            return;
+        };
+        p.space = None;
+        let Some(folder) = folder.filter(|_| p.closing.is_none()) else {
+            return;
+        };
+        if self.preview {
+            map.looking = Some((0, 0));
+            map.hear(0, Said::Done(panel::space::sample()));
+            return;
+        }
+        let (back, wake) = (self.back_tx.clone(), self.wake);
+        p.space = Scan::start(folder, move |id, said| {
+            let _ = back.send(Back::More(Done::V2(Got::Space(id, said))));
+            wake.now();
+        });
+        if let Some(scan) = &p.space {
+            map.started(scan);
+        }
+    }
+    fn space_heard(&mut self, id: u64, said: Said) -> Result<()> {
+        let map = &mut self.model.more.v2.space;
+        if !map.hear(id, said) {
+            return Ok(());
+        }
+        let bytes = map.looking.map(|l| l.1);
+        let of = self.model.more.v2.space_of;
+        let t = self.theme();
+        let Some(p) = self.panel.as_mut() else {
+            return Ok(());
+        };
+        match (bytes, p.frame.marks.space) {
+            (Some(bytes), Some([key, bar])) => {
+                let label = panel::space::looking_label(self.ui, t, bytes, of)?;
+                // The next word comes in about a second: the bar is on its way until then.
+                let share = panel::space::share(bytes, of);
+                let glide = |h: &glass_ui::Host| {
+                    h.fill_track_to(bar, share, 1000., glass_ui::Curve::Out, self.motion)
+                };
+                if p.host.replace(key, label).is_ok() && glide(&p.host).is_ok() {
+                    return Ok(());
+                }
+            }
+            (None, _) => p.space = None,
+            _ => {}
+        }
+        self.redraw_panel()
+    }
+    /// Another folder is on the page: it starts at its top.
+    fn space_moved(&mut self) -> Result<()> {
+        if let Some(s) = self.panel.as_mut().and_then(|p| p.input.scroller()) {
+            s.drag_to(0.)?;
+        }
+        self.redraw_panel()
+    }
+
     // ---- Results ----
 
     pub(super) fn v2_back(&mut self, g: Got) -> Result<()> {
         let now = hw::now_ms();
         match g {
+            Got::Space(id, said) => return self.space_heard(id, said),
             Got::Auto(why, bytes) => {
                 self.more.v2.net_last = Some((now, bytes));
                 let on = why.is_some();
@@ -500,12 +608,17 @@ impl App<'_> {
                     self.apply_awake();
                 }
             }
-            Got::Sizes(m) => self.model.more.v2.cleanup = m,
+            Got::Sizes(m) => {
+                self.model.more.v2.sizes_running = false;
+                self.model.more.v2.cleanup = m;
+            }
             Got::Cleaned(c, freed) => {
                 let log = v2::freed_add(self.more.store.get("freed_log").unwrap_or(""), now, freed);
                 self.model.more.v2.freed = v2::freed_parse(&log);
                 self.more.store.set("freed_log", log);
                 self.show_card(p2::cleaned(c, freed))?;
+                // A walk from before the clean-up has the old sizes: always walk again.
+                self.model.more.v2.sizes_running = false;
                 self.v2_view(View::Cleanup);
             }
             Got::Net(r) => {
@@ -515,7 +628,8 @@ impl App<'_> {
             }
             Got::Fixed(n, works, note, sign_in) => {
                 self.model.more.v2.net_running = false;
-                if sign_in {
+                let (open, note) = after_fix(sign_in, note, sign_in && self.in_game());
+                if open {
                     shell_open(live::SIGN_IN);
                 }
                 self.model.more.v2.net_note = note.clone();
@@ -534,11 +648,7 @@ impl App<'_> {
                 }
             }
             Got::Paused(name, on, ok_) => {
-                let p = &mut self.model.more.v2.paused;
-                p.retain(|x| !x.eq_ignore_ascii_case(&name));
-                if on && ok_ {
-                    p.push(name.clone());
-                }
+                paused_after(&mut self.model.more.v2.paused, &name, on, ok_);
                 self.show_card(p2::paused(&name, on, ok_))?;
             }
             Got::Trimmed(r) => {
@@ -676,10 +786,8 @@ impl App<'_> {
                 let size = self.model.more.v2.cleanup.get(c).copied();
                 if *c == Clean::Shaders && (self.in_game() || hw::game_screen()) {
                     self.show_card(card::shaders_game())?;
-                } else if c.asks() {
-                    self.show_card(p2::clean_ask(*c, size))?;
                 } else {
-                    self.act(Act::CleanRun(*c))?;
+                    self.show_card(p2::clean_ask(*c, size))?;
                 }
             }
             Act::CleanRun(c) => {
@@ -690,9 +798,37 @@ impl App<'_> {
                 }
                 self.v2_job(move || Got::Cleaned(c, live::clean_run(gate, c)));
             }
+            Act::SpaceInto(i) => {
+                let folder = self.model.more.v2.space.enter(*i);
+                self.space_look(folder);
+                self.space_moved()?;
+            }
+            Act::SpaceUp => {
+                self.space_look(None);
+                self.model.more.v2.space.up();
+                self.space_moved()?;
+            }
+            Act::SpaceOpen => {
+                if gate.allow() && self.model.more.v2.space.show() {
+                    self.close_panel();
+                }
+            }
+            Act::SpaceName => {}
             Act::NoteFlip(line, pin) => {
                 let (line, pin) = (*line, *pin);
                 self.notes_write(|f| v2::note_flip(f, line, pin));
+                self.redraw_panel()?;
+            }
+            Act::NoteDeleteAsk(line, stamp) => {
+                let notes = &self.model.more.v2.notes;
+                if let Some(n) = notes.iter().find(|n| n.line == *line) {
+                    let title = n.text.lines().next().unwrap_or("");
+                    self.show_card(p2::note_ask(*line, stamp.clone(), title))?;
+                }
+            }
+            Act::NoteDelete(line, stamp) => {
+                self.dismiss();
+                self.notes_write(|f| v2::note_delete(f, *line, stamp));
                 self.redraw_panel()?;
             }
             Act::NoteClip => {
@@ -762,6 +898,10 @@ impl App<'_> {
                 if let Some(c) = &self.more.controls {
                     c.submit(glass_sys::controls::Command::DisconnectDevice(id.clone()));
                 }
+                let gone = self.model.more.v2.bt.iter().find(|b| &b.0 == id);
+                if let Some(name) = gone.map(|b| b.1.clone()) {
+                    self.model.more.bt.retain(|b| !p2::bt_same(&name, &b.0));
+                }
                 self.model.more.v2.bt.retain(|b| &b.0 != id);
                 self.redraw_panel()?;
             }
@@ -803,13 +943,18 @@ impl App<'_> {
             Act::AppTree(name) => {
                 self.dismiss();
                 let (name, front) = (name.clone(), active_app());
-                self.model
-                    .more
-                    .v2
-                    .paused
-                    .retain(|p| !p.eq_ignore_ascii_case(&name));
+                let paused = &mut self.model.more.v2.paused;
+                let before = paused.len();
+                paused.retain(|p| !p.eq_ignore_ascii_case(&name));
+                let was_paused = paused.len() < before;
                 self.job(move || {
-                    let ok_ = live::end_tree(gate, &name, &front);
+                    let ok_ = end_or_thaw(
+                        was_paused,
+                        || live::end_tree(gate, &name, &front),
+                        || {
+                            live::pause(gate, &name, false, "");
+                        },
+                    );
                     Done::Ended(name, ok_ || !gate.allow())
                 });
             }
@@ -920,4 +1065,86 @@ fn restore_only_owned_low_power_rate() {
     p.hz = 60;
     p.device = "other".into();
     assert_eq!(restore_rate(&p, Some(&saved), true), None);
+}
+
+/// The paused list after a pause (`on`) or resume that worked or not.
+fn paused_after(list: &mut Vec<String>, name: &str, on: bool, ok: bool) {
+    list.retain(|x| !x.eq_ignore_ascii_case(name));
+    // Paused, or a resume that failed and leaves it frozen.
+    if on == ok {
+        list.push(name.to_owned());
+    }
+}
+/// Ends an app; a paused one that could not be ended is thawed, not left frozen and unlisted.
+fn end_or_thaw(was_paused: bool, end: impl FnOnce() -> bool, thaw: impl FnOnce()) -> bool {
+    let ended = end();
+    if !ended && was_paused {
+        thaw();
+    }
+    ended
+}
+#[test]
+fn a_paused_app_is_never_forgotten_while_frozen() {
+    let mut list = Vec::new();
+    paused_after(&mut list, "Notepad", true, true);
+    assert_eq!(list, ["Notepad"]);
+    paused_after(&mut list, "notepad", false, false);
+    assert_eq!(list, ["notepad"], "the resume failed: still offered");
+    paused_after(&mut list, "Notepad", false, true);
+    assert!(list.is_empty());
+    paused_after(&mut list, "Notepad", true, false);
+    assert!(list.is_empty(), "a failed pause is undone by live::pause");
+    for (was, ends, thaws) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let mut thawed = false;
+        assert_eq!(end_or_thaw(was, || ends, || thawed = true), ends);
+        assert_eq!(thawed, thaws, "{was} {ends}");
+    }
+}
+/// The end of a Wi-Fi repair: whether to open the sign-in page now, and the panel's note.
+fn after_fix(sign_in: bool, note: Option<String>, in_game: bool) -> (bool, Option<String>) {
+    if sign_in && in_game {
+        let later = "Sign in needed: run Repair again after the game";
+        return (false, Some(later.into()));
+    }
+    (sign_in, note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sign_in_page_never_opens_over_a_game() {
+        let said = Some("Sign in on the page that opened".to_owned());
+        let (open, note) = after_fix(true, said.clone(), true);
+        assert!(!open);
+        assert!(note.is_some_and(|n| !n.contains("opened") && n.contains("after the game")));
+        assert_eq!(after_fix(true, said.clone(), false), (true, said.clone()));
+        assert_eq!(after_fix(false, None, true), (false, None));
+    }
+
+    /// Only the running walk's end lets the next tap on the Cleanup tab start another.
+    #[test]
+    fn the_cleanup_tab_starts_one_walk_at_a_time()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc::{self, TryRecvError};
+        let ui = glass_ui::Ui::new_proof()?;
+        let mut app = super::super::tests::closing_home(&ui);
+        app.model.more.v2.sizes_running = true;
+        let (tx, jobs) = mpsc::channel();
+        let keep = std::mem::replace(&mut app.back_tx, tx);
+        app.v2_view(View::Cleanup);
+        app.back_tx = keep;
+        // A job holds the sender until it has answered: none was started.
+        assert!(matches!(jobs.try_recv(), Err(TryRecvError::Disconnected)));
+        app.v2_back(Got::Sizes(Default::default()))?;
+        assert!(!app.model.more.v2.sizes_running);
+        app.v2_view(View::Cleanup);
+        assert!(app.model.more.v2.sizes_running);
+        Ok(())
+    }
 }

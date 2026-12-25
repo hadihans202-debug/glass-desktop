@@ -34,6 +34,7 @@ dependencies = [
 name = "desktop-extras"
 version = "0.1.0"
 dependencies = [
+ "g14-model",
  "glass-core",
  "glass-sys",
  "glass-ui",
@@ -51,6 +52,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "g14-model"
+version = "0.1.0"
+
+[[package]]
 name = "games"
 version = "0.1.0"
 dependencies = [
@@ -66,14 +71,11 @@ dependencies = [
  "glass-sys",
  "glass-ui",
  "serde_json",
+ "spotlight",
  "windows",
  "windows-core",
  "windows-numerics",
 ]
-
-[[package]]
-name = "gemini"
-version = "0.1.0"
 
 [[package]]
 name = "glass"
@@ -103,6 +105,7 @@ dependencies = [
 name = "glass-sys"
 version = "0.1.0"
 dependencies = [
+ "games",
  "serde_json",
  "windows",
  "windows-collections",
@@ -156,7 +159,6 @@ name = "modepicker"
 version = "0.1.0"
 dependencies = [
  "ai",
- "gemini",
  "glass-core",
  "glass-sys",
  "glass-ui",

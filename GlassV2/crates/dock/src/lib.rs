@@ -3,8 +3,11 @@ mod actions;
 mod away;
 pub mod budget;
 mod draw;
+mod files;
+mod menu;
 mod motion;
 mod popups;
+mod progress;
 use glass_core::dock::{Edge, Item, Key, Model};
 use glass_sys::{
     desktop::{
@@ -19,7 +22,7 @@ pub use popups::quick_look;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Mutex, PoisonError, mpsc},
     time::Duration,
 };
 
@@ -83,6 +86,8 @@ struct Slot {
     image: Option<Image>,
     badge: u32,
     downloading: bool,
+    /// The download bar under the icon (progress.rs `bar_for`).
+    bar: Option<Option<f32>>,
     name: String,
 }
 #[derive(Default)]
@@ -136,11 +141,21 @@ fn title(key: &Key) -> String {
         }),
     }
 }
+fn app_art(id: &str) -> Option<Image> {
+    glass_sys::desktop::dock::shell::app_icon(id)
+        .or_else(|| pilot_data::app_icon(id).ok())
+        .and_then(draw::crop)
+}
+fn file_art(path: &str) -> Option<Image> {
+    glass_sys::desktop::dock::shell::icon(path)
+        .or_else(|| pilot_data::icon(path).ok())
+        .and_then(draw::crop)
+}
 // Some package icons are black stencil glyphs. Prefer the complete
 // desktop artwork only when it has both dark ink and a light backing.
 // A generic coloured EXE fallback must not replace real package art.
 fn packaged_icon(id: &str, exe: &str) -> Option<Image> {
-    let shell = draw::crop(pilot_data::app_icon(id).ok()?)?;
+    let shell = app_art(id)?;
     let visible = |p: &&[u8; 4]| p[3] >= 128;
     if shell
         .pixels
@@ -152,7 +167,7 @@ fn packaged_icon(id: &str, exe: &str) -> Option<Image> {
     {
         return Some(shell);
     }
-    if let Some(alt) = pilot_data::icon(exe).ok().and_then(draw::crop) {
+    if let Some(alt) = file_art(exe) {
         let (mut dark, mut light, mut total) = (0, 0, 0);
         for p in alt.pixels.as_chunks::<4>().0.iter().filter(visible) {
             total += 1;
@@ -208,7 +223,6 @@ impl Cache {
                     {
                         return Some(img.clone());
                     }
-                    let app = |id: &str| pilot_data::app_icon(id).ok().and_then(draw::crop);
                     let explicit = match &item.key {
                         Key::App(Identity::App(id)) => Some(id.as_str()),
                         _ => window.and_then(|w| w.aumid.as_deref()),
@@ -216,14 +230,14 @@ impl Cache {
                     let img = profile()
                         .and_then(|(_, img)| img.clone())
                         .and_then(draw::crop)
-                        .or_else(|| explicit.and_then(app))
+                        .or_else(|| explicit.and_then(app_art))
                         .or_else(|| packaged_icon(package_id()?, &window?.path))
                         .or_else(|| {
                             let path = match &item.key {
                                 Key::App(Identity::Exe(_)) => p,
                                 _ => &window?.path,
                             };
-                            pilot_data::icon(path).ok().and_then(draw::crop)
+                            file_art(path)
                         })?;
                     // Over capacity, still draw the icon without evicting all active apps.
                     if self.images.len() < 96 || self.images.contains_key(&item.key) {
@@ -268,6 +282,7 @@ impl Cache {
                     image,
                     badge,
                     downloading: false,
+                    bar: None,
                     name,
                 }
             })
@@ -342,9 +357,12 @@ fn same_slots(a: &[Slot], b: &[Slot]) -> bool {
         && a.iter().zip(b).all(|(a, b)| {
             a.id == b.id
                 && a.item.windows == b.item.windows
+                && a.item.pinned == b.item.pinned
                 && a.name == b.name
                 && a.badge == b.badge
                 && a.downloading == b.downloading
+                // (how far it is only moves the fill)
+                && a.bar.map(|f| f.is_some()) == b.bar.map(|f| f.is_some())
                 && match (&a.image, &b.image) {
                     (Some(x), Some(y)) => std::sync::Arc::ptr_eq(&x.pixels, &y.pixels),
                     (None, None) => true,
@@ -352,21 +370,541 @@ fn same_slots(a: &[Slot], b: &[Slot]) -> bool {
                 }
         })
 }
+/// How long a redraw for a title change still waits; `sent`: the last request.
+fn title_hold(sent: Option<std::time::Instant>, now: std::time::Instant, urgent: bool) -> Duration {
+    match sent {
+        Some(sent) if !urgent => TITLE_GAP.saturating_sub(now.saturating_duration_since(sent)),
+        _ => Duration::ZERO,
+    }
+}
+// shortcut: holds every window event, not only title changes (up to 250 ms late right after
+// another); split the event counter if a late tile or dot is ever noticed.
+const TITLE_GAP: Duration = Duration::from_millis(250);
+/// Nobody can touch the Dock with the screen off or locked: no pointer poll then.
+fn pointer_poll(covered: bool, waiting: bool, screen_off: bool) -> bool {
+    !screen_off && (covered || waiting)
+}
+fn inside([x, y]: [i32; 2], [l, t, w, h]: [i32; 4]) -> bool {
+    x >= l && x < l + w && y >= t && y < t + h
+}
+/// The pin an app id stands for: a full `.exe` path or an AppUserModelID, spelled as the saved
+/// pins are (glass-core dock.rs). None for anything else: `|` or a line break would split the list.
+fn pin_key(id: &str) -> Option<Key> {
+    let id = id.trim().replace('/', "\\").to_lowercase();
+    if id.is_empty() || id.contains(['|', '\r', '\n', '\0']) {
+        None
+    } else if id.ends_with(".exe") && id.contains('\\') {
+        Some(Key::App(Identity::Exe(id)))
+    } else {
+        (!id.contains('\\')).then_some(Key::App(Identity::App(id)))
+    }
+}
+type Asked = (Box<dyn Fn() + Send>, Vec<Key>);
+/// The running Dock: how to wake it, and the apps it was asked to keep.
+static ASKS: Mutex<Option<Asked>> = Mutex::new(None);
+fn asks() -> std::sync::MutexGuard<'static, Option<Asked>> {
+    ASKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// Open while the Dock runs.
+struct Asks;
+impl Asks {
+    fn open(wake: impl Fn() + Send + 'static) -> Self {
+        *asks() = Some((Box::new(wake), Vec::new()));
+        Asks
+    }
+    fn take(&self) -> Vec<Key> {
+        asks()
+            .as_mut()
+            .map_or_else(Vec::new, |a| std::mem::take(&mut a.1))
+    }
+}
+impl Drop for Asks {
+    fn drop(&mut self) {
+        *asks() = None;
+    }
+}
+/// "Keep in Dock" for another part of the shell (Spotlight, Apps): an `.exe` path or an
+/// AppUserModelID. The Dock's own worker saves it. False: not a pinnable id, or no Dock runs.
+/// shortcut: same process only (the shell); a stand-alone preview of another part gets false.
+pub fn pin_app(id: &str) -> bool {
+    let Some(key) = pin_key(id) else {
+        return false;
+    };
+    let mut asks = asks();
+    let Some((wake, asked)) = asks.as_mut() else {
+        return false;
+    };
+    asked.push(key);
+    wake();
+    true
+}
+/// Keeps `key` at the end of the Dock; one already there stays where it is.
+fn keep(model: &mut Model, settings: &mut glass_core::Settings, key: Key) -> std::io::Result<()> {
+    if model.pins().contains(&key) {
+        return Ok(());
+    }
+    model.pin(settings, key, usize::MAX)
+}
+/// How long after an unlock the Dock may still rise (it can be rebuilt behind the lock screen).
+const RISE_WITHIN: Duration = Duration::from_secs(3);
+/// What an unlock still owes the Dock. `shown`: its slid-away flag, None while there is no Dock
+/// (or a game holds the screen). Some(true): rise now; Some(false): forget it; None: wait.
+fn rise_due(shown: Option<bool>, screen_off: bool, waited: Duration) -> Option<bool> {
+    if screen_off || waited > RISE_WITHIN {
+        return Some(false);
+    }
+    shown.map(|away| !away)
+}
+/// Animations on, no Reduce motion, no game, and not on a low battery.
+fn rise_allowed(motion: Motion, ac: Option<bool>, percent: Option<u8>) -> bool {
+    !motion.instant && !motion.fade && !(ac == Some(false) && percent.is_some_and(|p| p <= 20))
+}
+/// Left to right: 30 ms a tile, the whole stagger at most 350 ms.
+fn rise_delay(index: usize, count: usize) -> f32 {
+    index as f32 * (350. / count.saturating_sub(1).max(1) as f32).min(30.)
+}
+#[test]
+fn another_part_pins_an_app_through_the_dock() -> std::io::Result<()> {
+    assert!(
+        matches!(pin_key(r"C:/Apps/One.EXE"), Some(Key::App(Identity::Exe(p))) if p == r"c:\apps\one.exe")
+    );
+    assert!(
+        matches!(pin_key("Vendor.App!App"), Some(Key::App(Identity::App(a))) if a == "vendor.app!app")
+    );
+    for bad in ["", "  ", r"c:\folder", "a|b", "a\nb"] {
+        assert!(pin_key(bad).is_none(), "{bad:?}");
+    }
+    assert!(!pin_app("Vendor.App!App"), "no Dock in this process");
+    let waker = Asks::open(|| {});
+    assert!(pin_app("Vendor.App!App"));
+    assert!(!pin_app("a|b"));
+    assert_eq!(waker.take().len(), 1);
+    assert!(waker.take().is_empty());
+    drop(waker);
+    assert!(!pin_app("Vendor.App!App"), "the Dock left");
+
+    let dir = std::env::temp_dir().join(format!("dock-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut settings = glass_core::Settings::open(&dir, None)?;
+    settings.set("dock_pins", r"c:\a.exe|c:\b.exe")?;
+    let mut model = Model::load(&settings, None)?;
+    keep(
+        &mut model,
+        &mut settings,
+        pin_key(r"c:\new.exe").expect("key"),
+    )?;
+    keep(
+        &mut model,
+        &mut settings,
+        pin_key(r"c:\a.exe").expect("key"),
+    )?;
+    assert_eq!(
+        settings.get("dock_pins"),
+        Some(r"::apps|c:\a.exe|c:\b.exe|c:\new.exe")
+    );
+    std::fs::remove_dir_all(&dir)
+}
+#[test]
+fn icons_rise_once_after_an_unlock_and_only_when_seen() {
+    let soon = Duration::from_millis(100);
+    assert_eq!(rise_due(Some(false), false, soon), Some(true));
+    assert_eq!(
+        rise_due(None, false, soon),
+        None,
+        "a game or no Dock yet: wait"
+    );
+    assert_eq!(
+        rise_due(None, false, RISE_WITHIN * 2),
+        Some(false),
+        "too late"
+    );
+    assert_eq!(rise_due(Some(false), false, RISE_WITHIN * 2), Some(false));
+    assert_eq!(rise_due(Some(true), false, soon), Some(false), "slid away");
+    assert_eq!(rise_due(Some(false), true, soon), Some(false), "dark again");
+
+    let motion = |off: &str, windows, battery, game| {
+        Motion::resolve(
+            Preset::Default,
+            "layout",
+            |k| (k == off).then_some("0"),
+            windows,
+            battery,
+            game,
+        )
+    };
+    let on = motion("", true, false, false);
+    assert!(rise_allowed(on, Some(true), Some(5)), "charging");
+    assert!(
+        rise_allowed(motion("", true, true, false), Some(false), Some(60)),
+        "battery"
+    );
+    assert!(!rise_allowed(on, Some(false), Some(20)), "low battery");
+    assert!(!rise_allowed(
+        motion("anim", true, false, false),
+        Some(true),
+        None
+    ));
+    assert!(
+        !rise_allowed(motion("", false, false, false), Some(true), None),
+        "reduce motion"
+    );
+    assert!(
+        !rise_allowed(motion("", true, false, true), Some(true), None),
+        "game"
+    );
+
+    assert_eq!(rise_delay(0, 8), 0., "left first");
+    assert!(rise_delay(1, 8) > 0. && rise_delay(7, 8) > rise_delay(6, 8));
+    assert_eq!(rise_delay(1, 4), 30.);
+    assert!(rise_delay(29, 30) <= 350.);
+    assert_eq!(rise_delay(0, 1), 0.);
+    // The loop asks these before it plays.
+    let source = include_str!("lib.rs");
+    let body = &source[source.find("fn run_once()").expect("loop")..];
+    for call in [
+        "rise_due(",
+        "rise_allowed(",
+        ".rise_icons(",
+        "Asks::open(",
+        "keep(&mut model",
+    ] {
+        assert!(body.contains(call), "{call}");
+    }
+}
+/// What Settings can change about a running Dock.
+#[derive(Clone, PartialEq)]
+struct Look {
+    size: u32,
+    edge: Edge,
+    magnify: bool,
+    by_date: bool,
+    file_drop: bool,
+    wash: u32,
+    frosted: bool,
+}
+impl Look {
+    fn of(m: &Model) -> Self {
+        Self {
+            size: m.size,
+            edge: m.edge,
+            magnify: m.magnify,
+            by_date: m.by_date,
+            file_drop: m.file_drop,
+            wash: m.wash,
+            frosted: m.frosted,
+        }
+    }
+}
+/// The fixed tiles the shared (Settings) file wants shown.
+fn shared_fixed(dir: Option<&Path>) -> Option<[bool; 6]> {
+    let model = Model::load(&glass_core::Settings::open(dir?, None).ok()?, None).ok()?;
+    Some(glass_core::dock::FIXED.map(|f| model.enabled(f)))
+}
+/// Tiles to flip: Settings moved them and the Dock does not show them that way yet.
+fn flips(before: [bool; 6], now: [bool; 6], shown: [bool; 6]) -> Vec<usize> {
+    (0..6)
+        .filter(|&i| before[i] != now[i] && shown[i] != now[i])
+        .collect()
+}
+/// Showing a window also raises it to the top, over a panel or Mission Control opened after
+/// the Dock: a redraw shows it only when it is not on screen.
+fn raises(away: bool, visible: bool) -> bool {
+    !away && !visible
+}
+/// How long the old layout is still drawn after a new one (layout spring and icon exits).
+const SETTLE: Duration = Duration::from_millis(700);
+#[test]
+fn nothing_rebuilds_the_dock_between_two_flight_frames() {
+    let source = include_str!("lib.rs");
+    let pass = &source[source.find("\nfn run_once()").expect("the loop")..];
+    let gate = pass
+        .find("calm = !actions.flying()")
+        .expect("a flight holds rebuilds");
+    let tint = pass
+        .find("tint != glass_sys::tint::generation()")
+        .expect("tint");
+    let slots = pass.find("rx.try_recv()").expect("the worker's slots");
+    assert!(gate < tint && tint < slots, "both wait for the flight");
+    assert!(pass.contains("let fresh = if calm {") && pass.contains("if calm && !blocked"));
+    // The live glass needs no refresh of a still picture.
+    assert!(!source.contains(concat!("clear_", "lens")));
+}
+#[test]
+fn a_redraw_never_lifts_the_dock_over_what_opened_after_it() {
+    assert!(raises(false, false), "coming onto the screen");
+    assert!(
+        !raises(false, true),
+        "a panel or Mission Control opened since stays above"
+    );
+    assert!(!raises(true, false) && !raises(true, true));
+    assert!(include_str!("lib.rs").contains(concat!("else if raises", "(away, host.visible())")));
+}
+#[test]
+fn the_dock_window_takes_input_only_where_it_draws() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let slots = Cache::default().slots(
+        glass_core::dock::FIXED
+            .into_iter()
+            .map(|f| Item {
+                key: Key::Fixed(f),
+                pinned: true,
+                windows: vec![],
+            })
+            .collect(),
+        &HashMap::new(),
+    );
+    let style = (48, glass_ui::Material::default(), 0x182233);
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let fewer = slots[..4].to_vec();
+    let scene = Scene::present(&ui, None, slots, style, Edge::Bottom, motion, true)?;
+    let [_, y, w, h] = scene.clipped;
+    assert!(
+        w < scene.extent[0] && h < scene.extent[1] && y > 0,
+        "{:?}",
+        scene.clipped
+    );
+    // Fewer icons: the wider plate is still on its way there, so it stays drawn whole.
+    let next = Scene::present(&ui, Some(scene), fewer, style, Edge::Bottom, motion, true)?;
+    assert!(
+        next.settle.is_some() && next.clipped[2] == w,
+        "{:?}",
+        next.clipped
+    );
+    // Letting go of a dragged tile: the region was lifted, the old plate still flies.
+    let mut dragged = next;
+    dragged.clipped = [0; 4];
+    let dropped = dragged.slots[..3].to_vec();
+    let next = Scene::present(
+        &ui,
+        Some(dragged),
+        dropped,
+        style,
+        Edge::Bottom,
+        motion,
+        true,
+    )?;
+    assert!(next.settle.is_some(), "{:?}", next.clipped);
+    assert!(!next.host.visible());
+    Ok(())
+}
+/// The pointer resting just above a magnified Dock is off it: no empty strip holds it there.
+#[test]
+fn a_magnified_dock_takes_no_more_than_its_plate() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let slots = Cache::default().slots(
+        glass_core::dock::FIXED
+            .into_iter()
+            .map(|f| Item {
+                key: Key::Fixed(f),
+                pinned: true,
+                windows: vec![],
+            })
+            .collect(),
+        &HashMap::new(),
+    );
+    let style = (48, glass_ui::Material::default(), 0x182233);
+    let mut motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    motion.instant = true;
+    let mut s = Scene::present(&ui, None, slots, style, Edge::Bottom, motion, true)?;
+    s.fx.sweep = Some(s.centers[1]);
+    s.tick(motion, true, Edge::Bottom)?;
+    let top = s.areas.iter().map(|a| a.1[1]).min().ok_or("areas")?;
+    assert!(s.fx.magnified(), "the wave is up");
+    assert_eq!(
+        s.clipped[1],
+        top - 2,
+        "only the rim's smoothing above the plate"
+    );
+    // What is in the window but on no tile answers too, as nothing: the hover ends there.
+    let mut hits = s.spots();
+    assert_eq!(hits.pop(), Some((usize::MAX, s.clipped)));
+    assert_eq!(hits.split_off(1), s.areas);
+    Ok(())
+}
+/// Many apps gone at once (another desktop, a quit): the wide Dock of before still shrinks
+/// inside the small window, and nothing fails.
+#[test]
+fn a_dock_that_loses_most_tiles_at_once_stays() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let apps = |n: usize| {
+        let item = |i| Item {
+            key: Key::App(Identity::Exe(format!(r"c:\test\{i}.exe"))),
+            pinned: true,
+            windows: vec![],
+        };
+        Cache::default().slots((0..n).map(item).collect(), &HashMap::new())
+    };
+    let style = (48, glass_ui::Material::default(), 0x182233);
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+        let wide = Scene::present(&ui, None, apps(9), style, edge, motion, true)?;
+        let small = Scene::present(&ui, Some(wide), apps(2), style, edge, motion, true)?;
+        assert_eq!(small.slots.len(), 2);
+    }
+    Ok(())
+}
+#[test]
+fn title_changes_redraw_at_once_then_every_quarter_second() {
+    let now = std::time::Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(
+        title_hold(None, now, false),
+        Duration::ZERO,
+        "first at once"
+    );
+    assert_eq!(title_hold(Some(now), now + ms(100), false), ms(150));
+    assert_eq!(title_hold(Some(now), now + ms(250), false), Duration::ZERO);
+    assert_eq!(
+        title_hold(Some(now), now, true),
+        Duration::ZERO,
+        "a badge or the front"
+    );
+}
+#[test]
+fn no_pointer_poll_with_the_screen_off() {
+    assert!(pointer_poll(true, false, false) && pointer_poll(false, true, false));
+    assert!(!pointer_poll(true, true, true) && !pointer_poll(false, false, false));
+}
+#[test]
+fn settings_changes_reach_the_running_dock() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("dock-look-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut shared = glass_core::Settings::open(&dir, None)?;
+    shared.set("dock_fixed_games", "0")?;
+    let was = shared_fixed(Some(&dir)).expect("shared");
+    assert!(was[0] && !was[2]);
+    shared.set("dock_fixed_games", "1")?;
+    let now = shared_fixed(Some(&dir)).expect("shared");
+    assert_eq!(flips(was, now, was), [2]);
+    assert!(flips(was, now, now).is_empty(), "already shown so");
+    assert!(flips(now, now, was).is_empty(), "Settings did not move it");
+    drop(shared);
+    std::fs::remove_dir_all(&dir)
+}
+#[test]
+fn keep_in_dock_redraws_the_tile() {
+    let item = Item {
+        key: Key::App(Identity::Exe(r"c:\test\one.exe".into())),
+        pinned: false,
+        windows: vec![],
+    };
+    let slots = Cache::default().slots(vec![item], &HashMap::new());
+    let mut pinned = slots.clone();
+    pinned[0].item.pinned = true;
+    assert!(!same_slots(&slots, &pinned));
+}
+/// The Dock's settings as saved now.
+fn reread(dir: &Path, shared: Option<&Path>) -> Option<Model> {
+    glass_core::Settings::open(dir, None)
+        .and_then(|s| Model::load(&s, shared.filter(|p| p.is_file())))
+        .ok()
+}
+#[test]
+fn a_dock_motion_switch_is_read_again() -> std::io::Result<()> {
+    // A folder of its own: a process id comes back, and a folder that Windows still deletes
+    // refuses the next run.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let stamp = stamp.unwrap_or_default().as_nanos();
+    let dir = std::env::temp_dir().join(format!("dock-motion-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let mut own = glass_core::Settings::open(&dir, None)?;
+    own.set("anim_dock_launch", "1")?;
+    let prefs = |dir: &Path| reread(dir, None).map(|m| m.motion);
+    let was = prefs(&dir);
+    own.set("anim_dock_launch", "0")?;
+    let now = prefs(&dir).expect("readable");
+    assert!(was.as_ref() != Some(&now));
+    assert_eq!(now["anim_dock_launch"], "0");
+    drop(own);
+    std::fs::remove_dir_all(&dir)
+}
+/// One motion per Dock switch on the Animations page; `layout` times everything else.
+#[derive(Clone, Copy)]
+struct Motions {
+    layout: Motion,
+    magnify: Motion,
+    launch: Motion,
+    minimize: Motion,
+    squash: Motion,
+    dive: Motion,
+    bell: Motion,
+    download: Motion,
+    progress: Motion,
+    trash: Motion,
+    colour: Motion,
+}
+impl Motions {
+    fn of(read: impl Fn(&str) -> Motion) -> Self {
+        Self {
+            layout: read("layout"),
+            magnify: read("dock_magnify"),
+            launch: read("dock_launch"),
+            minimize: read("minimize"),
+            squash: read("dock_squash"),
+            dive: read("minimize_dive"),
+            bell: read("bell"),
+            download: read("download"),
+            progress: read("dock_progress"),
+            trash: read("trash"),
+            colour: read("glass_colour"),
+        }
+    }
+    /// The genie flight needs the Dock moving and "Minimise window" on.
+    fn genie(&self) -> bool {
+        !self.layout.fade && !self.layout.instant && !self.minimize.instant
+    }
+    /// The flight as V1's dive, turned for the Dock's side (-1 left, 0 bottom, 1 right);
+    /// None keeps the plain genie.
+    fn dive(&self, edge: Edge) -> Option<i32> {
+        (self.genie() && self.dive.live).then_some(match edge {
+            Edge::Bottom => 0,
+            Edge::Left => -1,
+            Edge::Right => 1,
+        })
+    }
+}
+/// Every switch alike (tests and proofs).
+impl From<Motion> for Motions {
+    fn from(m: Motion) -> Self {
+        Self {
+            layout: m,
+            magnify: m,
+            launch: m,
+            minimize: m,
+            squash: m,
+            dive: m,
+            bell: m,
+            download: m,
+            progress: m,
+            trash: m,
+            colour: m,
+        }
+    }
+}
 struct Scene<'a> {
-    /// Files dropped on Trash (declared first: the window's hook goes before the window).
-    drops: Option<glass_sys::desktop::dock::Drops>,
-    /// The Trash tile on screen (physical [x, y, w, h]), for the drop hook.
-    trash: std::rc::Rc<std::cell::Cell<Option<[i32; 4]>>>,
+    /// Files dragged over it (declared first: the window's hook goes before the window).
+    drops: Option<files::Hold>,
+    files: std::rc::Rc<files::Files>,
+    /// The app tile lit by such a drag.
+    lit: Option<usize>,
     /// Slid away (or sliding) because a window covers it; `leaving` hides it once out.
     away: bool,
     leaving: Option<glass_ui::Done>,
     host: Host<'a>,
     input: Input,
     keys: Vec<usize>,
+    /// All that answers the pointer: the tiles, and the dividers (`draw::SPLIT`).
+    hits: Vec<usize>,
     slots: Vec<Slot>,
     targets: HashMap<usize, [i32; 4]>,
     animate: bool,
+    /// Set while "Minimise dive" is live: the flight takes V1's path (`Motions::dive`).
+    dive: Option<i32>,
     size: f32,
+    /// How far icons magnify now, as a share of `size` (0 with magnification off).
+    grow: f32,
     areas: Vec<(usize, [u32; 4])>,
     span: u32,
     /// Unmagnified tile centres along the dock and the slot pitch, in DIP.
@@ -374,15 +912,137 @@ struct Scene<'a> {
     pitch: f32,
     /// Physical screen origin of the dock window.
     origin: [i32; 2],
+    /// The window's content size in DIP, its edge and the empty strip under the tiles.
+    extent: [u32; 2],
+    edge: Edge,
+    foot: u32,
+    /// The window region in use; the earlier one still drawn.
+    clipped: [u32; 4],
+    /// The scale the region was made at (a DPI change moves it in pixels).
+    clip_scale: f32,
+    settle: Option<([u32; 4], std::time::Instant)>,
     fx: motion::MotionState,
+    /// The slots whose download segment slides now (`slide_bars`).
+    sliding: Vec<usize>,
+    /// What the plate's rim shows (`Host::backing`); None: asked again.
+    rim: Option<bool>,
 }
 impl<'a> Scene<'a> {
+    /// The middle of icon `i` at rest, in DIPs from the start of the screen along the Dock.
+    fn middle(&self, i: usize) -> u32 {
+        let axis = usize::from(self.edge != Edge::Bottom);
+        (self.origin[axis] as f32 / self.host.scale() + self.centers[i]).round() as u32
+    }
+    /// The middle of tile `id` as the wave has it now, in DIPs from the start of the screen.
+    fn center(&self, id: usize) -> Option<f32> {
+        let axis = usize::from(self.edge != Edge::Bottom);
+        let i = self.keys.iter().position(|k| *k == id)?;
+        let moved = self.host.layer(id + 2).ok()?.Offset().ok()?;
+        let moved = [moved.X, moved.Y][axis];
+        Some((self.origin[axis] as f32 + moved) / self.host.scale() + self.centers[i])
+    }
+    /// While nobody sees it, the plate gets what it will slide back onto: no wallpaper over a
+    /// window, the wallpaper over the bare desktop. Else it would change tint on screen.
+    fn over_window(&mut self, covered: bool) -> Result<()> {
+        if self.rim != Some(!covered) && self.host.backing(!covered)? {
+            self.rim = Some(!covered);
+        }
+        Ok(())
+    }
     /// Where a window must be to cover the Dock (physical px).
     fn spot(&self) -> Option<[i32; 4]> {
         away::spot(
             self.targets.values().copied(),
             (12. * self.host.scale()) as i32,
         )
+    }
+    /// What answers the pointer, first match first, for hover, click and right-click alike: the
+    /// strip round each divider, the tiles, and the rest of the window's region. A gap that
+    /// answered nothing would leave the tile beside it lit (Windows then sends neither a move nor
+    /// a leave).
+    fn spots(&self) -> Vec<(usize, [u32; 4])> {
+        // `clipped` still holds the wider Dock of before for a moment: cut to the window.
+        let ([x, y, w, h], extent) = (self.clipped, self.extent);
+        let (x, y) = (x.min(extent[0] - 1), y.min(extent[1] - 1));
+        let whole = [x, y, w.min(extent[0] - x), h.min(extent[1] - y)];
+        let axis = usize::from(self.edge != Edge::Bottom);
+        let split = |id: &usize| {
+            let (_, mut area) = *self.areas.iter().find(|(tile, _)| tile == id)?;
+            area[axis] = area[axis].saturating_sub(5);
+            area[2 + axis] = 10;
+            Some((draw::SPLIT + id, area))
+        };
+        (self.fx.dividers.iter().filter_map(split))
+            .chain(self.areas.iter().copied())
+            .chain([(usize::MAX, whole)])
+            .collect()
+    }
+    /// Sets the window region to what the Dock draws now (`draw::reach`).
+    fn clip_input(&mut self) -> Result<()> {
+        // A dragged tile may be anywhere in the window.
+        if self.fx.dragging() {
+            if self.clipped != [0; 4] {
+                self.host.hit_area(&[])?;
+                self.clipped = [0; 4];
+            }
+            return Ok(());
+        }
+        // (magnified icons stay inside the plate, which grows with them)
+        let lift = if self.fx.hops() { 13 } else { 0 };
+        let mut want = draw::reach(&self.areas, self.edge, lift, self.extent);
+        if let Some((held, until)) = self.settle {
+            if std::time::Instant::now() < until {
+                want = draw::union(held, want);
+            } else {
+                self.settle = None;
+            }
+        }
+        if want != self.clipped || self.host.scale() != self.clip_scale {
+            self.host.hit_area(&[want])?;
+            (self.clipped, self.clip_scale) = (want, self.host.scale());
+            self.host.regions(&self.spots())?;
+        }
+        Ok(())
+    }
+    /// After an unlock the icons rise in once, left to right (top to bottom on a side Dock).
+    fn rise_icons(&self, edge: Edge, motion: Motion) -> Result<()> {
+        let offset = match edge {
+            Edge::Bottom => [0., 12.],
+            Edge::Left => [-12., 0.],
+            Edge::Right => [12., 0.],
+        };
+        for (i, slot) in self.slots.iter().enumerate() {
+            let rise = glass_ui::Appear {
+                ms: 220.,
+                delay: rise_delay(i, self.slots.len()),
+                offset,
+                scale: 1.,
+                curve: glass_ui::Curve::Enter,
+            };
+            self.host.transition(slot.id, rise, false, motion)?;
+        }
+        Ok(())
+    }
+    /// Built while a window covers it: it stands where its slide-in starts, so the first frame
+    /// after the window shows is that one and not the finished Dock.
+    fn stow(host: &Host, size: f32, edge: Edge, motion: Motion) -> Result<()> {
+        let now = Motion {
+            instant: true,
+            ..motion
+        };
+        Ok(host.transition(draw::ROOT, Self::away_pose(size, edge), true, now)?)
+    }
+    fn away_pose(size: f32, edge: Edge) -> glass_ui::Appear {
+        let depth = size + 42.;
+        glass_ui::Appear {
+            offset: match edge {
+                Edge::Bottom => [0., depth],
+                Edge::Left => [-depth, 0.],
+                Edge::Right => [depth, 0.],
+            },
+            scale: 1.,
+            ..glass_ui::Appear::ENTER
+        }
     }
     /// Slides out over its screen edge, then hides so nothing of it catches a click; slides
     /// back from where it is (V1 SlideOut 220 ms ease-in / SlideIn). Exit ~2/3 of the entry.
@@ -391,18 +1051,12 @@ impl<'a> Scene<'a> {
             return Ok(());
         }
         self.away = away;
-        let depth = self.size + 42.;
-        let offset = match edge {
-            Edge::Bottom => [0., depth],
-            Edge::Left => [-depth, 0.],
-            Edge::Right => [depth, 0.],
-        };
+        // Sliding away it stays a window: what opens over it must not keep it in its glass.
+        self.host.out_of_reads(away);
         let mut a = glass_ui::Appear {
             ms: 330.,
-            offset,
-            scale: 1.,
             curve: glass_ui::Curve::Enter,
-            ..glass_ui::Appear::ENTER
+            ..Self::away_pose(self.size, edge)
         };
         if away {
             a.ms = 220.;
@@ -420,19 +1074,28 @@ impl<'a> Scene<'a> {
     }
     fn present(
         ui: &'a Ui,
-        old: Option<Self>,
+        mut old: Option<Self>,
         slots: Vec<Slot>,
         style: (u32, glass_ui::Material, u32),
         edge: Edge,
-        motion: Motion,
+        motion: impl Into<Motions>,
         hidden: bool,
     ) -> Result<Self> {
+        let motions: Motions = motion.into();
+        let motion = motions.layout;
         let d = preview::display();
         let scale = d.percent as f32 / 100.;
         let height = preview::screen_height() as i32;
         // V1's 8-DIP gap from the screen edge; a preview sits 120 DIP in, clear of V1's Dock.
         let gap = if preview::in_shell() { 8. } else { 120. };
         let bottom = height - (gap * scale) as i32;
+        // In the shell the window reaches the screen edge itself, so the edge under an icon
+        // answers too (a preview keeps clear of V1's Dock).
+        let foot = if edge == Edge::Bottom && preview::in_shell() {
+            gap as u32
+        } else {
+            0
+        };
         let limit = if edge == Edge::Bottom {
             d.width
         } else {
@@ -445,9 +1108,11 @@ impl<'a> Scene<'a> {
             edge,
             limit,
             Some(old.as_ref().map_or(0, |s| s.span)),
+            foot,
         )
         .map_err(at("frame"))?;
-        let (w, h) = frame.tree.size();
+        let tree_size = frame.tree.size();
+        let (w, h) = tree_size;
         let span = if edge == Edge::Bottom { w } else { h };
         // Pointer spring coordinates are local DIPs divided by pitch. App
         // arrivals can move the first slot without changing this space.
@@ -460,7 +1125,10 @@ impl<'a> Scene<'a> {
             (h as f32 * scale).round() as i32,
         );
         let origin = match edge {
-            Edge::Bottom => [(d.pixels - w) / 2, bottom - h],
+            Edge::Bottom => [
+                (d.pixels - w) / 2,
+                if foot > 0 { height - h } else { bottom - h },
+            ],
             Edge::Left => [(gap * scale) as i32, (bottom - h) / 2],
             Edge::Right => [d.pixels - w - (gap * scale) as i32, (bottom - h) / 2],
         };
@@ -480,10 +1148,24 @@ impl<'a> Scene<'a> {
             .filter(|x| x.badge == 0)
             .map(|x| x.id)
             .collect();
+        // Their loops go on through a redraw; another tile size needs another travel.
+        let sliding = old
+            .as_mut()
+            .filter(|s| s.pitch == pitch_dip as f32)
+            .map(|s| std::mem::take(&mut s.sliding))
+            .unwrap_or_default();
         let fresh = old.is_none();
+        // The old layout is still drawn while it flies to the new one.
+        // From the old layout, not the region in use: a drag lifts that one.
+        let held = old.as_ref().map(|s| {
+            let [dx, dy] = [0, 1].map(|i| ((s.origin[i] - origin[i]) as f32 / scale) as i64);
+            let [x, y, w, h] = draw::reach(&s.areas, s.edge, 13, s.extent);
+            let at = |v: u32, d: i64| (i64::from(v) + d).max(0) as u32;
+            [at(x, dx), at(y, dy), w, h]
+        });
         let kept = old
             .as_ref()
-            .map(|s| (s.away, s.trash.clone()))
+            .map(|s| (s.away, s.files.clone(), s.lit))
             .unwrap_or_default();
         let (mut host, input, mut fx, drops, leaving) = if let Some(mut s) = old {
             if !s
@@ -528,47 +1210,26 @@ impl<'a> Scene<'a> {
             .areas
             .iter()
             .map(|(id, [x, y, w, h])| {
-                let side = w.min(h).saturating_sub(10);
+                let side = (*w).min(h - foot).saturating_sub(10);
                 let px = |n: u32| (n as f32 * host.scale()).round() as i32;
                 (
                     *id,
                     [
                         origin[0] + px(x + (w - side) / 2),
-                        origin[1] + px(y + (h - side) / 2),
+                        origin[1] + px(y + (h - foot - side) / 2),
                         px(side),
                         px(side),
                     ],
                 )
             })
             .collect::<HashMap<_, _>>();
-        let (mut away, trash) = kept;
-        trash.set(
-            slots
-                .iter()
-                .find(|s| s.item.key == Key::Fixed(glass_core::dock::Fixed::Trash))
-                .and_then(|s| targets.get(&s.id).copied()),
-        );
-        // Files dropped on Trash go to the Recycle Bin (V1 DropFiles); elsewhere nothing.
-        let drops = drops.or_else(|| {
-            let tile = trash.clone();
-            let inside = |[x, y]: [i32; 2], [l, t, w, h]: [i32; 4]| {
-                x >= l && x < l + w && y >= t && y < t + h
-            };
-            (!hidden)
-                .then(|| {
-                    glass_sys::desktop::dock::Drops::accept(host.hwnd(), move |at, files| {
-                        if tile.get().is_some_and(|r| inside(at, r)) {
-                            glass_sys::desktop::dock::recycle(files)
-                        }
-                    })
-                    .ok()
-                })
-                .flatten()
-        });
+        let (mut away, files, lit) = kept;
+        files.place(&slots, &targets);
+        let drops = drops.or_else(|| (!hidden).then(|| files::accept(&host, &files)).flatten());
         // Coming back (start, after a game) over a maximised window: it stays away, no flash.
-        if fresh && !hidden {
+        if fresh && (!hidden || cfg!(test)) {
             away = away::spot(targets.values().copied(), (12. * scale) as i32)
-                .is_some_and(glass_sys::desktop::dock::covered);
+                .is_some_and(window_over);
         }
         fx.bind(&host, &slots, edge, (origin, pitch_dip))
             .map_err(at("bind"))?;
@@ -576,15 +1237,19 @@ impl<'a> Scene<'a> {
             .iter()
             .filter(|s| s.downloading && !continued.contains(&s.id))
         {
-            host.download(slot.id + 7, motion).map_err(at("download"))?;
+            host.download(slot.id + 7, motions.download)
+                .map_err(at("download"))?;
         }
         // A first notification swings the icon; the badge pops in as it swings.
         for slot in slots
             .iter()
-            .filter(|s| s.badge > 0 && quiet.contains(&s.id))
+            .filter(|s| s.badge > 0 && quiet.contains(&s.id) && !fx.hopping(s.id))
         {
-            host.bell(slot.id + 4, motion).map_err(at("bell"))?;
+            host.bell(slot.id + 4, motions.bell).map_err(at("bell"))?;
         }
+        let hits = (slots.iter().map(|s| s.id))
+            .chain(fx.dividers.iter().map(|id| draw::SPLIT + id))
+            .collect();
         let vertical = edge != Edge::Bottom;
         let centers = frame
             .areas
@@ -598,6 +1263,10 @@ impl<'a> Scene<'a> {
             })
             .collect();
         let pitch = pitch_dip as f32;
+        let size = (style.0 as f32).min(pitch - 4.);
+        if fresh && away {
+            Self::stow(&host, size, edge, motion).map_err(at("stow"))?;
+        }
         if fresh && !hidden && !away {
             // Back after a fullscreen app (or at start): rise 24 px from the screen edge.
             let offset = match edge {
@@ -619,19 +1288,29 @@ impl<'a> Scene<'a> {
             if host.visible() {
                 return Err(at("hidden")("hidden host"));
             }
-        } else if !away {
+        } else if raises(away, host.visible()) {
             host.show_inactive().map_err(at("show"))?;
         }
-        Ok(Self {
+        let (w, h) = tree_size;
+        let mut scene = Self {
+            extent: [w, h],
+            edge,
+            foot,
+            clipped: [0; 4],
+            clip_scale: 0.,
+            settle: held.map(|r| (r, std::time::Instant::now() + SETTLE)),
             drops,
-            trash,
+            files,
+            lit,
             away,
             leaving,
             host,
             input,
             targets,
-            animate: !motion.fade && !motion.instant,
-            size: (style.0 as f32).min(pitch - 4.),
+            animate: motions.genie(),
+            dive: motions.dive(edge),
+            size,
+            grow: motion::GROW,
             areas: frame.areas,
             span,
             centers,
@@ -639,9 +1318,110 @@ impl<'a> Scene<'a> {
             origin,
             fx,
             keys: slots.iter().map(|v| v.id).collect(),
+            hits,
             slots,
-        })
+            sliding,
+            rim: None,
+        };
+        scene.clip_input().map_err(at("region"))?;
+        Ok(scene)
     }
+}
+#[cfg(not(test))]
+use glass_sys::desktop::dock::covered as window_over;
+#[cfg(test)]
+thread_local! {static OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
+/// (a test never asks for the real windows)
+#[cfg(test)]
+fn window_over(_: [i32; 4]) -> bool {
+    OVER.get()
+}
+#[test]
+fn a_dock_built_under_a_window_waits_where_its_slide_starts() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let item = Item {
+        key: Key::Fixed(glass_core::dock::Fixed::Apps),
+        pinned: true,
+        windows: vec![],
+    };
+    let slots = Cache::default().slots(vec![item], &HashMap::new());
+    let style = (48, glass_ui::Material::default(), 0x182233);
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    for (over, opacity) in [(true, 0.), (false, 1.)] {
+        OVER.set(over);
+        let mut s = Scene::present(&ui, None, slots.clone(), style, Edge::Bottom, motion, true)?;
+        assert_eq!(s.away, over);
+        assert_eq!(s.host.layer(draw::ROOT)?.Opacity()?, opacity);
+        // Gone under a window it lets go of the wallpaper; with none there it keeps it.
+        s.rim = Some(true);
+        s.over_window(over)?;
+        assert_eq!(s.rim, Some(!over));
+        // Back over the bare desktop, the wallpaper is in before it slides.
+        s.rim = Some(false);
+        s.over_window(false)?;
+        assert_eq!(s.rim, Some(true));
+        // A redraw while it is away does not bring it out.
+        let mut more = slots.clone();
+        more[0].badge = 1;
+        let s = Scene::present(&ui, Some(s), more, style, Edge::Bottom, motion, true)?;
+        assert_eq!(s.host.layer(draw::ROOT)?.Opacity()?, opacity);
+    }
+    OVER.set(false);
+    Ok(())
+}
+/// The ground tone the plate goes by: the window that lies there (`behind`), else the wallpaper
+/// its rim shows (`seen`). With no rim picture the wallpaper under `spot` is asked for.
+fn ground(behind: Option<glass_ui::Tone>, seen: Option<glass_ui::Tone>, spot: [i32; 4]) -> u32 {
+    behind
+        .or(seen)
+        .unwrap_or_else(|| glass_ui::wall_tone(spot))
+        .ground()
+}
+#[test]
+fn the_plate_goes_by_the_picture_in_its_own_rim() {
+    use glass_ui::Tone;
+    for seen in [Tone::Dark, Tone::Light] {
+        assert_eq!(ground(None, Some(seen), [0; 4]), seen.ground());
+        for window in [Tone::Dark, Tone::Light] {
+            assert_eq!(ground(Some(window), Some(seen), [0; 4]), window.ground());
+        }
+    }
+    // Not a second strip of the wallpaper, which would come later and turn the Dock over.
+    let source = include_str!("lib.rs");
+    assert!(source.contains(concat!("ground(over, s.host.", "tone(),")));
+    // The window behind is looked at once, before the Dock comes back over it, and the plate
+    // has its colour before it slides.
+    let at = |s: &str| source.find(s).expect(s);
+    let look = at(concat!("glass_ui::tone_", "at(spot"));
+    assert!(look < at(concat!("s.slide(", "hide,")));
+    assert_eq!(source.matches(concat!("glass_ui::tone_", "at(")).count(), 1);
+}
+/// "Minimise windows into the Dock" (on unless switched off): windows' own minimise buttons,
+/// where Windows' animation is off (`glass_flies`).
+fn takes_minimise(shared: Option<&Path>) -> bool {
+    let text = shared.and_then(|p| std::fs::read_to_string(p).ok());
+    !matches!(
+        glass_sys::quick::value(&text.unwrap_or_default(), "minimize_fx"),
+        Some("0" | "false" | "off")
+    )
+}
+#[test]
+fn the_settings_switch_gives_minimising_back_to_windows() -> std::io::Result<()> {
+    let file = std::env::temp_dir().join(format!("dock-minimise-{}.txt", std::process::id()));
+    std::fs::write(&file, "minimize_fx=0\n")?;
+    let off = takes_minimise(Some(&file));
+    std::fs::write(&file, "minimize_fx=1\n")?;
+    let on = takes_minimise(Some(&file));
+    std::fs::remove_file(&file)?;
+    assert!(!off && on && takes_minimise(None));
+    // One place starts and ends it, after the switches were read again.
+    let source = include_str!("lib.rs");
+    assert_eq!(
+        source.matches(concat!("MinimiseWatch::", "start")).count(),
+        1
+    );
+    assert!(source.contains(concat!("motion.genie() && ", "to_dock")));
+    Ok(())
 }
 /// The Dock, started again at once after a one-off failure (logged by `at`), so it is back
 /// in a moment instead of after the shell's 1-60 s back-off; failing again within 30 s
@@ -684,8 +1464,10 @@ fn run_once() -> Result<()> {
     let games = std::mem::take(&mut model.games);
     let (toggle, changes) = mpsc::channel();
     let (edit, edits) = mpsc::channel::<motion::Edit>();
-    let by_date = model.by_date;
-    let magnify = model.magnify;
+    let mut look = Look::of(&model);
+    let (mut by_date, mut magnify) = (look.by_date, look.magnify);
+    let shared_dir = glass_core::settings_dir();
+    let mut settings_fixed = shared_fixed(shared_dir.as_deref());
     let mut epoch = glass_ui::preferences_epoch();
     // The Control Center's Glass slider, saved level first (glass_core::glass_fill reads it).
     if glass_sys::tint::generation() == 0 {
@@ -699,56 +1481,67 @@ fn run_once() -> Result<()> {
             frosted: model.frosted,
             ..Default::default()
         },
-        preview::glass_tone(),
+        // (until the plate stands somewhere and its rim has the wallpaper there)
+        glass_ui::Tone::windows().ground(),
     );
-    let edge = model.edge;
-    let prefs = model.motion.clone();
+    let mut edge = look.edge;
+    let mut prefs = model.motion.clone();
     // Refresh on appearance and Windows preference/power events. The loop
     // already checks fullscreen, so re-entering a tile needs no second scan.
-    let fresh_motion = || {
-        Motion::current(Preset::Default, "layout", |k| {
-            prefs.get(k).map(String::as_str)
-        })
+    let fresh_motion = |prefs: &std::collections::HashMap<String, String>| {
+        Motions::of(|id| Motion::current(Preset::Default, id, |k| prefs.get(k).map(String::as_str)))
     };
-    let mut motion = fresh_motion();
+    let mut motion = fresh_motion(&prefs);
+    use glass_sys::desktop::dock::MinimiseWatch;
+    let mut minimises = None;
+    let mut to_dock = takes_minimise(shared.as_deref());
+    // Settings saves motion keys to the Dock's file, else only to the shared one.
+    let retune = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _retune_watch: Vec<_> = [Some(dir.clone()), glass_core::settings_dir()]
+        .into_iter()
+        .flatten()
+        .filter_map(|folder| {
+            let (flag, wake) = (retune.clone(), preview::wake());
+            preview::Changes::new(&folder, move || {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                wake();
+            })
+            .ok()
+        })
+        .collect();
+    // true: send the slots even when nothing changed.
     let (req, requests) = mpsc::sync_channel::<bool>(1);
     let (tx, rx) = mpsc::sync_channel(1);
     let wake = preview::wake();
     let notice = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = notice.clone();
     let signal = preview::wake();
-    let folder_notice = notice.clone();
-    let folder_wake = preview::wake();
-    std::thread::spawn(move || {
+    glass_sys::named("dock-slots", move || {
         let Ok(_com) = status::Worker::new() else {
             wake();
             return;
         };
         let mut cache = Cache::default();
+        let mut badges = pilot_data::Badges::default();
+        let moved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let toasted = moved.clone();
         let _badges = pilot_data::watch_badges(move || {
+            toasted.store(true, std::sync::atomic::Ordering::Release);
             flag.store(true, std::sync::atomic::Ordering::Release);
             signal();
         })
         .ok();
-        let downloads = model
-            .icon_color
-            .then(|| glass_sys::desktop::dock::shell::downloads().ok())
-            .flatten();
-        let _watch = downloads.as_deref().and_then(|path| {
-            preview::Changes::names(path, move || {
-                folder_notice.store(true, std::sync::atomic::Ordering::Release);
-                folder_wake();
-            })
-            .ok()
-        });
         let mut tracker = Tracker::default();
         let mut previous = Vec::new();
         while let Ok(force) = requests.recv() {
+            let mut asked = force;
             for fixed in changes.try_iter() {
+                asked = true;
                 let enabled = !model.enabled(fixed);
                 let _ = model.set_fixed(&mut settings, fixed, enabled);
             }
             for change in edits.try_iter() {
+                asked = true;
                 let _ = match change {
                     motion::Edit::Move(key, after) => {
                         let index = motion::index_after(model.pins(), &key, after.as_ref());
@@ -759,21 +1552,23 @@ fn run_once() -> Result<()> {
                         model.pin(&mut settings, key, index)
                     }
                     motion::Edit::Unpin(key) => model.unpin(&mut settings, &key),
+                    motion::Edit::Keep(key) => keep(&mut model, &mut settings, key),
                 };
+            }
+            // An open app whose icon could not be read yet is asked again.
+            let bare = |s: &Slot| s.image.is_none() && !s.item.windows.is_empty();
+            asked |= moved.load(std::sync::atomic::Ordering::Acquire) || previous.iter().any(bare);
+            // Most window events (a title, another app's tooltip) change no slot: a look at the
+            // handles answers that, without reading a process or its properties.
+            if !asked && tracker.unchanged() {
+                continue;
             }
             let Ok(groups) = tracker.snapshot() else {
                 continue;
             };
             let items = model.reconcile(groups);
-            let badges = pilot_data::badge_counts().unwrap_or_default();
-            let mut slots = cache.slots(items, &badges);
-            if let Some(path) = downloads.as_deref()
-                && let Some(slot) = slots
-                    .iter_mut()
-                    .find(|s| s.item.key == Key::Fixed(glass_core::dock::Fixed::Downloads))
-            {
-                slot.downloading = popups::active_download(path);
-            }
+            let changed = moved.swap(false, std::sync::atomic::Ordering::AcqRel);
+            let slots = cache.slots(items, &badges.counts(changed));
             if !force && same_slots(&previous, &slots) {
                 continue;
             }
@@ -786,16 +1581,36 @@ fn run_once() -> Result<()> {
     });
     glass_sys::desktop::dock::watch_attention(preview::wake());
     let mut actions = actions::Actions::default();
-    let mut recheck = None;
+    // The downloads: read by the bar's live worker, which wakes this loop on a change. What
+    // finished before the Dock started is no news.
+    let waker = preview::wake();
+    glass_sys::live::watch_downloads(move |_| waker());
+    let mut marked = glass_sys::live::download_generation();
+    let mut marks = glass_sys::live::download_marks();
+    let mut redo = false;
     let mut generation = None;
     let mut seen = None;
     let mut blocked = false;
     let mut scene: Option<Scene> = None;
     // Slide-away (away.rs): the last cover answer, the window state it was taken at, and when.
     let (mut aw, mut covered) = (away::Away::default(), false);
+    // What the window over the Dock's place looked like as the Dock came back.
+    let mut behind: Option<glass_ui::Tone> = None;
     let (mut cover_seen, mut cover_at) = (None, std::time::Instant::now());
     let mut failures: Vec<std::time::Instant> = Vec::new();
     let mut hover_clock = HoverClock::default();
+    let mut rim = away::Rim {
+        moved: std::time::Instant::now(),
+    };
+    let mut repaint = false;
+    // When the last snapshot was asked for (title changes are held to one per quarter second).
+    let mut sent = None;
+    let asked = Asks::open(preview::wake());
+    // An unlock with the screen lit: the icons rise once (`rise_due`).
+    let mut unlocks = glass_sys::screen::unlocks();
+    let mut rising: Option<std::time::Instant> = None;
+    // The screen coming back starts the pointer poll again at once.
+    let _screen = glass_sys::screen::subscribe(preview::wake());
     while !watch.stopped() {
         let started = std::time::Instant::now();
         // One pass; Ok(true): the worker is gone. (A closure so a failed pass can be recovered below.)
@@ -823,48 +1638,126 @@ fn run_once() -> Result<()> {
                 blocked = fullscreen.active(&games).unwrap_or(blocked) || capture;
                 // ShareX's picker never takes the front: looked at again while one is up.
                 seen = (!capture).then_some(stamp);
+                if !blocked {
+                    glass_sys::desktop::dock::remember_front();
+                }
             }
+            let down = glass_sys::desktop::dock::take_minimised();
+            let mut held = Duration::ZERO;
             if blocked {
-                recheck = None;
                 popups = popups::Popups::default();
                 scene = None;
+                behind = None;
                 actions = actions::Actions::default();
                 generation = None;
-            } else if recheck.is_some_and(|at| std::time::Instant::now() >= at) {
-                recheck = Some(std::time::Instant::now() + Duration::from_secs(2));
-                let _ = req.try_send(false);
-            } else if generation != Some(current)
-                || changed
-                || notice.swap(false, std::sync::atomic::Ordering::AcqRel)
+            } else {
+                let now = std::time::Instant::now();
+                let noticed = notice.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let urgent = changed || noticed || generation.is_none();
+                if generation != Some(current) || urgent {
+                    held = title_hold(sent, now, urgent);
+                    if held.is_zero() {
+                        sent = Some(now);
+                        generation = req.try_send(scene.is_none()).is_ok().then_some(current);
+                    }
+                }
+            }
+            let mut recolour = false;
+            if retune.swap(false, std::sync::atomic::Ordering::AcqRel)
+                && let Some(next) = reread(&dir, shared.as_deref())
             {
-                if req.try_send(scene.is_none()).is_ok() {
-                    generation = Some(current);
-                } else {
-                    generation = None;
+                to_dock = takes_minimise(shared.as_deref());
+                if next.motion != prefs {
+                    prefs.clone_from(&next.motion);
+                    let ring = motion.download;
+                    motion = fresh_motion(&prefs);
+                    if let Some(s) = &mut scene {
+                        s.turn_ring(ring, motion.download);
+                        s.animate = motion.genie();
+                        s.dive = motion.dive(edge);
+                    }
+                }
+                if let Some(now) = shared_fixed(shared_dir.as_deref()) {
+                    let shown = glass_core::dock::FIXED.map(|f| next.enabled(f));
+                    if let Some(before) = settings_fixed {
+                        for i in flips(before, now, shown) {
+                            let _ = toggle.send(glass_core::dock::FIXED[i]);
+                            generation = None;
+                        }
+                    }
+                    settings_fixed = Some(now);
+                }
+                let now = Look::of(&next);
+                if now != look {
+                    let rebuild = now.size != look.size || now.edge != look.edge;
+                    recolour = now.wash != look.wash || now.frosted != look.frosted;
+                    (edge, magnify, by_date) = (now.edge, now.magnify, now.by_date);
+                    style.0 = now.size;
+                    style.1.wash = now.wash;
+                    style.1.frosted = now.frosted;
+                    look = now;
+                    // Another size or screen edge: the Dock rises again as it would at start.
+                    if rebuild {
+                        popups = popups::Popups::default();
+                        actions = actions::Actions::default();
+                        scene = None;
+                        generation = None;
+                    }
                 }
             }
             if !blocked && epoch != glass_ui::preferences_epoch() {
                 epoch = glass_ui::preferences_epoch();
-                motion = fresh_motion();
-                let next = preview::glass_tone();
-                if style.2 != next {
-                    style.2 = next;
-                    if let Some(s) = scene.take() {
-                        let slots = s.slots.clone();
-                        scene = Some(Scene::present(
-                            &ui,
-                            Some(s),
-                            slots,
-                            style,
-                            edge,
-                            motion,
-                            false,
-                        )?);
-                    }
+                let ring = motion.download;
+                motion = fresh_motion(&prefs);
+                generation = None;
+                // The ring's and the bar's switch may have moved.
+                redo = true;
+                if let Some(s) = &mut scene {
+                    s.turn_ring(ring, motion.download);
+                    s.animate = motion.genie();
+                    s.dive = motion.dive(edge);
+                }
+                if let Some(s) = &mut scene {
+                    s.rim = None;
                 }
             }
+            let own = motion.genie() && to_dock;
+            if own != minimises.is_some() {
+                minimises = own.then(MinimiseWatch::start);
+            }
+            recolour |= std::mem::take(&mut repaint);
+            if recolour
+                && !blocked
+                && let Some(s) = scene.take()
+            {
+                let slots = s.slots.clone();
+                // Off the screen there is nothing to blend.
+                let layout = Motion {
+                    instant: motion.colour.instant || !s.host.visible(),
+                    ..motion.colour
+                };
+                scene = Some(Scene::present(
+                    &ui,
+                    Some(s),
+                    slots,
+                    style,
+                    edge,
+                    // "Glass colour change" times the new wash.
+                    Motions { layout, ..motion },
+                    false,
+                )?);
+                if let Some(s) = &mut scene {
+                    s.animate = motion.genie();
+                    s.dive = motion.dive(edge);
+                }
+            }
+            if !blocked && let Some(s) = &scene {
+                actions.went_down(s, &down);
+            }
             // The slider moved (its WM_NULL woke this loop): the plate takes the new tint now.
-            if !blocked && tint != glass_sys::tint::generation() {
+            // Not between two frames of a flight: this thread steps it. `tick` asks for a pass after.
+            let calm = !actions.flying();
+            if calm && !blocked && tint != glass_sys::tint::generation() {
                 tint = glass_sys::tint::generation();
                 if let Some(s) = scene.take() {
                     let slots = s.slots.clone();
@@ -879,12 +1772,40 @@ fn run_once() -> Result<()> {
                     )?);
                 }
             }
-            match rx.try_recv() {
-                Ok(slots) if !blocked => {
-                    recheck = slots
-                        .iter()
-                        .any(|s| s.downloading)
-                        .then(|| std::time::Instant::now() + Duration::from_secs(2));
+            // Outside any scene: what ends during a game hops no icon afterwards.
+            let at_mark = glass_sys::live::download_generation();
+            let mut ended = Vec::new();
+            if marked != at_mark {
+                (marked, redo) = (at_mark, true);
+                let next = glass_sys::live::download_marks();
+                ended = progress::ended(&marks, &next);
+                marks = next;
+            }
+            if calm
+                && !blocked
+                && std::mem::take(&mut redo)
+                && let Some(s) = &mut scene
+            {
+                let mut slots = s.slots.clone();
+                progress::set(&mut slots, &marks.running);
+                if same_slots(&s.slots, &slots) {
+                    s.fill(&slots, motion.progress).map_err(at("bar"))?;
+                } else {
+                    let old = scene.take();
+                    scene = Some(Scene::present(&ui, old, slots, style, edge, motion, false)?);
+                }
+            }
+            if !blocked && let Some(s) = &mut scene {
+                s.arrived(&ended, motion.progress);
+            }
+            let fresh = if calm {
+                rx.try_recv()
+            } else {
+                Err(mpsc::TryRecvError::Empty)
+            };
+            match fresh {
+                Ok(mut slots) if !blocked => {
+                    progress::set(&mut slots, &marks.running);
                     if scene.as_ref().is_some_and(|s| same_slots(&s.slots, &slots)) {
                         // Keep the current layers and their interrupted springs.
                     } else {
@@ -894,7 +1815,7 @@ fn run_once() -> Result<()> {
                             None
                         } else {
                             if scene.is_none() {
-                                motion = fresh_motion();
+                                motion = fresh_motion(&prefs);
                             }
                             Some(Scene::present(
                                 &ui,
@@ -911,12 +1832,35 @@ fn run_once() -> Result<()> {
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(true),
                 _ => {}
             }
+            for key in asked.take() {
+                let _ = edit.send(motion::Edit::Keep(key));
+                let _ = req.try_send(false);
+            }
+            let unlocked = glass_sys::screen::unlocks();
+            if unlocked != unlocks {
+                unlocks = unlocked;
+                rising = Some(std::time::Instant::now());
+            }
+            if let Some(since) = rising {
+                let shown = scene.as_ref().filter(|_| !blocked).map(|s| s.away);
+                if let Some(play) = rise_due(shown, glass_sys::screen::off(), since.elapsed()) {
+                    rising = None;
+                    if play && let Some(s) = &scene {
+                        motion = fresh_motion(&prefs);
+                        let power = glass_sys::status::power().ok();
+                        let (ac, percent) = power.map_or((None, None), |p| (p.ac, p.percent));
+                        if rise_allowed(motion.layout, ac, percent) {
+                            s.rise_icons(edge, motion.layout).map_err(at("unlock"))?;
+                        }
+                    }
+                }
+            }
             // Let go of a dragged tile: the dock re-lays out at once (FLIP + settle) and the
             // worker saves the pins; its next snapshot matches, so nothing redraws twice.
             let dropped = match (&mut scene, event) {
-                (Some(s), Some((0, Event::Release(id)))) => s.release_tile(id, motion),
+                (Some(s), Some((0, Event::Release(id)))) => s.release_tile(id, motion.layout),
                 (Some(s), Some((0, Event::Cancel))) => {
-                    s.cancel_drag(motion);
+                    s.cancel_drag(motion.layout);
                     None
                 }
                 _ => None,
@@ -930,20 +1874,17 @@ fn run_once() -> Result<()> {
                     let [x, y] = s.input.position().map(|v| v * s.host.scale());
                     let at = [s.origin[0] + x as i32, s.origin[1] + y as i32];
                     let was = glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
-                    popups.poof(&ui, at, motion);
+                    popups.poof(&ui, at, motion.layout);
                     glass_sys::tint::draw_as(was);
                 }
+                let landed = change.kept().cloned();
                 let _ = edit.send(change);
                 let _ = req.try_send(false);
-                scene = Some(Scene::present(
-                    &ui,
-                    scene.take(),
-                    slots,
-                    style,
-                    edge,
-                    motion,
-                    false,
-                )?);
+                let next = Scene::present(&ui, scene.take(), slots, style, edge, motion, false)?;
+                if let Some(key) = landed {
+                    next.land(&key, motion, edge).map_err(at("land"))?;
+                }
+                scene = Some(next);
             }
             let mut wait = if generation.is_none() && !blocked {
                 Duration::from_millis(50)
@@ -952,14 +1893,23 @@ fn run_once() -> Result<()> {
             } else {
                 Duration::from_secs(86400)
             };
+            if !held.is_zero() {
+                wait = wait.min(held);
+            }
             if let Some(s) = &mut scene {
                 let now = std::time::Instant::now();
                 if cover_seen != Some(stamp) && now >= cover_at + away::RECHECK {
                     (cover_seen, cover_at) = (Some(stamp), now);
+                    rim.moved = now;
                     covered = s.spot().is_some_and(glass_sys::desktop::dock::covered);
+                    behind = behind.filter(|_| covered);
                 }
                 aw.hidden = s.away;
-                let busy = s.fx.hover.is_some() || s.fx.pressed.is_some() || popups.open();
+                s.files.on.set(look.file_drop);
+                let busy = s.fx.hover.is_some()
+                    || s.fx.pressed.is_some()
+                    || popups.open()
+                    || s.files.busy();
                 let screen = [
                     0,
                     0,
@@ -974,14 +1924,32 @@ fn run_once() -> Result<()> {
                         // (nothing under the pointer once it's gone: no stale hover keeps it up)
                         popups = popups::Popups::default();
                         (s.fx.hover, s.fx.pressed) = (None, None);
+                        behind = None;
                     }
-                    s.slide(hide, edge, motion).map_err(at("slide"))?;
+                    let mut next = style.2;
+                    if !hide && !s.host.visible() {
+                        if !covered {
+                            s.over_window(false).map_err(at("rim"))?;
+                        }
+                        if covered && behind.is_none() {
+                            behind = Some(glass_ui::tone_at(spot, s.host.scale()));
+                        }
+                        next = ground(behind, s.host.tone(), spot);
+                    }
+                    if style.2 == next {
+                        s.slide(hide, edge, motion.layout).map_err(at("slide"))?;
+                    } else {
+                        // Still off the screen: the next pass redraws it, then it slides in.
+                        (style.2, repaint) = (next, true);
+                        wait = Duration::ZERO;
+                    }
                 }
                 if s.leaving.as_ref().is_some_and(|d| d.finished()) {
                     s.leaving = None;
                     s.host.conceal();
+                    s.over_window(covered).map_err(at("rim"))?;
                 }
-                if covered || aw.waiting(now) {
+                if pointer_poll(covered, aw.waiting(now), glass_sys::screen::off()) {
                     wait = wait.min(away::POLL);
                 }
                 if cover_seen != Some(stamp) {
@@ -990,6 +1958,29 @@ fn run_once() -> Result<()> {
                 if let Some(done) = &s.leaving {
                     wait = wait.min(done.left());
                 }
+                if calm && !s.away && s.leaving.is_none() {
+                    match rim.look(now, covered) {
+                        Ok(clear) if s.rim != Some(clear) => {
+                            // Not read yet: the reader wakes this loop, which asks again.
+                            s.rim = s.host.backing(clear).map_err(at("rim"))?.then_some(clear);
+                            let spot = s.spot().unwrap_or_default();
+                            let over =
+                                covered.then(|| behind.unwrap_or_else(glass_ui::Tone::windows));
+                            let next = ground(over, s.host.tone(), spot);
+                            if s.rim.is_some() && style.2 != next {
+                                (style.2, repaint) = (next, true);
+                                wait = Duration::ZERO;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(rest) => wait = wait.min(rest),
+                    }
+                }
+                let p = motion.progress;
+                s.slide_bars(
+                    p.live && !p.fade && !p.instant && !s.away && !glass_sys::screen::off(),
+                )
+                .map_err(at("bar"))?;
                 for window in glass_sys::desktop::dock::take_flashed() {
                     if let Some(slot) = s.slots.iter().find(|x| {
                         x.item
@@ -1017,17 +2008,20 @@ fn run_once() -> Result<()> {
                         let menu = matches!(event, Some((_, Event::Context(_))));
                         if menu {
                             // Nothing of ours stays drawn over the menu (the tooltip did).
-                            popups.quiet(motion);
-                        }
-                        let divider = menu && popups.divider(&ui, s, edge, motion).unwrap_or(false);
-                        if !divider {
-                            let _ = actions.handle(s, id, menu, &games, &toggle, &edit);
-                        }
-                        if menu {
-                            // The modal menu held the pointer away from the Dock: a revealed Dock
-                            // stays for the grace and hides only if the pointer is really gone.
-                            aw.keep(std::time::Instant::now());
-                            wait = wait.min(away::POLL);
+                            popups.quiet(motion.layout);
+                            let was =
+                                glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
+                            let opened = if id >= draw::SPLIT {
+                                popups.divider(&ui, s, id, edge, motion.layout)
+                            } else {
+                                actions.menu(s, id).map_or(Ok(()), |ask| {
+                                    popups.open_menu(&ui, s, ask, edge, motion.layout)
+                                })
+                            };
+                            glass_sys::tint::draw_as(was);
+                            opened.map_err(at("menu"))?;
+                        } else {
+                            let _ = actions.handle(s, id, &games);
                         }
                         let _ = req.try_send(false);
                     }
@@ -1039,12 +2033,13 @@ fn run_once() -> Result<()> {
                 // Tooltips, previews and stacks draw at the menus' glass level.
                 let was = glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
                 wait = wait.min(actions.warm_due(s, now));
-                let popped = popups.event(&ui, s, event, edge, by_date, motion);
+                let popped = popups.event(&ui, s, event, edge, by_date, motion.layout);
                 glass_sys::tint::draw_as(was);
                 wait = wait.min(popped.map_err(at("popups"))?);
-            }
-            if let Some(at) = recheck {
-                wait = wait.min(at.saturating_duration_since(std::time::Instant::now()))
+                if let Some((ask, row)) = popups.picked() {
+                    let _ = actions.choose(s, ask, row, &games, &toggle, &edit);
+                    let _ = req.try_send(false);
+                }
             }
             // Flight, preview and magnification share one display wait. Waiting
             // inside each update halves the cadence when two effects overlap.
@@ -1624,6 +2619,130 @@ fn hidden_proof() -> Result<()> {
 /// An open (unpinned) app dragged in among the pins is kept there (V1); pulled away
 /// from the Dock it stays open and unpinned. Hidden host, nothing shown.
 #[test]
+fn each_dock_row_times_its_own_effect() -> Result<()> {
+    let of = |off: &str| {
+        Motions::of(|id| {
+            let key = format!("anim_{off}");
+            Motion::resolve(
+                Preset::Default,
+                id,
+                |k| (k == key).then_some("0"),
+                true,
+                false,
+                false,
+            )
+        })
+    };
+    let off = |m: Motions| {
+        [
+            m.layout, m.magnify, m.launch, m.minimize, m.bell, m.download, m.progress, m.trash,
+            m.colour,
+        ]
+        .map(|m| m.instant)
+    };
+    for (i, id) in [
+        "layout",
+        "dock_magnify",
+        "dock_launch",
+        "minimize",
+        "bell",
+        "download",
+        "dock_progress",
+        "trash",
+        "glass_colour",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(off(of(id)), std::array::from_fn(|n| n == i), "{id}");
+    }
+    let ui = Ui::new()?;
+    let pin = |p: &str| Item {
+        key: Key::App(Identity::Exe(p.into())),
+        pinned: true,
+        windows: vec![],
+    };
+    let trash = Item {
+        key: Key::Fixed(glass_core::dock::Fixed::Trash),
+        pinned: true,
+        windows: vec![],
+    };
+    let slots = Cache::default().slots(vec![pin(r"c:\test\one.exe"), trash], &HashMap::new());
+    let style = (48, Default::default(), 0x182233);
+    for row in ["", "minimize", "dock_launch", "dock_magnify"] {
+        let m = of(row);
+        let mut s = Scene::present(&ui, None, slots.clone(), style, Edge::Bottom, m, true)?;
+        // Minimise window off: the window minimises without the genie.
+        assert_eq!(s.animate, row != "minimize", "{row}");
+        s.fx.start(s.keys[0]);
+        s.fx.sweep = Some(s.centers[0]);
+        s.files.binned.set(true);
+        s.tick(m, true, Edge::Bottom)?;
+        // App launch off: no hop. Magnification off: it jumps to size, no easing.
+        assert_eq!(s.fx.launching(), row != "dock_launch", "{row}");
+        assert_eq!(s.fx.strength() == 1., row == "dock_magnify", "{row}");
+        assert!(!s.files.binned.get());
+        s.rise_icons(Edge::Bottom, m.layout)?;
+    }
+    Ok(())
+}
+#[test]
+fn landing_squash_and_dive_follow_their_switches() -> Result<()> {
+    let ui = Ui::new()?;
+    let item = Item {
+        key: Key::App(Identity::Exe(r"c:\test\one.exe".into())),
+        pinned: true,
+        windows: vec![],
+    };
+    let slots = Cache::default().slots(vec![item.clone()], &HashMap::new());
+    let style = (48, Default::default(), 0x182233);
+    for (key, value) in [
+        ("", "0"),
+        ("anim_dock_squash", "0"),
+        ("anim_minimize_dive", "0"),
+        ("reduce_motion", "1"),
+    ] {
+        let m = Motions::of(|id| {
+            Motion::resolve(
+                Preset::Default,
+                id,
+                |k| (k == key).then_some(value),
+                true,
+                false,
+                false,
+            )
+        });
+        let squashes = key != "anim_dock_squash" && key != "reduce_motion";
+        let dives = key != "anim_minimize_dive" && key != "reduce_motion";
+        // A left Dock: the squash pivots on the icon's left side, the hop on its bottom.
+        let s = Scene::present(&ui, None, slots.clone(), style, Edge::Left, m, true)?;
+        assert_eq!(s.dive, dives.then_some(-1), "{key}");
+        let art = s.keys[0] + 4;
+        // Its own pivot: half way down the left side (untouched layers have 0, 0).
+        let pivoted = |s: &Scene| -> Result<bool> {
+            let c = s.host.layer(art)?.CenterPoint()?;
+            Ok(c.X == 0. && c.Y > 0.)
+        };
+        s.land(&item.key, m, Edge::Left)?;
+        assert_eq!(pivoted(&s)?, squashes, "drop {key}");
+        drop(s);
+        let mut s = Scene::present(&ui, None, slots.clone(), style, Edge::Left, m, true)?;
+        let art = s.keys[0] + 4;
+        s.fx.start(s.keys[0]);
+        s.tick(m, true, Edge::Left)?;
+        let c = s.host.layer(art)?.CenterPoint()?;
+        assert_eq!(c.X == 0. && c.Y > 0., squashes, "launch {key}");
+        // A badge arriving mid-hop must not move the squash pivot to the icon's top.
+        if squashes {
+            let mut badged = slots.clone();
+            badged[0].badge = 1;
+            let s = Scene::present(&ui, Some(s), badged, style, Edge::Left, m, true)?;
+            assert!(pivoted(&s)?, "bell {key}");
+        }
+    }
+    Ok(())
+}
+#[test]
 fn drag_open_app_into_pins() -> Result<()> {
     use glass_sys::desktop::dock::AppWindow;
     let ui = Ui::new_proof()?;
@@ -1906,7 +3025,7 @@ fn plate_sweep(capture: bool) -> Result<()> {
             return Err("no actual window groups".into());
         }
         let items = model.reconcile(groups);
-        let slots = Cache::default().slots(items, &pilot_data::badge_counts().unwrap_or_default());
+        let slots = Cache::default().slots(items, &pilot_data::Badges::default().counts(true));
         let motion = Motion::current(Preset::Default, "layout", |k| {
             model.motion.get(k).map(String::as_str)
         });
@@ -2148,23 +3267,17 @@ fn live_package_icon_matches_shell() -> Result<()> {
         assert!(expected_name == label, "unexpected Start label");
     }
     let expected = if std::env::var_os("GLASS_PROBE_EXE_ART").is_some() {
-        draw::crop(pilot_data::icon(&win.path)?).ok_or("empty executable image")?
+        file_art(&win.path).ok_or("empty executable image")?
     } else {
-        draw::crop(pilot_data::app_icon(&package)?).ok_or("empty package image")?
+        app_art(&package).ok_or("empty package image")?
     };
     let same = |img: &Image| {
         img.width == expected.width
             && img.height == expected.height
             && img.pixels == expected.pixels
     };
-    let exe_match = pilot_data::icon(&win.path)
-        .ok()
-        .and_then(draw::crop)
-        .is_some_and(|i| same(&i));
-    let folded_match = pilot_data::app_icon(&package.to_lowercase())
-        .ok()
-        .and_then(draw::crop)
-        .is_some_and(|i| same(&i));
+    let exe_match = file_art(&win.path).is_some_and(|i| same(&i));
+    let folded_match = app_art(&package.to_lowercase()).is_some_and(|i| same(&i));
     eprintln!(
         "explicit={} exe_matches={exe_match} folded_matches={folded_match}",
         win.aumid.is_some()

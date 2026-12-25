@@ -1,9 +1,10 @@
 pub mod dock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Dwm::*,
+        System::SystemInformation::GetTickCount64,
         UI::{Accessibility::*, Shell::*, WindowsAndMessaging::*},
     },
     core::Result,
@@ -71,6 +72,127 @@ pub fn windows() -> Result<Vec<Window>> {
 
 static MOVEMENT: AtomicU64 = AtomicU64::new(0);
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Events after which another picture lies behind a window, and the tick of the last one.
+static STACKED: AtomicU64 = AtomicU64::new(0);
+static SHUFFLED: AtomicU64 = AtomicU64::new(0);
+/// A window was raised, moved, minimised, restored or cloaked less than `ms` ago, as far as a
+/// [`WindowEvents`] of this process heard: it may still be flying.
+pub fn shuffled_within(ms: u64) -> bool {
+    let at = SHUFFLED.load(Ordering::Relaxed);
+    // SAFETY: reads the tick count.
+    at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < ms
+}
+/// The window that had the front at the last foreground event heard.
+static FRONT: AtomicIsize = AtomicIsize::new(0);
+/// The same window getting the front back (a Glass menu closed: our own events are not heard)
+/// moves nothing on screen.
+fn flies(event: u32, hwnd: isize, front: &AtomicIsize) -> bool {
+    event != EVENT_SYSTEM_FOREGROUND || front.swap(hwnd, Ordering::Relaxed) != hwnd
+}
+#[test]
+fn the_front_given_back_to_the_same_window_is_no_flight() {
+    let front = AtomicIsize::new(0);
+    assert!(flies(EVENT_SYSTEM_FOREGROUND, 7, &front));
+    assert!(!flies(EVENT_SYSTEM_FOREGROUND, 7, &front), "given back");
+    assert!(flies(EVENT_SYSTEM_MINIMIZEEND, 7, &front));
+    assert!(flies(EVENT_SYSTEM_FOREGROUND, 9, &front));
+}
+/// A window and its rectangle [left, top, right, bottom].
+pub type Placed = (isize, [i32; 4]);
+struct Stack {
+    rect: RECT,
+    own: isize,
+    /// Handles in front of `own`.
+    front: Vec<isize>,
+    behind: Vec<Placed>,
+    reached: bool,
+}
+fn glass_host(hwnd: HWND) -> bool {
+    let mut class = [0u16; 16];
+    // SAFETY: bounded read of a class name, compared with a constant nul-terminated one.
+    unsafe {
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        n > 0 && class[..n] == *windows::core::w!("GlassV2.Host").as_wide()
+    }
+}
+/// Where the windows of another Glass program (`exe`, from our own folder) show now, as
+/// [left, top, right, bottom].
+pub fn glass_windows(exe: &str) -> Vec<[i32; 4]> {
+    let Some(file) = std::env::current_exe()
+        .ok()
+        .and_then(|me| Some(me.parent()?.join(exe)))
+    else {
+        return Vec::new();
+    };
+    let file = file.to_string_lossy();
+    let (mut found, mut last) = (Vec::new(), None);
+    // (bounded: the order may change under the walk)
+    for _ in 0..256 {
+        let (mut pid, mut r, mut cloaked) = (0, RECT::default(), 0u32);
+        // SAFETY: borrowed top-level handles, read-only queries into sized locals.
+        unsafe {
+            let class = windows::core::w!("GlassV2.Host");
+            let Ok(h) = FindWindowExW(None, last, class, None) else {
+                break;
+            };
+            last = Some(h);
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != std::process::id()
+                && IsWindowVisible(h).as_bool()
+                && DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).is_ok()
+                && cloaked == 0
+                && GetWindowRect(h, &mut r).is_ok()
+                && process_file(pid).is_ok_and(|p| p.eq_ignore_ascii_case(&file))
+            {
+                found.push([r.left, r.top, r.right, r.bottom]);
+            }
+        }
+    }
+    found
+}
+unsafe extern "system" fn stacked(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+    // SAFETY: `Stack` outlives the synchronous enumeration; everything else is a query.
+    unsafe {
+        let s = &mut *(data.0 as *mut Stack);
+        if hwnd.0 as isize == s.own {
+            s.reached = true;
+            return true.into();
+        }
+        let (mut r, mut cloaked) = (RECT::default(), 0u32);
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut r).is_err()
+            || r.left.max(s.rect.left) >= r.right.min(s.rect.right)
+            || r.top.max(s.rect.top) >= r.bottom.min(s.rect.bottom)
+            || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).is_ok()
+                && cloaked != 0)
+            || glass_host(hwnd)
+        {
+            return true.into();
+        }
+        if s.own != 0 && !s.reached {
+            s.front.push(hwnd.0 as isize);
+        } else {
+            s.behind
+                .push((hwnd.0 as isize, [r.left, r.top, r.right, r.bottom]));
+        }
+    }
+    true.into()
+}
+/// The other apps' windows over `rect`, front to back: those in front of `own` (handles) and
+/// those behind it. No `own`: all of them are behind. Reads no names or text.
+pub fn stacked_at(rect: RECT, own: Option<HWND>) -> (Vec<isize>, Vec<Placed>) {
+    let mut s = Stack {
+        rect,
+        own: own.map_or(0, |h| h.0 as isize),
+        front: Vec::new(),
+        behind: Vec::new(),
+        reached: false,
+    };
+    // SAFETY: a plain callback on a local value that outlives the call.
+    let _ = unsafe { EnumWindows(Some(stacked), LPARAM((&raw mut s) as isize)) };
+    (s.front, s.behind)
+}
 unsafe extern "system" fn changed(
     _: HWINEVENTHOOK,
     event: u32,
@@ -87,6 +209,22 @@ unsafe extern "system" fn changed(
     if event != EVENT_OBJECT_DESTROY && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
         return;
     }
+    if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MOVESIZESTART
+            | EVENT_SYSTEM_MOVESIZEEND
+            | EVENT_SYSTEM_MINIMIZESTART
+            | EVENT_SYSTEM_MINIMIZEEND
+            | EVENT_OBJECT_CLOAKED
+            | EVENT_OBJECT_UNCLOAKED
+    ) {
+        STACKED.fetch_add(1, Ordering::Relaxed);
+        if flies(event, hwnd.0 as isize, &FRONT) {
+            // SAFETY: reads the tick count.
+            SHUFFLED.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+        }
+    }
     if event == EVENT_OBJECT_LOCATIONCHANGE {
         MOVEMENT.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -97,17 +235,49 @@ unsafe extern "system" fn changed(
 pub struct WindowEvents(Vec<HWINEVENTHOOK>);
 impl WindowEvents {
     pub fn watch() -> Result<Self> {
-        Self::subscribe(WINEVENT_SKIPOWNPROCESS)
+        Self::subscribe(WINEVENT_SKIPOWNPROCESS, true)
     }
-    fn subscribe(flags: u32) -> Result<Self> {
-        let mut hooks = Self(Vec::new());
-        for (first, last) in [
+    /// As [`watch`](Self::watch) without position changes, for a reader of names and windows
+    /// only: position events include the pointer's own, so they wake it on every mouse move.
+    pub fn watch_changes() -> Result<Self> {
+        Self::subscribe(WINEVENT_SKIPOWNPROCESS, false)
+    }
+    /// Only what puts another picture behind a window (raised, moved, minimised, cloaked): a
+    /// few events a minute.
+    pub fn watch_stacking() -> Result<Self> {
+        Self::hooks(
+            WINEVENT_SKIPOWNPROCESS,
+            &[
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            ],
+        )
+    }
+    pub fn stacking(&self) -> u64 {
+        STACKED.load(Ordering::Relaxed)
+    }
+    fn ranges(moves: bool) -> [(u32, u32); 5] {
+        let first = if moves {
+            EVENT_OBJECT_LOCATIONCHANGE
+        } else {
+            EVENT_OBJECT_NAMECHANGE
+        };
+        [
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
+            (first, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
-        ] {
+        ]
+    }
+    fn subscribe(flags: u32, moves: bool) -> Result<Self> {
+        Self::hooks(flags, &Self::ranges(moves))
+    }
+    fn hooks(flags: u32, ranges: &[(u32, u32)]) -> Result<Self> {
+        let mut hooks = Self(Vec::new());
+        for &(first, last) in ranges {
             // SAFETY: the read-only callback updates counters. Drop cleans up partial registration.
             let hook = unsafe {
                 SetWinEventHook(
@@ -238,6 +408,16 @@ pub fn glass_running() -> Result<bool> {
 pub(crate) fn process_running(name: &str) -> Result<bool> {
     process_matches(name, |_| true)
 }
+/// Where a running program of this file name runs from.
+pub(crate) fn running_path(name: &str) -> Option<String> {
+    let mut found = None;
+    process_matches(name, |pid| {
+        found = process_file(pid).ok();
+        found.is_some()
+    })
+    .ok()?;
+    found
+}
 pub fn running_image(path: &str) -> bool {
     image_pids(path).is_ok_and(|pids| !pids.is_empty())
 }
@@ -316,6 +496,7 @@ pub fn frame_counts() -> Result<(u64, u64)> {
 
 /// Fullscreen and letterbox geometry on the containing monitor. The foreground
 /// shell and ordinary maximized or captioned windows are filtered by the caller.
+/// A window that only fills the room below the bar is no letterbox: its bands are equal.
 fn covers(window: RECT, screen: RECT, frameless: bool) -> bool {
     if !area(window) || !area(screen) {
         return false;
@@ -335,8 +516,7 @@ fn covers(window: RECT, screen: RECT, frameless: bool) -> bool {
     }
     let fills = |a: i64, b: i64| a.abs() <= 2 && b.abs() <= 2;
     let centered = |a: i64, b: i64| a >= -2 && b >= -2 && (a - b).abs() <= 2;
-    (fills(l, r) && (centered(t, b) || (t >= -2 && b.abs() <= 2)))
-        || (fills(t, b) && centered(l, r))
+    (fills(l, r) && centered(t, b)) || (fills(t, b) && centered(l, r))
 }
 
 /// Decoder shared with glass-core for percent-escaped rows in V2 settings.
@@ -385,6 +565,51 @@ fn manual_games_protect_windowed_custom_locations() {
     assert!(!game_path("Other|B.exe", &manual_games("")));
 }
 
+/// The owner's hand-added games from the settings, read at most every 5 s: the gate below is
+/// asked often.
+pub fn owner_games() -> Vec<String> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> =
+        std::sync::Mutex::new(None);
+    let Ok(mut slot) = CACHE.lock() else {
+        return Vec::new();
+    };
+    cached(&mut slot, std::time::Instant::now(), || {
+        // Tests never read the real settings.
+        if cfg!(test) {
+            Vec::new()
+        } else {
+            manual_games(&crate::settings_text())
+        }
+    })
+}
+fn cached(
+    slot: &mut Option<(std::time::Instant, Vec<String>)>,
+    now: std::time::Instant,
+    read: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
+    if let Some((at, games)) = slot
+        && now.saturating_duration_since(*at) < std::time::Duration::from_secs(5)
+    {
+        return games.clone();
+    }
+    let games = read();
+    *slot = Some((now, games.clone()));
+    games
+}
+#[test]
+fn hand_added_games_are_read_at_most_every_five_seconds() {
+    let t = std::time::Instant::now();
+    let at = |s| t + std::time::Duration::from_secs(s);
+    let read = |name: &str| {
+        let list = vec![name.to_string()];
+        move || list
+    };
+    let mut slot = None;
+    assert_eq!(cached(&mut slot, t, read("a")), ["a"]);
+    assert_eq!(cached(&mut slot, at(4), read("b")), ["a"]);
+    assert_eq!(cached(&mut slot, at(5), read("b")), ["b"]);
+}
+
 fn game_path(path: &str, manual: &[String]) -> bool {
     let path = path.to_lowercase();
     if path.contains(r"\steamapps\common\wallpaper_engine\")
@@ -406,7 +631,7 @@ fn game_path(path: &str, manual: &[String]) -> bool {
 }
 /// A game, by install folder, owns the foreground (windowed or fullscreen).
 pub fn game_foreground() -> bool {
-    game_foreground_with(&[])
+    game_foreground_with(&owner_games())
 }
 /// Include windowed games explicitly selected by the owner.
 pub fn game_foreground_with(manual: &[String]) -> bool {
@@ -585,12 +810,155 @@ fn shell_overlay(class: &str) -> bool {
     )
 }
 /// The one-shot game gate for a popup nobody asked for (the shared backstop in
-/// `Host::show_inactive`). Someone working in one of our own windows is not in a game.
+/// `Host::show_inactive`). Someone working in one of our own windows is not in a game,
+/// unless the bar peeks over one: its menu has the front then.
 pub fn game_holds_screen() -> bool {
+    if over_game() {
+        return true;
+    }
     let mut pid = 0;
     // SAFETY: borrowed foreground handle, writable pid.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
-    pid != std::process::id() && Fullscreen::default().active(&[]).unwrap_or(false)
+    pid != std::process::id()
+        && Fullscreen::default()
+            .active(&owner_games())
+            .unwrap_or(false)
+}
+
+// ---- The menu bar peek over a game (the Windows key brings Start or Search forward).
+// An owner-approved exception to the in-game rules (INGAME-POPUP-HANDOFF.md): no keyboard hook.
+
+/// What has the front, as [`peek`] sees it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Front {
+    /// Start or Search.
+    Start,
+    /// A window of this process, or an app's tray menu opened from the bar.
+    Ours,
+    /// No window (between two fronts).
+    Nothing,
+    /// Anything else, the game included.
+    Other,
+}
+fn classify(null: bool, start: bool, staging: bool, own: bool, tray_menu: bool) -> Front {
+    if null {
+        Front::Nothing
+    } else if start {
+        Front::Start
+    } else if staging {
+        Front::Nothing
+    } else if own || tray_menu {
+        Front::Ours
+    } else {
+        Front::Other
+    }
+}
+/// The Start or Search host, by its program file.
+fn start_host(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    [
+        "startmenuexperiencehost.exe",
+        "searchhost.exe",
+        "searchapp.exe",
+    ]
+    .iter()
+    .any(|host| name.eq_ignore_ascii_case(host))
+}
+/// A visible, uncloaked Start or Search window has the front.
+pub fn start_front() -> bool {
+    // SAFETY: borrowed foreground handle; writable pid and cloak value.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let (mut pid, mut cloak) = (0, 0u32);
+        IsWindowVisible(fg).as_bool()
+            && DwmGetWindowAttribute(fg, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4).is_ok()
+            && cloak == 0
+            && GetWindowThreadProcessId(fg, Some(&mut pid)) != 0
+            && process_file(pid).is_ok_and(|path| start_host(&path))
+    }
+}
+/// The front for [`peek`]; `tray_menu`: a tray icon's menu opened from the bar is up.
+pub fn front(tray_menu: bool) -> Front {
+    let mut class = [0u16; 32];
+    let mut pid = 0;
+    // SAFETY: borrowed foreground handle, writable pid and class buffer.
+    let (null, staging) = unsafe {
+        let fg = GetForegroundWindow();
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let n = GetClassNameW(fg, &mut class).max(0) as usize;
+        (
+            fg.0.is_null(),
+            String::from_utf16_lossy(&class[..n]) == "ForegroundStaging",
+        )
+    };
+    classify(
+        null,
+        start_front(),
+        staging,
+        pid == std::process::id(),
+        tray_menu,
+    )
+}
+/// An exclusive-fullscreen game: no window may go over it.
+pub fn exclusive_game() -> bool {
+    // SAFETY: read-only shell quiet-state query.
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(shell_holds)
+}
+/// Whether the bar shows over the game now. `was`: it does already; `hidden_game`: the bar is
+/// hidden for a game (not for video); `pointer_on_ui`: on the bar or its open card (a click there
+/// can close Start and hand the front back to the game).
+pub fn peek(
+    was: bool,
+    hidden_game: bool,
+    exclusive: bool,
+    front: Front,
+    pointer_on_ui: bool,
+) -> bool {
+    hidden_game
+        && !exclusive
+        && match front {
+            Front::Start => true,
+            Front::Ours | Front::Nothing => was,
+            Front::Other => was && pointer_on_ui,
+        }
+}
+static OVER_GAME: AtomicBool = AtomicBool::new(false);
+/// Set by the bar only while its peek shows: the radio switches work over the game then, and
+/// glass-ui may bring a menu forward.
+pub fn set_over_game(on: bool) {
+    OVER_GAME.store(on, Ordering::Release);
+}
+pub fn over_game() -> bool {
+    OVER_GAME.load(Ordering::Acquire)
+}
+/// The window with the front now, for [`other_app_front`].
+pub fn front_window() -> isize {
+    // SAFETY: reads a borrowed handle's value.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+/// Item 120: a captioned window of another program has the front, not the one that had it at
+/// the click (`before`, an HWND value): the tray panel need not wait.
+pub fn other_app_front(before: isize) -> bool {
+    let mut pid = 0;
+    // SAFETY: borrowed foreground handle; read-only style and pid queries.
+    let (fg, visible, style) = unsafe {
+        let fg = GetForegroundWindow();
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        (
+            fg.0 as isize,
+            IsWindowVisible(fg).as_bool(),
+            GetWindowLongW(fg, GWL_STYLE) as u32,
+        )
+    };
+    another_app(
+        fg != before,
+        pid != 0 && pid != std::process::id(),
+        visible,
+        style,
+    )
+}
+fn another_app(changed: bool, other: bool, visible: bool, style: u32) -> bool {
+    changed && other && visible && style & WS_CAPTION.0 == WS_CAPTION.0
 }
 
 /// What holds the screen, for the bar (V1 `bar_fullscreen`): over fullscreen video the bar may
@@ -867,8 +1235,18 @@ fn fullscreen_rules() {
     };
     assert!(covers(letter, screen, true));
     assert!(!covers(letter, screen, false));
-    assert!(covers(RECT { top: 120, ..screen }, screen, true));
-    assert!(!covers(RECT { top: 120, ..screen }, screen, false));
+    // The bar's strip stays free: a borderless or maximised window as large as the work area.
+    let work = RECT { top: 60, ..screen };
+    assert!(!covers(work, screen, true) && !covers(work, screen, false));
+    assert!(!covers(RECT { top: 120, ..screen }, screen, true));
+    // A maximised window's hidden frame sticks out on every side but the bar's.
+    let maximised = RECT {
+        left: screen.left - 8,
+        top: 52,
+        right: screen.right + 8,
+        bottom: screen.bottom + 8,
+    };
+    assert!(!covers(maximised, screen, true) && !covers(maximised, screen, false));
     assert!(!covers(RECT { top: 301, ..screen }, screen, true));
     assert!(!covers(
         RECT {
@@ -931,4 +1309,84 @@ fn video_is_not_a_game() {
     ));
     assert!(!video_app(r"C:\Games\Demo\demo.exe", "") && !video_app("", ""));
     assert_eq!(FullscreenKind::default(), FullscreenKind::None);
+}
+#[test]
+fn a_name_reader_hears_no_pointer_moves() {
+    let moves = |m| {
+        WindowEvents::ranges(m)
+            .iter()
+            .any(|r| (r.0..=r.1).contains(&EVENT_OBJECT_LOCATIONCHANGE))
+    };
+    assert!(moves(true) && !moves(false));
+    assert!(
+        WindowEvents::ranges(false)
+            .iter()
+            .any(|r| (r.0..=r.1).contains(&EVENT_OBJECT_NAMECHANGE))
+    );
+}
+#[test]
+fn the_peek_starts_only_from_start_and_keeps_only_under_the_pointer() {
+    use Front::*;
+    for was in [false, true] {
+        for pointer in [false, true] {
+            for front in [Start, Ours, Nothing, Other] {
+                assert!(!peek(was, false, false, front, pointer), "no hidden game");
+                assert!(!peek(was, true, true, front, pointer), "exclusive");
+            }
+            assert!(peek(was, true, false, Start, pointer));
+            assert_eq!(peek(was, true, false, Ours, pointer), was);
+            assert_eq!(peek(was, true, false, Nothing, pointer), was);
+            assert_eq!(peek(was, true, false, Other, pointer), was && pointer);
+        }
+    }
+}
+#[test]
+fn only_start_and_search_start_the_peek() {
+    for path in [
+        r"C:\Windows\SystemApps\x\StartMenuExperienceHost.exe",
+        r"C:\Windows\SystemApps\x\SearchHost.exe",
+        r"C:\Windows\SystemApps\x\SearchApp.EXE",
+    ] {
+        assert!(start_host(path), "{path}");
+    }
+    for path in [r"C:\x\TextInputHost.exe", r"C:\x\MySearchHost.exe", ""] {
+        assert!(!start_host(path), "{path}");
+    }
+}
+#[test]
+fn the_front_is_named_in_order() {
+    assert_eq!(classify(true, false, false, false, false), Front::Nothing);
+    assert_eq!(classify(false, true, false, false, true), Front::Start);
+    assert_eq!(classify(false, false, true, false, false), Front::Nothing);
+    assert_eq!(classify(false, false, false, true, false), Front::Ours);
+    assert_eq!(classify(false, false, false, false, true), Front::Ours);
+    assert_eq!(classify(false, false, false, false, false), Front::Other);
+}
+#[test]
+fn the_peek_flag_is_off_until_set() {
+    assert!(!over_game());
+    set_over_game(true);
+    assert!(over_game());
+    set_over_game(false);
+    assert!(!over_game());
+}
+#[test]
+fn only_another_apps_window_ends_the_tray_hold() {
+    let caption = WS_CAPTION.0;
+    assert!(another_app(true, true, true, caption));
+    assert!(
+        !another_app(false, true, true, caption),
+        "still the same window"
+    );
+    assert!(!another_app(true, false, true, caption), "ours");
+    assert!(!another_app(true, true, false, caption), "hidden owner");
+    assert!(!another_app(true, true, true, WS_POPUP.0), "a menu");
+}
+#[test]
+fn a_peek_keeps_the_game_gate_shut() {
+    // Our own bar menu has the front then; hot corners and stacks must still see a game.
+    set_over_game(true);
+    let game = game_holds_screen();
+    set_over_game(false);
+    assert!(game);
 }

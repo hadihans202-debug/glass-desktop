@@ -16,6 +16,7 @@ pub mod pages2;
 mod palette;
 #[allow(clippy::too_many_arguments)] // drawing calls take a rect, text, font and colour
 pub mod panel;
+mod pictures;
 #[cfg(test)]
 mod tests;
 mod tray_menu;
@@ -51,6 +52,7 @@ pub struct Status {
     pub trip: bool,
     pub calib: i32,
     pub last_session: Option<String>,
+    pub settings_problem: Option<&'static str>,
 }
 impl Status {
     pub fn of<B: Backend>(p: &mut Picker<B>) -> Self {
@@ -58,11 +60,12 @@ impl Status {
             reading: p.reading().cloned(),
             ac: p.ac(),
             history: p.history().iter().copied().collect(),
-            game: p.game_active() || p.backend.game_running(),
+            game: p.backend.game_running(),
             limit: p.saved_limit(),
             trip: p.trip_active(),
             calib: p.calib_step(),
             last_session: p.state.get("last_session").map(str::to_owned),
+            settings_problem: p.state.problem(),
         }
     }
     pub fn mode(&self) -> Option<i32> {
@@ -186,7 +189,7 @@ pub fn handle<B: Backend>(p: &mut Picker<B>, cmd: Cmd, now: u64) -> Vec<Reply> {
             Vec::new()
         }
         Cmd::Busy(back) => {
-            let game = p.game_active() || p.backend.game_running();
+            let game = p.backend.game_running();
             // Unmeasurable counts as in use: Eco is only for a free RTX.
             let gpu = p.rtx_apps().is_none_or(|a| !a.is_empty());
             let _ = back.send((game, gpu));
@@ -372,6 +375,8 @@ pub enum View {
     Tools,
     Awake,
     Cleanup,
+    /// Cleanup's second tab: what fills C:.
+    Space,
     Notes,
     Snippets,
     AlertLog,
@@ -396,6 +401,9 @@ pub enum View {
     Services,
     Devices,
     Dns,
+    /// The lid light: a pattern for each moment, and one moment's choices (from Hardware).
+    Lid,
+    LidPick,
 }
 impl View {
     /// V1 ControlPanel.Back(): Tune's pages go back to it, the rest home.
@@ -406,7 +414,8 @@ impl View {
             Self::Review => Self::Plan,
             Self::Perf | Self::Batt | Self::Plan | Self::Key | Self::Check => Self::Tune,
             Self::Finding | Self::Snap => Self::Check,
-            Self::Fans | Self::Admin => Self::Hardware,
+            Self::Fans | Self::Admin | Self::Lid => Self::Hardware,
+            Self::LidPick => Self::Lid,
             Self::Devices | Self::Services | Self::Dns => Self::Admin,
             Self::Outputs => Self::Sound,
             _ => Self::Home,
@@ -518,9 +527,18 @@ pub enum Act {
     AwakeFor(usize),
     CleanAsk(crate::extras::v2::Clean),
     CleanRun(crate::extras::v2::Clean),
+    /// Where it went: into this folder, up, show it in Explorer. Numbers only, never a name.
+    SpaceInto(usize),
+    SpaceUp,
+    SpaceOpen,
+    /// A block that is no folder: pointing at it says its name, a tap does nothing.
+    SpaceName,
     /// A note (its first line in the file): flip its pin (true) or its tick.
     NoteFlip(usize, bool),
     NoteClip,
+    /// A note's delete button (its first line and stamp): asks first.
+    NoteDeleteAsk(usize, String),
+    NoteDelete(usize, String),
     NotesFile,
     /// Clears the notes search.
     NoteQuery,
@@ -549,6 +567,10 @@ pub enum Act {
     Output(String),
     Eq(usize),
     MicMute,
+    /// The lid light: a moment's choices, its look (None: no change), 3 s of it.
+    LidOpen(usize),
+    LidSet(usize, Option<crate::lid::Look>),
+    LidTry(usize),
 }
 
 /// The planner's pages: what was asked, found and chosen (V1's statics around TunePage).
@@ -604,6 +626,8 @@ pub struct Switching {
 #[derive(Clone, Debug)]
 pub struct Model {
     pub status: Status,
+    /// extras.txt or ai.txt could not be read ([`core::State::problem`]).
+    pub settings_problem: Option<&'static str>,
     pub stats: Stats,
     pub view: View,
     pub tune: Tune,
@@ -617,15 +641,15 @@ pub struct Model {
     pub more: Extras,
     /// The AI features (ui::app::advice keeps it current).
     pub advice: crate::advisor::Board,
-    /// Motion for the next render (ui::app sets it): a page turning in, the toggle row held
+    /// Motion for the next render (ui::app sets it): a page turning out, the toggle row held
     /// down (its knob stretches), the plan cell the blob's tail still covers (Liquid switch).
     pub motion: Moving,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Moving {
-    pub page_in: bool,
-    /// The page about to be left: its rows leave like a page (100 ms, 8 px left).
-    pub page_out: bool,
+    /// The page about to be left (`look::Canvas::page_out`): its rows leave like a page
+    /// (100 ms, 8 px left, from the top down).
+    pub page_out: Option<i32>,
     pub pressed: Option<usize>,
     pub blob_tail: Option<usize>,
 }
@@ -651,6 +675,8 @@ pub struct Extras {
     /// The main screen's refresh rates (the planner's 60 Hz step).
     pub panel: Option<crate::planner::Panel>,
     pub fans: Option<Fans>,
+    /// The graphics mode the chip board last showed: the next change moves on from it.
+    pub board: Option<i32>,
     /// The admin helper answers; ModePicker is installed under Program Files.
     pub helper: (bool, bool),
     pub(super) admin_scan: u64,
@@ -659,6 +685,31 @@ pub struct Extras {
     pub allowed: Vec<std::path::PathBuf>,
     /// Extras v2's pages (notes and snippets inside: never logged or sent to AI).
     pub v2: crate::extras::v2::Shown,
+    pub lid: LidLight,
+}
+/// The lid light's pages.
+#[derive(Clone, Debug, Default)]
+pub struct LidLight {
+    /// The strip and G-Helper's settings for it; None: not read yet.
+    pub host: Option<crate::lid::Host>,
+    /// The moment it shows now.
+    pub now: Option<usize>,
+    /// The moment whose choices are open.
+    pub pick: usize,
+    pub failed: bool,
+}
+impl Extras {
+    /// Why the lid light shows nothing of ours now.
+    pub fn lid_note(&self, ac: bool) -> Option<&'static str> {
+        let host = self.lid.host.as_ref()?;
+        if !self.settings.feature("slash") {
+            Some("Off: the light stays as G-Helper has it")
+        } else if self.lid.failed {
+            Some("The light did not answer")
+        } else {
+            host.blocked(ac)
+        }
+    }
 }
 /// What the Fans page shows (read on a thread).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -684,6 +735,7 @@ impl Model {
     pub fn new(status: Status, stats: Stats, now_ms: u64, preview: bool) -> Self {
         Self {
             status,
+            settings_problem: None,
             stats,
             view: View::Home,
             tune: Tune::default(),
@@ -725,10 +777,12 @@ impl Model {
     }
     /// The plans the panel offers: V1 Modes() plus the USB-C chip on the charger.
     pub fn plans(&self) -> Vec<(Plan, i32)> {
+        self.plans_on(self.ac())
+    }
+    fn plans_on(&self, ac: bool) -> Vec<(Plan, i32)> {
         let Some(r) = &self.status.reading else {
             return Vec::new();
         };
-        let ac = self.ac();
         let mut l = core::panel_plans(ac, r);
         if ac && let Some(m) = Plan::LowPowerCharging.mode(r) {
             l.push((Plan::LowPowerCharging, m));
@@ -740,14 +794,21 @@ impl Model {
         let m = self.status.mode()?;
         plans.iter().position(|p| p.1 == m)
     }
+    /// The name of a mode slot as it was on that power source (past entries).
+    pub fn title_on(&self, mode: i32, ac: bool) -> String {
+        self.plans_on(ac).iter().find(|p| p.1 == mode).map_or_else(
+            || mode_title(&self.status.name(mode)).into(),
+            |p| plan_title(p.0).into(),
+        )
+    }
+    /// The one name of a mode slot, on every surface.
+    pub fn title_of(&self, mode: i32) -> String {
+        self.title_on(mode, self.ac())
+    }
     /// V1 FriendlyModeName.
     pub fn friendly(&self) -> String {
-        let plans = self.plans();
-        if let Some(i) = self.current(&plans) {
-            return plan_title(plans[i].0).into();
-        }
         match self.status.mode() {
-            Some(m) => mode_title(&self.status.name(m)).into(),
+            Some(m) => self.title_of(m),
             None => "G-Helper unavailable".into(),
         }
     }
@@ -826,6 +887,24 @@ pub fn mode_look(name: &str) -> (u32, char) {
 pub fn mode_title(name: &str) -> &str {
     if name == "Plugged In" { "Work" } else { name }
 }
+/// One plain line when something known is slowing the laptop (the sampler judges, `Stats`). The
+/// first cause wins; nothing in a game.
+pub fn slow_line(m: &Model) -> Option<String> {
+    if m.status.game {
+        return None;
+    }
+    let s = &m.stats;
+    // Trip charge and calibration drain on the charger on purpose.
+    if s.weak_charger && !m.status.held() && s.battery.is_some() {
+        return Some("Charger too weak: battery still draining".into());
+    }
+    if let Some(t) = s.cpu_temp_c.filter(|_| s.cpu_hot) {
+        return Some(format!("CPU very hot: {} °C", t.value));
+    }
+    let ram = s.memory.filter(|_| s.memory_full)?;
+    Some(format!("Memory almost full: {}%", ram.value.load_pct))
+}
+
 /// V1 FallbackWatts: drain guesses until this laptop has learned its own.
 pub fn fallback_watts(mode: i32, r: Option<&Reading>) -> f64 {
     match mode {
@@ -837,16 +916,49 @@ pub fn fallback_watts(mode: i32, r: Option<&Reading>) -> f64 {
     }
 }
 
+/// The words under the battery percent.
+pub fn source_line(b: Option<crate::stats::Battery>) -> String {
+    let Some(b) = b else {
+        return "Unavailable".into();
+    };
+    live_watts(b).unwrap_or_else(|| source_word(b.ac).into())
+}
+
+fn source_word(ac: Option<bool>) -> &'static str {
+    match ac {
+        Some(true) => "Plugged in",
+        Some(false) => "On battery",
+        None => "Battery",
+    }
+}
+
+/// The battery's own rate in mW, from 0.5 W up; None while it rests.
+pub(crate) fn battery_flow(b: crate::stats::Battery) -> Option<i32> {
+    b.rate_mw.filter(|r| r.unsigned_abs() >= 500)
+}
+/// Watts as measured. On the charger the battery's rate is what goes into it, not what comes
+/// from the wall (a negative one there is a charger that cannot keep up); while it rests, the
+/// processor's own meter is the only number there is.
+fn live_watts(b: crate::stats::Battery) -> Option<String> {
+    let (verb, mw) = match (b.ac, battery_flow(b)) {
+        (Some(true), Some(r)) if r < 0 => ("Draining", r.unsigned_abs()),
+        (_, Some(r)) if r < 0 => ("Using", r.unsigned_abs()),
+        (Some(true), Some(r)) => ("Charging at", r.unsigned_abs()),
+        (Some(true), None) => ("Processor using", b.chip_mw?),
+        _ => return None,
+    };
+    Some(format!("{verb} {} W", (mw + 500) / 1000))
+}
+
 /// V1 PanelOverline: "Plugged in · 82% · Health 95%".
 pub fn battery_line(m: &Model) -> String {
     let Some(b) = m.stats.battery.map(|b| b.value) else {
         return "Battery unavailable".into();
     };
-    let source = match b.ac {
-        Some(true) => "Plugged in",
-        Some(false) => "On battery",
-        None => "Battery",
-    };
+    let mut source = source_word(b.ac).to_owned();
+    if let Some(watts) = live_watts(b) {
+        source = format!("{source}, {}", watts.to_lowercase().replace(" w", " W"));
+    }
     let pct = b.percent.map_or("—".into(), |p| format!("{p}%"));
     let health = m
         .stats
@@ -941,8 +1053,6 @@ pub fn dur(minutes: f64) -> String {
 pub fn reason_text(r: Reason) -> &'static str {
     match r {
         Reason::Selected => "Selected in ModePicker",
-        Reason::Game => "Game started",
-        Reason::Restored => "Restored after the game",
         Reason::External => "External change",
         Reason::Power => "Your pick for this power source",
     }
@@ -1008,31 +1118,35 @@ pub fn ago(now_ms: u64, at_ms: u64) -> String {
     }
 }
 
-/// V1 ModeChanges.Pending.
-pub fn pending_line(title: &str, last: Option<&str>) -> String {
+/// The plan pairs with the Eco GPU mode: the RTX goes off.
+pub fn saves_gpu(p: Plan) -> bool {
+    matches!(p, Plan::Silent | Plan::LowPowerCharging | Plan::MaxBattery)
+}
+/// V1 ModeChanges.Pending. `gpu`: the GPU mode now; Windows blanks the screen for a moment
+/// while the RTX goes off.
+pub fn pending_line(plan: Plan, last: Option<&str>, gpu: i32) -> String {
+    let title = plan_title(plan);
     match last {
+        _ if saves_gpu(plan) && !matches!(gpu, core::ECO | core::UNKNOWN) => {
+            format!("Requesting {title}…{DOT}The screen may blink")
+        }
         Some(l) => format!("Requesting {title}…{DOT}Last confirmed: {l}"),
         None => format!("Requesting {title}…"),
     }
 }
 /// V1 ModeChanges.Result, plus V2's preview refusal.
-pub fn result_line(title: &str, d: &Done, s: &Status) -> (String, bool) {
-    let name = |m: Option<i32>| m.map(|m| mode_title(&s.name(m)).to_owned());
+/// `actual` is the shown name of the mode last read back.
+pub fn result_line(title: &str, d: &Done, actual: Option<String>) -> (String, bool) {
     match d.outcome {
-        Outcome::Confirmed | Outcome::Already => (
-            format!(
-                "{}{DOT}G-Helper confirmed",
-                name(d.actual).unwrap_or(title.into())
-            ),
-            true,
-        ),
+        // The mode asked for: the slot's own name may be another plan's.
+        Outcome::Confirmed | Outcome::Already => (format!("{title}{DOT}G-Helper confirmed"), true),
         Outcome::Failed(core::Fault::Preview) => (format!("Preview{DOT}nothing changed"), false),
         Outcome::Replaced => ("Replaced by a newer request".into(), false),
         Outcome::Skipped => (format!("The power source changed{DOT}nothing sent"), false),
         _ => (
             format!(
                 "{}{DOT}Retry {title}",
-                name(d.actual).map_or("No confirmation".into(), |n| format!("{n} last confirmed"))
+                actual.map_or("No confirmation".into(), |n| format!("{n} last confirmed"))
             ),
             false,
         ),
@@ -1116,4 +1230,23 @@ pub fn notice_group(n: &Notice) -> &'static str {
         Notice::BatteryLow(_) | Notice::BatteryCritical(_) | Notice::WeakCharger(_) => "battery",
         Notice::Calibration(_) | Notice::CalibrationDone { .. } => "calibration",
     }
+}
+#[test]
+fn a_confirmed_switch_is_named_as_it_was_asked() {
+    let done = |outcome| Done {
+        id: 1,
+        request: crate::core::Request {
+            mode: Some(0),
+            gpu: None,
+            origin: crate::core::Origin::Manual,
+            ac: None,
+        },
+        outcome,
+        actual: Some(0),
+    };
+    let actual = || Some("Balanced".to_owned());
+    let (line, ok) = result_line("Gaming", &done(Outcome::Confirmed), actual());
+    assert!(ok && line.starts_with("Gaming"), "{line}");
+    let (line, ok) = result_line("Silent", &done(Outcome::Failed(core::Fault::Preview)), None);
+    assert!(!ok && line.starts_with("Preview"), "{line}");
 }

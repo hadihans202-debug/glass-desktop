@@ -7,12 +7,46 @@ struct Retry {
     at: Instant,
     step: u8,
 }
+/// What an open menu was about, kept until a row is picked.
+pub(super) struct Ask {
+    pub slot: usize,
+    trash: bool,
+    windows: Vec<AppWindow>,
+    targets: Vec<menu::Target>,
+    jump: Vec<jump::JumpItem>,
+}
 #[derive(Default)]
 pub(super) struct Actions {
     warm: Option<(usize, Instant)>,
     flight: Option<dock::Flight>,
     pending: HashMap<u32, Retry>,
     recent: HashMap<usize, Instant>,
+}
+/// What "Run as administrator" may start: only an absolute exe the window itself named.
+fn admin_target(key: Option<&Identity>) -> Option<&std::path::Path> {
+    match key? {
+        Identity::Exe(path) => Some(std::path::Path::new(path)),
+        _ => None,
+    }
+    .filter(|p| p.is_absolute() && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")))
+}
+#[test]
+fn admin_is_offered_only_for_absolute_exe_identities() {
+    let exe = Identity::Exe(r"C:\x\A.EXE".into());
+    assert_eq!(
+        admin_target(Some(&exe)),
+        Some(std::path::Path::new(r"C:\x\A.EXE"))
+    );
+    for other in [
+        Identity::Exe("a.exe".into()),
+        Identity::Exe(r"x\a.exe".into()),
+        Identity::Exe(r"C:\x\a.lnk".into()),
+        Identity::Exe(r"C:\x".into()),
+        Identity::App(r"c:\x\a.exe".into()),
+    ] {
+        assert!(admin_target(Some(&other)).is_none());
+    }
+    assert!(admin_target(None).is_none());
 }
 fn single_instance(path: &str) -> bool {
     matches!(
@@ -60,6 +94,40 @@ impl Retry {
         Some(self.at - now)
     }
 }
+/// A Store app's exe under WindowsApps may refuse to start by path: start it by its app id.
+fn relaunch_target(path: &str, app_id: Option<String>) -> Identity {
+    match app_id {
+        Some(id) if path.to_ascii_lowercase().contains("\\windowsapps\\") => Identity::App(id),
+        _ => Identity::Exe(path.into()),
+    }
+}
+fn relaunch(window: &AppWindow) -> bool {
+    let id = glass_sys::app_names::app_id(window.pid);
+    dock::launch(&relaunch_target(&window.path, id)).is_ok()
+}
+#[test]
+fn a_store_app_is_started_again_by_its_app_id() {
+    let store = r"C:\Program Files\WindowsApps\Vendor.Music_1.0_x64__abc\Spotify.exe";
+    let id = || Some("Vendor.Music_abc!App".to_owned());
+    assert!(relaunch_target(store, id()) == Identity::App("Vendor.Music_abc!App".into()));
+    assert!(relaunch_target(store, None) == Identity::Exe(store.into()));
+    let plain = r"C:\Apps\Spotify.exe";
+    assert!(relaunch_target(plain, id()) == Identity::Exe(plain.into()));
+    // Both relaunch places go through it.
+    let source = include_str!("actions.rs");
+    assert!(source.contains(concat!("&& relaunch", "(w)")));
+    assert!(source.contains(concat!("relaunch", "(&window);")));
+}
+#[test]
+fn the_trash_tile_has_its_own_menu() {
+    let source = include_str!("actions.rs");
+    for call in [
+        concat!("menu::trash_", "rows("),
+        concat!("dock::empty_", "trash()"),
+    ] {
+        assert!(source.contains(call), "{call}");
+    }
+}
 fn cycle(windows: &[AppWindow]) -> Option<(&AppWindow, Command)> {
     let mut visible: Vec<_> = windows.iter().filter(|w| !w.tucked).collect();
     visible.sort_by_key(|w| w.id);
@@ -90,7 +158,7 @@ fn jump_id<'a>(key: &'a Identity, windows: &'a [AppWindow]) -> Option<&'a str> {
         })
 }
 /// The program behind an app tile, if known.
-fn program<'a>(key: &'a Identity, windows: &'a [AppWindow]) -> Option<&'a str> {
+pub(super) fn program<'a>(key: &'a Identity, windows: &'a [AppWindow]) -> Option<&'a str> {
     windows.first().map(|w| w.path.as_str()).or(match key {
         Identity::Exe(p) => Some(p.as_str()),
         Identity::App(_) => None,
@@ -163,19 +231,172 @@ impl Actions {
             let _ = jump::get(jump_id(key, w), program(key, w), Duration::ZERO);
         }
     }
-    pub fn handle(
+    /// The right-click menu of a tile: its rows, and what the pick will need.
+    pub fn menu(&mut self, scene: &Scene, id: usize) -> Option<(Ask, Vec<menu::Row>)> {
+        use glass_core::dock::{FIXED, Fixed};
+        let slot = scene.slots.iter().find(|s| s.id == id)?;
+        let shown = FIXED.map(|f| scene.slots.iter().any(|s| s.item.key == Key::Fixed(f)));
+        let mut ask = Ask {
+            slot: id,
+            trash: slot.item.key == Key::Fixed(Fixed::Trash),
+            windows: Vec::new(),
+            targets: Vec::new(),
+            jump: Vec::new(),
+        };
+        if ask.trash {
+            return Some((ask, menu::trash_rows(shown)));
+        }
+        let windows = &slot.item.windows;
+        let key = match &slot.item.key {
+            Key::App(key) => Some(key),
+            _ => None,
+        };
+        let exe = key.and_then(|k| program(k, windows));
+        // Use the hover-prefetched list (or its last good snapshot).
+        // A cold read completes in the background for the next opening.
+        ask.jump = key
+            .and_then(|k| jump::get(jump_id(k, windows), exe, Duration::ZERO))
+            .unwrap_or_default();
+        // Chrome's own "New window" task beats starting the program again (V1).
+        let own_new = !windows.is_empty()
+            && ask
+                .jump
+                .iter()
+                .any(|j| j.task && j.name.to_lowercase().contains("new window"));
+        // A window that has gone since the snapshot has no title and no rows.
+        for w in windows {
+            if let Some(title) = w.title().or_else(|| w.tucked.then(|| slot.name.clone())) {
+                ask.windows.push(w.clone());
+                ask.targets.push((title, w.minimized || w.tucked, w.tucked));
+            }
+        }
+        // Use the executable identity, never a Store app's frame host.
+        let app = key.map(|_| dock::AppMenu {
+            admin: admin_target(key).is_some(),
+            jump: &ask.jump,
+            open: if own_new {
+                ""
+            } else if windows.is_empty() {
+                "Open"
+            } else {
+                "New Window"
+            },
+            keep: Some(slot.item.pinned),
+            reveal: exe.is_some(),
+        });
+        let mut rows = menu::rows(app.as_ref(), &ask.targets, shown);
+        let blocked: Vec<bool> = (ask.windows.iter())
+            .map(|w| !dock::may_control(w.pid))
+            .collect();
+        menu::grey(&mut rows, &blocked);
+        Some((ask, rows))
+    }
+    /// A row of that menu was picked.
+    pub fn choose(
         &mut self,
         scene: &mut Scene,
-        id: usize,
-        menu: bool,
+        ask: Ask,
+        row: usize,
         games: &[String],
         toggle: &mpsc::Sender<glass_core::dock::Fixed>,
         edit: &mpsc::Sender<motion::Edit>,
     ) -> Result<()> {
+        use glass_core::dock::FIXED;
+        let id = ask.slot;
         let Some(slot) = scene.slots.iter().find(|s| s.id == id) else {
             return Ok(());
         };
-        if !menu && let Key::Fixed(f) = slot.item.key {
+        if Fullscreen::default().active(games)? {
+            return Ok(());
+        }
+        if ask.trash {
+            match menu::trash_choice(row) {
+                Some(dock::TrashChoice::Open) => dock::open_trash()?,
+                Some(dock::TrashChoice::Empty) => dock::empty_trash(),
+                Some(dock::TrashChoice::Fixed(i)) => toggle.send(FIXED[i])?,
+                None => {}
+            }
+            return Ok(());
+        }
+        let windows = &ask.windows;
+        let key = match &slot.item.key {
+            Key::App(key) => Some(key),
+            _ => None,
+        };
+        let exe = key.and_then(|k| program(k, &slot.item.windows));
+        use dock::Choice;
+        let selected = match menu::choice(row, &ask.targets) {
+            Some(Choice::Fixed(i)) => {
+                toggle.send(FIXED[i])?;
+                return Ok(());
+            }
+            Some(Choice::Action(i, cmd)) => windows.get(i).map(|w| (w, cmd)),
+            Some(Choice::Jump(i)) => {
+                if let Some(j) = ask.jump.get(i) {
+                    jump::run(j.clone())
+                }
+                return Ok(());
+            }
+            Some(Choice::Open) => {
+                if let Some(k) = key {
+                    dock::launch(k)?;
+                    if windows.is_empty() {
+                        scene.fx.start(id);
+                        self.recent.insert(id, Instant::now());
+                    }
+                }
+                return Ok(());
+            }
+            Some(Choice::Hide) => match hide(windows) {
+                Some(w) => Some((w, Command::Minimize)),
+                None => return Ok(()),
+            },
+            Some(Choice::Quit) => {
+                // Each window asks to save, like closing it (V1).
+                for w in windows {
+                    let _ = w.perform(Command::Close);
+                }
+                return Ok(());
+            }
+            Some(Choice::Keep) => {
+                let key = slot.item.key.clone();
+                let change = if slot.item.pinned {
+                    motion::Edit::Unpin(key)
+                } else {
+                    let after = scene.slots.iter().rev().find(|s| motion::movable(s));
+                    motion::Edit::Pin(key, after.map(|s| s.item.key.clone()))
+                };
+                let _ = edit.send(change);
+                return Ok(());
+            }
+            Some(Choice::Reveal) => {
+                if let Some(p) = exe {
+                    glass_sys::search::reveal(std::path::Path::new(p));
+                }
+                return Ok(());
+            }
+            Some(Choice::Admin) => {
+                if let Some(path) = admin_target(key)
+                    && !glass_sys::app_actions::run_as_admin(path)
+                {
+                    glass_sys::app_actions::admin_notice(true);
+                }
+                return Ok(());
+            }
+            Some(Choice::ForceQuit) => {
+                return Ok(glass_sys::preview::launch_surface("force-quit")?);
+            }
+            None => return Ok(()),
+        };
+        let pinned = slot.item.pinned;
+        let target = key.cloned();
+        self.perform(scene, id, selected, target.filter(|_| pinned))
+    }
+    pub fn handle(&mut self, scene: &mut Scene, id: usize, games: &[String]) -> Result<()> {
+        let Some(slot) = scene.slots.iter().find(|s| s.id == id) else {
+            return Ok(());
+        };
+        if let Key::Fixed(f) = slot.item.key {
             use glass_core::dock::Fixed;
             if f != Fixed::Downloads && Fullscreen::default().active(games)? {
                 return Ok(());
@@ -194,142 +415,30 @@ impl Actions {
                 Fixed::Downloads => {}
             }
         }
-        let windows = &slot.item.windows;
-        let candidate = if !menu
-            && slot.item.pinned
-            && let Key::App(pin) = &slot.item.key
-        {
-            if windows.is_empty()
-                && let Identity::Exe(path) = pin
-            {
-                dock::pin_window(path)?
-            } else {
-                None
-            }
-        } else {
-            None
+        let windows = &slot.item.windows.clone();
+        let pin = match &slot.item.key {
+            Key::App(pin) if slot.item.pinned => Some(pin.clone()),
+            _ => None,
         };
-        let selected = if menu {
-            use glass_core::dock::FIXED;
-            // A modal menu stops frame ticks. Never leave the animation preference suspended.
-            if let Some(mut flight) = self.flight.take() {
-                let _ = flight.finish();
-            }
-            let shown = FIXED.map(|f| scene.slots.iter().any(|s| s.item.key == Key::Fixed(f)));
-            let key = match &slot.item.key {
-                Key::App(key) => Some(key),
-                _ => None,
-            };
-            let exe = key.and_then(|k| program(k, windows));
-            // Use the hover-prefetched list (or its last good snapshot).
-            // A cold read completes in the background for the next opening.
-            let wait = Duration::ZERO;
-            let list = key
-                .and_then(|k| jump::get(jump_id(k, windows), exe, wait))
-                .unwrap_or_default();
-            // Chrome's own "New window" task beats starting the program again (V1).
-            let own_new = list
-                .iter()
-                .position(|j| j.task && j.name.to_lowercase().contains("new window"))
-                .filter(|_| !windows.is_empty());
-            // Use the executable identity, never a Store app's frame host.
-            let admin = key
-                .and_then(|k| match k {
-                    Identity::Exe(path) => Some(std::path::Path::new(path)),
-                    _ => None,
-                })
-                .filter(|p| {
-                    p.is_absolute() && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-                });
-            let app = key.map(|_| dock::AppMenu {
-                admin: admin.is_some(),
-                jump: &list,
-                open: if own_new.is_some() {
-                    ""
-                } else if windows.is_empty() {
-                    "Open"
-                } else {
-                    "New Window"
-                },
-                keep: Some(slot.item.pinned),
-                reveal: exe.is_some(),
-            });
-            let choice = dock::context(scene.host.hwnd(), windows, shown, app.as_ref())?;
-            if Fullscreen::default().active(games)? {
-                return Ok(());
-            }
-            use dock::Choice;
-            match choice {
-                Some(Choice::Fixed(i)) => {
-                    toggle.send(FIXED[i])?;
-                    return Ok(());
-                }
-                Some(Choice::Action(i, cmd)) => windows.get(i).map(|w| (w, cmd)),
-                Some(Choice::Jump(i)) => {
-                    if let Some(j) = list.get(i) {
-                        jump::run(j.clone())
-                    }
-                    return Ok(());
-                }
-                Some(Choice::Open) => {
-                    if let Some(k) = key {
-                        dock::launch(k)?;
-                        if windows.is_empty() {
-                            scene.fx.start(id);
-                            self.recent.insert(id, Instant::now());
-                        }
-                    }
-                    return Ok(());
-                }
-                Some(Choice::Hide) => match hide(windows) {
-                    Some(w) => Some((w, Command::Minimize)),
-                    None => return Ok(()),
-                },
-                Some(Choice::Quit) => {
-                    // Each window asks to save, like closing it (V1).
-                    for w in windows {
-                        let _ = w.perform(Command::Close);
-                    }
-                    return Ok(());
-                }
-                Some(Choice::Keep) => {
-                    let key = slot.item.key.clone();
-                    let change = if slot.item.pinned {
-                        motion::Edit::Unpin(key)
-                    } else {
-                        let after = scene.slots.iter().rev().find(|s| motion::movable(s));
-                        motion::Edit::Pin(key, after.map(|s| s.item.key.clone()))
-                    };
-                    let _ = edit.send(change);
-                    return Ok(());
-                }
-                Some(Choice::Reveal) => {
-                    if let Some(p) = exe {
-                        glass_sys::search::reveal(std::path::Path::new(p));
-                    }
-                    return Ok(());
-                }
-                Some(Choice::Admin) => {
-                    if let Some(path) = admin
-                        && !glass_sys::app_actions::run_as_admin(path)
-                    {
-                        glass_sys::app_actions::admin_notice(true);
-                    }
-                    return Ok(());
-                }
-                Some(Choice::ForceQuit) => {
-                    return Ok(glass_sys::preview::launch_surface("force-quit")?);
-                }
-                None => return Ok(()),
-            }
-        } else {
-            cycle(windows).or_else(|| candidate.as_ref().map(|w| (w, Command::Restore)))
+        let candidate = match &pin {
+            Some(Identity::Exe(path)) if windows.is_empty() => dock::pin_window(path)?,
+            _ => None,
         };
+        let selected = cycle(windows).or_else(|| candidate.as_ref().map(|w| (w, Command::Restore)));
+        self.perform(scene, id, selected, pin)
+    }
+    /// Does `cmd` to the window; with none, starts the pinned app.
+    fn perform(
+        &mut self,
+        scene: &mut Scene,
+        id: usize,
+        selected: Option<(&AppWindow, Command)>,
+        pin: Option<Identity>,
+    ) -> Result<()> {
         let Some((w, cmd)) = selected else {
             self.recent
                 .retain(|_, t| t.elapsed() < Duration::from_secs(2));
-            if let Key::App(target) = &slot.item.key
-                && slot.item.pinned
+            if let Some(target) = &pin
                 && !self.recent.contains_key(&id)
             {
                 dock::launch(target)?;
@@ -344,7 +453,7 @@ impl Actions {
             }
             // Shown from outside, a tray-hidden Discord/Slack/Spotify keeps dead buttons: start
             // it again so its own single-instance code shows the window (V1 L39).
-            if single_instance(&w.path) && dock::launch(&Identity::Exe(w.path.clone())).is_ok() {
+            if single_instance(&w.path) && relaunch(w) {
                 scene.fx.start(id);
                 return Ok(());
             }
@@ -375,7 +484,7 @@ impl Actions {
                 let restore = cmd == Command::Restore;
                 if !self.flight.as_mut().is_some_and(|f| f.reverse(w, restore)) {
                     self.flight = None;
-                    self.flight = dock::Flight::start(w, *rect, restore).ok();
+                    self.flight = Self::fly(scene, w, *rect, restore);
                 }
                 if restore && self.flight.is_some() {
                     return Ok(());
@@ -388,6 +497,31 @@ impl Actions {
         }
         Ok(())
     }
+    /// Windows minimised by their own button, Win+D and the like: Windows plays those. With its
+    /// animation off they fly to their icon too (V1 `OnMinimize`). One at a time: as in V1 the
+    /// next window ends the flight before it (it has gone already), a flight of the same window
+    /// (the Dock's own click) goes on.
+    pub fn went_down(&mut self, scene: &Scene, down: &[isize]) {
+        let flight = &self.flight;
+        let flying = |w: &AppWindow| flight.as_ref().is_some_and(|f| f.matches(w));
+        if scene.animate
+            && let Some((w, id)) = tile_of(&scene.slots, down, flying)
+            && let Some(rect) = scene.targets.get(&id)
+            && dock::glass_flies(false, dock::windows_animates())
+        {
+            // (its drop finishes it: a restore still brings its window back)
+            self.flight = None;
+            self.flight = Self::fly(scene, w, *rect, false);
+        }
+    }
+    fn fly(scene: &Scene, w: &AppWindow, icon: [i32; 4], restore: bool) -> Option<dock::Flight> {
+        let own = Some(scene.host.hwnd());
+        match scene.dive {
+            Some(side) => dock::Flight::dive(w, icon, restore, own, side),
+            None => dock::Flight::start(w, icon, restore, own),
+        }
+        .ok()
+    }
     pub fn flying(&self) -> bool {
         self.flight.is_some()
     }
@@ -398,7 +532,9 @@ impl Actions {
             if flight.update().unwrap_or(false) {
                 wait = Duration::ZERO
             } else {
-                self.flight = None
+                self.flight = None;
+                // One more pass now: the slots kept back during the flight wait for it.
+                wait = Duration::ZERO;
             }
         }
         self.pending.retain(|pid, r| {
@@ -416,7 +552,7 @@ impl Actions {
                 || window.hidden().unwrap_or(false),
                 || window.perform(Command::Restore).is_ok(),
                 || {
-                    let _ = dock::launch(&Identity::Exe(window.path.clone()));
+                    relaunch(&window);
                 },
             ) {
                 wait = wait.min(delay);
@@ -427,6 +563,64 @@ impl Actions {
         });
         wait
     }
+}
+/// The first of these windows that has a tile and is not `flying` yet, and that tile.
+fn tile_of<'a>(
+    slots: &'a [Slot],
+    down: &[isize],
+    flying: impl Fn(&AppWindow) -> bool,
+) -> Option<(&'a AppWindow, usize)> {
+    down.iter().find_map(|h| {
+        slots.iter().find_map(|s| {
+            let mut windows = s.item.windows.iter();
+            let w = windows.find(|w| w.id == *h && !w.tucked && !flying(w))?;
+            Some((w, s.id))
+        })
+    })
+}
+#[test]
+fn a_window_minimised_by_its_own_button_finds_its_tile() {
+    let window = |id| AppWindow {
+        id,
+        pid: 1,
+        path: String::new(),
+        aumid: None,
+        minimized: false,
+        foreground: false,
+        tucked: id == 9,
+    };
+    let slot = |windows| Item {
+        key: Key::App(Identity::Exe(r"C:\x\a.exe".into())),
+        pinned: false,
+        windows,
+    };
+    let slots = Cache::default().slots(
+        vec![
+            slot(vec![window(1), window(2)]),
+            slot(vec![window(3), window(9)]),
+        ],
+        &HashMap::new(),
+    );
+    let next =
+        |down: &[isize], up: isize| tile_of(&slots, down, |w| w.id == up).map(|(w, id)| (w.id, id));
+    let found = |down: &[isize]| next(down, 0);
+    assert_eq!(found(&[2]), Some((2, slots[0].id)));
+    assert_eq!(
+        found(&[7, 3, 1]),
+        Some((3, slots[1].id)),
+        "no tile: the next"
+    );
+    assert_eq!(found(&[9]), None, "hidden in the tray");
+    // The second of two in a row flies as well, the one already in flight goes on.
+    assert_eq!(next(&[3], 1), Some((3, slots[1].id)));
+    assert_eq!(next(&[1, 3], 1), Some((3, slots[1].id)));
+    assert_eq!(next(&[1], 1), None);
+    // The loop hands every minimise over; it flies only where Windows plays nothing.
+    let source = include_str!("lib.rs");
+    assert!(source.contains(concat!("actions.went_", "down(s, &down)")));
+    assert!(source.contains(concat!("own.then(", "MinimiseWatch::start)")));
+    let source = include_str!("actions.rs");
+    assert!(source.contains(concat!("glass_flies(false, dock::", "windows_animates())")));
 }
 #[test]
 fn stable_cycle() {

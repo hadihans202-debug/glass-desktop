@@ -76,7 +76,7 @@ fn tool_status(m: &Model, v: View) -> String {
             0 => "Ctrl+Alt+V".into(),
             n => format!("{n} saved"),
         },
-        View::Bluetooth => match x.bt.len() {
+        View::Bluetooth => match bt_rows(&x.bt, &m.more.bt).len() {
             0 => "None connected".into(),
             n => format!("{n} connected"),
         },
@@ -268,11 +268,9 @@ pub fn page_of(m: &Model, v: View) -> Page {
                 } else {
                     Act::NoteFlip(n.line, true)
                 };
-                rows.push(tagged(
-                    row(g, fit(first, 40), desc).act(act),
-                    n.pinned,
-                    "Pinned",
-                ));
+                let mut r = row(g, fit(first, 40), desc).act(act);
+                r.remove = Some(Act::NoteDeleteAsk(n.line, n.stamp.clone()));
+                rows.push(tagged(r, n.pinned, "Pinned"));
             }
             rows.push(
                 row(
@@ -423,7 +421,7 @@ pub fn page_of(m: &Model, v: View) -> Page {
         }
         View::Bluetooth => {
             let mut rows = Vec::new();
-            for (id, name, level) in &x.bt {
+            for (id, name, level) in &bt_rows(&x.bt, &m.more.bt) {
                 let hist = x.bt_hist.get(name);
                 let desc = match (level, hist.and_then(|h| h.first())) {
                     (Some(l), Some(f)) if hist.is_some_and(|h| h.len() > 1) => {
@@ -432,7 +430,15 @@ pub fn page_of(m: &Model, v: View) -> Page {
                     (Some(l), _) => format!("{l}%{DOT}click to disconnect"),
                     _ => "No battery reported · click to disconnect".into(),
                 };
-                let mut r = row('\u{e702}', name.clone(), desc).act(Act::BtDisconnect(id.clone()));
+                // Only the sound panel's devices can be dropped from here.
+                let (desc, act) = match id {
+                    Some(id) => (desc, Act::BtDisconnect(id.clone())),
+                    None => (
+                        desc.replace("click to disconnect", "click for Bluetooth settings"),
+                        Act::Settings("ms-settings:bluetooth"),
+                    ),
+                };
+                let mut r = row('\u{e702}', name.clone(), desc).act(act);
                 r.estimate = level.map(|l| format!("{l}%"));
                 rows.push(r);
             }
@@ -643,9 +649,9 @@ pub fn page_of(m: &Model, v: View) -> Page {
     }
 }
 
-fn clean_glyph(c: Clean) -> char {
+pub fn clean_glyph(c: Clean) -> char {
     match c {
-        Clean::Temp => '\u{e74d}',
+        Clean::Temp => '\u{e8a5}',
         Clean::Shaders => '\u{e7fc}',
         Clean::Browsers => '\u{e774}',
         Clean::RecycleBin => '\u{e74d}',
@@ -812,21 +818,54 @@ pub fn awake_ended(why: &str) -> Card {
         vec![ok(why.to_owned())],
     )
 }
+/// Temp also cleans Windows' own temp folder, which is not counted.
+pub fn clean_amount(c: Clean, bytes: u64) -> String {
+    let least = if c == Clean::Temp { "at least " } else { "" };
+    format!("{least}{}", size(bytes))
+}
 pub fn clean_ask(c: Clean, bytes: Option<u64>) -> Card {
-    let what = match c {
-        Clean::RecycleBin => "Items deleted over 30 days ago are gone for good",
-        _ => "They go to the Recycle Bin, so you can still get them back",
+    // One line per kind, no `_`: a new kind has to say what happens to its files.
+    let (what, gone) = match c {
+        Clean::Temp => (
+            "Files over 3 days old, and clips over 5 days. Deleted for good",
+            true,
+        ),
+        Clean::Shaders | Clean::Browsers => ("Deleted for good. Files in use stay", true),
+        Clean::RecycleBin => ("Items deleted over 30 days ago are gone for good", true),
+        Clean::Installers => (
+            "They go to the Recycle Bin, so you can still get them back",
+            false,
+        ),
+    };
+    let space = match bytes {
+        Some(b) if b >= 1 << 20 => clean_amount(c, b),
+        _ => "the space".into(),
     };
     let mut k = Card::info(
         format!("CLEANUP{DOT}{}", c.title().to_uppercase()),
-        format!("Free {}?", bytes.map_or("the space".into(), size)),
+        format!("Free {space}?"),
         vec![
             choice(Some('\u{e74d}'), "Clean", what, Act::CleanRun(c)),
             super::card::not_now(),
         ],
     );
-    k.warn = c == Clean::RecycleBin;
+    k.warn = gone;
     k
+}
+pub fn note_ask(line: usize, stamp: String, title: &str) -> Card {
+    Card::info(
+        format!("NOTES{DOT}{stamp}"),
+        "Delete this note?",
+        vec![
+            choice(
+                Some('\u{e74d}'),
+                "Delete",
+                format!("\u{201c}{}\u{201d} leaves the notes file", fit(title, 32)),
+                Act::NoteDelete(line, stamp.clone()),
+            ),
+            super::card::not_now(),
+        ],
+    )
 }
 pub fn cleaned(c: Clean, freed: u64) -> Card {
     let line = if freed == 0 {
@@ -1014,4 +1053,54 @@ pub fn palette_empty() -> Card {
             super::card::not_now(),
         ],
     )
+}
+
+/// A connected device as the Tools tile and the Bluetooth page list it: the id that
+/// disconnects it, its name and its battery.
+pub(super) type Device = (Option<String>, String, Option<u8>);
+/// One list from both readers: the sound panel's devices and the battery reader's.
+/// `battery` is the battery reader's (short) name of the device Windows calls `full`.
+pub(super) fn bt_same(full: &str, battery: &str) -> bool {
+    full.eq_ignore_ascii_case(battery)
+        || crate::extras::bt_short(full).is_some_and(|s| s.eq_ignore_ascii_case(battery))
+}
+pub(super) fn bt_rows(
+    known: &[(String, String, Option<u8>)],
+    batteries: &[(String, u8)],
+) -> Vec<Device> {
+    let same = bt_same;
+    let mut out: Vec<Device> = known
+        .iter()
+        .map(|(id, name, level)| {
+            let battery = || batteries.iter().find(|b| same(&b.0, name)).map(|b| b.1);
+            (Some(id.clone()), name.clone(), level.or_else(battery))
+        })
+        .collect();
+    for (name, level) in batteries {
+        if !known.iter().any(|k| same(&k.1, name)) {
+            out.push((None, name.clone(), Some(*level)));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_device_the_main_panel_shows_is_connected_on_the_tools_page_too() {
+    let known = [("id1".to_owned(), "Headset".to_owned(), None)];
+    let batteries = [("Headset".to_owned(), 90), ("Controller".to_owned(), 78)];
+    assert_eq!(
+        bt_rows(&known, &batteries),
+        [
+            (Some("id1".to_owned()), "Headset".to_owned(), Some(90)),
+            (None, "Controller".to_owned(), Some(78)),
+        ]
+    );
+    assert_eq!(bt_rows(&[], &batteries).len(), 2);
+    // The battery reader shortens names (`bt_short`); the list keeps the full one.
+    let long = [(
+        "id2".to_owned(),
+        "Xbox Wireless Controller".to_owned(),
+        None,
+    )];
+    assert_eq!(bt_rows(&long, &[("Controller".to_owned(), 78)]).len(), 1);
 }

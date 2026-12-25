@@ -1,5 +1,5 @@
 //! A scripted `ai::Net` for tests: never touches the network; records every body sent.
-use ai::{Fail, Format, Net, Provider};
+use ai::{Fail, Format, Net, Provider, Title};
 use std::time::Duration;
 
 pub struct Fake {
@@ -8,7 +8,7 @@ pub struct Fake {
     pub replies: Vec<Result<String, Fail>>,
     pub sent: Vec<String>,
     /// The windows "open" now (the gate masks them).
-    pub titles: Vec<String>,
+    pub titles: Vec<Title>,
 }
 impl Fake {
     pub fn new(replies: Vec<Result<String, Fail>>) -> Self {
@@ -38,8 +38,15 @@ impl Net for Fake {
         };
         Ok(v.to_string().into_bytes())
     }
-    fn window_titles(&self) -> Vec<String> {
+    fn window_titles(&self) -> Vec<Title> {
         self.titles.clone()
+    }
+}
+
+pub fn title(text: &str, app: &str) -> Title {
+    Title {
+        text: text.into(),
+        app: vec![app.into()],
     }
 }
 

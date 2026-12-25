@@ -3,6 +3,7 @@
 //! from the protected sibling Glass binary, the server answers only its own
 //! exe, and only when no normal (unelevated) program of this user could change that exe or the
 //! folders on its way ([`admin_only`]); dev and preview builds are refused.
+use super::toast::{self, Toast};
 use super::{Action, DISPLAY_CLASS, Power, Rate, Svc, parse};
 use crate::extras::os::Gate;
 use crate::planner::sys::Key;
@@ -72,7 +73,7 @@ fn own_dir() -> Option<PathBuf> {
     Some(own_exe()?.parent()?.to_path_buf())
 }
 
-fn image_of(pid: u32) -> Option<PathBuf> {
+pub(super) fn image_of(pid: u32) -> Option<PathBuf> {
     // SAFETY: a query-only handle, closed here; the name buffer is sized and its length used.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -133,7 +134,7 @@ pub fn elevated() -> bool {
     token().is_some_and(|t| t.1)
 }
 /// Another process's user (the pipe's other end).
-fn user_of_pid(pid: u32) -> Option<String> {
+pub(super) fn user_of_pid(pid: u32) -> Option<String> {
     // SAFETY: a query-only handle, closed here.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -305,6 +306,32 @@ fn tool(exe: &str, args: &[&str], out: Stdio) -> std::io::Result<Child> {
         c.env("TEMP", t).env("TMP", t);
     }
     c.spawn()
+}
+/// A listed app inherits the helper's (the user's) environment, without what loads code and with
+/// Windows' own folder from Windows.
+fn app_env(c: &mut Command, names: impl Iterator<Item = std::ffi::OsString>) {
+    for k in names {
+        if k.to_str().is_some_and(super::risky_env) {
+            c.env_remove(&k);
+        }
+    }
+    let win = sys_dir(true);
+    c.env("SystemRoot", &win).env("windir", &win);
+}
+#[test]
+fn a_listed_app_gets_windows_own_folders() {
+    let mut c = Command::new("x");
+    app_env(&mut c, ["DOTNET_ROOT", "PATH"].map(Into::into).into_iter());
+    let envs: std::collections::HashMap<_, _> = c.get_envs().collect();
+    let win = sys_dir(true);
+    for name in ["SystemRoot", "windir"] {
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(name)),
+            Some(&Some(win.as_os_str()))
+        );
+    }
+    assert_eq!(envs.get(std::ffi::OsStr::new("DOTNET_ROOT")), Some(&None));
+    assert!(!envs.contains_key(std::ffi::OsStr::new("PATH")));
 }
 /// True when it ends in time with exit code 0; ended after `secs`.
 fn wait_child(mut c: Child, secs: u64) -> bool {
@@ -682,7 +709,7 @@ pub fn allowed() -> Vec<PathBuf> {
         })
         .unwrap_or_default()
 }
-fn same(a: &Path, b: &Path) -> bool {
+pub(super) fn same(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
@@ -897,7 +924,6 @@ fn execute(a: &Action) -> Result<String, String> {
             ok(run("nvidia-smi.exe", args, 30))
         }
         Action::FanCurve(f, c) => ok(crate::hw::write_fan_curve(*f, c).is_ok()),
-        Action::Charge(p) => ok(crate::hw::write_charge(*p).is_ok()),
         Action::Run(t) => {
             if !listed(t) {
                 return Err("not on the list".into());
@@ -905,11 +931,7 @@ fn execute(a: &Action) -> Result<String, String> {
             let (exe, args, dir) = launch_of(t).ok_or("not allowed")?;
             let mut c = Command::new(exe);
             c.raw_arg(args).current_dir(dir);
-            for (k, _) in std::env::vars_os() {
-                if k.to_str().is_some_and(super::risky_env) {
-                    c.env_remove(&k);
-                }
-            }
+            app_env(&mut c, std::env::vars_os().map(|(k, _)| k));
             if let Some(t) = helper_temp() {
                 c.env("TEMP", t).env("TMP", t);
             }
@@ -1060,108 +1082,6 @@ fn start_long(a: Action, busy: &Arc<AtomicBool>) -> String {
     "ok started".into()
 }
 
-// Only the installed sibling may relay the two HUD messages. The general
-// parser is never reached for Glass and no HWND, path or PID comes over IPC.
-fn hud_command(line: &str) -> Option<bool> {
-    match line {
-        "hud-mask" => Some(true),
-        "hud-restore" => Some(false),
-        _ => None,
-    }
-}
-
-#[test]
-fn hud_commands_cannot_name_a_target_or_call_admin_jobs() {
-    assert_eq!(hud_command("hud-mask"), Some(true));
-    assert_eq!(hud_command("hud-restore"), Some(false));
-    for line in ["hud-mask 123", "hud-restore\nother", "admin_temp", "launch"] {
-        assert_eq!(hud_command(line), None);
-    }
-}
-
-fn exclusive_game() -> bool {
-    // SAFETY: shell state query, no window is raised.
-    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
-}
-
-fn gh_region(empty: bool, sid: &str) -> bool {
-    use windows::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
-    // SAFETY: Find only a local top-level popup. Check its class, image, user
-    // and thread ownership again before changing the region. No input or focus.
-    unsafe {
-        let Ok(h) = FindWindowExW(None, None, None, w!("FloatingNativeWindow")) else {
-            return false;
-        };
-        let mut pid = 0;
-        let thread = GetWindowThreadProcessId(h, Some(&mut pid));
-        let mut class = [0u16; 128];
-        let n = GetClassNameW(h, &mut class);
-        if thread == 0
-            || n <= 0
-            || !String::from_utf16_lossy(&class[..n as usize]).starts_with("WindowsForms10.")
-            || !image_of(pid)
-                .and_then(|p| p.file_name().map(|n| n.eq_ignore_ascii_case("GHelper.exe")))
-                .unwrap_or(false)
-            || user_of_pid(pid).as_deref() != Some(sid)
-        {
-            return false;
-        }
-        let mut r = RECT::default();
-        let kind = GetWindowRgnBox(h, &mut r).0;
-        let mut check = 0;
-        if GetWindowThreadProcessId(h, Some(&mut check)) != thread || check != pid || kind > 1 {
-            return false;
-        }
-        if empty && exclusive_game() {
-            return false;
-        }
-        if empty && kind == 0 {
-            let area = CreateRectRgn(0, 0, 0, 0);
-            if area.is_invalid() {
-                return false;
-            }
-            if SetWindowRgn(h, Some(area), true) == 0 {
-                let _ = DeleteObject(area.into());
-                return false;
-            }
-        } else if !empty && kind == 1 {
-            SetWindowRgn(h, None, true);
-        }
-        (GetWindowRgnBox(h, &mut r).0 == 1) == empty
-    }
-}
-
-// Keep cross-process window messages off the administrator pipe thread.
-// A lease ends with the shell even if it dies without sending restore.
-fn hud_worker(rx: std::sync::mpsc::Receiver<(u32, bool)>, glass: PathBuf, sid: String) {
-    let mut lease = None;
-    loop {
-        let request = if lease.is_some() {
-            rx.recv_timeout(Duration::from_secs(1))
-        } else {
-            rx.recv()
-                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
-        };
-        match request {
-            Ok((pid, true)) => {
-                if image_of(pid).is_some_and(|p| same(&p, &glass)) && gh_region(true, &sid) {
-                    lease = Some(pid)
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                if lease.is_some_and(|pid| image_of(pid).is_some_and(|p| same(&p, &glass)))
-                    && !exclusive_game() => {}
-            other => {
-                if lease.take().is_some() || other.is_ok() {
-                    gh_region(false, &sid);
-                }
-                if matches!(other, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
-                    break;
-                }
-            }
-        }
-    }
-}
 /// `--helper`: serves jobs, one per connection, until the task is removed or the user signs out.
 pub fn serve() -> i32 {
     if shut() {
@@ -1210,10 +1130,7 @@ pub fn serve() -> i32 {
     let long = Arc::new(AtomicBool::new(false));
     let glass = own.with_file_name("GlassV2.exe");
     let protected_glass = admin_only(&glass);
-    let (hud, rx) = std::sync::mpsc::sync_channel(8);
-    let worker_path = glass.clone();
-    let worker_sid = sid.clone();
-    let worker = std::thread::Builder::new().spawn(move || hud_worker(rx, worker_path, worker_sid));
+    let toast = Toast::start(glass.clone(), sid.clone());
     loop {
         let mut bye = false;
         if connect(h, ev) {
@@ -1227,8 +1144,9 @@ pub fn serve() -> i32 {
                 && client.as_ref().is_some_and(|c| same(c, &glass))
                 && user_of_pid(pid).as_deref() == Some(sid.as_str())
             {
-                if let Some(mask) = read_line(h, Some(ev)).as_deref().and_then(hud_command)
-                    && hud.try_send((pid, mask)).is_ok()
+                // The general parser is never reached for Glass, only its two fixed words.
+                if let Some(on) = read_line(h, Some(ev)).as_deref().and_then(toast::command)
+                    && toast.as_ref().is_some_and(|t| t.ask(pid, on))
                 {
                     "ok".to_owned()
                 } else {
@@ -1267,9 +1185,8 @@ pub fn serve() -> i32 {
             let _ = DisconnectNamedPipe(h);
         }
         if bye {
-            drop(hud);
-            if let Ok(worker) = worker {
-                let _ = worker.join();
+            if let Some(t) = toast {
+                t.stop();
             }
             return 0;
         }
@@ -1416,6 +1333,15 @@ pub fn run_as_admin(gate: Gate, target: &Path) -> Result<String, String> {
         None
     };
     launch_result(reply, || elevate(&p, "", true))
+}
+
+#[test]
+fn run_as_admin_refuses_in_preview_before_touching_the_path() {
+    // A path that does not exist: without the gate this is "missing", never a prompt.
+    assert_eq!(
+        run_as_admin(Gate::new(false), Path::new(r"C:\no-such-glass-test\x.exe")),
+        Err("preview".into())
+    );
 }
 
 // A missing reply after dispatch is ambiguous. A second UAC launch could start

@@ -111,6 +111,8 @@ pub enum Item {
     Line,
     Card(String, String),
     Bars(Vec<(&'static str, String, f32, u32)>),
+    /// Muted words, never a target.
+    Note(String),
 }
 
 pub fn desktop(paste: bool, stacks: bool) -> Vec<Item> {
@@ -134,7 +136,8 @@ pub fn desktop(paste: bool, stacks: bool) -> Vec<Item> {
     ]
 }
 
-pub fn logo(s: &crate::about::Specs) -> Vec<Item> {
+/// `running`: what a shut down would cut off (`glass_sys::cut_off::line`), empty for no line.
+pub fn logo(s: &crate::about::Specs, running: &str) -> Vec<Item> {
     let pct = |used: u64, total: u64| {
         if total == 0 {
             0.
@@ -146,19 +149,31 @@ pub fn logo(s: &crate::about::Specs) -> Vec<Item> {
         pct(s.storage.0.saturating_sub(s.storage.1), s.storage.0),
         pct(s.memory.1, s.memory.0),
     );
+    // Low battery keeps amber and red with "Colourful icons" off.
+    let plain = |c| glass_sys::tint::hue(c, 0xff8e8e93);
     let mut bars = vec![
-        ("Disk", format!("{:.0}%", disk * 100.), disk, 0xff0a84ff),
-        ("Memory", format!("{:.0}%", mem * 100.), mem, 0xffaf52de),
+        (
+            "Disk",
+            format!("{:.0}%", disk * 100.),
+            disk,
+            plain(0xff0a84ff),
+        ),
+        (
+            "Memory",
+            format!("{:.0}%", mem * 100.),
+            mem,
+            plain(0xffaf52de),
+        ),
     ];
     if let Some((level, charging)) = s.battery {
         let color = match level {
             0..=19 => 0xffff453a,
             20..=39 if !charging => 0xffff9f0a,
-            _ => 0xff30c759,
+            _ => plain(0xff30c759),
         };
         bars.push(("Battery", format!("{level}%"), level as f32 / 100., color))
     }
-    vec![
+    let mut items = vec![
         Item::Card(s.model.clone(), format!("{} · Glass V2", s.windows_short())),
         Item::Bars(bars),
         Item::Line,
@@ -176,36 +191,79 @@ pub fn logo(s: &crate::about::Specs) -> Vec<Item> {
         Item::Row('\0', "Lock Screen", Act::Lock, false),
         Item::Row('\u{f3b1}', "Log Out…", Act::LogOut, false),
         Item::Line,
-        Item::Tiles(vec![
-            tile('\u{e708}', "Sleep", Act::Sleep, None),
-            if s.update_pending {
-                Tile {
-                    line2: Some("restart"),
-                    ..tile('\u{e777}', "Update and", Act::UpdateRestart, None)
-                }
-            } else {
-                tile('\u{e777}', "Restart", Act::Restart, None)
-            },
-            if s.update_pending {
-                Tile {
-                    line2: Some("shut down"),
-                    ..tile('\u{e7e8}', "Update and", Act::UpdateShutDown, None)
-                }
-            } else {
-                tile('\u{e7e8}', "Shut Down", Act::ShutDown, None)
-            },
-        ]),
-    ]
+    ];
+    if !running.is_empty() {
+        items.push(Item::Note(format!("Also running: {running}")));
+    }
+    items.push(Item::Tiles(vec![
+        tile('\u{e708}', "Sleep", Act::Sleep, None),
+        if s.update_pending {
+            Tile {
+                line2: Some("restart"),
+                ..tile('\u{e777}', "Update and", Act::UpdateRestart, None)
+            }
+        } else {
+            tile('\u{e777}', "Restart", Act::Restart, None)
+        },
+        if s.update_pending {
+            Tile {
+                line2: Some("shut down"),
+                ..tile('\u{e7e8}', "Update and", Act::UpdateShutDown, None)
+            }
+        } else {
+            tile('\u{e7e8}', "Shut Down", Act::ShutDown, None)
+        },
+    ]));
+    items
 }
 
 /// Right-click on a fanned file. Trash is only ever the Recycle Bin.
-pub fn file() -> Vec<Item> {
-    vec![
+pub fn file(tools: bool) -> Vec<Item> {
+    let mut rows = vec![
         Item::Row('\u{e8e5}', "Open", Act::Open, false),
         Item::Row('\u{ec50}', "Show in File Explorer", Act::Reveal, false),
+    ];
+    if tools {
+        rows.push(Item::Row('\u{e8b9}', "File tools", Act::FileTools, false));
+    }
+    rows.extend([
         Item::Line,
         Item::Row('\u{e74d}', "Move to Recycle Bin", Act::Recycle, false),
-    ]
+    ]);
+    rows
+}
+/// The File tools menu: `Act::Tool` is the row's place in the list.
+pub fn tools(rows: &[glass_sys::file_tools::Pick]) -> Vec<Item> {
+    use glass_sys::file_tools::Pick;
+    let rows = rows.iter().enumerate();
+    rows.map(|(i, r)| {
+        let glyph = match r {
+            Pick::Tool(_) => '\u{e8b9}',
+            Pick::Group(_) => '\u{e76c}',
+        };
+        Item::Row(glyph, r.label(), Act::Tool(i), false)
+    })
+    .collect()
+}
+#[test]
+fn a_stack_file_offers_its_tools_only_when_they_are_on() -> Result<()> {
+    use glass_sys::file_tools::{Tool, menu};
+    let ui = Ui::new_proof()?;
+    let look = Look::new(|_| None, 0x101014);
+    let acts = |items: &[Item]| -> Result<Vec<Act>> {
+        let frame = render(&ui, look, items, DESKTOP_WIDTH, None)?;
+        Ok(frame.hits.iter().map(|h| h.2).collect())
+    };
+    assert_eq!(acts(&file(false))?, [Act::Open, Act::Reveal, Act::Recycle]);
+    assert_eq!(
+        acts(&file(true))?,
+        [Act::Open, Act::Reveal, Act::FileTools, Act::Recycle]
+    );
+    let offered = [Tool::Png, Tool::TurnLeft, Tool::TurnRight];
+    let two = [Act::Tool(0), Act::Tool(1)];
+    assert_eq!(acts(&tools(&menu(&offered, None)))?, two);
+    assert_eq!(acts(&tools(&menu(&offered, Some("Turn"))))?, two);
+    Ok(())
 }
 /// A padlock drawn from shapes so its shackle is its own layer.
 fn padlock(color: u32) -> Result<Node> {
@@ -276,7 +334,7 @@ pub fn render_held(
             r[1],
             rect(r[2], r[3], fill, INNER_RADIUS)?
                 .keyed(k)
-                .accessible(name, Role::Button)
+                .accessible(name, Role::MenuItem)
                 .with_children(kids)?,
         ));
         hits.push((k, [r[0] + MARGIN, r[1] + MARGIN, r[2], r[3]], act));
@@ -421,6 +479,26 @@ pub fn render_held(
                 key += 6;
                 y += h + 8;
             }
+            Item::Note(words) => {
+                let wide = inner - 20;
+                let mut lines = vec![String::new()];
+                for part in words.split_inclusive(" · ") {
+                    let line = lines.last_mut().expect("starts with one");
+                    let next = format!("{line}{part}");
+                    if line.is_empty() || text(ui, &next, 11., 400, 8192, muted)?.size().0 <= wide {
+                        *line = next;
+                    } else {
+                        lines.push(part.into());
+                    }
+                }
+                for line in &lines {
+                    let node = text(ui, line.trim_end(), 11., 400, wide, muted)?.keyed(key);
+                    parts.push((PAD + 10, y, node));
+                    key += 1;
+                    y += 16;
+                }
+                y += 6;
+            }
             Item::Bars(bars) => {
                 let n = bars.len().max(1) as u32;
                 let gap = 12;
@@ -519,7 +597,10 @@ fn opens_on_screen_near_every_edge() {
 fn keyboard_never_starts_on_power() -> Result<()> {
     let ui = Ui::new()?;
     let look = Look::new(|_| None, 0xf0e8d8);
-    for items in [logo(&crate::about::Specs::fixture()), desktop(true, true)] {
+    for items in [
+        logo(&crate::about::Specs::fixture(), ""),
+        desktop(true, true),
+    ] {
         let f = render(&ui, look, &items, LOGO_WIDTH, None)?;
         let keys = nav_order(&f);
         let mut sorted = keys.clone();
@@ -538,6 +619,48 @@ fn keyboard_never_starts_on_power() -> Result<()> {
     Ok(())
 }
 #[test]
+fn menu_rows_are_menu_items() -> Result<()> {
+    fn roles(n: &Node, out: &mut Vec<Role>) {
+        out.extend(n.accessibility().map(|a| a.1));
+        n.children().iter().for_each(|c| roles(c, out));
+    }
+    let ui = Ui::new()?;
+    let look = Look::new(|_| None, 0xf0e8d8);
+    let specs = crate::about::Specs::fixture();
+    for items in [
+        logo(&specs, "1 download · call"),
+        desktop(true, true),
+        file(true),
+    ] {
+        let f = render(&ui, look, &items, LOGO_WIDTH, None)?;
+        let mut found = vec![];
+        roles(&f.tree, &mut found);
+        assert_eq!(found.len(), f.keys().len());
+        assert!(found.iter().all(|r| *r == Role::MenuItem), "{found:?}");
+    }
+    Ok(())
+}
+#[test]
+fn the_power_rows_say_what_they_would_cut_off() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let look = Look::new(|_| None, 0x101014);
+    let specs = crate::about::Specs::fixture();
+    let frame = |running| render(&ui, look, &logo(&specs, running), LOGO_WIDTH, None);
+    let (none, one) = (frame("")?, frame("1 download · call")?);
+    let long = frame("12 downloads · call · 12 file copies · recording")?;
+    let tall = |f: &Frame| f.tree.size().1;
+    assert_eq!(tall(&one) - tall(&none), 22, "one line");
+    assert_eq!(tall(&long) - tall(&none), 38, "a long one takes two");
+    // Words, not a target, and they stand right above the power tiles.
+    assert_eq!(one.hits.len(), none.hits.len());
+    let top = |f: &Frame| {
+        let hit = f.hits.iter().find(|h| h.2 == Act::ShutDown);
+        hit.expect("shut down").1[1]
+    };
+    assert_eq!(top(&one) - top(&none), 22);
+    Ok(())
+}
+#[test]
 fn hold_to_confirm() {
     let mut h = Hold::default();
     assert!(!h.press(1, Act::Sleep, 0), "sleep needs no hold");
@@ -552,4 +675,52 @@ fn hold_to_confirm() {
     for a in [Act::LogOut, Act::ShutDown, Act::UpdateRestart] {
         assert!(needs_hold(a))
     }
+}
+
+/// Right-click on a desktop pile (V1's Stacks rows).
+pub fn pile(shortcuts: bool, icons: bool) -> Vec<Item> {
+    let shortcuts = if shortcuts {
+        "Hide Shortcuts"
+    } else {
+        "Show Shortcuts"
+    };
+    let icons = if icons {
+        "Hide Desktop Icons"
+    } else {
+        "Show Desktop Icons"
+    };
+    vec![
+        Item::Row('\u{e8b7}', "Open Desktop Folder", Act::OpenDesktop, false),
+        Item::Row('\u{e71b}', shortcuts, Act::Shortcuts, false),
+        Item::Line,
+        Item::Row('\u{e890}', icons, Act::Icons, false),
+    ]
+}
+#[test]
+fn pile_menu_names_what_it_will_do() {
+    let names = |s, i| -> Vec<&str> {
+        pile(s, i)
+            .iter()
+            .filter_map(|x| match x {
+                Item::Row(_, label, ..) => Some(*label),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        names(false, true),
+        [
+            "Open Desktop Folder",
+            "Show Shortcuts",
+            "Hide Desktop Icons"
+        ]
+    );
+    assert_eq!(
+        names(true, false),
+        [
+            "Open Desktop Folder",
+            "Hide Shortcuts",
+            "Show Desktop Icons"
+        ]
+    );
 }

@@ -10,8 +10,9 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOLDERID_Desktop,
-    FOLDERID_Downloads, FOLDERID_Videos, FOLDERID_Windows, SHFILEOPSTRUCTW, SHFileOperationW,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Videos, FOLDERID_Windows, SHFILEOPSTRUCTW,
+    SHFileOperationW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -137,6 +138,19 @@ pub fn move_file(gate: Gate, from: &Path, to: &Path) -> bool {
     .is_ok()
 }
 
+/// Both Recycle Bin moves: quiet, but Windows still asks before it would delete for good.
+pub(crate) const RECYCLE_FLAGS: u16 = (FOF_ALLOWUNDO.0
+    | FOF_NOCONFIRMATION.0
+    | FOF_SILENT.0
+    | FOF_NOERRORUI.0
+    | FOF_WANTNUKEWARNING.0) as u16;
+
+#[test]
+fn recycling_warns_before_a_permanent_delete() {
+    assert_ne!(RECYCLE_FLAGS & FOF_WANTNUKEWARNING.0 as u16, 0);
+    assert_ne!(RECYCLE_FLAGS & FOF_ALLOWUNDO.0 as u16, 0);
+}
+
 /// To the Recycle Bin (restorable), never a permanent delete; one of `folders()` files only.
 pub fn recycle(gate: Gate, p: &Path) -> bool {
     if !gate.allow() || !in_folders(p) {
@@ -152,7 +166,7 @@ pub fn recycle(gate: Gate, p: &Path) -> bool {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fFlags: RECYCLE_FLAGS,
         ..Default::default()
     };
     // SAFETY: `op` and `from` outlive the synchronous call.

@@ -52,20 +52,35 @@ fn make_room<K, V>(cache: &mut std::collections::HashMap<K, V>, limit: usize) {
 
 mod edit;
 pub use edit::*;
+mod typing;
+pub use typing::*;
 mod scroll;
 pub use scroll::*;
 mod input;
 pub use input::*;
 mod effects;
-pub use effects::{Accent, Appear, Done, Loop, Ring};
+pub use effects::{Accent, Appear, Axis, Done, Loop, Ring};
 mod motion;
 pub use motion::*;
+mod bake;
 mod blur;
+mod faces;
+mod handoff;
+mod laptop_side;
+pub use laptop_side::{LAPTOP_SIDE, laptop_side};
 mod liquid;
 pub use glass_sys::tint::{Surface as GlassSurface, draw_as as glass_surface};
-pub use liquid::{Style as Material, optical_mix};
+pub use liquid::wall::{Backing, backing_step};
+pub use liquid::{CLEAR_END, Style as Material, effects_on, optical_mix, plate_alpha};
 mod native;
-pub use native::{Front, Host, MenuFocus, Ui, display_generation, preferences_epoch};
+mod spin;
+pub use spin::Spin;
+mod tone;
+pub use native::{
+    Front, Host, MenuFocus, Ui, allow_over_game, dismiss_front_menu, display_generation,
+    halo_shade, preferences_epoch,
+};
+pub use tone::{Behind, Tone, lift_icon, tone, tone_at, wall_tone};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::core::Result;
 /// Retained lighting for circular buttons and rounded artwork. Both masks
@@ -74,40 +89,95 @@ pub fn face_light(side: u32, round: bool) -> Result<Node> {
     use std::sync::{Arc, OnceLock};
     static DISC: OnceLock<Arc<[u8]>> = OnceLock::new();
     static ART: OnceLock<Arc<[u8]>> = OnceLock::new();
-    const N: u32 = 96;
     let cache = if round { &DISC } else { &ART };
-    let bgra = cache.get_or_init(|| {
-        let mut pixels = Vec::with_capacity((N * N * 4) as usize);
-        let radius = if round { 1. } else { 14. / 32. };
-        let pos = |i: u32| (2. * i as f32 + 1.) / N as f32 - 1.;
-        let inset = |p: f32| (p.abs() - 1. + radius).max(0.);
-        for y in 0..N {
-            let v = pos(y);
-            for x in 0..N {
-                let u = pos(x);
-                let d = radius - inset(u).hypot(inset(v));
-                let edge = (1. - d / 0.09).clamp(0., 1.);
-                let gleam =
-                    (1. - ((u + 0.31) / 0.84).powi(2) - ((v + 0.74) / 0.58).powi(2)).max(0.);
-                let light = if round { 126. } else { 74. };
-                let signed = light * gleam.powi(2)
-                    - (v + 0.25 * u) * (edge * 143. + 65. * v.max(0.).powi(3));
-                let a = (signed.abs() * (d * 48.).clamp(0., 1.)).round() as u8;
-                let c = if signed > 0. { a } else { 0 };
-                pixels.extend([c, c, c, a]);
-            }
-        }
-        pixels.into()
-    });
+    face_image(side, cache.get_or_init(|| face_pixels(round, true, true)))
+}
+/// A cover's edge light alone: `face_light(side, false)` without its gleam, for a cover
+/// whose gleam moves ([`face_gleam`]).
+pub fn face_edge(side: u32) -> Result<Node> {
+    use std::sync::{Arc, OnceLock};
+    static EDGE: OnceLock<Arc<[u8]>> = OnceLock::new();
+    face_image(side, EDGE.get_or_init(|| face_pixels(false, true, false)))
+}
+/// A cover's gleam alone, in a clip with the cover's corners: place it over the cover
+/// (`radius`: the cover's, DIP). `id` keys the moving layer, which rests where `face_light`
+/// draws its gleam; [`Host::gleam_sweep`] and [`Host::gleam_lean`] move it.
+pub fn face_gleam(side: u32, radius: f32, id: usize) -> Result<Node> {
+    use std::sync::{Arc, OnceLock};
+    static GLEAM: OnceLock<Arc<[u8]>> = OnceLock::new();
+    let gleam = face_image(side, GLEAM.get_or_init(|| face_pixels(false, false, true)))?;
+    Node::leaf(
+        side,
+        side,
+        Paint::Rect {
+            argb: 0,
+            radius,
+            border: None,
+        },
+    )?
+    .continuous(true)
+    .with_children(vec![(0, 0, gleam.keyed(id))])
+}
+const FACE: u32 = 96;
+fn face_image(side: u32, bgra: &std::sync::Arc<[u8]>) -> Result<Node> {
     Node::leaf(
         side,
         side,
         Paint::Image {
-            width: N,
-            height: N,
+            width: FACE,
+            height: FACE,
             bgra: bgra.clone(),
         },
     )
+}
+fn face_pixels(round: bool, shade: bool, gleam: bool) -> std::sync::Arc<[u8]> {
+    const N: u32 = FACE;
+    let mut pixels = Vec::with_capacity((N * N * 4) as usize);
+    let radius = if round { 1. } else { 14. / 32. };
+    let pos = |i: u32| (2. * i as f32 + 1.) / N as f32 - 1.;
+    let inset = |p: f32| (p.abs() - 1. + radius).max(0.);
+    for y in 0..N {
+        let v = pos(y);
+        for x in 0..N {
+            let u = pos(x);
+            let d = radius - inset(u).hypot(inset(v));
+            let edge = (1. - d / 0.09).clamp(0., 1.);
+            let glint = (1. - ((u + 0.31) / 0.84).powi(2) - ((v + 0.74) / 0.58).powi(2)).max(0.);
+            let light = if round { 126. } else { 74. };
+            let mut signed = 0.;
+            if gleam {
+                signed += light * glint.powi(2);
+            }
+            if shade {
+                signed -= (v + 0.25 * u) * (edge * 143. + 65. * v.max(0.).powi(3));
+            }
+            let a = (signed.abs() * (d * 48.).clamp(0., 1.)).round() as u8;
+            let c = if signed > 0. { a } else { 0 };
+            pixels.extend([c, c, c, a]);
+        }
+    }
+    pixels.into()
+}
+#[test]
+fn the_cover_light_splits_into_a_still_edge_and_a_gleam_of_its_own() -> Result<()> {
+    let image = |n: &Node| match &n.paint {
+        Paint::Image { bgra, .. } => bgra.to_vec(),
+        _ => Vec::new(),
+    };
+    let edge = image(&face_edge(64)?);
+    let clip = face_gleam(64, 14., 900)?;
+    assert!(clip.continuous && matches!(clip.paint, Paint::Rect { argb: 0, .. }));
+    let gleam = &clip.children[0];
+    assert_eq!((gleam.key, gleam.size()), (Some(900), (64, 64)));
+    let gleam = image(gleam);
+    let at = |p: &[u8], x: usize, y: usize| p[(y * 96 + x) * 4 + 3];
+    // The gleam is only ever white light, top left; the edge keeps the dark foot.
+    assert!(gleam.as_chunks::<4>().0.iter().all(|p| p[0] == p[3]));
+    assert!(at(&gleam, 32, 12) > 30 && at(&gleam, 48, 93) == 0);
+    assert!(
+        at(&edge, 48, 93) > 80 && at(&edge, 32, 12) < at(&image(&face_light(64, false)?), 32, 12)
+    );
+    Ok(())
 }
 #[test]
 fn face_light_keeps_glyph_clear_and_lights_one_side() -> Result<()> {
@@ -156,6 +226,10 @@ pub enum Paint {
         layout: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
         argb: u32,
     },
+    /// The soft shadow round a plate whose corner radius is `radius`: see [`Node::shadow`].
+    Shadow {
+        radius: f32,
+    },
     /// Display-sized premultiplied BGRA, row-major.
     Image {
         width: u32,
@@ -166,6 +240,8 @@ pub enum Paint {
 #[derive(Clone)]
 pub struct Node {
     key: Option<usize>,
+    /// The id of a node with no key (`stamp`); 0 before it is mounted.
+    place: usize,
     accessible: Option<(String, Role)>,
     width: u32,
     height: u32,
@@ -176,7 +252,7 @@ pub struct Node {
     y: u32,
     progress: Option<f32>,
     material: Option<Material>,
-    pub(crate) tint_cap: u8,
+    pub(crate) fill: liquid::Fill,
     tint_ms: u16,
     continuous: bool,
     transparent: bool,
@@ -186,27 +262,27 @@ pub struct Node {
     exit: Option<Appear>,
 }
 pub const POSITION: usize = 1 << (usize::BITS - 1);
-// Icon surfaces can expose their backdrop. Keep the normal liquid ceiling
-// and restore the full tint range for deliberate frosting or a thick tint.
-fn icon_cap(frost: u8, tint: u8) -> u8 {
-    let amount = frost
-        .max(tint.saturating_sub(50).saturating_mul(2))
-        .min(100);
-    let cap = 105 + 85 * u16::from(amount) / 100;
-    // The source fill also scales below midpoint. Match it here so a dark
-    // wallpaper does not flatten the slider across the 31..50 range.
-    (cap * u16::from(tint.min(50)) / 50) as u8
+/// The one plate shadow: how far it reaches, how far down it falls (DIP) and its key.
+pub const SHADOW_REACH: u32 = 8;
+pub const SHADOW_DROP: u32 = 2;
+pub const SHADOW: usize = 840;
+/// An inner card or tile on a glass plate: as designed when frosted, thinned with the plate
+/// ([`CLEAR_END`]) towards alpha 26, so no white sheet sits behind the text.
+pub fn inner(argb: u32, g: u8) -> u32 {
+    let a = argb >> 24;
+    let thin = (a - a.min(0x1a)) as f32 * CLEAR_END * f32::from(g.min(100)) / 100.;
+    let a = a - thin.round() as u32;
+    (argb & 0xffffff) | a << 24
 }
 #[test]
-fn icon_plate_respects_frost_and_tint() {
-    assert_eq!(icon_cap(100, 0), 0);
-    assert!(icon_cap(0, 40) < icon_cap(0, 50));
-    assert_eq!(icon_cap(0, 50), 105);
-    assert_eq!(icon_cap(100, 50), 190);
-    assert_eq!(icon_cap(0, 100), 190);
-    for i in 0..100 {
-        assert!(icon_cap(i, 50) <= icon_cap(i + 1, 50));
-        assert!(icon_cap(0, i) <= icon_cap(0, i + 1));
+fn inner_cards_thin_with_the_glass() {
+    assert_eq!(inner(0xaaffffff, 0), 0xaaffffff);
+    assert_eq!(inner(0xaaffffff, 100), 0x70ffffff);
+    assert_eq!(inner(0xaaffffff, 50), 0x8dffffff);
+    assert_eq!(inner(0x10123456, 100), 0x10123456, "already fainter");
+    assert_eq!(inner(0, 100), 0);
+    for g in 0..100 {
+        assert!(inner(0xbaffffff, g) >> 24 >= inner(0xbaffffff, g + 1) >> 24);
     }
 }
 #[test]
@@ -282,6 +358,14 @@ impl Node {
         self.progress = Some(value);
         Ok(self)
     }
+    /// The soft shadow of a `width` x `height` plate, keyed [`SHADOW`]. Place it below the
+    /// plate at `(x - SHADOW_REACH, y - SHADOW_REACH + SHADOW_DROP)`: it has no paint inside
+    /// the plate, and follows the plate's animated size like any keyed shape. A squircle
+    /// plate's shadow takes `.continuous(true)`.
+    pub fn shadow(width: u32, height: u32, radius: f32) -> Result<Self> {
+        let grow = 2 * SHADOW_REACH;
+        Ok(Self::leaf(width + grow, height + grow, Paint::Shadow { radius })?.keyed(SHADOW))
+    }
     /// Locate child nodes in measured logical rectangles. Offsets are always
     /// relative to this parent, including for input and retained relayout.
     pub fn with_children(mut self, children: Vec<(u32, u32, Node)>) -> Result<Self> {
@@ -315,42 +399,36 @@ impl Node {
         self.material = Some(style);
         self
     }
-    /// Apps and Dock use local contrast on their controls. No plate-wide
-    /// alpha floor: a zero slider must remain clear even at maximum blur.
-    pub fn icon_tint(mut self) -> Self {
-        let fallback = if self.material.is_some_and(|m| m.frosted) {
-            100
-        } else {
-            0
-        };
-        self.tint_cap = liquid::optical_cap(
-            icon_cap(
-                glass_sys::tint::thread_level().unwrap_or(fallback),
-                glass_sys::tint::level(),
-            ),
-            true,
-        );
+    /// This fill's colour means something (the user picked it, or it marks a state: on,
+    /// selected, warning, accent button): it stays at least 35% at any glass value.
+    pub fn colour_fill(mut self) -> Self {
+        self.fill = liquid::Fill::Colour;
         self
     }
-    /// Use a readable plate even at liquid level. The Dock's icon-only plate
-    /// can still follow its clear-to-frosted setting without a text floor.
-    pub fn readable_tint(mut self) -> Self {
-        let floor = match glass_sys::tint::drawing() {
-            Some(GlassSurface::Dock) => {
-                140 * u32::from(glass_sys::tint::thread_level().unwrap_or(0)) / 100
+    /// The ink most of the words in here are drawn in (the halo's rule); `None`: no words.
+    pub(crate) fn ink(&self) -> Option<Tone> {
+        fn count(n: &Node, votes: &mut i32) {
+            if let Paint::Text { argb, .. } = n.paint {
+                let [a, r, g, b] = argb.to_be_bytes();
+                // (Faint words follow the primary ones.)
+                if a >= 0xc0 {
+                    let light = u32::from(r) * 2 + u32::from(g) * 7 + u32::from(b) > 1400;
+                    *votes += if light { 1 } else { -1 };
+                }
             }
-            _ => 140,
-        };
-        self.tint_cap = liquid::optical_cap(190, false);
-        if let Paint::Rect { argb, .. } = &mut self.paint {
-            *argb = (*argb & 0xffffff) | ((*argb >> 24).max(floor) << 24);
+            n.children.iter().for_each(|c| count(c, votes));
         }
-        self
+        let mut votes = 0;
+        count(self, &mut votes);
+        match votes {
+            0 => None,
+            v if v > 0 => Some(Tone::Dark),
+            _ => Some(Tone::Light),
+        }
     }
-    pub const MENU_TINT_CAP: u8 = 230;
-    /// Text-dense menus supply their own contrast-tested slider range.
-    pub fn menu_tint(mut self) -> Self {
-        self.tint_cap = liquid::optical_cap(Self::MENU_TINT_CAP, false);
+    /// The music card: its cover colour shows a little more than a plain plate's.
+    pub fn song_fill(mut self) -> Self {
+        self.fill = liquid::Fill::Song;
         self
     }
     /// A root without a full rectangular backdrop, e.g. an island bar.
@@ -386,6 +464,18 @@ impl Node {
         self.width = width;
         Ok(self)
     }
+    /// Where the character after `before` (the text up to it) starts in this text leaf, DIP
+    /// from its left edge: the right side of a right-to-left character.
+    pub fn caret_x(&self, before: &str) -> Option<f32> {
+        let Paint::Text { layout, .. } = &self.paint else {
+            return None;
+        };
+        let at = before.encode_utf16().count() as u32;
+        let (mut x, mut y, mut hit) = (0., 0., Default::default());
+        // SAFETY: the node retains the layout; the out-pointers are live locals.
+        unsafe { layout.HitTestTextPosition(at, false, &mut x, &mut y, &mut hit) }.ok()?;
+        Some(x + self.inset as f32)
+    }
     /// Match a retained fill to a longer color transition. Zero keeps the
     /// default hover timing. Reduced motion still uses its short crossfade.
     pub fn tint_duration(mut self, ms: u16) -> Self {
@@ -402,7 +492,35 @@ impl Node {
         self
     }
     fn id(&self, index: usize) -> usize {
-        self.key.unwrap_or(index | POSITION)
+        match (self.key, self.place) {
+            (Some(key), _) => key,
+            (None, 0) => index | POSITION,
+            (None, place) => place,
+        }
+    }
+    /// The id of the `nth` child without a key under the node `parent`.
+    fn placed(parent: usize, nth: usize) -> usize {
+        const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+        let h = (parent as u64).wrapping_mul(MIX) ^ (nth as u64 + 1);
+        POSITION | (h.wrapping_mul(MIX) >> 1) as usize
+    }
+    /// Name every node without a key after its parent and its place among that parent's other
+    /// keyless children, never by its count in the whole tree: a highlight or a row added
+    /// somewhere must not hand one label another's layer, or it flies over from there.
+    pub(crate) fn stamp(&mut self) {
+        fn walk(n: &mut Node, id: usize) {
+            let mut nth = 0;
+            for c in &mut n.children {
+                if c.key.is_none() {
+                    c.place = Node::placed(id, nth);
+                    nth += 1;
+                }
+                let id = c.key.unwrap_or(c.place);
+                walk(c, id);
+            }
+        }
+        self.place = POSITION;
+        walk(self, self.key.unwrap_or(POSITION));
     }
 
     pub fn leaf(width: u32, height: u32, paint: Paint) -> Result<Self> {
@@ -429,6 +547,7 @@ impl Node {
         }
         Ok(Self {
             key: None,
+            place: 0,
             accessible: None,
             width,
             height,
@@ -438,7 +557,7 @@ impl Node {
             y: 0,
             progress: None,
             material: None,
-            tint_cap: 105,
+            fill: Default::default(),
             tint_ms: 0,
             continuous: false,
             transparent: false,
@@ -451,8 +570,35 @@ impl Node {
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
+    pub fn key(&self) -> Option<usize> {
+        self.key
+    }
+    /// Where a keyed node sits inside this one: [x, y, width, height] in logical px.
+    pub fn rect_of(&self, key: usize) -> Option<[u32; 4]> {
+        if self.key == Some(key) {
+            return Some([0, 0, self.width, self.height]);
+        }
+        self.children
+            .iter()
+            .find_map(|c| c.rect_of(key).map(|[x, y, w, h]| [x + c.x, y + c.y, w, h]))
+    }
+    /// How long the keyed node inside this one takes to leave, where it says so itself.
+    pub fn exit_ms(&self, key: usize) -> Option<f32> {
+        if self.key == Some(key) {
+            return self.exit.map(|a| a.ms);
+        }
+        self.children.iter().find_map(|c| c.exit_ms(key))
+    }
+    /// What this node draws (tests read the colours a tree was built with).
+    pub fn paint(&self) -> &Paint {
+        &self.paint
+    }
     pub fn children(&self) -> &[Self] {
         &self.children
+    }
+    /// What a screen reader is told this node is.
+    pub fn accessibility(&self) -> Option<(&str, Role)> {
+        self.accessible.as_ref().map(|(n, r)| (n.as_str(), *r))
     }
     /// Small physical corrections for optical alignment at 100–200% in 25% increments.
     pub fn align_ink(mut self, offsets: [i8; 5]) -> Self {

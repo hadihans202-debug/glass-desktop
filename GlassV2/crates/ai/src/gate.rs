@@ -6,29 +6,47 @@
 //! Bluetooth names. So unlike ModePicker's `scrub`, there is no name list and no %USERPROFILE% rule.
 //! The secret matchers are ModePicker's (V1 `Scrub`), each with its V1 regex in a comment.
 
+use crate::Title;
+
 /// Masks window titles first, then secrets.
-pub fn clean(text: &str, titles: &[String]) -> String {
+pub fn clean(text: &str, titles: &[Title]) -> String {
     mask(text, titles, &mut Vec::new())
 }
 
 /// `clean`, with each title match numbered `<window N>`; `windows[N - 1]` keeps the original so
 /// `restore` can put it back on this PC. Memory only: never log or save `windows`.
-pub fn mask(text: &str, titles: &[String], windows: &mut Vec<String>) -> String {
+pub fn mask(text: &str, titles: &[Title], windows: &mut Vec<String>) -> String {
     let parts = title_parts(titles);
     // One pass over every title part (longest first), so a later part can't match inside a token.
     let mut t = sub(
         &text.chars().collect::<Vec<char>>(),
         |t, i| {
-            parts.iter().find_map(|n| {
-                let e = name_at(t, i, n)?;
-                // Whole words only, so a short title part can't eat the middle of a word.
-                let starts = !word(n[0]) || !prev(t, i).is_some_and(word);
-                let ends = !word(n[n.len() - 1]) || !at(t, e).is_some_and(word);
-                (starts && ends).then_some((e, None))
-            })
+            parts
+                .iter()
+                .find_map(|(n, _)| whole_at(t, i, n))
+                .map(|mut e| {
+                    // A title starting inside the match and running past it is hidden with it.
+                    let mut j = i + 1;
+                    while j < e {
+                        let over = parts.iter().filter_map(|(n, _)| whole_at(t, j, n)).max();
+                        e = e.max(over.unwrap_or(e));
+                        j += 1;
+                    }
+                    (e, None)
+                })
         },
         |m, _| {
-            let m: String = m.iter().collect();
+            let escaped = parts
+                .iter()
+                .any(|(n, escaped)| *escaped && name_at(m, 0, n) == Some(m.len()));
+            let mut m: String = m.iter().collect();
+            // Kept as it reads, so `restore` never shows backslashes.
+            if escaped
+                && m.contains('\\')
+                && let Ok(plain) = serde_json::from_str(&format!("\"{m}\""))
+            {
+                m = plain;
+            }
             let k = match windows.iter().position(|w| *w == m) {
                 Some(k) => k,
                 None => {
@@ -102,33 +120,121 @@ const TOKENS: [&str; 10] = [
     "sid",
 ];
 
-/// Windows titles read "<document or chat> - <App>": the whole title and every part but the
-/// last (the app name, which the owner allows) are private. A one-part title is the app's name.
-/// shortcut: an app that puts its own name first (Spotify's "Artist - Song") keeps its last part;
-/// read each window's process name if that ever matters.
-fn title_parts(titles: &[String]) -> Vec<Vec<char>> {
-    let mut out: Vec<Vec<char>> = Vec::new();
-    for title in titles {
-        let title = title.replace(['\u{200b}', '\u{200e}'], "");
-        let title = title.trim();
-        let norm = title
-            .replace(" — ", " - ")
-            .replace(" – ", " - ")
-            .replace(" | ", " - ");
-        let parts: Vec<&str> = norm.split(" - ").map(str::trim).collect();
-        if parts.len() < 2 {
-            continue;
+/// Windows titles read "<document or chat> - <App>", in either order: the whole title and every
+/// part are private, unless it is one of that window's own app names (no names: all private).
+/// Each piece is also matched as JSON writes it; the flag marks those, for `restore`.
+/// shortcut: one-character titles pass, only known separators are split (the whole title is still
+/// masked), and text without spaces (Chinese, Japanese) is only masked when it stands alone;
+/// revisit if a real app needs more.
+fn title_parts(titles: &[Title]) -> Vec<(Vec<char>, bool)> {
+    let mut out: Vec<(Vec<char>, bool)> = Vec::new();
+    for window in titles {
+        // As written, and without the invisible marks.
+        let mut pieces = Vec::new();
+        let clean = window.text.replace(invisible, "");
+        let mut norms = [window.text.clone(), clean];
+        for norm in &mut norms {
+            pieces.push(norm.trim().to_owned());
+            for sep in [" — ", " – ", " | ", " · ", " • "] {
+                *norm = norm.replace(sep, " - ");
+            }
+            pieces.extend(norm.split(" - ").map(|p| p.trim().to_owned()));
         }
-        for p in std::iter::once(title).chain(parts[..parts.len() - 1].iter().copied()) {
-            let p: Vec<char> = p.chars().collect();
-            if p.len() >= 3 && !out.contains(&p) {
-                out.push(p);
+        let mut pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        // Then each without its decorations.
+        for i in 0..pieces.len() {
+            let p = bare(pieces[i]);
+            pieces.push(p);
+            // "Salary review.docx" is also typed "Salary review".
+            if let Some((stem, ext)) = p.rsplit_once('.')
+                && (1..=5).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                pieces.push(stem);
+            }
+        }
+        for p in pieces {
+            if p.chars().count() < 2 || own_name(p, &window.app) {
+                continue;
+            }
+            let json = serde_json::Value::from(p).to_string();
+            let json = &json[1..json.len() - 1];
+            // As serializers that keep to ASCII write it.
+            let ascii: String = json
+                .chars()
+                .map(|c| {
+                    if c.is_ascii() {
+                        c.to_string()
+                    } else {
+                        c.encode_utf16(&mut [0; 2])
+                            .iter()
+                            .map(|u| format!("\\u{u:04x}"))
+                            .collect()
+                    }
+                })
+                .collect();
+            for (form, escaped) in [(p, false), (json, true), (&ascii, true)] {
+                let form: Vec<char> = form.chars().collect();
+                if !out.iter().any(|o| o.0 == form) {
+                    out.push((form, escaped));
+                }
             }
         }
     }
     // Longest first, so a whole title goes before its parts.
-    out.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    out.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
     out
+}
+
+/// Zero-width and direction marks that apps slip into titles.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+/// A title piece without unsaved marks, counters, "@"/"#", stray separators or Edge's tab count.
+fn bare(mut p: &str) -> &str {
+    let mark = |c: char| c.is_whitespace() || "*●•·@#-–—|".contains(c);
+    let count = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'+');
+    loop {
+        let mut q = p.trim_matches(mark);
+        if let Some((n, rest)) = q.strip_prefix('(').and_then(|r| r.split_once(')'))
+            && count(n)
+        {
+            q = rest;
+        }
+        if let Some((rest, n)) = q.strip_suffix(')').and_then(|r| r.rsplit_once('('))
+            && count(n)
+        {
+            q = rest;
+        }
+        if let Some((rest, n)) = q
+            .strip_suffix(" more pages")
+            .or_else(|| q.strip_suffix(" more page"))
+            .and_then(|r| r.rsplit_once(" and "))
+            && count(n)
+        {
+            q = rest;
+        }
+        if q == p {
+            return p;
+        }
+        p = q;
+    }
+}
+
+/// Is `p` the app's name, with or without a leading "Microsoft "?
+fn own_name(p: &str, app: &[String]) -> bool {
+    let p = p.to_lowercase();
+    app.iter().any(|a| {
+        let a = a.to_lowercase();
+        p == a || a.strip_prefix("microsoft ") == Some(p.as_str())
+    })
+}
+
+/// Does the text before `i` end in a JSON escape (`\n`, `\u001f`)? Its last letter is no word.
+fn after_escape(t: &[char], i: usize) -> bool {
+    (i >= 2 && t[i - 2] == '\\' && "nrtbf".contains(t[i - 1]))
+        || (i >= 6 && t[i - 6] == '\\' && t[i - 5] == 'u' && t[i - 4..i].iter().all(|&c| hex(c)))
 }
 
 /// A key a provider could have issued: ^[A-Za-z0-9_.\-]{20,200}$ (V1 `Gemini.LooksLikeKey`).
@@ -266,6 +372,13 @@ fn name_at(t: &[char], i: usize, n: &[char]) -> Option<usize> {
         .all(|(a, b)| a == b || a.to_lowercase().eq(b.to_lowercase()))
         .then_some(i + n.len())
 }
+/// `name_at`, whole words only, so a short title part can't eat the middle of a word.
+fn whole_at(t: &[char], i: usize, n: &[char]) -> Option<usize> {
+    let e = name_at(t, i, n)?;
+    let starts = !word(n[0]) || !prev(t, i).is_some_and(word) || after_escape(t, i);
+    let ends = !word(n[n.len() - 1]) || !at(t, e).is_some_and(word);
+    (starts && ends).then_some(e)
+}
 /// `n` groups of `size` chars matching `f`, joined by a char matching `sep`.
 fn groups(
     t: &[char],
@@ -349,10 +462,13 @@ const KEYWORDS: [&str; 31] = [
 
 // (?i)\b(api[_-]?key|...|sig|signature)\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s;&,"']+)
 fn assignment(t: &[char], i: usize) -> Option<Hit> {
-    if !edge(t, i) {
-        return None;
-    }
+    // Not `edge`: DB_PASSWORD= and MY_API_KEY= are secrets too.
+    let glued = prev(t, i).is_some_and(char::is_alphanumeric);
     KEYWORDS.iter().find_map(|k| {
+        // Glued to a letter only the unambiguous words count: PGPASSWORD=, not design= for "sig".
+        if glued && !matches!(*k, "password" | "passwd") {
+            return None;
+        }
         let j = lit(t, i, k, true)?;
         let v = run(t, j, char::is_whitespace);
         if !matches!(at(t, v), Some('=' | ':')) {
@@ -631,6 +747,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefixed_password_names_go() {
+        for (text, secret) in [
+            ("set DB_PASSWORD=hunter2 ok", "hunter2"),
+            ("MY_API_KEY: abc123", "abc123"),
+            ("APP_SECRET='two words'", "two words"),
+        ] {
+            let out = clean(text, &[]);
+            assert!(!out.contains(secret), "leaked: {out}");
+        }
+        assert_eq!(clean("design=flat", &[]), "design=flat");
+    }
+
+    #[test]
     fn secrets_go() {
         let text = "key AIzaSyD4fakefakefakefakefakefakefake9Q mail jane.doe@example.com mac 00:1A:2B:3C:4D:5E ip 192.168.1.23 v6 fe80::1c2d:3e4f:5a6b:7c8d \
             pk ABCDE-12345-FGHIJ-67890-KLMNO bl 123456-234567-345678-456789-567890-678901-789012-890123 password=hunter2 \
@@ -667,9 +796,15 @@ mod tests {
     #[test]
     fn window_titles_go() {
         let titles = [
-            "Salary review 2027.docx - Word".to_string(),
-            "Chat | Pat Example | Microsoft Teams".into(),
-            "Calculator".into(),
+            t(
+                "Salary review 2027.docx - Word",
+                &["WINWORD", "Microsoft Word"],
+            ),
+            t(
+                "Chat | Pat Example | Microsoft Teams",
+                &["ms-teams", "Microsoft Teams"],
+            ),
+            t("Calculator", &["CalculatorApp", "Calculator"]),
         ];
         let text = "Open: Salary review 2027.docx - Word; Pat Example messaged; Calculator and Word and Microsoft Teams in use; patexample.txt kept";
         let out = clean(text, &titles);
@@ -681,11 +816,114 @@ mod tests {
         }
     }
 
+    fn t(text: &str, app: &[&str]) -> Title {
+        Title {
+            text: text.into(),
+            app: app.iter().map(|a| (*a).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn every_title_part_but_the_windows_own_app_name_goes() {
+        let titles = [
+            t("Artist - Song name", &["Spotify"]),
+            t("Pat Example", &["WhatsApp"]),
+            t("notes.txt - Notepad", &["notepad", "Notepad"]),
+            t("Spotify", &["Spotify"]),
+            t("Q9 · Jo • Edge", &[]),
+        ];
+        let out = clean(
+            "Song name; Pat Example; Q9; Jo; Edge; Notepad; Spotify; notes",
+            &titles,
+        );
+        for s in ["Song name", "Pat Example", "Q9", "Jo", "Edge", "notes"] {
+            assert!(!out.contains(s), "leaked {s}: {out}");
+        }
+        for s in ["Notepad", "Spotify"] {
+            assert!(out.contains(s), "lost {s}: {out}");
+        }
+    }
+
+    /// Each leak the plan's checker found: what the window reads, what goes out.
+    #[test]
+    fn escaped_and_decorated_titles_go() {
+        let json = |s: &str| serde_json::json!({ "question": s }).to_string();
+        for (title, text) in [
+            (
+                "Re: \"the offer\" - Outlook",
+                json("open Re: \"the offer\" now"),
+            ),
+            (r"Plan\Zed - App", json(r"open Plan\Zed now")),
+            (
+                "Zoë Quill - App",
+                r#"{"q":"Zo\u00eb Quill and Zo\u00EB Quill"}"#.into(),
+            ),
+            ("Pat Example - App", json("line\nPat Example\tPat Example")),
+            ("(3) Pat Example - Chat", "Pat Example wrote".into()),
+            ("Pat Example (12) - Chat", "Pat Example wrote".into()),
+            ("*draft.md - App", "draft.md and draft".into()),
+            ("● main.rs - App", "main.rs open".into()),
+            ("main.rs ● - App", "main.rs open".into()),
+            ("@friend - Discord", "friend wrote".into()),
+            ("#secret-room - Discord", "secret-room".into()),
+            ("Tax form and 3 more pages - Edge", "Tax form".into()),
+            ("Salary review.docx - Word", "Salary review".into()),
+            ("Pat Example - ", "Pat Example wrote".into()),
+            ("Pat\u{200e} Example - App", "Pat\u{200e} Example".into()),
+        ] {
+            let out = clean(&text, &[t(title, &[])]);
+            for s in [
+                "offer", "Zed", "Quill", "Pat", "draft", "main", "friend", "secret", "Tax",
+                "Salary",
+            ] {
+                assert!(!out.contains(s), "{title:?} leaked {s}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_title_piece_of_two_or_more_characters_survives() {
+        let samples = [
+            ("Inbox - jo@ex.am - Outlook", "Microsoft Outlook"),
+            ("Ab - Cd | Ef — Gh – Ij · Kl • Mn", ""),
+            ("Holiday \"clips\" - File Explorer", "Windows Explorer"),
+            ("Песня - Spotify", "Spotify"),
+            ("general | Team Rocket | Microsoft Teams", "Microsoft Teams"),
+        ];
+        for (title, app) in samples {
+            let titles = [t(title, &[app])];
+            let pieces: Vec<&str> = std::iter::once(title)
+                .chain(title.split(['-', '|', '—', '–', '·', '•']))
+                .map(str::trim)
+                .filter(|p| {
+                    let own = [app, app.trim_start_matches("Microsoft ")];
+                    p.chars().count() >= 2 && !own.iter().any(|a| p.eq_ignore_ascii_case(a))
+                })
+                .collect();
+            for piece in &pieces {
+                let quoted = serde_json::json!(piece).to_string();
+                let out = clean(&format!("see {piece}, then {quoted}."), &titles);
+                for p in &pieces {
+                    let low = out.replace("<window ", "<").to_lowercase();
+                    assert!(!low.contains(&p.to_lowercase()), "{title:?}: {p} in {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_titles_are_masked_whole() {
+        let titles = [t("Pat Example", &[]), t("Example Salary Plan", &[])];
+        assert_eq!(
+            clean("open Pat Example Salary Plan now", &titles),
+            "open <window 1> now"
+        );
+    }
     #[test]
     fn masked_windows_are_numbered_and_restored() {
         let titles = [
-            "Budget 2027.xlsx - Excel".to_string(),
-            "Videos - File Explorer".into(),
+            t("Budget 2027.xlsx - Excel", &["EXCEL", "Microsoft Excel"]),
+            t("Videos - File Explorer", &["explorer", "File Explorer"]),
         ];
         let mut w = Vec::new();
         let out = mask(
@@ -706,6 +944,10 @@ mod tests {
             restore("<window> <window 9> < WINDOW 2 > <ip> a <b> 1 < 2", &w),
             "an open window an open window Budget 2027.xlsx (hidden) a <b> 1 < 2"
         );
+        // An escaped match is put back unescaped.
+        let mut w = Vec::new();
+        mask(r#"{"q":"a \"b\" c"}"#, &[t("a \"b\" c - App", &[])], &mut w);
+        assert_eq!(w, ["a \"b\" c"]);
     }
 
     #[test]

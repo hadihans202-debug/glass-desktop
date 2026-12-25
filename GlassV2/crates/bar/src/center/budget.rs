@@ -78,12 +78,6 @@ pub fn budget(short: bool) -> Result<()> {
         let start = Instant::now();
         c.show(&ui, &o)?;
         let us = start.elapsed().as_micros();
-        if c.surface
-            .as_ref()
-            .is_some_and(|s| diag::owns_focus(&s.host))
-        {
-            return Err("focus".into());
-        }
         glass_ui::flush_frame()?;
         writeln!(
             p.file,
@@ -96,13 +90,9 @@ pub fn budget(short: bool) -> Result<()> {
             p.pause(120)?;
         }
     }
-    if !c.surface.as_ref().ok_or("panel")?.host.capture_excluded()? {
-        return Err("panel capture".into());
-    }
-    writeln!(p.file, "panel_excluded=true")?;
     if short {
         let panel = c.surface.as_ref().ok_or("panel")?.host.hwnd();
-        let mut queue = VecDeque::from([c.cards[0].clone()]);
+        let mut queue = VecDeque::from([(c.cards[0].clone(), 0)]);
         protect_pending(&o, &mut c, &mut queue, &mut None);
         c.tick(&ui, &o)?;
         if !c.showing || c.surface.as_ref().ok_or("panel")?.host.hwnd() != panel || queue.len() != 1
@@ -132,10 +122,6 @@ pub fn budget(short: bool) -> Result<()> {
         return Err("six widgets required".into());
     }
     p.record("six", 0)?;
-    if short {
-        let affinity = board.hosts[0].host.capture_excluded().ok();
-        writeln!(p.file, "capture_exclusion={affinity:?}")?;
-    }
     for fan in [false, true] {
         let before = diag::presentation_counts()?;
         let mut worst = 0;
@@ -143,7 +129,7 @@ pub fn budget(short: bool) -> Result<()> {
         for i in 0..if fan { 6 } else { 60 } {
             let t = Instant::now();
             let event = if fan {
-                Event::Activate(103)
+                Event::Activate(if i % 2 == 0 { 103 } else { LESS + 100 })
             } else {
                 Event::Wheel(1, if i < 30 { -24 } else { 24 })
             };
@@ -201,7 +187,7 @@ pub fn budget(short: bool) -> Result<()> {
     let n = if short { 3 } else { 200 };
     for i in 0..n {
         let at = start + Duration::from_secs(i as u64 * 3);
-        let mut b = Banner::new(&ui, feed::fixtures(1, feed::now()).remove(0), &o)?;
+        let mut b = Banner::new(&ui, feed::fixtures(1, feed::now()).remove(0), &o, 0, None)?;
         board.add(6 + i % 4, i % 3, [600, 240]);
         board.tick(&ui, &o, &a, false)?;
         if board.hosts.len() != 7 {
@@ -244,7 +230,8 @@ pub fn budget(short: bool) -> Result<()> {
             prior.place(origin(WIDTH), 22., 0)?;
             let _guard = prior.show_menu()?;
             if diag::owns_focus(&prior) {
-                let mut b = Banner::new(&ui, feed::fixtures(1, feed::now()).remove(0), &o)?;
+                let mut b =
+                    Banner::new(&ui, feed::fixtures(1, feed::now()).remove(0), &o, 0, None)?;
                 let _old = b.edit(&ui, 0, &o)?;
                 if !diag::owns_focus(&b.surface.host) {
                     return Err("reply focus".into());

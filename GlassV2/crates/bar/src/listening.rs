@@ -16,6 +16,16 @@ pub enum Page {
     Account,
 }
 use Page::*;
+/// The tools page's tiles are keyed apart from the player's buttons of the same job, so the
+/// engine hands the page over instead of flying one into the other.
+const TOOL: usize = 1000;
+/// The id a tools tile stands for; every other id is itself.
+pub fn canonical(id: usize) -> usize {
+    match id.checked_sub(TOOL) {
+        Some(job @ (867 | 880..=909)) => job,
+        _ => id,
+    }
+}
 #[derive(Clone, Default)]
 pub struct View {
     pub page: Page,
@@ -42,8 +52,8 @@ enum Job {
     Read(Page),
     Connect,
     Disconnect,
-    Save,
     Add(String),
+    Play(Vec<String>),
     Transfer(String),
     Snapshot(String, bool),
     Route(bool),
@@ -83,6 +93,10 @@ fn work(job: Job) -> Result<Reply, &'static str> {
         Job::Read(Devices) => Reply::Devices(api::devices()?),
         Job::Read(Receiver) => Reply::Receiver(api::soloist::running(), api::soloist::active()),
         Job::Read(_) => Reply::Account(true),
+        Job::Play(uris) => {
+            api::play(&uris)?;
+            Reply::Message("Playing")
+        }
         Job::Add(uri) => {
             api::add(&uri)?;
             Reply::Message("Added to queue")
@@ -90,10 +104,6 @@ fn work(job: Job) -> Result<Reply, &'static str> {
         Job::Transfer(id) => {
             api::transfer(&id)?;
             Reply::Message("Transfer requested")
-        }
-        Job::Save => {
-            api::save_current()?;
-            Reply::Message("Saved to Liked Songs")
         }
         Job::Snapshot(name, top) => {
             api::snapshot(&name, top)?;
@@ -343,6 +353,11 @@ impl Session {
                 if msg == "Transfer requested" {
                     self.submit(v, Job::Read(Devices))
                 }
+                // A late reply must not move another page.
+                if msg == "Playing" && v.page == Queue {
+                    v.open(Player);
+                    self.transition = true
+                }
             }
             Err(msg) => {
                 v.status = msg;
@@ -358,8 +373,13 @@ impl Session {
         v.open(Player);
         self.transition = false
     }
+    fn wants_peek(&self, v: &View, title: &str) -> bool {
+        // The Up next page too: a song change empties its list.
+        let stale = v.page == Player || v.page == Queue && v.queue.is_empty();
+        self.pending.is_none() && self.title != title && stale
+    }
     pub fn refresh(&mut self, v: &mut View, title: &str) {
-        if self.pending.is_none() && self.title != title && v.page == Player {
+        if self.wants_peek(v, title) {
             self.title.clear();
             self.title.push_str(title);
             v.queue.clear();
@@ -441,7 +461,6 @@ impl Session {
                     Job::Connect
                 },
             ),
-            889 => self.submit(v, Job::Save),
             890 | 891 => v.move_rows(id == 891),
             903 => {
                 v.clock.clear();
@@ -483,14 +502,8 @@ impl Session {
                     if let Some(d) = v.devices.get(i).filter(|d| !d.active) {
                         self.submit(v, Job::Transfer(d.id.clone()))
                     }
-                } else if let Some(t) = (if v.page == History {
-                    &v.history
-                } else {
-                    &v.queue
-                })
-                .get(i)
-                {
-                    self.submit(v, Job::Add(t.uri.clone()))
+                } else if let Some(job) = row_job(v, i) {
+                    self.submit(v, job)
                 }
             }
             _ => {}
@@ -507,6 +520,15 @@ impl Session {
         }
         true
     }
+}
+/// What a tap on a song row does.
+fn row_job(v: &View, i: usize) -> Option<Job> {
+    if v.page == History {
+        return v.history.get(i).map(|t| Job::Add(t.uri.clone()));
+    }
+    // Up next: play from the tapped row on.
+    let uris: Vec<_> = v.queue.iter().skip(i).map(|t| t.uri.clone()).collect();
+    (!uris.is_empty()).then_some(Job::Play(uris))
 }
 pub fn spotify(id: &str) -> bool {
     let base = id.rsplit(['\\', '/']).next().unwrap_or_default();
@@ -527,14 +549,17 @@ impl View {
                 (883, [188, h - 36, 34, 36]),
                 (881, [230, h - 36, 36, 36]),
                 (882, [274, h - 36, 36, 36]),
-                (889, [238, 22, 32, 30]),
                 (885, [108, 72, 202, 24]),
             ];
         }
         a.push((884, [26, 22, 32, 32]));
         match self.page {
             Tools => {
-                for (i, id) in [880, 881, 882, 885, 867, 887].into_iter().enumerate() {
+                for (i, id) in [880, 881, 882, 885, 867, 887]
+                    .map(|id| id + TOOL)
+                    .into_iter()
+                    .enumerate()
+                {
                     let step = (h - 76) / 3;
                     a.push((
                         id,
@@ -592,10 +617,15 @@ impl View {
             if enabled {
                 hits.push((853, [30, 30, 64, 64]))
             }
-            hits.extend(crate::draw::ACTIONS.map(|(id, x, _)| (id, [x, 148, 44, 44])));
+            hits.extend(
+                crate::draw::ACTIONS.map(|(id, x, _)| (id, [x, crate::draw::TRANSPORT_Y, 44, 44])),
+            );
             hits.push((866, [30, 100, 280, 24]));
             if h > 270 {
-                hits.extend(crate::draw::LYRIC_BUTTONS.map(|(id, x, w, _)| (id, [x, 208, w, 44])))
+                hits.extend(
+                    crate::draw::LYRIC_BUTTONS
+                        .map(|(id, x, w, _)| (id, [x, crate::draw::LYRIC_TOOLS - 2, w, 44])),
+                )
             }
         }
         hits
@@ -654,6 +684,23 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn a_tools_tile_is_its_own_layer_and_does_the_same_job() {
+        let v = View {
+            page: Tools,
+            ..Default::default()
+        };
+        let ids: Vec<_> = v.areas(296).iter().skip(1).map(|a| a.0).collect();
+        assert!(ids.iter().all(|&id| id > 1000));
+        assert_eq!(
+            ids.into_iter().map(canonical).collect::<Vec<_>>(),
+            [880, 881, 882, 885, 867, 887]
+        );
+        assert_eq!(
+            (canonical(884), canonical(1190), canonical(2700)),
+            (884, 1190, 2700)
+        );
     }
     #[test]
     fn spotify_drawer_drag_reverses_without_requests() {
@@ -782,6 +829,48 @@ mod tests {
         };
         s.close(&mut v);
         assert!(tx.send(Ok(Reply::Account(false))).is_ok());
+        assert!(s.poll(&mut v));
+        assert_eq!(v.page, Player);
+    }
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::*;
+    fn song(uri: &str) -> Track {
+        Track {
+            name: String::new(),
+            artist: String::new(),
+            uri: uri.into(),
+            played_ms: 0,
+        }
+    }
+    #[test]
+    fn a_queue_row_plays_from_there_and_a_history_row_queues() {
+        let mut v = View {
+            page: Queue,
+            queue: vec![song("a"), song("b"), song("c")],
+            history: vec![song("h")],
+            ..Default::default()
+        };
+        assert!(matches!(row_job(&v, 1), Some(Job::Play(u)) if u == ["b", "c"]));
+        assert!(row_job(&v, 3).is_none());
+        v.page = History;
+        assert!(matches!(row_job(&v, 0), Some(Job::Add(u)) if u == "h"));
+    }
+    #[test]
+    fn a_song_change_reloads_the_queue_page_and_play_returns_to_the_player() {
+        let mut v = View {
+            page: Queue,
+            queue: vec![song("a")],
+            ..Default::default()
+        };
+        let mut s = Session::default();
+        s.track_changed(&mut v, true);
+        assert!(s.wants_peek(&v, "New"));
+        let (tx, rx) = mpsc::channel();
+        s.pending = Some(rx);
+        assert!(tx.send(Ok(Reply::Message("Playing"))).is_ok());
         assert!(s.poll(&mut v));
         assert_eq!(v.page, Player);
     }

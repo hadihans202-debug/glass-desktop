@@ -14,7 +14,7 @@ pub mod schedule;
 #[cfg(windows)]
 mod live;
 #[cfg(windows)]
-pub use live::Live;
+pub use live::{Live, https_post};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task {
@@ -153,6 +153,8 @@ pub enum Fail {
     NoKey,
     /// No connection, or no answer in time.
     Offline,
+    /// Sent, then no answer (or a broken one): the provider may have counted it.
+    Late,
     /// Any HTTP status but 2xx.
     Status(u16),
 }
@@ -164,8 +166,18 @@ pub trait Net {
     /// POSTs `body` to the provider's fixed endpoint with its key; at most 256 KiB back.
     fn post(&mut self, p: &Provider, body: &str, timeout: Duration) -> Result<Vec<u8>, Fail>;
     /// The titles of the windows open now (the gate masks them).
-    fn window_titles(&self) -> Vec<String>;
+    fn window_titles(&self) -> Vec<Title>;
 }
+
+/// An open window: its title, and its own app's names (the only title text the gate lets out).
+#[derive(Debug, Clone)]
+pub struct Title {
+    pub text: String,
+    pub app: Vec<String>,
+}
+
+/// A process's app names; the caller passes `glass_sys::app_names::known`.
+pub type AppNames = fn(u32) -> Vec<String>;
 
 pub(crate) const LIMIT: usize = 256 * 1024;
 
@@ -291,8 +303,8 @@ pub struct Ai<N> {
 #[cfg(windows)]
 impl Ai<Live> {
     /// The real one: Credential Manager keys, WinHTTP, random seed from the clock.
-    pub fn live() -> Self {
-        Self::new(Live, Rng::from_clock())
+    pub fn live(apps: AppNames) -> Self {
+        Self::new(Live(apps), Rng::from_clock())
     }
 }
 
@@ -416,7 +428,9 @@ impl<N: Net> Ai<N> {
             self.used[i] += 1;
             self.total += 1;
             let body = body(p, &system, &user, req);
-            let problem = match self.net.post(p, &body, budget) {
+            let reply = self.net.post(p, &body, budget);
+            let unsent = matches!(reply, Err(Fail::Offline));
+            let problem = match reply {
                 Ok(data) => match parse(p, &data, req.schema.is_some()) {
                     Some(text) => {
                         return Ok(Answer {
@@ -428,6 +442,11 @@ impl<N: Net> Ai<N> {
                 },
                 Err(f) => problem(p, f),
             };
+            // Never left the PC: not part of the day (the cool-down still paces retries).
+            if unsent {
+                self.used[i] -= 1;
+                self.total -= 1;
+            }
             if let Some(c) = cool_down(problem) {
                 self.cool[i] = Some(now + c);
             }
@@ -484,7 +503,7 @@ fn out_tokens(p: &Provider, req: &Request) -> usize {
 fn problem(p: &Provider, f: Fail) -> Problem {
     match f {
         Fail::NoKey => Problem::NoKey,
-        Fail::Offline => Problem::Offline,
+        Fail::Offline | Fail::Late => Problem::Offline,
         Fail::Status(429) => Problem::RateLimit,
         Fail::Status(401 | 403) => Problem::KeyRejected,
         // Gemini answers a bad key with 400.

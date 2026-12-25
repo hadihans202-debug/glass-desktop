@@ -35,17 +35,23 @@ fn route(panes: &mut [Pane<'_>], ui: &Ui, i: usize, e: Event) -> Result<Option<(
     if e != Event::Cancel {
         return Ok(Some((i, e)));
     }
-    let Some((key, _, shift)) = panes[i].input.command() else {
+    let Some((mut key, _, shift)) = panes[i].input.command() else {
         return Ok(None);
     };
+    key = as_enter(key, panes[i].model.query.is_empty());
+    if key == 46 {
+        return Ok(close_picked(panes));
+    }
     if !matches!(key, 9 | 13 | 37..=40) {
         return Ok(panes[i].key_event(key).map(|e| (i, e)));
     }
     let mut cells = Vec::new();
+    let mut shelf = Vec::new();
     for (j, p) in panes.iter().enumerate() {
         for slot in &p.frame.slots {
             let [x, y, w, h] = slot.bounds;
             cells.push((j, slot.index, x + w / 2, y + h / 2));
+            shelf.push(slot.shelf);
         }
     }
     if cells.is_empty() {
@@ -57,7 +63,10 @@ fn route(panes: &mut [Pane<'_>], ui: &Ui, i: usize, e: Event) -> Result<Option<(
     let backward = matches!(key, 37 | 38) || key == 9 && shift;
     let n = cells.len();
     let next = if key == 13 {
-        selected.unwrap_or(0)
+        match selected.or_else(|| only(&shelf)) {
+            Some(n) => n,
+            None => return Ok(None),
+        }
     } else if let Some(at) = selected {
         let (pane, _, x, y) = cells[at];
         let linear = if backward {
@@ -110,6 +119,94 @@ fn route(panes: &mut [Pane<'_>], ui: &Ui, i: usize, e: Event) -> Result<Option<(
         },
     )))
 }
+/// What Enter opens with nothing picked (V1): the only window left, or with none the first
+/// minimized one. `shelf` marks the minimized cells.
+fn only(shelf: &[bool]) -> Option<usize> {
+    let mut windows = (0..shelf.len()).filter(|&i| !shelf[i]);
+    match (windows.next(), windows.next()) {
+        (Some(one), None) => Some(one),
+        (None, _) => (!shelf.is_empty()).then_some(0),
+        _ => None,
+    }
+}
+/// Space on an empty filter is Enter (V1).
+fn as_enter(key: u16, empty: bool) -> u16 {
+    if key == 32 && empty { 13 } else { key }
+}
+/// Delete closes the picked window, and nothing when none is picked.
+fn close_picked(panes: &[Pane<'_>]) -> Option<(usize, Event)> {
+    panes.iter().enumerate().find_map(|(j, p)| {
+        let k = p.model.selected?;
+        Some((j, Event::Activate(p.model.id(k) + 1)))
+    })
+}
+#[test]
+fn space_is_enter_only_on_an_empty_filter_and_delete_closes_the_pick() -> Result<()> {
+    assert_eq!(
+        (as_enter(32, true), as_enter(32, false), as_enter(9, true)),
+        (13, 32, 9)
+    );
+    let ui = Ui::new_proof()?;
+    let mut panes = [Pane::new(&ui, synthetic(4))?];
+    let close = panes[0].model.id(1) + 1;
+    assert_eq!(close_picked(&panes), Some((0, Event::Activate(close))));
+    panes[0].model.selected = None;
+    assert_eq!(close_picked(&panes), None);
+    Ok(())
+}
+#[test]
+fn enter_with_nothing_picked_never_guesses() {
+    assert_eq!(only(&[false, false]), None);
+    assert_eq!(only(&[true, false, true]), Some(1));
+    assert_eq!(only(&[true, true]), Some(0));
+    assert_eq!(only(&[]), None);
+}
+#[test]
+fn escape_empties_the_filter_before_it_closes() {
+    let mut model = synthetic(4);
+    assert!(!model.clear_filter(), "nothing typed: Escape closes");
+    model.query = "stu".into();
+    assert!(model.clear_filter() && model.query.is_empty() && model.selected.is_none());
+}
+/// An opening shows with its windows, or without them once this is over. Shown before them, the
+/// screen went dark, bright again as their pictures came, and dark.
+const LIST: Duration = Duration::from_millis(400);
+/// Put a list in: under a pane that is still to be shown, or in the open one.
+fn fill(
+    panes: &mut [Pane<'_>],
+    ui: &Ui,
+    screens: &[Display],
+    (items, strip): (Vec<Source>, Option<sys::desktops::Strip>),
+) -> Result<()> {
+    for (p, items) in panes.iter_mut().zip(split(items, screens)) {
+        p.model.ribbon.sync(strip.clone());
+        p.model.update(items);
+        if p.open {
+            // Late pictures fade in at their place: the screen is dark already.
+            p.render(ui, false)?;
+        } else {
+            p.settle(ui)?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn it_opens_with_its_windows_already_there() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = synthetic(1).motion;
+    let screens = [Display {
+        origin: [0, 0],
+        size: [1280, 720],
+    }];
+    let mut panes = create(&ui, &screens, false, m)?;
+    fill(&mut panes, &ui, &screens, (fixtures(4), None))?;
+    let p = &panes[0];
+    assert!(!p.open && p.model.loaded, "not shown yet");
+    // What `show` starts from: every tile, at rest, in the tree the window already holds.
+    assert_eq!(p.frame.slots.len(), 4);
+    assert!((0..4).all(|i| p.frame.tree.rect_of(p.model.id(i)).is_some()));
+    Ok(())
+}
 pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
     let fixture = watch.is_none();
     let watch = match watch {
@@ -121,6 +218,8 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
             std::sync::Arc::new(w)
         }
     };
+    // The big shelf keeps one still picture behind its glass; the small field stays live.
+    glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::PANEL));
     let ui = Ui::new()?;
     let manual = if fixture {
         vec![]
@@ -154,19 +253,20 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
         return Err("mission extent".into());
     }
     let mut panes = create(&ui, &screens, fixture, m)?;
-    for p in &mut panes {
-        p.show(&ui)?;
-    }
+    // An opening that waits for its windows, and until when. The fixture has them.
+    let ask = || Some(Instant::now() + if fixture { Duration::ZERO } else { LIST });
+    let mut opening = ask();
     let mut generation = (events.generation(), events.movement());
     let mut hooks = Some(events);
     let mover = (!fixture).then(|| sys::moves::Mover::new(preview::wake()));
     let mut flight = None;
+    let mut wait_looks = looks::Wait::default();
     let mut parked = None;
     while !watch.stopped() {
         if !panes[0].open {
             let idle = parked.get_or_insert_with(|| crate::Parked::now(2));
             // A restore glide owns the thumbnail and animation preference.
-            if flight.is_none() && idle.remaining(fixture).is_zero() {
+            if flight.is_none() && opening.is_none() && idle.remaining(fixture).is_zero() {
                 panes.clear();
                 if !parked.take().ok_or("park state")?.wait(&ui, &watch)? {
                     return Ok(());
@@ -174,6 +274,10 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 screens = displays()?;
                 if !fixture {
                     m = motion()?;
+                }
+                // (asked before the panes are built: the list is read meanwhile)
+                if let Some(w) = &worker {
+                    w.refresh();
                 }
                 panes = create(&ui, &screens, fixture, m)?;
                 if panes.is_empty() {
@@ -183,12 +287,7 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 if let Some(m) = &mover {
                     m.reopen();
                 }
-                if let Some(w) = &worker {
-                    w.refresh();
-                }
-                for p in &mut panes {
-                    p.show(&ui)?;
-                }
+                opening = ask();
                 continue;
             }
             for p in &mut panes {
@@ -228,14 +327,18 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 }
                 flight = None;
                 hooks = None;
+                opening = None;
                 continue;
             }
-            if pressed {
+            if pressed && opening.take().is_none() {
                 if panes[0].open && panes[0].closing.is_none() {
                     for p in &mut panes {
                         p.close()?;
                     }
                 } else {
+                    if let Some(w) = worker.as_ref().filter(|_| !panes[0].open) {
+                        w.refresh();
+                    }
                     if hooks.is_none() {
                         if let Some(m) = &mover {
                             m.reopen();
@@ -259,8 +362,13 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                         screens = current;
                         panes = create(&ui, &screens, fixture, m)?;
                     }
-                    for p in &mut panes {
-                        p.show(&ui)?;
+                    if panes[0].open {
+                        // Closing: it turns around.
+                        for p in &mut panes {
+                            p.show(&ui)?;
+                        }
+                    } else {
+                        opening = ask();
                     }
                 }
             }
@@ -271,15 +379,21 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 w.refresh();
             }
         }
-        if let Some((items, strip)) = worker.as_ref().and_then(sys::Worker::take)
-            && panes[0].open
-            && panes[0].closing.is_none()
+        if !panes[0].open && opening.is_none() {
+            wait_looks = Default::default();
+        }
+        let now = Instant::now();
+        let list = wait_looks.next(worker.as_ref().and_then(sys::Worker::take), now);
+        let ready = opening.is_some_and(|at| list.is_some() || now >= at);
+        if let Some(list) = list
+            && (ready || panes[0].open && panes[0].closing.is_none())
         {
-            for (p, items) in panes.iter_mut().zip(split(items, &screens)) {
-                let first = p.model.sources.is_empty();
-                p.model.ribbon.sync(strip.clone());
-                p.model.update(items);
-                p.render(&ui, first)?;
+            fill(&mut panes, &ui, &screens, list)?;
+        }
+        if ready {
+            opening = None;
+            for p in &mut panes {
+                p.show(&ui)?;
             }
         }
         let mut moving = false;
@@ -357,7 +471,7 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                     && !glass_sys::notifications::sharing()
                 {
                     if s.app.minimized && !m.instant && !m.fade {
-                        flight = Flight::start(&s.app, rect, true).ok();
+                        flight = Flight::start(&s.app, rect, true, None).ok();
                     }
                     if flight.is_none() {
                         let _ = s.app.perform(Command::Restore);
@@ -372,7 +486,7 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 flight = None;
             }
         }
-        if !panes[0].open {
+        if !panes[0].open && opening.is_none() {
             hooks = None;
         }
         if event.is_none() {
@@ -384,7 +498,11 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 Duration::MAX
             };
             let wait = p.closing.as_ref().map_or(wait, |d| wait.min(d.left()));
-            let wait = if p.open || moving {
+            let wait = wait_looks.left().map_or(wait, |left| wait.min(left));
+            let wait = opening.map_or(wait, |at| {
+                wait.min(at.saturating_duration_since(Instant::now()))
+            });
+            let wait = if p.open || moving || opening.is_some() {
                 wait
             } else {
                 parked_wait(
@@ -555,4 +673,14 @@ mod cross_process {
         let _ = child.wait();
         result
     }
+}
+#[test]
+fn a_middle_click_closes_a_window_like_its_x() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut p = Pane::new(&ui, synthetic(4))?;
+    let id = p.model.id(1);
+    p.event(&ui, Event::Middle(id))?;
+    assert_eq!(p.model.sources.len(), 3);
+    assert_eq!(p.model.index(id), None);
+    Ok(())
 }

@@ -5,7 +5,7 @@
 use crate::corners::{class, send};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{Receiver, Sender, channel},
 };
 use windows::Win32::{
@@ -49,7 +49,8 @@ static OPEN: Mutex<Option<Sender<POINT>>> = Mutex::new(None);
 /// Explorer's pid, process handle and LVHITTESTINFO buffer, kept between clicks.
 static EXPLORER: Mutex<Option<(u32, isize, usize)>> = Mutex::new(None);
 
-/// Runs on its own thread until `run` turns false; the hook is installed only while
+/// Runs on its own thread until `run` turns false (change both with [`set`]); the hook is
+/// installed only while
 /// `want` is true (the owner re-checks full screen and games once a second, as V1 does).
 pub fn start(want: &'static AtomicBool, run: &'static AtomicBool) -> Receiver<POINT> {
     let (tx, rx) = channel();
@@ -57,14 +58,24 @@ pub fn start(want: &'static AtomicBool, run: &'static AtomicBool) -> Receiver<PO
         *s = Some(tx);
     }
     SWALLOWING.store(false, Ordering::Relaxed);
-    std::thread::spawn(move || {
+    glass_sys::named("mouse-hook", move || {
         // SAFETY: the hook is installed and removed on this thread, which pumps messages.
         unsafe {
             let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
             let mut hook = None;
             let mut m = MSG::default();
-            while run.load(Ordering::Relaxed) {
-                match (want.load(Ordering::Relaxed), hook) {
+            // The queue exists before the id is published, so no poke is lost.
+            let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+            THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+            loop {
+                // Drained before the flags are read: a later poke is still unseen and ends the wait.
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+                if !run.load(Ordering::SeqCst) {
+                    break;
+                }
+                match (want.load(Ordering::SeqCst), hook) {
                     (true, None) => {
                         hook = SetWindowsHookExW(WH_MOUSE_LL, Some(callback), module, 0).ok();
                         SWALLOWING.store(false, Ordering::Relaxed);
@@ -75,10 +86,7 @@ pub fn start(want: &'static AtomicBool, run: &'static AtomicBool) -> Receiver<PO
                     }
                     _ => {}
                 }
-                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&m);
-                }
-                MsgWaitForMultipleObjects(None, false, 250, QS_ALLINPUT);
+                MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT);
             }
             if let Some(h) = hook {
                 let _ = UnhookWindowsHookEx(h);
@@ -207,4 +215,39 @@ fn right_click_decisions() {
     assert!(!wanted(true, true, true, false), "no hook in full screen");
     assert!(!wanted(true, true, false, true), "no hook during a game");
     assert!(!wanted(false, true, false, false));
+}
+
+/// The hook thread, which sleeps until a message: input for its hook, or this poke.
+static THREAD: AtomicU32 = AtomicU32::new(0);
+/// Changes `want` or `run` and wakes the hook thread to act on it.
+pub fn set(flag: &AtomicBool, on: bool) {
+    if flag.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    let thread = THREAD.load(Ordering::SeqCst);
+    if thread != 0 {
+        // SAFETY: a bare wake message; a gone thread fails harmlessly.
+        let _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
+#[test]
+fn the_hook_thread_sleeps_until_told() {
+    use std::{sync::mpsc::RecvTimeoutError, time::Duration};
+    // Never wanted, so no hook is ever installed.
+    static WANT: AtomicBool = AtomicBool::new(false);
+    static RUN: AtomicBool = AtomicBool::new(true);
+    let points = start(&WANT, &RUN);
+    std::thread::sleep(Duration::from_millis(100));
+    RUN.store(false, Ordering::SeqCst);
+    assert_eq!(
+        points.recv_timeout(Duration::from_millis(600)),
+        Err(RecvTimeoutError::Timeout),
+        "it woke by itself"
+    );
+    RUN.store(true, Ordering::SeqCst);
+    set(&RUN, false);
+    assert_eq!(
+        points.recv_timeout(Duration::from_secs(2)),
+        Err(RecvTimeoutError::Disconnected)
+    );
 }

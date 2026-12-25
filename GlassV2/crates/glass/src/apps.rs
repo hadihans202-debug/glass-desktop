@@ -1,9 +1,11 @@
 //! Launchpad. A clipped three-page strip lives on one compositor transform.
 //! The catalog, icon atlas and game matching never block pointer input.
 mod folders;
+mod store;
 use crate::Result;
 use folders::{FOLDER, Library, Profile};
 use games_window::ui::Theme;
+use glass_core::dock::Edge;
 use glass_sys::{
     apps,
     catalog::{self, App, Index, Launch, Update},
@@ -48,12 +50,43 @@ const SEARCH: usize = 10;
 const VIEW: usize = 11;
 const STRIP: usize = 12;
 const BACK: usize = 13;
+/// The open folder's own dim, plate, title and icon strip, over a grid that stays put.
+const DIM: usize = 14;
+const FOLDER_PLATE: usize = 15;
+const TITLE: usize = 16;
+const FOLDER_VIEW: usize = 17;
+const FOLDER_STRIP: usize = 18;
+/// Longest wait for the app list before the grid says that it is loading.
+const HOLD: Duration = Duration::from_millis(700);
 const DOT: usize = 100;
 /// The one lit page dot; it glides between pages instead of a colour swap.
 const DOT_ON: usize = 99;
 const TILE: usize = 1 << 24;
 /// A tile's lift shadow (key SHADOW + item) and its colour while held.
 const SHADOW: usize = 5 * TILE;
+/// The rest of a tile, keyed by its app too: a part without a key is taken over by the next
+/// tile's when the list changes, so a name stood under another app's icon and then flew.
+const LABEL: usize = 6 * TILE;
+const NAME: usize = 7 * TILE;
+const NEW_DOT: usize = 8 * TILE;
+const GLYPH: usize = 9 * TILE;
+/// The small icons on a folder, by the app they show (real, still loading, its glyph).
+const MINI: usize = 10 * TILE;
+const MINI_WAIT: usize = 11 * TILE;
+const MINI_GLYPH: usize = 12 * TILE;
+/// One set of keys for a tile. A tile that may not glide to its new place takes the next of
+/// [`SETS`]: for the window it is another tile, so it fades out here and in there.
+const SET: usize = 16 * TILE;
+const SETS: usize = 4;
+/// The line that says why the grid is empty, and its words.
+const EMPTY: usize = 30;
+const EMPTY_TEXT: usize = 31;
+/// A tile a filter takes away: gone before the ones that stay move over its place.
+const TILE_OUT: Appear = Appear {
+    ms: 80.,
+    curve: Curve::Out,
+    ..Appear::EXIT
+};
 const LIFT: u32 = 0x2a000000;
 const CHIPS: [&str; 5] = ["All", "Recent", "Games", "Office", "Tools"];
 const COLS: usize = 6;
@@ -61,6 +94,20 @@ const TOP: u32 = 132;
 type Areas = Vec<(usize, [u32; 4])>;
 type Options = BTreeMap<String, String>;
 
+pub(crate) use store::icon;
+/// A test's app with an icon in the store.
+#[cfg(test)]
+pub(crate) fn keep_icon(index: &Index, i: usize) {
+    store::put(index, &[(i, 1, vec![9; 4].into())], 64);
+}
+/// Tests of the one icon store hold this: one that empties it must not run beside another.
+#[cfg(test)]
+pub(crate) static ONE_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Other tests look at made-up apps too.
+#[cfg(test)]
+pub(crate) fn forget_icons() {
+    store::forget()
+}
 fn id(app: &App) -> &str {
     match &app.launch {
         Launch::AppId(id) => id,
@@ -89,7 +136,7 @@ fn office(name: &str) -> bool {
         Some("libreoffice" | "openoffice" | "wps")
     )
 }
-fn tool(app: &App, win: &str) -> bool {
+pub(crate) fn tool(app: &App, win: &str) -> bool {
     let name = app.name.to_ascii_lowercase();
     let target = app.identity().0;
     let compact = name.trim_end_matches(".exe").replace([' ', '_', '-'], "");
@@ -103,10 +150,19 @@ fn tool(app: &App, win: &str) -> bool {
         || (!win.is_empty() && target.starts_with(win) && !name.contains("explorer"))
 }
 fn options() -> Options {
-    glass_sys::settings_text()
-        .trim_start_matches('\u{feff}')
+    options_from(&glass_sys::settings_text())
+}
+#[test]
+fn spaced_settings_lines_reach_apps() {
+    let opts = options_from("\u{feff}reduce_motion = 1\r\nglass_colour = ruby");
+    assert_eq!(value(&opts, "reduce_motion"), "1");
+    assert_eq!(value(&opts, "glass_colour"), "ruby");
+}
+fn options_from(text: &str) -> Options {
+    text.trim_start_matches('\u{feff}')
         .lines()
         .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
         .filter(|(k, _)| {
             k.starts_with("apps_")
                 || k.starts_with("anim")
@@ -119,7 +175,7 @@ fn options() -> Options {
                         | "glass_material"
                 )
         })
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect()
 }
 fn value<'a>(opts: &'a Options, key: &str) -> &'a str {
@@ -141,7 +197,7 @@ fn recent(text: &str, apps: &[App]) -> Vec<usize> {
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Geometry {
     cell: u32,
     row: u32,
@@ -180,6 +236,68 @@ impl Geometry {
         ]
     }
 }
+/// The tiles on both pages that can glide from the old place to the new one without touching
+/// another tile on the way (they all move on one spring, so side by side is no crossing).
+fn glides(geo: Geometry, old: &[usize], new: &[usize]) -> HashSet<usize> {
+    let place = |n: usize| {
+        let [x, y, ..] = geo.slot(n);
+        [x as f32, y as f32]
+    };
+    let room = [geo.cell as f32 - 16., geo.row as f32 - 16.];
+    let from: HashMap<_, _> = old
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| (i, place(n)))
+        .collect();
+    let mut stay: HashSet<_> = new
+        .iter()
+        .copied()
+        .filter(|i| from.contains_key(i))
+        .collect();
+    // When two are in each other's room, as a part of the way.
+    let meet = |a: [[f32; 2]; 2], b: [[f32; 2]; 2]| {
+        let (mut start, mut end) = (0f32, 1f32);
+        for axis in 0..2 {
+            let gap = a[0][axis] - b[0][axis];
+            let step = a[1][axis] - b[1][axis] - gap;
+            if step == 0. {
+                if gap.abs() >= room[axis] {
+                    return None;
+                }
+                continue;
+            }
+            let at = [(-room[axis] - gap) / step, (room[axis] - gap) / step];
+            start = start.max(at[0].min(at[1]));
+            end = end.min(at[0].max(at[1]));
+        }
+        (start < end).then_some(start)
+    };
+    loop {
+        let worst = new
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| stay.contains(i))
+            .filter_map(|(n, i)| {
+                let way = [from[i], place(n)];
+                let far = (way[0][0] - way[1][0]).hypot(way[0][1] - way[1][1]);
+                let hit = far > 0.
+                    && new.iter().enumerate().any(|(m, j)| {
+                        let to = place(m);
+                        i != j
+                            && if stay.contains(j) {
+                                meet(way, [from[j], to]).is_some()
+                            } else {
+                                // One that arrives where this one stood waits until it left.
+                                meet(way, [to, to]).is_some_and(|at| at > 0.)
+                            }
+                    });
+                hit.then_some((far, *i))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, i)) = worst else { return stay };
+        stay.remove(&i);
+    }
+}
 struct Grid {
     lib: Library,
     geo: Geometry,
@@ -196,10 +314,18 @@ struct Grid {
     loaded: bool,
     paused: bool,
     lifted: Option<usize>,
+    /// The plate is up but its first page is still on its way: no tiles or message yet.
+    held: bool,
     fixture: bool,
     icons: HashMap<usize, Paint>,
+    /// Apps Windows gave no picture for: they show the general app sign.
+    bare: HashSet<usize>,
     front: HashSet<usize>,
     tiles: HashMap<usize, Node>,
+    /// The key set each tile wears (none: the first).
+    sets: HashMap<usize, usize>,
+    /// What was on screen before the filters since the last tree: items, page and base.
+    before: Option<(Vec<usize>, usize, usize)>,
     theme: Theme,
 }
 impl Grid {
@@ -222,9 +348,13 @@ impl Grid {
             loaded: false,
             paused: false,
             lifted: None,
+            held: false,
             icons: HashMap::new(),
+            bare: HashSet::new(),
             front: HashSet::new(),
             tiles: HashMap::new(),
+            sets: HashMap::new(),
+            before: None,
         };
         if fixture {
             let names: Vec<_> = (0..216)
@@ -252,6 +382,26 @@ impl Grid {
             grid.lib.dots.insert(3);
         }
         grid
+    }
+    /// The screen gave another layout: drop everything sized for the old one.
+    fn fit(&mut self, geo: Geometry) -> bool {
+        if self.geo == geo {
+            return false;
+        }
+        self.geo = geo;
+        self.tiles.clear();
+        self.icons.clear();
+        self.front.clear();
+        (self.page, self.base) = (0, 0);
+        true
+    }
+    fn retheme(&mut self, theme: Theme) -> bool {
+        if !crate::restyled(&self.theme, &theme) {
+            return false;
+        }
+        self.theme = theme;
+        self.tiles.clear();
+        true
     }
     fn set_index(&mut self, index: Arc<Index>, prefs: &Options) {
         let win = std::env::var("WINDIR").unwrap_or_default().to_lowercase();
@@ -308,12 +458,39 @@ impl Grid {
             .collect();
         self.tiles.clear();
         self.games.clear();
+        self.bare.clear();
         self.front.clear();
         self.index = index;
         self.loaded = true;
-        self.group(prefs)
+        self.group(prefs);
+        // The numbers of the old list mean other apps now.
+        self.before = None;
+    }
+    /// The layer of a tile's part: `key` in the set its tile wears.
+    fn on(&self, key: usize) -> usize {
+        key + self.sets.get(&(key % TILE)).map_or(0, |set| set * SET)
+    }
+    /// A filter gave the page a new order: only the tiles with a free way glide, every other
+    /// one leaves where it is and arrives where it belongs.
+    fn part_ways(&mut self) {
+        let Some((items, page, _)) = self.before.take() else {
+            return;
+        };
+        let cap = self.geo.capacity();
+        let old: Vec<_> = items.into_iter().skip(page * cap).take(cap).collect();
+        let glide = glides(self.geo, &old, self.page_at(self.page));
+        let end = ((self.base + 3) * cap).min(self.items.len());
+        for &i in &self.items[(self.base * cap).min(end)..end] {
+            if !glide.contains(&i) {
+                let set = self.sets.entry(i).or_default();
+                *set = (*set + 1) % SETS;
+                self.tiles.remove(&i);
+            }
+        }
     }
     fn filter(&mut self) {
+        let was = (std::mem::take(&mut self.items), self.page, self.base);
+        self.before.get_or_insert(was);
         let apps = self.index.apps();
         if self.lib.revealing {
             self.items = self.lib.hidden.iter().copied().collect();
@@ -327,8 +504,8 @@ impl Grid {
         } else if self.chip == 0 && self.query.is_empty() {
             self.lib.all(apps.len(), &self.tools)
         } else if !self.query.is_empty() {
-            self.index
-                .ranked(&String::from_utf16_lossy(&self.query), &self.usage)
+            let query = String::from_utf16_lossy(&self.query);
+            crate::search::ranked(&self.index, &query, &self.usage)
         } else if self.chip == 1 {
             self.recent.clone()
         } else {
@@ -370,6 +547,18 @@ impl Grid {
         }
         self.filter();
         true
+    }
+    /// The grid can be drawn: the apps are known. Their icons come in as they load.
+    fn ready(&self) -> bool {
+        self.fixture || self.paused || self.loaded
+    }
+    /// The strip that pages now: the open folder's, else the grid's.
+    fn strip(&self) -> usize {
+        if self.lib.opened.is_some() {
+            FOLDER_STRIP
+        } else {
+            STRIP
+        }
     }
     fn count(&self) -> usize {
         self.items.len().div_ceil(self.geo.capacity()).max(1)
@@ -442,7 +631,7 @@ impl Grid {
         }
         if self.lib.opened.is_some() {
             let [x, y, w, _] = self.folder_bounds();
-            areas = vec![(SEARCH, [x + 16, y + 12, w - 32, 48])];
+            areas = vec![(TITLE, [x + 16, y + 12, w - 32, 48])];
         } else if self.lib.revealing {
             areas.clear();
         }
@@ -630,7 +819,7 @@ fn fixture_name(i: usize) -> Option<&'static str> {
     .get(i)
     .copied()
 }
-fn placeholder(ui: &Ui, i: usize, d: u32) -> Result<Node> {
+fn placeholder(ui: &Ui, i: usize, d: u32, key: usize) -> Result<Node> {
     const COLORS: [u32; 12] = [
         0xff8051de, 0xff0184ca, 0xff166be5, 0xff0eb969, 0xff48505e, 0xffeb5058, 0xff657186,
         0xff2a303e, 0xffef8550, 0xff3aa5df, 0xffd44f89, 0xff5156c6,
@@ -641,7 +830,9 @@ fn placeholder(ui: &Ui, i: usize, d: u32) -> Result<Node> {
         '\u{E8D6}', '\u{E70F}', '\u{E70B}', '\u{E715}', '\u{EB9F}', '\u{E8D6}', '\u{E720}',
         '\u{E713}', '\u{E790}', '\u{E706}', '\u{E8A5}', '\u{E821}',
     ];
-    let glyph = ui.symbol(GLYPHS[i % GLYPHS.len()], d as f32 * 0.51, 0xffffffff)?;
+    let glyph = ui
+        .symbol(GLYPHS[i % GLYPHS.len()], d as f32 * 0.51, 0xffffffff)?
+        .keyed(key);
     Ok(rect(d, d, COLORS[i % 12], d as f32 * 0.235)?.with_children(vec![center(d, d, glyph)])?)
 }
 impl Grid {
@@ -664,24 +855,26 @@ impl Grid {
         }
         let g = self.geo;
         let d = g.icon();
-        let icon = self.icon(ui, i, d)?;
-        let label = ui.label(
-            &self.name(i).replace(['\r', '\n'], " "),
-            12.5,
-            500,
-            g.cell - 12,
-            false,
-            self.theme.ink,
-        )?;
+        let icon = self.icon(ui, i, d, self.on(GLYPH + i))?;
+        let label = ui
+            .label(
+                &self.name(i).replace(['\r', '\n'], " "),
+                12.5,
+                500,
+                g.cell - 12,
+                false,
+                self.theme.ink,
+            )?
+            .keyed(self.on(NAME + i));
         // The placeholder and the real icon have their own keys under one stable
         // group (the launch swell's layer), so a late icon crossfades in.
         let real = i < FOLDER && self.icons.contains_key(&i);
         let icon = Node::leaf(d, d, Paint::Empty)?
-            .keyed(2 * TILE + i)
+            .keyed(self.on(2 * TILE + i))
             .with_children(vec![(
                 0,
                 0,
-                icon.keyed((if real { 3 } else { 4 }) * TILE + i),
+                icon.keyed(self.on((if real { 3 } else { 4 }) * TILE + i)),
             )])?;
         // Every tile keeps a clear lift shadow: holding a tile tints it in place
         // (no tree rebuild), letting go fades it out.
@@ -691,10 +884,11 @@ impl Grid {
             if self.lifted == Some(i) { LIFT } else { 0 },
             d as f32 * 0.24 + 2.,
         )?
-        .keyed(SHADOW + i);
+        .keyed(self.on(SHADOW + i));
         let (w, h) = label.size();
-        let label =
-            rect(w + 12, h + 4, self.label_fill(), 8.)?.with_children(vec![(6, 2, label)])?;
+        let label = rect(w + 12, h + 4, self.label_fill(), 8.)?
+            .keyed(self.on(LABEL + i))
+            .with_children(vec![(6, 2, label)])?;
         let mut parts = vec![
             ((g.cell - d) / 2 - 2, 16, shadow),
             ((g.cell - d) / 2, 12, icon),
@@ -707,16 +901,22 @@ impl Grid {
                 .iter()
                 .any(|app| self.lib.dots.contains(app))
         {
-            parts.push(((g.cell + d) / 2 - 6, 10, rect(10, 10, 0xff087cff, 5.)?))
+            parts.push((
+                (g.cell + d) / 2 - 6,
+                10,
+                rect(10, 10, 0xff087cff, 5.)?.keyed(self.on(NEW_DOT + i)),
+            ))
         }
         let node = Node::leaf(g.cell, g.row, Paint::Empty)?
-            .keyed(TILE + i)
+            .keyed(self.on(TILE + i))
+            .leaving(TILE_OUT)
             .accessible(self.name(i), Role::Button)
             .with_children(parts)?;
         self.tiles.insert(i, node.clone());
         Ok(node)
     }
     fn tree(&mut self, ui: &Ui, single: bool) -> Result<Node> {
+        self.before = None;
         let t = self.theme;
         let g = self.geo;
         let (w, h) = (g.width(), g.height());
@@ -739,19 +939,26 @@ impl Grid {
             },
         )?;
         let lens = ui.symbol('\u{E721}', 18., t.muted)?;
-        let field = rect(460, 46, if t.light { t.field } else { 0xbb141822 }, 23.)?;
-        let field = if self.lib.opened.is_some() {
-            field
-        } else {
-            field.keyed(SEARCH).accessible(&text, Role::Button)
-        };
+        let field = rect(
+            460,
+            46,
+            if t.light {
+                t.field
+            } else {
+                games_window::ui::thin(0xbb141822)
+            },
+            23.,
+        )?;
         parts.push((
             (w - 460) / 2,
             22,
-            field.with_children(vec![
-                (18, (46 - lens.size().1) / 2, lens),
-                (49, (46 - label.size().1) / 2, label),
-            ])?,
+            field
+                .keyed(SEARCH)
+                .accessible(&text, Role::Button)
+                .with_children(vec![
+                    (18, (46 - lens.size().1) / 2, lens),
+                    (49, (46 - label.size().1) / 2, label),
+                ])?,
         ));
         for (n, title) in CHIPS.iter().enumerate() {
             let selected = self.chip == n && self.query.is_empty();
@@ -779,8 +986,36 @@ impl Grid {
             parts.push(((w - 410) / 2 + 2 + n as u32 * 82, 79, chip));
         }
         let width = w - 48;
-        let top = if self.lib.opened.is_some() { 0 } else { TOP };
-        let height = if top == 0 { h } else { h - TOP - 48 };
+        let opened = self.lib.opened.is_some();
+        let mut keep = HashSet::new();
+        // Under an open folder the grid stays exactly as it was.
+        let under = if opened {
+            let cap = g.capacity();
+            let items = self.lib.background.clone();
+            let mut tiles = vec![];
+            for (n, i) in items
+                .into_iter()
+                .enumerate()
+                .skip(self.lib.parent_base * cap)
+                .take(3 * cap)
+            {
+                let [x, y, _, _] = g.slot(n % cap);
+                let page = (n / cap - self.lib.parent_base) as u32;
+                tiles.push((x + page * width, y, self.tile(ui, i)?));
+                keep.insert(i);
+            }
+            let pages = tiles.len().div_ceil(cap).max(1) as u32;
+            Some(
+                Node::leaf(width * pages, h - TOP - 48, Paint::Empty)?
+                    .keyed(STRIP)
+                    .with_children(tiles)?
+                    .horizontal_viewport(width)?
+                    .keyed(VIEW),
+            )
+        } else {
+            None
+        };
+        let height = if opened { h } else { h - TOP - 48 };
         let mut tiles = vec![];
         let first = if single { self.page } else { self.base };
         let pages = if single {
@@ -788,16 +1023,17 @@ impl Grid {
         } else {
             (self.count() - first).min(3)
         };
-        let mut keep = HashSet::new();
         for p in 0..pages {
             for (n, i) in self.page_at(first + p).to_vec().into_iter().enumerate() {
                 let [x, y, _, _] = self.slot(n);
-                tiles.push((x + p as u32 * width, y, self.tile(ui, i)?));
+                if !self.held {
+                    tiles.push((x + p as u32 * width, y, self.tile(ui, i)?));
+                }
                 keep.insert(i);
             }
         }
         self.tiles.retain(|key, _| keep.contains(key));
-        if self.items.is_empty() {
+        if self.items.is_empty() && !self.held {
             let text = if self.paused {
                 "Paused while a game is running"
             } else if !self.loaded {
@@ -807,20 +1043,23 @@ impl Grid {
             } else {
                 "No matching apps"
             };
-            let label = ui.label(text, 17., 500, width - 24, false, t.ink)?;
+            let label = ui
+                .label(text, 17., 500, width - 24, false, t.ink)?
+                .keyed(EMPTY_TEXT);
             let (lw, lh) = label.size();
             tiles.push(center(
                 width,
                 height,
                 rect(lw + 24, lh + 12, self.label_fill(), 12.)?
+                    .keyed(EMPTY)
                     .with_children(vec![(12, 6, label)])?,
             ));
         }
         let strip = Node::leaf(width * pages as u32, height, Paint::Empty)?
-            .keyed(STRIP)
+            .keyed(self.strip())
             .with_children(tiles)?
             .horizontal_viewport(width)?
-            .keyed(VIEW);
+            .keyed(if opened { FOLDER_VIEW } else { VIEW });
         if self.lib.revealing {
             parts.clear();
             let label = ui.label(
@@ -835,15 +1074,11 @@ impl Grid {
         }
         if let Some(key) = self.lib.opened {
             let text = self.name(key).replace(['\n', '\r'], " ");
-            for (n, &i) in self.lib.background.iter().enumerate() {
-                let [x, y, c, _] = g.slot(n);
-                let d = g.icon();
-                parts.push((24 + x + (c - d) / 2, TOP + y + 12, self.icon(ui, i, d)?));
-                let name = ui.label(self.name(i), 12.5, 500, c - 12, false, t.ink)?;
-                parts.push((24 + x + (c - name.size().0) / 2, TOP + y + d + 22, name));
+            if let Some(grid) = under {
+                parts.push((24, TOP, grid));
             }
             // Dim and panel fade in (and out on close) instead of popping.
-            let dim = rect(w, h, 0x87000000, 32.)?.keyed(14).entering(Appear {
+            let dim = rect(w, h, 0x87000000, 32.)?.keyed(DIM).entering(Appear {
                 scale: 1.,
                 ..Appear::ENTER
             });
@@ -857,18 +1092,19 @@ impl Grid {
                 .map_or(text, |v| format!("{}│", String::from_utf16_lossy(v)));
             let label = ui.label(&title, 21., 600, c - 52, false, t.ink)?;
             let field = rect(c - 32, 46, if editing { t.field } else { 0 }, 16.)?
-                .keyed(SEARCH)
+                .keyed(TITLE)
                 .accessible("Rename folder", Role::Button)
                 .with_children(vec![center(c - 32, 46, label)])?;
             parts.push((
                 x,
                 y,
-                rect(c, r, t.sheet | 0xfa000000, 30.)?
-                    .keyed(15)
+                // Icons lie right under it, in this same window: solid enough to hide them.
+                rect(c, r, t.sheet | 0xf8000000, 30.)?
+                    .keyed(FOLDER_PLATE)
                     .with_children(vec![(16, 12, field)])?,
             ));
         }
-        parts.push((24, top, strip));
+        parts.push((24, if opened { 0 } else { TOP }, strip));
         for (n, i) in self.dots().enumerate() {
             if self.lib.opened.is_some() && self.count() == 1 {
                 break;
@@ -896,12 +1132,11 @@ impl Grid {
                 squircle: true,
                 active: true,
             })
-            .icon_tint()
             .with_children(parts)?)
     }
     fn stagger(&self, host: &Host, m: Motion) -> Result<()> {
         for (n, &i) in self.page_at(self.page).iter().enumerate() {
-            host.transition(TILE + i, tile_in(n), false, m)?
+            host.transition(self.on(TILE + i), tile_in(n), false, m)?
         }
         Ok(())
     }
@@ -909,10 +1144,12 @@ impl Grid {
 
 // Retained Image nodes share native-resolution pixels with the catalog worker.
 type Slice = catalog::IconSlice;
-// Only the process catalog owns the snapshot across UI retirement. A newer
-// index invalidates this weak reference. No layout or GPU object crosses STAs.
+/// The first page for the next opening: the app list (a newer one replaces it once it is read)
+/// and one page of icons, about 3 MB at 200 %. It stays while a window uses it. No layout or
+/// GPU object crosses STAs.
+#[derive(Clone)]
 struct Front {
-    index: std::sync::Weak<Index>,
+    index: Arc<Index>,
     images: Vec<Slice>,
 }
 static FRONT: std::sync::Mutex<Option<Front>> = std::sync::Mutex::new(None);
@@ -927,29 +1164,143 @@ impl Front {
             })
             .collect();
         Self {
-            index: Arc::downgrade(&grid.index),
+            index: grid.index.clone(),
             images,
         }
     }
     fn restore(self, grid: &mut Grid, px: u32, prefs: &Options) {
-        if let Some(index) = self.index.upgrade() {
-            grid.set_index(index, prefs);
-            grid.apply(
-                Delivery::Icons(
-                    self.images
-                        .into_iter()
-                        .filter(|(_, d, _)| *d == px)
-                        .collect(),
-                ),
-                prefs,
-            );
+        grid.set_index(self.index, prefs);
+        grid.apply(
+            Delivery::Icons(
+                self.images
+                    .into_iter()
+                    .filter(|(_, d, _)| *d == px)
+                    .collect(),
+            ),
+            prefs,
+        );
+    }
+    /// Keep it for the next opening. A page that left before its icons came does not replace a
+    /// full one of the same list.
+    fn keep(self) {
+        if let Ok(mut slot) = FRONT.lock()
+            && !slot.as_ref().is_some_and(|old| {
+                let same = |f: &Self| f.images.first().map(|image| image.1);
+                Arc::ptr_eq(&old.index, &self.index)
+                    && old.images.len() > self.images.len()
+                    && (self.images.is_empty() || same(old) == same(&self))
+            })
+        {
+            *slot = Some(self);
         }
     }
+}
+/// Read the app list and the first page's icons once, soon after the shell started: no window,
+/// no graphics device. False: a game holds the screen (or Windows gave nothing), try later.
+pub fn prepare() -> Result<bool> {
+    if FRONT.lock().is_ok_and(|slot| slot.is_some()) {
+        return Ok(true);
+    }
+    if desktop::Fullscreen::default().active(&[])? {
+        return Ok(false);
+    }
+    let prefs = Profile::live()?.values;
+    let first = screen()?;
+    let geo = layout(first)?;
+    let px = (geo.icon() as f32 * first.1 as f32 / 100.).round() as u32;
+    let mut grid = Grid::new(geo, false, theme(0, &prefs));
+    let mut feed = workers(px, &prefs, None)?;
+    grid.fill_front(&mut feed, &prefs);
+    if !grid.loaded || grid.index.apps().is_empty() {
+        return Ok(false);
+    }
+    // An opening that came first has saved its own.
+    if FRONT.lock().is_ok_and(|slot| slot.is_none()) {
+        Front::capture(&grid).keep();
+    }
+    Ok(true)
+}
+/// Read every app's icon once, a few at a time, in the quiet after the shell started, so a
+/// letter typed in Apps finds them ready (`store`). `rest` waits before each few and says when
+/// to stop. The reading is done by `exe --read-icons`: what Windows keeps of every icon drawn
+/// stays in the process that asked until it ends (measured: about 30 MB for 170 apps).
+/// False: stopped early, by `rest` or a full screen; to be called again.
+pub fn read_ahead(exe: &std::path::Path, mut rest: impl FnMut() -> bool) -> Result<bool> {
+    use std::process::{Command, Stdio};
+    let Some(index) = FRONT
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|front| front.index.clone()))
+    else {
+        return Ok(true);
+    };
+    let first = screen()?;
+    let px = (layout(first)?.icon() as f32 * first.1 as f32 / 100.).round() as u32;
+    let px = px.clamp(16, 256);
+    let Some(skip) = index.apps().iter().position(|app| !store::has(app, px)) else {
+        return Ok(true);
+    };
+    let ids: HashMap<_, _> = (index.apps().iter().enumerate())
+        .map(|(i, app)| (id(app), i))
+        .collect();
+    let mut child = Command::new(exe)
+        .args(["--read-icons", &px.to_string(), &skip.to_string()])
+        // (the helper ends when this closes, however the shell ends)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    if let Some(mut pipe) = child.stdout.take() {
+        let mut got = 0;
+        while let Some((id, side, bytes)) = store::receive(&mut pipe) {
+            if let Some(&i) = ids.get(id.as_str()) {
+                store::put(&index, &[(i, side, bytes)], px);
+            }
+            got += 1;
+            // (the helper waits on the full pipe meanwhile)
+            if got % 4 == 0 && !rest() {
+                // killed while the pipe is still open
+                let _ = child.kill();
+                child.wait()?;
+                return Ok(false);
+            }
+        }
+    }
+    Ok(child.wait()?.code() != Some(HELD))
+}
+/// The helper's exit code when a full screen held it back.
+pub const HELD: i32 = 2;
+/// The other end of [`read_ahead`], a short-lived process: every app's icon from the `skip`th
+/// into `out`. False: a full screen is up, so it ends rather than wait with its memory.
+pub fn read_icons(px: u32, skip: usize, out: &mut impl std::io::Write) -> Result<bool> {
+    let (pages, demand) = mpsc::channel();
+    let feed = catalog::selected_icons(None, px, demand)?;
+    let Update::Indexed(index) = feed.recv()? else {
+        return Ok(false);
+    };
+    // From a multiple of four: a few that crossed one of the catalog's pages of 16 would come
+    // back as two atlases, and the second would be lost.
+    let ids: Vec<_> = (skip - skip % 4..index.apps().len()).collect();
+    for few in ids.chunks(4) {
+        pages.send(few.to_vec())?;
+        let Update::Icons(atlas) = feed.recv()? else {
+            return Ok(false);
+        };
+        for (i, side, bytes) in atlas.icons {
+            // (a closed pipe: the shell has gone, a normal end)
+            if store::send(out, id(&index.apps()[i]), side, &bytes).is_err() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(true)
 }
 enum Delivery {
     Paused,
     Index(Arc<Index>),
     Icons(Vec<Slice>),
+    /// The asked icons of the 16 apps from this one are in (a bit each): one of those still
+    /// missing has none.
+    Read(usize, u16),
     Games(HashSet<usize>),
     Done,
 }
@@ -960,10 +1311,20 @@ struct Feed {
     recv: mpsc::Receiver<Delivery>,
     pages: mpsc::Sender<Vec<usize>>,
     wanted: HashSet<usize>,
+    px: u32,
 }
 impl Grid {
     fn band(&self) -> HashSet<usize> {
-        self.page_icons(3)
+        let mut ids = self.page_icons(3);
+        if self.lib.opened.is_some() {
+            let cap = self.geo.capacity();
+            let under = self.lib.background.iter();
+            self.add_icons(
+                under.skip(self.lib.parent_base * cap).take(3 * cap),
+                &mut ids,
+            );
+        }
+        ids
     }
     fn page_icons(&self, count: usize) -> HashSet<usize> {
         self.icons_for_pages(self.base..(self.base + count).min(self.count()))
@@ -971,15 +1332,18 @@ impl Grid {
     fn icons_for_pages(&self, pages: std::ops::Range<usize>) -> HashSet<usize> {
         let mut ids = HashSet::new();
         for page in pages {
-            for &i in self.page_at(page) {
-                if i < self.index.apps().len() {
-                    ids.insert(i);
-                } else {
-                    ids.extend(self.lib.members(i).iter().take(4).copied())
-                }
-            }
+            self.add_icons(self.page_at(page).iter(), &mut ids);
         }
         ids
+    }
+    fn add_icons<'a>(&self, items: impl Iterator<Item = &'a usize>, ids: &mut HashSet<usize>) {
+        for &i in items {
+            if i < self.index.apps().len() {
+                ids.insert(i);
+            } else {
+                ids.extend(self.lib.members(i).iter().take(4).copied())
+            }
+        }
     }
     fn request(&mut self, feed: &mut Feed) {
         // Game discovery walks installed libraries. Only this filter needs it.
@@ -1011,6 +1375,22 @@ impl Grid {
         }
         changed
     }
+    /// Wait for the app list and the first page's icons; ends when the worker is done, when a
+    /// game takes the screen or when nothing came for 20 s.
+    fn fill_front(&mut self, feed: &mut Feed, prefs: &Options) {
+        while let Ok(msg) = feed.recv.recv_timeout(Duration::from_secs(20)) {
+            let indexed = matches!(msg, Delivery::Index(_));
+            if matches!(msg, Delivery::Paused | Delivery::Done) {
+                return;
+            }
+            self.apply(msg, prefs);
+            if indexed {
+                self.request_icons(feed, self.page_icons(1));
+                // Nothing more will be asked: the worker ends after this page.
+                feed.pages = mpsc::channel().0;
+            }
+        }
+    }
     fn request_icons(&mut self, feed: &mut Feed, wanted: HashSet<usize>) {
         if feed.wanted == wanted {
             return;
@@ -1023,8 +1403,8 @@ impl Grid {
         {
             self.front = self.page_icons(1);
         }
-        self.icons
-            .retain(|i, _| wanted.contains(i) || self.front.contains(i));
+        // What was read stays while Apps is open (closing trims to page one), so a letter taken
+        // back shows its icons at once.
         // Ask only for missing slots. A spread of folder thumbnails may
         // span many atlas pages, most of whose other apps aren't visible.
         let visible = self.icons_for_pages(self.page..self.page + 1);
@@ -1033,6 +1413,10 @@ impl Grid {
             .copied()
             .filter(|i| !self.icons.contains_key(i))
             .collect();
+        // Read ahead: here before this page is drawn.
+        let ready = store::take(&self.index, &pages, feed.px);
+        self.take_icons(ready);
+        pages.retain(|i| !self.icons.contains_key(i));
         pages.sort_unstable_by_key(|i| (!visible.contains(i), *i));
         feed.wanted = wanted;
         let _ = feed.pages.send(pages);
@@ -1040,7 +1424,8 @@ impl Grid {
 }
 fn workers(px: u32, prefs: &Options, existing: Option<Arc<Index>>) -> Result<Feed> {
     let (pages, demand) = mpsc::channel();
-    let feed = catalog::selected_icons(existing, px.clamp(16, 256), demand)?;
+    let px = px.clamp(16, 256);
+    let feed = catalog::selected_icons(existing, px, demand)?;
     let (send, recv) = mpsc::sync_channel(2);
     let folders: Vec<_> = value(prefs, "games_folders")
         .split('|')
@@ -1098,7 +1483,7 @@ fn workers(px: u32, prefs: &Options, existing: Option<Arc<Index>>) -> Result<Fee
                 }
             };
             if let Some(index) = index {
-                if send.send(Delivery::Index(index)).is_err() {
+                if send.send(Delivery::Index(index.clone())).is_err() {
                     return;
                 }
                 wake();
@@ -1106,7 +1491,10 @@ fn workers(px: u32, prefs: &Options, existing: Option<Arc<Index>>) -> Result<Fee
                     let Update::Icons(atlas) = msg else {
                         continue;
                     };
-                    if send.send(Delivery::Icons(atlas.icons)).is_err() {
+                    store::put(&index, &atlas.icons, px);
+                    if send.send(Delivery::Icons(atlas.icons)).is_err()
+                        || send.send(Delivery::Read(atlas.first, atlas.asked)).is_err()
+                    {
                         return;
                     }
                     wake()
@@ -1121,9 +1509,31 @@ fn workers(px: u32, prefs: &Options, existing: Option<Arc<Index>>) -> Result<Fee
         recv,
         pages,
         wanted: HashSet::new(),
+        px,
     })
 }
 impl Grid {
+    /// Build this app's tile again, and its folder's; false if neither was drawn yet.
+    fn redraw(&mut self, i: usize) -> bool {
+        let folder = self.lib.member.get(&i).copied();
+        let folder = folder.is_some_and(|f| self.tiles.remove(&f).is_some());
+        self.tiles.remove(&i).is_some() || folder
+    }
+    fn take_icons(&mut self, batch: Vec<Slice>) -> bool {
+        let mut update = false;
+        for (i, d, bgra) in batch {
+            self.icons.insert(
+                i,
+                Paint::Image {
+                    width: d,
+                    height: d,
+                    bgra,
+                },
+            );
+            update |= self.redraw(i);
+        }
+        update
+    }
     fn apply(&mut self, msg: Delivery, prefs: &Options) -> bool {
         match msg {
             Delivery::Paused => {
@@ -1135,20 +1545,15 @@ impl Grid {
                 self.set_index(index, prefs);
                 true
             }
-            Delivery::Icons(batch) => {
+            Delivery::Icons(batch) => self.take_icons(batch),
+            Delivery::Read(first, asked) => {
+                let band = self.band();
                 let mut update = false;
-                for (i, d, bgra) in batch {
-                    self.icons.insert(
-                        i,
-                        Paint::Image {
-                            width: d,
-                            height: d,
-                            bgra,
-                        },
-                    );
-                    update |= self.tiles.remove(&i).is_some();
-                    if let Some(parent) = self.lib.member.get(&i) {
-                        update |= self.tiles.remove(parent).is_some();
+                for i in (first..first + 16)
+                    .filter(|i| asked & (1 << (i - first)) != 0 && band.contains(i))
+                {
+                    if !self.icons.contains_key(&i) && self.bare.insert(i) {
+                        update |= self.redraw(i);
                     }
                 }
                 update
@@ -1174,15 +1579,42 @@ impl Grid {
 fn instant(m: Motion) -> Motion {
     Motion { instant: true, ..m }
 }
-fn clip(host: &Host) -> Result<()> {
-    let view = host.layer(VIEW)?;
-    view.SetClip(&view.Compositor()?.CreateInsetClip()?)?;
+fn clip(host: &Host, g: &Grid) -> Result<()> {
+    for id in [Some(VIEW), g.lib.opened.map(|_| FOLDER_VIEW)]
+        .into_iter()
+        .flatten()
+    {
+        let view = host.layer(id)?;
+        view.SetClip(&view.Compositor()?.CreateInsetClip()?)?;
+    }
     Ok(())
 }
 fn keys(host: &Host, g: &Grid) -> Result<Vec<usize>> {
-    let regions = g.regions();
+    let mut regions = g.regions();
+    for (id, _) in &mut regions {
+        *id = g.on(*id);
+    }
     host.regions(&regions)?;
     Ok(regions.into_iter().map(|(k, _)| k).collect())
+}
+
+/// A tile's event under its app's own number, whichever key set the tile wears.
+fn plain(e: Event) -> Event {
+    let k = |k: usize| k % SET;
+    match e {
+        Event::Hover(hit) => Event::Hover(hit.map(k)),
+        Event::Move(id) => Event::Move(k(id)),
+        Event::Focus(id) => Event::Focus(k(id)),
+        Event::Press(id) => Event::Press(k(id)),
+        Event::Activate(id) => Event::Activate(k(id)),
+        Event::Context(id) => Event::Context(k(id)),
+        Event::Middle(id) => Event::Middle(k(id)),
+        Event::Wheel(id, d) => Event::Wheel(k(id), d),
+        Event::HorizontalWheel(id, d) => Event::HorizontalWheel(k(id), d),
+        Event::Drag(id, x, y) => Event::Drag(k(id), x, y),
+        Event::Release(id) => Event::Release(k(id)),
+        other => other,
+    }
 }
 
 #[derive(Default)]
@@ -1330,6 +1762,68 @@ fn motions(opts: &Options) -> Result<[Motion; 3]> {
     }))
 }
 
+/// The room (the work area above the Dock) and display scale Apps is laid out for.
+type Screen = ([i32; 4], u32);
+fn screen() -> Result<Screen> {
+    let a = desktop::work_area()?;
+    let percent = preview::display().percent.max(50);
+    let floor = preview::screen_height() as i32 - (dock_height() * percent / 100) as i32;
+    let bottom = if preview::in_shell() {
+        a.bottom.min(floor)
+    } else {
+        a.bottom
+    };
+    Ok(([a.left, a.top, a.right, bottom], percent))
+}
+/// How high the Dock stands from the bottom of the screen (DIP); 0 for one at the side. Apps
+/// keeps clear of it: clear glass over the Dock showed it twice, straight and bent.
+fn dock_height() -> u32 {
+    let shared = glass_core::settings_dir().map(|d| d.join("glass-v2-settings.txt"));
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join(r"GlassV2\Dock"))
+        .and_then(|d| glass_core::Settings::open(&d, None).ok())
+        .and_then(|s| {
+            let shared = shared.as_deref().filter(|p| p.is_file());
+            glass_core::dock::Model::load(&s, shared).ok()
+        })
+        .map_or_else(
+            || dock_stands(Edge::Bottom, 48),
+            |m| dock_stands(m.edge, m.size),
+        )
+}
+/// shortcut: the plate (icon + 18) and its gap (8) as the Dock crate draws them, export them
+/// there if they ever change.
+fn dock_stands(edge: Edge, size: u32) -> u32 {
+    if edge == Edge::Bottom { size + 26 } else { 0 }
+}
+/// How far below the top of its room the plate stands. Over a bottom Dock the spare space lies
+/// on the Dock's side, where a magnified Dock reaches up into it.
+fn drop_in(spare: f32, dip: f32, dock: bool) -> f32 {
+    if dock {
+        (spare / 2.).min(8. * dip)
+    } else {
+        spare / 2.
+    }
+}
+fn layout(([left, top, right, bottom], percent): Screen) -> Result<Geometry> {
+    Geometry::fit(
+        (right - left) as u32 * 100 / percent,
+        (bottom - top) as u32 * 100 / percent,
+    )
+}
+fn theme(tone: u32, prefs: &Options) -> Theme {
+    let settings = bar::config::settings(prefs.clone());
+    Theme::new(tone, settings.wash, settings.frosted)
+}
+/// What lies behind the plate about to open at `at` (physical), as the picker's colour.
+fn ground(fixture: bool, at: [i32; 4], scale: f32) -> u32 {
+    if fixture {
+        0x182233
+    } else {
+        glass_ui::tone_at(at, scale).ground()
+    }
+}
+
 /// Seed the plate and tiles before the first frame, then show and take focus.
 fn show(host: &Host, grid: &Grid, m: Motion) -> Result<Option<glass_ui::MenuFocus>> {
     host.transition(PLATE, OPEN, false, m)?;
@@ -1366,70 +1860,100 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
     } else {
         Profile::live()?
     };
-    let prefs = profile.values.clone();
-    let [mut open, mut page, mut launch] = motions(&prefs)?;
-    let settings = bar::config::settings(prefs.clone());
-    let theme = Theme::new(
-        if fixture {
-            0x182233
-        } else {
-            preview::glass_tone()
-        },
-        settings.wash,
-        settings.frosted,
+    let (mut open, mut page, mut launch);
+    let first = screen()?;
+    let geo = layout(first)?;
+    let mut grid = Grid::new(
+        geo,
+        fixture,
+        theme(glass_ui::Tone::windows().ground(), &profile.values),
     );
-    let area = desktop::work_area()?;
-    let percent = preview::display().percent.max(50);
-    let width = (area.right - area.left) as u32;
-    let height = (area.bottom - area.top) as u32;
-    let geo = Geometry::fit(width * 100 / percent, height * 100 / percent)?;
-    let mut grid = Grid::new(geo, fixture, theme);
-    let start = |s: f32, index| {
+    let start = |geo: Geometry, s: f32, prefs: &Options, index| {
         if fixture {
             Ok(None)
         } else {
-            workers((geo.icon() as f32 * s).round() as u32, &prefs, index).map(Some)
+            workers((geo.icon() as f32 * s).round() as u32, prefs, index).map(Some)
         }
     };
-    let mut scale = percent as f32 / 100.;
-    if !fixture && let Some(front) = FRONT.lock().ok().and_then(|mut slot| slot.take()) {
+    let mut scale = first.1 as f32 / 100.;
+    if !fixture && let Some(front) = FRONT.lock().ok().and_then(|slot| slot.clone()) {
         front.restore(
             &mut grid,
             (geo.icon() as f32 * scale).round().clamp(16., 256.) as u32,
-            &prefs,
+            &profile.values,
         );
     }
-    let mut feed = start(scale, None)?;
+    let mut feed = start(geo, scale, &profile.values, None)?;
     let mut retried = false;
     let mut changes = (!fixture)
         .then(|| catalog::Changes::new(preview::wake()).ok())
         .flatten();
     let mut indexed_while_parked = false;
+    let mut away = crate::Away::new();
     'mount: loop {
+        // Kept ready for days: each mount takes the screen and settings as they are now.
+        if !fixture {
+            profile.reload();
+        }
+        [open, page, launch] = motions(&profile.values)?;
+        let mounted = screen()?;
+        let geo = layout(mounted)?;
+        let [left, top, right, bottom] = mounted.0;
+        let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+        // Where the plate goes, in pixels.
+        let at = {
+            let s = mounted.1 as f32 / 100.;
+            let [w, h] = [geo.width(), geo.height()].map(|v| v as f32 * s);
+            [
+                left + ((width as f32 - w) / 2.).round() as i32,
+                top + drop_in(
+                    height as f32 - h,
+                    s,
+                    preview::in_shell() && dock_height() > 0,
+                )
+                .round() as i32,
+                w.round() as i32,
+                h.round() as i32,
+            ]
+        };
+        // A pre-warm only mounts (never shown) and waits parked for the first real open.
+        let warm = watch.take_warm();
+        // Dark or light from what is behind, before the first frame.
+        let tone = if warm {
+            glass_ui::Tone::windows().ground()
+        } else {
+            ground(fixture, at, mounted.1 as f32 / 100.)
+        };
+        grid.retheme(theme(tone, &profile.values));
+        if grid.fit(geo) {
+            feed = start(
+                geo,
+                scale,
+                &profile.values,
+                grid.loaded.then(|| grid.index.clone()),
+            )?;
+            retried = false;
+        }
         if indexed_while_parked {
             grid.mark_seen(&mut profile)?;
             indexed_while_parked = false;
         }
+        let mut late = (!grid.ready()).then(|| Instant::now() + HOLD);
+        grid.held = late.is_some();
         let tree = grid.tree(&ui, true)?;
         let mut host = ui.host(Kind::Popup, &tree, 0, false)?;
         drop(tree);
-        let center = |available: u32, size: u32| {
-            ((available as f32 - size as f32 * host.scale()) / 2.).round() as i32
-        };
-        let origin = [
-            area.left + center(width, geo.width()),
-            area.top + center(height, geo.height()),
-        ];
-        host.place(origin, 32., 12)?;
-        host.exclude_capture()?;
+        host.place([at[0], at[1]], 32., 12)?;
         let alternate = if fixture {
             apps::Alternate::preview(host.hwnd())
         } else {
             None
         };
         let mut targets = keys(&host, &grid)?;
-        clip(&host)?;
+        clip(&host, &grid)?;
         let mut strip = Transform::new(host.layer(STRIP)?)?;
+        // The grid's strip while an open folder's pages instead.
+        let mut under: Option<Transform> = None;
         let mut input = Input::default();
         input.separate_space();
         let mut swipe = Swipe::default();
@@ -1459,13 +1983,14 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             return Ok(());
         }
         let mut drag: Option<(usize, Transform, [f32; 2])> = None;
-        // A pre-warm only mounts (never shown) and waits parked for the first real open.
-        let warm = watch.take_warm();
         let mut focus = if warm {
             None
         } else {
             show(&host, &grid, open)?
         };
+        if !fixture && focus.is_some() {
+            away.open(Some(host.hwnd().0 as isize));
+        }
         let mut dismiss = warm;
         loop {
             if watch.stopped() {
@@ -1474,15 +1999,20 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             if watch.requested()
                 || focus.as_ref().is_some_and(|f| f.lost())
                 || alternate.as_ref().is_some_and(apps::Alternate::pressed)
+                || away.pressed()
             {
                 dismiss = true
             }
             if dismiss {
+                away.open(None);
                 if focus.take().is_some() {
+                    // On its way out: what opens over it reads what lies behind both.
+                    host.out_of_reads(true);
                     let done = host.batched(|h| h.transition(PLATE, CLOSE, true, open))?;
                     crate::settle(&mut host, &mut input, done)?;
                 }
                 host.park();
+                host.out_of_reads(false);
                 dismiss = false;
                 settle = None;
                 nudge = None;
@@ -1491,13 +2021,13 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 hold = None;
                 if let Some(i) = grid.lifted.take() {
                     grid.tiles.remove(&i);
-                    host.tint_to(SHADOW + i, 0, 0., Curve::Out, instant(page))?;
+                    host.tint_to(grid.on(SHADOW + i), 0, 0., Curve::Out, instant(page))?;
                 }
                 paging = false;
                 caught = false;
                 wheel = Wheel::default();
                 if let Some(i) = tab.take().or(hot.take()) {
-                    host.icon_depth(2 * TILE + i, false, instant(page))?;
+                    host.icon_depth(grid.on(2 * TILE + i), false, instant(page))?;
                 }
                 if let Some((_, mut tile, origin)) = drag.take() {
                     tile.target(origin, [1.; 2], instant(page))?
@@ -1515,8 +2045,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     rx.wanted.clear();
                 }
                 host.set_tree(grid.tree(&ui, true)?)?;
-                clip(&host)?;
+                clip(&host, &grid)?;
                 strip = Transform::new(host.layer(STRIP)?)?;
+                under = None;
                 targets = keys(&host, &grid)?;
                 ui.trim_idle();
                 strip.target([0.; 2], [1.; 2], instant(page))?;
@@ -1530,7 +2061,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     if watch.stopped() {
                         return Ok(());
                     }
-                    if watch.requested() || alternate.as_ref().is_some_and(apps::Alternate::pressed)
+                    if (watch.requested() && !away.swallows())
+                        || alternate.as_ref().is_some_and(apps::Alternate::pressed)
                     {
                         crate::mark(1, 0);
                         if !fullscreen.active(&[])? && !glass_sys::notifications::sharing() {
@@ -1549,15 +2081,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         drop(host);
                         grid.tiles.clear();
                         // Save the first page before waiting, so a failed wake keeps its icons.
-                        if grid.loaded
-                            && let Ok(mut slot) = FRONT.lock()
-                        {
-                            *slot = Some(Front::capture(&grid));
-                            watch.release_on_expiry(|| {
-                                if let Ok(mut front) = FRONT.lock() {
-                                    *front = None;
-                                }
-                            });
+                        if grid.loaded {
+                            Front::capture(&grid).keep();
                         }
                         if !parked.wait(&ui, &watch)? {
                             return Ok(());
@@ -1572,18 +2097,31 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     grid.mark_seen(&mut profile)?;
                     indexed_while_parked = false;
                 }
+                if !fixture {
+                    profile.reload();
+                }
+                if screen()? != mounted {
+                    continue 'mount;
+                }
+                let tone = ground(fixture, at, scale);
+                let restyled = grid.retheme(theme(tone, &profile.values));
                 let generation = glass_sys::tint::generation();
-                if updated || generation != tint_generation {
+                late = (!grid.ready()).then(|| Instant::now() + HOLD);
+                let held = std::mem::replace(&mut grid.held, late.is_some()) != grid.held;
+                if updated || restyled || held || generation != tint_generation {
                     tint_generation = generation;
                     host.set_tree(grid.tree(&ui, true)?)?;
-                    clip(&host)?;
+                    clip(&host, &grid)?;
                     strip = Transform::new(host.layer(STRIP)?)?;
                     targets = keys(&host, &grid)?;
                 }
                 // Re-read reduce motion, power and game state on every open.
-                [open, page, launch] = motions(&prefs)?;
+                [open, page, launch] = motions(&profile.values)?;
                 check = Instant::now() + Duration::from_millis(500);
                 focus = show(&host, &grid, open)?;
+                if !fixture {
+                    away.open(Some(host.hwnd().0 as isize));
+                }
                 if let Some(rx) = &mut feed {
                     grid.request(rx);
                 }
@@ -1602,6 +2140,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             let mut rebuild = generation != tint_generation
                 || (populate.is_some_and(|due| now >= due) && grid.count() > 1);
             tint_generation = generation;
+            if rebuild {
+                grid.retheme(theme(grid.theme.tone, &profile.values));
+            }
             if populate.is_some_and(|due| now >= due) {
                 populate = None;
             }
@@ -1661,10 +2202,10 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                             _ => 0,
                         };
                         if let Some(old) = tab.or(hot.take()) {
-                            host.icon_depth(2 * TILE + old, false, page)?;
+                            host.icon_depth(grid.on(2 * TILE + old), false, page)?;
                         }
                         tab = Some(active[next]);
-                        host.icon_depth(2 * TILE + active[next], true, page)?;
+                        host.icon_depth(grid.on(2 * TILE + active[next]), true, page)?;
                     }
                     continue;
                 } else if key == 13 && tab.is_some() {
@@ -1674,7 +2215,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     event(key, &grid)
                 }
             } else {
-                input.poll(&mut host, &targets)?
+                input.poll(&mut host, &targets)?.map(plain)
             };
             let Some(focus) = &focus else {
                 dismiss = true;
@@ -1720,7 +2261,12 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             }
             if host.scale() != scale {
                 scale = host.scale();
-                feed = start(scale, grid.loaded.then(|| grid.index.clone()))?;
+                feed = start(
+                    geo,
+                    scale,
+                    &profile.values,
+                    grid.loaded.then(|| grid.index.clone()),
+                )?;
                 retried = false;
                 grid.tiles.clear();
                 grid.icons.clear();
@@ -1734,11 +2280,13 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 && grid.lib.rename.is_none()
                 && changes.as_mut().is_some_and(catalog::Changes::changed)
             {
-                feed = start(scale, None)?;
+                feed = start(geo, scale, &profile.values, None)?;
                 retried = false;
             }
             let mut disconnected = false;
+            // (not on a pass that rebuilds anyway: icons that came by then come in on the next one)
             if let Some(rx) = &mut feed
+                && !rebuild
                 && settle.is_none()
                 && pressed.is_none()
                 && swipe.due.is_none()
@@ -1749,7 +2297,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 // Keep the current page progressing even under continuous hover.
                 let budget = if e.is_some() { 1 } else { 6 };
                 for _ in 0..budget {
-                    let mut msg = match rx.recv.try_recv() {
+                    let msg = match rx.recv.try_recv() {
                         Ok(Delivery::Done) | Err(mpsc::TryRecvError::Disconnected) => {
                             disconnected = true;
                             break;
@@ -1757,9 +2305,6 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         Err(mpsc::TryRecvError::Empty) => break,
                         Ok(msg) => msg,
                     };
-                    if let Delivery::Icons(ref mut batch) = msg {
-                        batch.retain(|(i, _, _)| rx.wanted.contains(i));
-                    }
                     if let Delivery::Index(i) = &msg
                         && Arc::ptr_eq(i, &grid.index)
                     {
@@ -1771,7 +2316,12 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         continue;
                     }
                     let index = matches!(msg, Delivery::Index(_));
-                    rebuild |= grid.apply(msg, &profile.values);
+                    let late_icons =
+                        was_loaded && matches!(msg, Delivery::Icons(_) | Delivery::Read(..));
+                    let changed = grid.apply(msg, &profile.values);
+                    rebuild |= changed;
+                    // Icons that load behind the open grid fade in at their place.
+                    animate |= changed && late_icons;
                     if index {
                         // A request made during refresh used the previous index's slots.
                         rx.wanted.clear();
@@ -1779,13 +2329,20 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     }
                 }
             }
+            // The app list is here: the page comes in on the plate that opened a moment ago.
+            let landed = late.is_some_and(|at| now >= at || grid.ready());
+            if landed {
+                late = None;
+                grid.held = false;
+                rebuild = true;
+            }
             if disconnected {
                 if retried {
                     feed = None;
                     rebuild |= grid.apply(Delivery::Done, &profile.values);
                 } else {
                     retried = true;
-                    feed = start(scale, None)?;
+                    feed = start(geo, scale, &profile.values, None)?;
                 }
             }
             if swipe.due.is_some_and(|at| now >= at) && e.is_none() {
@@ -1801,10 +2358,10 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 let next = hit.and_then(|id| id.checked_sub(TILE));
                 if hot != next {
                     if let Some(old) = hot.take().or(tab.take()) {
-                        host.icon_depth(2 * TILE + old, false, page)?;
+                        host.icon_depth(grid.on(2 * TILE + old), false, page)?;
                     }
                     if let Some(i) = next {
-                        host.icon_depth(2 * TILE + i, true, page)?;
+                        host.icon_depth(grid.on(2 * TILE + i), true, page)?;
                     }
                     hot = next;
                 }
@@ -1829,9 +2386,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 }
                 if !caught && k >= TILE {
                     if let Some(old) = hot.take().or(tab.take()) {
-                        host.icon_depth(2 * TILE + old, false, page)?;
+                        host.icon_depth(grid.on(2 * TILE + old), false, page)?;
                     }
-                    host.press(TILE + k, true, 0.94, page)?;
+                    host.press(grid.on(TILE + k), true, 0.94, page)?;
                     down = Some(k);
                 }
                 if caught {
@@ -1858,7 +2415,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     hold = None;
                     e = Some(Event::Drag(BACK, dx, dy));
                     if let Some(k) = down.take() {
-                        host.press(TILE + k, false, 1., page)?;
+                        host.press(grid.on(TILE + k), false, 1., page)?;
                     }
                 }
             }
@@ -1873,11 +2430,11 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 pressed = None;
                 hold = None;
                 if let Some(k) = down.take() {
-                    host.press(TILE + k, false, 1., page)?;
+                    host.press(grid.on(TILE + k), false, 1., page)?;
                 }
                 if let Some(i) = grid.lifted.take() {
                     grid.tiles.remove(&i);
-                    host.tint_to(SHADOW + i, 0, 200., Curve::Out, page)?;
+                    host.tint_to(grid.on(SHADOW + i), 0, 200., Curve::Out, page)?;
                 }
                 caught = false;
             }
@@ -1902,6 +2459,13 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         rebuild = true;
                         animate = true
                     }
+                    Some(Event::Hover(h)) => {
+                        if grid.lib.menu.as_mut().is_some_and(|m| m.light(h)) {
+                            rebuild = true;
+                            animate = true
+                        }
+                        e = None
+                    }
                     _ => e = None,
                 }
             }
@@ -1910,10 +2474,10 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 && pressed.is_some()
             {
                 hold = None;
-                let p = host.layer(k)?.Offset()?;
+                let p = host.layer(grid.on(k))?.Offset()?;
                 grid.lifted = Some(k - TILE);
-                host.tint_to(SHADOW + k - TILE, LIFT, 100., Curve::Out, page)?;
-                let mut layer = host.anchored(k, [0.5; 2])?;
+                host.tint_to(grid.on(SHADOW + k - TILE), LIFT, 100., Curve::Out, page)?;
+                let mut layer = host.anchored(grid.on(k), [0.5; 2])?;
                 if !page.fade && !page.instant {
                     layer.target([p.X, p.Y - 4. * scale], [1.06; 2], page)?;
                 }
@@ -1926,9 +2490,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 && grid.lib.opened.is_none()
             {
                 if drag.is_none() {
-                    let layer = host.layer(k)?;
+                    let layer = host.layer(grid.on(k))?;
                     let p = layer.Offset()?;
-                    drag = Some((k, host.anchored(k, [0.5; 2])?, [p.X, p.Y]));
+                    drag = Some((k, host.anchored(grid.on(k), [0.5; 2])?, [p.X, p.Y]));
                 }
                 if let Some((_, m, [x, y])) = &mut drag {
                     let zoom = if page.instant || page.fade { 1. } else { 1.06 };
@@ -1964,7 +2528,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     rebuild = true;
                     animate = true
                 }
-                Some(Event::Activate(SEARCH)) if grid.lib.opened.is_some() => {
+                Some(Event::Activate(TITLE)) if grid.lib.opened.is_some() => {
                     let key = grid.lib.opened.unwrap_or(FOLDER);
                     grid.lib.rename = Some(grid.name(key).encode_utf16().collect());
                     rebuild = true;
@@ -2027,7 +2591,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         pivot = grid.enter(k - TILE);
                         filter = true
                     } else {
-                        let swell = host.batched(|h| h.swell(TILE + k, [1.18; 2], launch))?;
+                        let swell =
+                            host.batched(|h| h.swell(grid.on(TILE + k), [1.18; 2], launch))?;
                         pending = Some((k - TILE, swell));
                     }
                 }
@@ -2074,7 +2639,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             }
             if filter || to.is_some() {
                 if let Some(old) = tab.take().or(hot.take()) {
-                    host.icon_depth(2 * TILE + old, false, page)?;
+                    host.icon_depth(grid.on(2 * TILE + old), false, page)?;
                 }
                 swipe = Swipe::default();
             }
@@ -2143,17 +2708,44 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 if let Some(rx) = &mut feed {
                     grid.request(rx)
                 }
+                if filter && under.is_none() && grid.lib.opened.is_none() {
+                    // Another page was up: its tiles stand still at the strip's start first, so
+                    // they too leave where they are.
+                    if let Some((items, was, _)) =
+                        grid.before.as_mut().filter(|(_, page, base)| page != base)
+                    {
+                        let (items, was) = (std::mem::take(items), *was);
+                        let now = std::mem::replace(&mut grid.items, items);
+                        let at = std::mem::replace(&mut grid.page, was);
+                        let base = std::mem::replace(&mut grid.base, was);
+                        host.set_tree(grid.tree(&ui, true)?)?;
+                        strip.target([0.; 2], [1.; 2], instant(page))?;
+                        grid.before = Some((std::mem::replace(&mut grid.items, now), was, was));
+                        (grid.page, grid.base) = (at, base);
+                    }
+                    grid.part_ways();
+                }
                 let next = grid.tree(&ui, false)?;
                 if filter || animate {
                     host.animate_tree(next, page)?
                 } else {
                     host.set_tree(next)?;
                 }
-                clip(&host)?;
+                clip(&host, &grid)?;
+                if grid.lib.opened.is_some() != under.is_some() {
+                    strip = match under.take() {
+                        Some(grid) => grid,
+                        None => {
+                            let own = Transform::new(host.layer(grid.strip())?)?;
+                            under = Some(std::mem::replace(&mut strip, own));
+                            strip
+                        }
+                    };
+                }
                 targets = keys(&host, &grid)?;
                 if let Some(at) = pivot {
                     // The panel and its icons grow out of the tapped folder icon.
-                    for id in [15, VIEW] {
+                    for id in [FOLDER_PLATE, FOLDER_VIEW] {
                         let l = host.layer(id)?;
                         let (o, z, s) = (l.Offset()?, l.Size()?, host.scale());
                         let pivot = [
@@ -2162,14 +2754,14 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         ];
                         let mut layer = host.anchored(id, pivot)?;
                         if !page.instant && !page.fade {
-                            host.seed(id, 0.18, if id == VIEW { 1. } else { 0. })?
+                            host.seed(id, 0.18, if id == FOLDER_VIEW { 1. } else { 0. })?
                         }
                         layer.press(1., page)?;
                     }
-                    host.ease(15, "Opacity", 1., 150., Curve::Out, page)?;
+                    host.ease(FOLDER_PLATE, "Opacity", 1., 150., Curve::Out, page)?;
                     grid.stagger(&host, page)?
                 }
-                if !was_loaded && grid.loaded {
+                if landed || !was_loaded && grid.loaded && !grid.held {
                     grid.stagger(&host, open)?
                 }
                 if filter
@@ -2198,6 +2790,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     .min(hold.map_or(check, |(_, at)| at));
                 let mut wait = due
                     .min(populate.unwrap_or(due))
+                    .min(late.unwrap_or(due))
                     .saturating_duration_since(Instant::now());
                 if let Some(d) = settle.as_ref().filter(|_| pressed.is_none()) {
                     wait = wait.min(d.left())
@@ -2241,7 +2834,7 @@ pub fn frames(dir: &std::path::Path) -> Result<Vec<String>> {
         area.top + center(height, geo.height()),
     ];
     host.place(origin, 32., 12)?;
-    clip(&host)?;
+    clip(&host, &grid)?;
     let scale = host.scale();
     let mut strip = Transform::new(host.layer(STRIP)?)?;
     // WGC needs a shown window: show it clear, then start capturing.
@@ -2301,6 +2894,34 @@ pub fn frames(dir: &std::path::Path) -> Result<Vec<String>> {
     out.push(rec.report("apps close")?);
     host.park();
     Ok(out)
+}
+#[test]
+fn a_white_app_icon_is_lifted_off_a_light_plate() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let white: std::sync::Arc<[u8]> = (0..48 * 48usize)
+        .flat_map(|i| {
+            let inside = (12..36).contains(&(i % 48)) && (12..36).contains(&(i / 48));
+            [if inside { 255 } else { 0 }; 4]
+        })
+        .collect::<Vec<u8>>()
+        .into();
+    for (tone, lifted) in [(glass_ui::Tone::Light, true), (glass_ui::Tone::Dark, false)] {
+        let mut g = fixture(tone.ground())?;
+        g.icons.insert(
+            0,
+            Paint::Image {
+                width: 48,
+                height: 48,
+                bgra: white.clone(),
+            },
+        );
+        let node = g.icon(&ui, 0, 48, GLYPH)?;
+        let Paint::Image { bgra, .. } = node.paint() else {
+            panic!("a picture")
+        };
+        assert_eq!(bgra[..] != white[..], lifted, "{tone:?}");
+    }
+    Ok(())
 }
 // Proof contains only this process's synthetic labels, glyphs and background.
 fn fixture(tone: u32) -> Result<Grid> {
@@ -2363,7 +2984,7 @@ pub fn reopen() -> Result<()> {
             .transparent()
             .with_children(vec![(0, 0, g.tree(ui, true)?)])?;
         let host = ui.host(Kind::Popup, &root, percent, false)?;
-        clip(&host)?;
+        clip(&host, g)?;
         if host.visible() {
             return Err("fixture visibility".into());
         }
@@ -2524,7 +3145,7 @@ fn page_during_load(ui: &Ui, file: &mut std::fs::File, page: Motion) -> Result<(
         preview::display().percent,
         false,
     )?;
-    clip(&host)?;
+    clip(&host, &g)?;
     if host.visible() {
         return Err("fixture visibility".into());
     }
@@ -2572,7 +3193,7 @@ fn page_during_load(ui: &Ui, file: &mut std::fs::File, page: Motion) -> Result<(
         return Err("no decoded icons".into());
     }
     host.set_tree(g.tree(ui, false)?)?;
-    clip(&host)?;
+    clip(&host, &g)?;
     glass_ui::flush_frame()?;
     writeln!(
         file,
@@ -2600,7 +3221,7 @@ pub fn budget() -> Result<()> {
         .transparent()
         .with_children(vec![(0, 0, g.tree(&ui, true)?)])?;
     let mut host = ui.host(Kind::Popup, &root, preview::display().percent, false)?;
-    clip(&host)?;
+    clip(&host, &g)?;
     if host.visible() {
         return Err("fixture visibility".into());
     }
@@ -2620,7 +3241,7 @@ pub fn budget() -> Result<()> {
         .transparent()
         .with_children(vec![(0, 0, g.tree(&ui, false)?)])?;
     host.set_tree(band)?;
-    clip(&host)?;
+    clip(&host, &g)?;
     let mut strip = Transform::new(host.layer(STRIP)?)?;
     let dropped = diag::timing()?.1;
     g.page = 1;
@@ -2634,7 +3255,7 @@ pub fn budget() -> Result<()> {
         .transparent()
         .with_children(vec![(0, 0, g.tree(&ui, false)?)])?;
     host.set_tree(warm)?;
-    clip(&host)?;
+    clip(&host, &g)?;
     strip = Transform::new(host.layer(STRIP)?)?;
 
     writeln!(
@@ -2779,6 +3400,204 @@ mod tests {
         assert_eq!(visible, 1);
         Ok(())
     }
+    /// Opening a folder leaves every grid tile where it is (it used to throw them into the
+    /// corner and fade them back), and the folder's plate hides the icons under it.
+    #[test]
+    fn a_folder_opens_over_a_grid_that_stays_still() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut g = fixture(0)?;
+        (g.page, g.base) = (g.count() - 1, g.count() - 2);
+        g.page = g.items.iter().position(|&i| i == FOLDER).expect("a folder") / g.geo.capacity();
+        g.base = g.page.saturating_sub(1);
+        let shown = g.page_at(g.page).to_vec();
+        let at =
+            |tree: &Node| -> Vec<_> { shown.iter().map(|&i| tree.rect_of(TILE + i)).collect() };
+        let before = at(&g.tree(&ui, false)?);
+        assert!(before.iter().all(Option::is_some));
+        let icons = g.band();
+        g.enter(FOLDER).ok_or("folder")?;
+        for value in [0, 100] {
+            glass_sys::tint::force_liquid(Some(value));
+            g.theme = Theme::new(g.theme.tone, 0, false);
+            g.tiles.clear();
+            let tree = g.tree(&ui, false)?;
+            glass_sys::tint::force_liquid(None);
+            assert_eq!(at(&tree), before, "the grid moved");
+            fn plate(n: &Node) -> Option<u32> {
+                if n.key() == Some(FOLDER_PLATE)
+                    && let Paint::Rect { argb, .. } = n.paint()
+                {
+                    return Some(*argb);
+                }
+                n.children().iter().find_map(plate)
+            }
+            assert!(plate(&tree).is_some_and(|c| c >> 24 >= 0xf0), "see-through");
+        }
+        assert!(g.band().is_superset(&icons), "the grid keeps its icons");
+        g.leave();
+        assert_eq!(at(&g.tree(&ui, false)?), before, "closing keeps it too");
+        Ok(())
+    }
+    /// The first page comes in as soon as the apps are known: no icon holds it back.
+    #[test]
+    fn the_first_page_never_waits_for_its_icons() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut g = fixture(0)?;
+        assert!(g.ready(), "synthetic apps bring theirs");
+        (g.fixture, g.loaded) = (false, false);
+        assert!(!g.ready(), "the list is still read");
+        g.loaded = true;
+        assert!(g.ready(), "no icon is here yet");
+        let page = g.page_at(0).to_vec();
+        let tree = g.tree(&ui, true)?;
+        assert!(page.iter().all(|&i| tree.rect_of(TILE + i).is_some()));
+        // An icon that comes later replaces its placeholder under the same group: a crossfade.
+        let i = *page.iter().find(|i| **i < FOLDER).ok_or("an app")?;
+        assert!(tree.rect_of(4 * TILE + i).is_some() && tree.rect_of(3 * TILE + i).is_none());
+        g.icons.insert(i, Paint::Empty);
+        g.tiles.clear();
+        let tree = g.tree(&ui, true)?;
+        assert!(tree.rect_of(4 * TILE + i).is_none() && tree.rect_of(3 * TILE + i).is_some());
+        Ok(())
+    }
+    /// A letter brings apps of every page: with their icons read ahead, its first tree has them.
+    #[test]
+    fn a_letter_finds_the_icons_read_ahead() -> Result<()> {
+        let _one = crate::apps::ONE_STORE.lock();
+        // (a density no other test asks for)
+        let px = 17;
+        let ui = Ui::new_proof()?;
+        let mut g = fixture(0)?;
+        g.fixture = false;
+        let all: Vec<Slice> = (0..g.index.apps().len())
+            .map(|i| (i, px, vec![i as u8; (px * px * 4) as usize].into()))
+            .collect();
+        store::put(&g.index, &all, px);
+        let (_keep, recv) = mpsc::channel();
+        let (pages, demand) = mpsc::channel();
+        let mut feed = Feed {
+            games: None,
+            recv,
+            pages,
+            wanted: HashSet::new(),
+            px,
+        };
+        assert!(g.edit(u16::from(b's')));
+        g.filter();
+        g.request(&mut feed);
+        let shown: Vec<_> = g
+            .page_at(0)
+            .iter()
+            .copied()
+            .filter(|i| *i < FOLDER)
+            .collect();
+        let tree = g.tree(&ui, false)?;
+        assert!(shown.len() > 9);
+        assert!(shown.iter().all(|i| tree.rect_of(3 * TILE + i).is_some()));
+        assert!(demand.try_recv()?.is_empty(), "nothing is left to read");
+        let i = shown[3];
+        assert!(matches!(&g.icons[&i], Paint::Image { bgra, .. } if bgra[..] == all[i].2[..]));
+        // Another density is read from Windows.
+        assert!(store::take(&g.index, &shown, px + 1).is_empty());
+        Ok(())
+    }
+    /// A tile still waiting is clear, never a grey block; the sign is for an app without a picture.
+    #[test]
+    fn a_waiting_icon_is_no_grey_block() -> Result<()> {
+        fn inked(n: &Node, key: usize) -> Option<bool> {
+            if n.key() == Some(key) {
+                return Some(!matches!(n.paint(), Paint::Empty) || !n.children().is_empty());
+            }
+            n.children().iter().find_map(|c| inked(c, key))
+        }
+        let ui = Ui::new_proof()?;
+        let mut g = fixture(0)?;
+        g.fixture = false;
+        let i = *g.page_at(0).iter().find(|i| **i < FOLDER).ok_or("an app")?;
+        assert_eq!(inked(&g.tree(&ui, true)?, 4 * TILE + i), Some(false));
+        let (first, bit) = (i / 16 * 16, 1 << (i % 16));
+        // An answer that never asked for this app says nothing about it.
+        assert!(!g.apply(Delivery::Read(first, 0), &Options::new()));
+        assert!(g.apply(Delivery::Read(first, bit), &Options::new()));
+        assert_eq!(inked(&g.tree(&ui, true)?, 4 * TILE + i), Some(true));
+        assert!(!g.apply(Delivery::Read(first, bit), &Options::new()));
+        Ok(())
+    }
+    /// What the store costs and gives on this PC: counts and times only.
+    #[test]
+    #[ignore = "Real local app icons, reports counts and times only"]
+    fn local_read_ahead() -> Result<()> {
+        assert!(prepare()?, "a game or a full screen is up");
+        let start = Instant::now();
+        // A built GlassV2.exe does the reading.
+        let exe = std::env::var_os("GLASS_EXE").ok_or("GLASS_EXE")?;
+        read_ahead(exe.as_ref(), || true)?;
+        let read = start.elapsed();
+        let index = (FRONT
+            .lock()
+            .ok()
+            .and_then(|f| f.as_ref().map(|f| f.index.clone())))
+        .ok_or("front")?;
+        let first = screen()?;
+        let px = (layout(first)?.icon() as f32 * first.1 as f32 / 100.).round() as u32;
+        let ids: Vec<_> = (0..index.apps().len()).step_by(4).take(54).collect();
+        let start = Instant::now();
+        let got = store::take(&index, &ids, px);
+        eprintln!(
+            "apps={} px={px} read_ahead_ms={} asked={} ready={} take_us={}",
+            index.apps().len(),
+            read.as_millis(),
+            ids.len(),
+            got.len(),
+            start.elapsed().as_micros()
+        );
+        assert_eq!(got.len(), ids.len(), "an icon was lost on the way");
+        Ok(())
+    }
+    /// Everything on a tile belongs to its app: a part without a key goes to another tile when
+    /// the list changes (names stood under other icons for a frame, then flew over them).
+    #[test]
+    fn every_part_of_a_tile_is_keyed_by_its_app() -> Result<()> {
+        fn loose(n: &Node) -> usize {
+            usize::from(n.key().is_none()) + n.children().iter().map(loose).sum::<usize>()
+        }
+        fn strip(n: &Node) -> Option<&Node> {
+            if n.key() == Some(STRIP) {
+                return Some(n);
+            }
+            n.children().iter().find_map(strip)
+        }
+        let ui = Ui::new_proof()?;
+        let mut g = fixture(0)?;
+        g.lib.dots = g.items.iter().copied().filter(|&i| i < FOLDER).collect();
+        for fixture in [true, false] {
+            (g.fixture, g.loaded) = (fixture, true);
+            g.tiles.clear();
+            let tree = g.tree(&ui, false)?;
+            assert_eq!(strip(&tree).map(loose), Some(0));
+        }
+        g.query = "no such app".encode_utf16().collect();
+        g.filter();
+        let tree = g.tree(&ui, false)?;
+        assert_eq!(strip(&tree).map(loose), Some(0));
+        Ok(())
+    }
+    /// The plate ends above a bottom Dock, with the rows it has without one.
+    #[test]
+    fn the_plate_keeps_clear_of_the_dock() -> Result<()> {
+        assert_eq!(dock_stands(Edge::Left, 48), 0);
+        assert_eq!(drop_in(80., 2., true), 16.);
+        assert_eq!(drop_in(12., 2., true), 6.);
+        assert_eq!(drop_in(80., 2., false), 40.);
+        let (bar, screen) = (32, 900);
+        for size in [36, 48, 72] {
+            let floor = screen - dock_stands(Edge::Bottom, size);
+            let geo = Geometry::fit(1440, floor - bar)?;
+            assert!(bar + (floor - bar - geo.height()) / 2 + geo.height() <= floor - 8);
+            assert_eq!(geo.rows, if size == 72 { 4 } else { 5 });
+        }
+        Ok(())
+    }
     #[test]
     fn band_is_bounded_and_changes_on_paging() -> Result<()> {
         let mut g = fixture(0)?;
@@ -2892,6 +3711,7 @@ mod tests {
             recv,
             pages,
             wanted: HashSet::new(),
+            px: 0,
         };
         let mut indexed = false;
         grid.warm_front(&mut feed, &Options::new(), &mut indexed);
@@ -2930,6 +3750,104 @@ mod tests {
         let mut changed = fixture(0)?;
         Front::capture(&g).restore(&mut changed, 3, &Options::new());
         assert!(!changed.icons.contains_key(&i));
+        Ok(())
+    }
+    /// The page of another opening is kept whole: also when the catalog let its list go, when a
+    /// window that left early has fewer icons, and after it was used once.
+    #[test]
+    fn the_first_page_is_ready_from_the_start() -> Result<()> {
+        let prefs = Options::new();
+        let source = fixture(0)?;
+        let icon = |i| (i, 2, Arc::from(vec![9; 16]));
+        let (tx, recv) = mpsc::channel();
+        let (pages, demand) = mpsc::channel();
+        let mut feed = Feed {
+            games: None,
+            recv,
+            pages,
+            wanted: HashSet::new(),
+            px: 0,
+        };
+        let index = source.index.clone();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(Delivery::Index(index));
+            // One icon a time, and an end only once nothing more can be asked.
+            for page in demand {
+                for i in page {
+                    let _ = tx.send(Delivery::Icons(vec![icon(i)]));
+                }
+            }
+            let _ = tx.send(Delivery::Done);
+        });
+        let mut grid = Grid::new(source.geo, false, Theme::new(0, 0, false));
+        grid.fill_front(&mut feed, &prefs);
+        worker.join().map_err(|_| "worker")?;
+        let front = grid.page_icons(1);
+        assert!(!front.is_empty() && front.iter().all(|i| grid.icons.contains_key(i)));
+        let old = FRONT.lock().ok().and_then(|mut slot| slot.take());
+        Front::capture(&grid).keep();
+        grid.icons.clear();
+        Front::capture(&grid).keep();
+        drop((grid, source));
+        for _ in 0..2 {
+            let kept = FRONT.lock().ok().and_then(|slot| slot.clone());
+            let mut next = Grid::new(Geometry::fit(1280, 744)?, false, Theme::new(0, 0, false));
+            assert!(!next.ready());
+            kept.ok_or("nothing kept")?.restore(&mut next, 2, &prefs);
+            assert!(next.ready() && front.iter().all(|i| next.icons.contains_key(i)));
+        }
+        if let Ok(mut slot) = FRONT.lock() {
+            *slot = old;
+        }
+        Ok(())
+    }
+    /// A filter: nobody's way crosses another tile, and one that may not glide is another tile
+    /// for the window (it fades out here and in there).
+    #[test]
+    fn tiles_never_cross_while_searching() -> Result<()> {
+        let geo = Geometry::fit(1280, 744)?;
+        let on = |old: &[usize], new: &[usize]| {
+            let mut v: Vec<_> = glides(geo, old, new).into_iter().collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(on(&[0, 1, 2, 3], &[0, 1, 2, 3]), [0, 1, 2, 3]);
+        // One leaves: the rest closes up side by side, the one that wraps does not fly across.
+        let row: Vec<_> = (0..12).collect();
+        let left: Vec<_> = (1..12).collect();
+        assert_eq!(on(&row, &left), [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]);
+        // Two that change places would meet.
+        assert!(on(&[0, 1], &[1, 0]).len() <= 1);
+        // Over one that stands still, or one that arrives there: no.
+        assert_eq!(on(&[0, 1, 2], &[2, 1]), [1]);
+        assert_eq!(on(&[0, 1, 2], &[2, 9]), [] as [usize; 0]);
+        assert_eq!(on(&[0, 1, 2], &[2]), [2]);
+
+        let ui = Ui::new_proof()?;
+        let mut g = fixture(0)?;
+        let was = g.tree(&ui, false)?;
+        let old = g.page_at(0).to_vec();
+        for c in "studio".encode_utf16() {
+            assert!(g.edit(c));
+        }
+        g.part_ways();
+        let new = g.page_at(0).to_vec();
+        let glide = glides(g.geo, &old, &new);
+        let tree = g.tree(&ui, false)?;
+        assert!(new.iter().any(|i| !old.contains(i)));
+        for &i in &new {
+            assert!(tree.rect_of(g.on(TILE + i)).is_some());
+            assert_eq!(
+                was.rect_of(g.on(TILE + i)).is_some(),
+                glide.contains(&i),
+                "kept in the window: {i}"
+            );
+        }
+        // Its events still name the app.
+        let i = *new.iter().find(|i| !glide.contains(i)).ok_or("one")?;
+        assert_ne!(g.on(TILE + i), TILE + i);
+        assert_eq!(plain(Event::Press(g.on(TILE + i))), Event::Press(TILE + i));
+        assert_eq!(plain(Event::Hover(Some(BACK))), Event::Hover(Some(BACK)));
         Ok(())
     }
     #[test]
@@ -2977,4 +3895,38 @@ mod tests {
         assert!(g.icons.contains_key(&22));
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "hidden renders: GLASS_LENS_PICTURES=<folder>"]
+fn lens_pictures() -> Result<()> {
+    use glass_sys::tint;
+    let ui = Ui::new_proof()?;
+    let saved = glass_ui::diagnostics::lens_pictures(&ui, "apps", |bright| {
+        tint::draw_as(Some(tint::Surface::Apps));
+        let mut g = fixture(if bright { 0xd6e5fd } else { 0x142034 })?;
+        populate_sample(&mut g, 2., 1)?;
+        g.tree(&ui, true)
+    })?;
+    tint::draw_as(None);
+    saved.iter().for_each(|name| println!("{name}"));
+    Ok(())
+}
+
+#[test]
+fn a_kept_apps_grid_follows_the_screen_and_the_glass_colour() -> Result<()> {
+    let theme = |wash| Theme::new(0x182233, wash, false);
+    let geo = Geometry::fit(1280, 720)?;
+    let mut grid = Grid::new(geo, true, theme(0));
+    let cached = Node::leaf(1, 1, Paint::Empty)?;
+    grid.tiles.insert(0, cached.clone());
+    assert!(!grid.fit(geo) && !grid.retheme(theme(0)));
+    assert_eq!(grid.tiles.len(), 1, "nothing changed, nothing dropped");
+    assert!(grid.retheme(theme(0xdc1e3c)));
+    assert!(grid.tiles.is_empty() && grid.theme.wash == 0xdc1e3c);
+    grid.tiles.insert(0, cached);
+    let small = Geometry::fit(800, 600)?;
+    assert!(grid.fit(small));
+    assert!(grid.tiles.is_empty() && grid.geo.width() == small.width());
+    Ok(())
 }

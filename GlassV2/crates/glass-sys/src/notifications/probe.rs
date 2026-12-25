@@ -14,7 +14,7 @@ type Step = unsafe extern "system" fn(*mut c_void) -> i32;
 type Column = unsafe extern "system" fn(*mut c_void, i32) -> i64;
 type Proc = unsafe extern "system" fn() -> isize;
 /// One open read-only statement on `wpndatabase.db`.
-pub(super) struct Probe {
+pub(crate) struct Probe {
     db: *mut c_void,
     st: *mut c_void,
     step: Step,
@@ -24,7 +24,7 @@ pub(super) struct Probe {
     close: Step,
 }
 impl Probe {
-    pub(super) fn open() -> Option<Self> {
+    pub(crate) fn open() -> Option<Self> {
         let file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join(r"Microsoft\Windows\Notifications\wpndatabase.db");
         let uri = format!("file:{}?mode=ro\0", file.to_str()?.replace('\\', "/"));
@@ -73,7 +73,7 @@ impl Probe {
         }
     }
     /// Newest toast number and toast count as one value, or None if the file can't be read.
-    pub(super) fn latest(&mut self) -> Option<i64> {
+    pub(crate) fn latest(&mut self) -> Option<i64> {
         // SAFETY: the statement is live until Drop; reset keeps it reusable.
         unsafe {
             let row = (self.step)(self.st) == 100; // SQLITE_ROW

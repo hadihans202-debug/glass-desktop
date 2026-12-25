@@ -177,6 +177,16 @@ fn parse(xml: &str) -> Result<Vec<Button>> {
     result.sort_by_key(|b| b.input.is_none());
     Ok(result)
 }
+/// Whether the toast says it needs an answer: a call, an alarm or a reminder.
+fn urgent_scenario(xml: &str) -> Result<bool> {
+    let root = document(xml)?
+        .SelectSingleNode(h!("/toast"))?
+        .cast::<XmlElement>()?;
+    let scenario = root.GetAttribute(h!("scenario"))?.to_string_lossy();
+    Ok(["incomingCall", "alarm", "reminder"]
+        .iter()
+        .any(|s| scenario.eq_ignore_ascii_case(s)))
+}
 /// Use a toast's own launch arguments only on an explicit click. No text or arguments on disk.
 fn target(xml: &str) -> Result<Button> {
     let root = document(xml)?
@@ -229,11 +239,14 @@ fn link(app: &str, args: &str) -> bool {
         && ((scheme.eq_ignore_ascii_case("https") && rest.starts_with("//"))
             || chat_scheme(app).is_some_and(|v| v.eq_ignore_ascii_case(scheme)))
 }
-pub(super) fn read(id: Id, app: &str) -> Vec<Button> {
+/// The toast's buttons, and whether it is a call, alarm or reminder.
+pub(super) fn read(id: Id, app: &str) -> (Vec<Button>, bool) {
     let handler = std::cell::OnceCell::new();
-    let mut buttons = payload(id, app)
-        .and_then(|s| parse(&s).ok())
-        .unwrap_or_default();
+    let xml = payload(id, app);
+    let urgent = xml
+        .as_deref()
+        .is_some_and(|s| urgent_scenario(s).unwrap_or(false));
+    let mut buttons = xml.and_then(|s| parse(&s).ok()).unwrap_or_default();
     buttons.retain(|b| {
         supported(app, b, || {
             *handler.get_or_init(|| registered(app).is_some())
@@ -249,7 +262,7 @@ pub(super) fn read(id: Id, app: &str) -> Vec<Button> {
         );
         // Preserve the existing overflow affordance for additional actions.
     }
-    buttons
+    (buttons, urgent)
 }
 impl Button {
     pub fn opens_chat(&self) -> bool {
@@ -399,12 +412,24 @@ fn installed_chat_actions() -> Result<()> {
                             && supported(&item.app, &b, || registered(&item.app).is_some()),
                     );
                 }
-                let actions = read(item.id, &item.app);
+                let actions = read(item.id, &item.app).0;
                 counts[3] += usize::from(actions.iter().any(|b| b.input.is_some()));
                 counts[4] += usize::from(actions.iter().any(Button::opens_chat));
             }
         }
         println!("{kind} seen/matched/targets/inline/in-app {counts:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_call_alarm_or_reminder_scenario_is_urgent() -> Result<()> {
+    let _worker = crate::status::Worker::new()?;
+    for name in ["incomingCall", "alarm", "reminder", "IncomingCall"] {
+        assert!(urgent_scenario(&format!(r#"<toast scenario="{name}"/>"#))?);
+    }
+    assert!(!urgent_scenario("<toast/>")?);
+    assert!(!urgent_scenario(r#"<toast scenario="urgent"/>"#)?);
+    assert!(!urgent_scenario(r#"<toast launch="alarm"/>"#)?);
     Ok(())
 }

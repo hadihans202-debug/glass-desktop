@@ -16,8 +16,10 @@ use windows::{
                 TH32CS_SNAPPROCESS,
             },
             Performance::{
-                PDH_HCOUNTER, PDH_HQUERY, PDH_RAW_COUNTER_ITEM_W, PdhAddEnglishCounterW,
-                PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterArrayW, PdhOpenQueryW,
+                PDH_CSTATUS_NEW_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER,
+                PDH_HQUERY, PDH_RAW_COUNTER_ITEM_W, PdhAddEnglishCounterW, PdhCloseQuery,
+                PdhCollectQueryData, PdhGetFormattedCounterValue, PdhGetRawCounterArrayW,
+                PdhOpenQueryW,
             },
             Power::{CallNtPowerInformation, SYSTEM_BATTERY_STATE, SystemBatteryState},
             ProcessStatus::{
@@ -46,14 +48,17 @@ use windows::{
 pub struct Windows {
     pdh: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
     no_counter: bool,
+    /// Windows' energy meter for the processor package.
+    meter: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
+    no_meter: bool,
     adapters: Option<(Instant, Option<String>, HashSet<String>)>,
 }
 // SAFETY: PDH handles are not tied to the creating thread; one sampler thread owns this at a time.
 unsafe impl Send for Windows {}
 impl Drop for Windows {
     fn drop(&mut self) {
-        if let Some((q, _)) = self.pdh.take() {
-            // SAFETY: the query this struct opened, closed once.
+        for (q, _) in self.pdh.take().into_iter().chain(self.meter.take()) {
+            // SAFETY: a query this struct opened, closed once.
             unsafe { PdhCloseQuery(q) };
         }
     }
@@ -245,6 +250,21 @@ pub(super) fn parse_report(xml: &str) -> Option<Report> {
     })
 }
 
+/// A query with this one counter; None when Windows does not have it.
+fn open_counter(path: PCWSTR) -> Option<(PDH_HQUERY, PDH_HCOUNTER)> {
+    let (mut q, mut c) = (PDH_HQUERY::default(), PDH_HCOUNTER::default());
+    // SAFETY: a static path and local out handles; a half-opened query is closed.
+    unsafe {
+        if PdhOpenQueryW(None, 0, &mut q) == 0 && PdhAddEnglishCounterW(q, path, 0, &mut c) == 0 {
+            return Some((q, c));
+        }
+        if !q.is_invalid() {
+            PdhCloseQuery(q);
+        }
+    }
+    None
+}
+
 impl Os for Windows {
     fn battery(&mut self) -> Option<Battery> {
         let p = glass_sys::status::power().ok()?;
@@ -272,11 +292,36 @@ impl Os for Windows {
             rate_mw: (ok && rate != i32::MIN).then_some(rate),
             remaining_mwh: ok.then_some(s.RemainingCapacity),
             full_mwh: (ok && s.MaxCapacity > 0).then_some(s.MaxCapacity),
+            chip_mw: None,
         })
     }
 
     fn cpu_temp(&mut self) -> Option<u8> {
         glass_sys::status::cpu_temperature().ok().flatten()
+    }
+
+    fn chip_mw(&mut self) -> Option<u32> {
+        if self.no_meter {
+            return None;
+        }
+        if self.meter.is_none() {
+            self.meter = open_counter(w!(r"\Energy Meter(RAPL_Package0_PKG)\Power"));
+            self.no_meter = self.meter.is_none();
+        }
+        let (q, c) = self.meter?;
+        let mut v = PDH_FMT_COUNTERVALUE::default();
+        // SAFETY: our open query and its counter; the value is a local of the format asked for.
+        let mw = unsafe {
+            if PdhCollectQueryData(q) != 0
+                || PdhGetFormattedCounterValue(c, PDH_FMT_DOUBLE, None, &mut v) != 0
+                || v.CStatus > PDH_CSTATUS_NEW_DATA
+            {
+                return None;
+            }
+            v.Anonymous.doubleValue
+        };
+        // A driver that lists the meter but does not fill it says 0.
+        (1. ..1e6).contains(&mw).then_some(mw as u32)
     }
 
     fn memory(&mut self) -> Option<Memory> {
@@ -343,27 +388,9 @@ impl Os for Windows {
             return None;
         }
         if self.pdh.is_none() {
-            let (mut q, mut c) = (PDH_HQUERY::default(), PDH_HCOUNTER::default());
-            // SAFETY: local out handles; a half-opened query is closed.
-            let ok = unsafe {
-                PdhOpenQueryW(None, 0, &mut q) == 0
-                    && PdhAddEnglishCounterW(
-                        q,
-                        w!(r"\GPU Process Memory(*)\Dedicated Usage"),
-                        0,
-                        &mut c,
-                    ) == 0
-            };
-            if !ok {
-                if !q.is_invalid() {
-                    // SAFETY: the query opened just above.
-                    unsafe { PdhCloseQuery(q) };
-                }
-                // shortcut: not retried; a counter that appears later (new driver) is seen after a restart.
-                self.no_counter = true;
-                return None;
-            }
-            self.pdh = Some((q, c));
+            self.pdh = open_counter(w!(r"\GPU Process Memory(*)\Dedicated Usage"));
+            // shortcut: not retried; a counter that appears later (new driver) is seen after a restart.
+            self.no_counter = self.pdh.is_none();
         }
         let (q, c) = self.pdh?;
         let mut items = Vec::new();

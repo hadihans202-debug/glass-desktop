@@ -23,7 +23,7 @@ macro_rules! rules {
 Tone: short, plain, friendly English a non-expert understands; no jargon, no markdown, no emoji, no exclamation marks. \
 Never invent apps, files, paths, numbers, names or links that are not in the facts; copy targets exactly as they appear. \
 Reply with ONE JSON object and nothing else: {\"say\":\"...\",\"items\":[{\"title\":\"...\",\"why\":\"...\",\"do\":\"...\",\"target\":\"...\",\"value\":0}]}. \
-title: under 60 characters and starts with a verb. why: one sentence under 140 characters naming the fact behind it. \
+title: under 60 characters and starts with a verb. why: one sentence under 140 characters naming the fact behind it in everyday words, never a field name such as can_close. \
 do: one of the allowed actions, or \"none\" for advice the owner follows by hand (then leave target empty). \
 Nothing happens until the owner taps it, so never say that you did something. Use an empty items list when nothing is worth doing."
     };

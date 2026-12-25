@@ -132,7 +132,10 @@ impl Picker {
                     NAMES[k],
                     11.,
                     pw - 20,
-                    if light() { BLUE } else { widgets::COLORS[k] },
+                    glass_sys::tint::hue(
+                        if light() { BLUE } else { widgets::COLORS[k] },
+                        ink(WHITE),
+                    ),
                 )?
                 .keyed(id + 4),
             )];
@@ -193,11 +196,15 @@ impl Picker {
                 }
             }
             let fill = if k == 11 {
-                0x50000000 | (d.snapshot.tint.unwrap_or(widgets::COLORS[k]) & 0xffffff)
+                0x50000000
+                    | (d.snapshot
+                        .tint
+                        .unwrap_or_else(|| glass_sys::tint::hue(widgets::COLORS[k], 0xff8e8e93))
+                        & 0xffffff)
             } else if light() {
-                0xbeffffff
+                thin(0xbeffffff)
             } else {
-                0x82121927
+                thin(0x82121927)
             };
             let image = rect(pw, h, fill, 12.)?.keyed(id).with_children(face)?;
             let high = h + if large { 64 } else { 24 };
@@ -224,11 +231,11 @@ impl Picker {
             y += high + 12;
         }
         if y == 0 {
-            shelves.push((
-                4,
-                16,
-                text(ui, "No matching widgets", 15., 310, MUTED)?.keyed(13),
-            ))
+            let icon = ui.symbol('\u{e721}', 28., ink(MUTED))?;
+            let line = text(ui, "No matching widgets", 15., 310, MUTED)?;
+            let middle = |n: &Node| (W - 36).saturating_sub(n.size().0) / 2;
+            shelves.push((middle(&icon), 40, icon.keyed(14)));
+            shelves.push((middle(&line), 84, line.keyed(13)));
         }
         header.push((
             18,
@@ -245,6 +252,7 @@ impl Picker {
 pub struct Gallery<'a> {
     focus: Option<glass_ui::MenuFocus>,
     pub s: Surface<'a>,
+    tone: Tone,
     picker: Picker,
     feed: Option<widget_data::Feed>,
     data: Data,
@@ -275,9 +283,10 @@ impl<'a> Gallery<'a> {
                 ..Default::default()
             }
         };
+        let tone = look(origin(W), (W, height));
+        wear(tone);
         let (tree, keys) = picker.tree(ui, &data, a, height, false)?;
         let mut host = ui.host(Kind::Popup, &tree, 0, false)?;
-        host.exclude_capture()?;
         host.place(origin(W), 22., 0)?;
         let mut input = Input::default();
         input.separate_space();
@@ -288,6 +297,7 @@ impl<'a> Gallery<'a> {
         Ok(Self {
             focus,
             s: Surface { input, host, keys },
+            tone,
             picker,
             feed: (!data.sample)
                 .then(|| widget_data::start_selected(preview::wake(), &widgets::KEYS)),
@@ -309,10 +319,14 @@ impl<'a> Gallery<'a> {
         o: &Options,
         event: Option<Event>,
     ) -> Result<bool> {
-        if self.focus.as_ref().is_some_and(|f| f.lost()) || self.wait().is_zero() {
+        if self.focus.as_ref().is_some_and(|f| f.lost()) {
             return Ok(false);
         }
         let mut dirty = false;
+        // Edit mode ends by itself after 30 s (V1); the gallery stays.
+        if self.until.is_some() && self.wait().is_zero() {
+            (b.edit, b.dirty, self.until, dirty) = (false, true, None, true);
+        }
         match event {
             Some(Event::Close) => return Ok(false),
             Some(Event::Character(c)) => {
@@ -327,12 +341,9 @@ impl<'a> Gallery<'a> {
                 dirty = true;
             }
             Some(Event::Activate(2)) => {
-                if b.edit {
-                    return Ok(false);
-                }
-                b.edit = true;
+                b.edit = !b.edit;
                 b.dirty = true;
-                self.until = Some(Instant::now() + Duration::from_secs(30));
+                self.until = b.edit.then(|| Instant::now() + Duration::from_secs(30));
                 dirty = true;
             }
             Some(Event::Activate(id @ 3..=5)) => {
@@ -373,6 +384,7 @@ impl<'a> Gallery<'a> {
             dirty = true
         }
         if dirty {
+            wear(self.tone);
             let (tree, keys) = self.picker.tree(ui, &self.data, a, self.height, b.edit)?;
             self.s.host.animate_tree(tree, o.motion("widgets"))?;
             preview_eq(&self.s.host, &self.data, o)?;
@@ -406,15 +418,9 @@ pub fn exercise<'a>(ui: &'a Ui, b: &mut Board<'a>, a: &cue::Agenda, o: &Options)
     }
     b.event(count, Event::Activate(40), a);
     b.tick(ui, o, a, false)?;
-    if b.hosts.len() != count || g.update(ui, b, a, o, Some(Event::Activate(2)))? {
+    if b.hosts.len() != count || !g.update(ui, b, a, o, Some(Event::Activate(2)))? || b.edit {
         return Err("gallery remove".into());
     }
-    g.until = Some(Instant::now());
-    if g.update(ui, b, a, o, None)? {
-        return Err("edit timeout".into());
-    }
-    b.edit = false;
-    b.dirty = true;
     b.tick(ui, o, a, false)?;
     for e in [
         Event::Drag(1, 96, 48),
@@ -480,4 +486,23 @@ fn filters() {
         .collect::<Vec<_>>(),
         [2, 10]
     )
+}
+
+#[test]
+fn done_ends_editing_and_keeps_the_gallery() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let o = Options::default();
+    let a = cue::Agenda::default();
+    let mut b = Board::new(false, &o)?;
+    let mut g = Gallery::create(&ui, &b, &a, &o, false)?;
+    assert!(g.update(&ui, &mut b, &a, &o, Some(Event::Activate(2)))? && b.edit);
+    g.until = Some(Instant::now());
+    assert!(g.update(&ui, &mut b, &a, &o, None)? && !b.edit, "30 s");
+    assert!(g.until.is_none());
+    assert!(g.update(&ui, &mut b, &a, &o, Some(Event::Activate(2)))? && b.edit);
+    assert!(
+        g.update(&ui, &mut b, &a, &o, Some(Event::Activate(2)))? && !b.edit,
+        "Done"
+    );
+    Ok(())
 }

@@ -304,7 +304,9 @@ impl Pending {
                 return Err(E_ACCESSDENIED.into());
             }
             // Electron/Chrome helpers outlive the main process: end them too (V1 L99).
-            let helpers = tree(self.app.pid, &processes(), started);
+            let helpers = helpers(&self.app.path, self.app.pid, &processes(), started, |pid| {
+                crate::desktop::process_file(pid).ok()
+            });
             TerminateProcess(process.0, 1)?;
             for pid in helpers {
                 if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
@@ -348,6 +350,30 @@ fn started(pid: u32) -> Option<u64> {
         GetProcessTimes(h.0, a, b, c, d).ok()?;
     }
     Some(u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
+}
+/// The descendants that are the chosen app's own: the same program, or the web view it runs.
+/// Anything else it started (a browser opened from a link) is left alone, with its children.
+fn helpers(
+    app: &str,
+    root: u32,
+    all: &[(u32, u32)],
+    started: impl Fn(u32) -> Option<u64>,
+    path: impl Fn(u32) -> Option<String>,
+) -> Vec<u32> {
+    let own: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|&(pid, _)| {
+            path(pid).is_some_and(|p| {
+                p.eq_ignore_ascii_case(app)
+                    || p.rsplit('\\')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("msedgewebview2.exe"))
+            })
+        })
+        .collect();
+    // A foreign child is out of the list, so nothing under it is reached either.
+    tree(root, &own, started)
 }
 /// `root`'s children and their children. A recycled parent id is not followed: a child
 /// never started before its parent.
@@ -397,6 +423,34 @@ mod tests {
         assert!(tree(99, &all, born).is_empty());
         assert!(!processes().is_empty());
         assert!(started(std::process::id()).is_some());
+    }
+    #[test]
+    fn end_task_spares_other_programs_the_app_started() {
+        // Chat 10: its own helper 11 and web view 12, a browser 13 from a link (with its
+        // child 14 and a web view 15 of its own), and 16 whose path can't be read.
+        let all = [
+            (11, 10),
+            (12, 10),
+            (13, 10),
+            (14, 13),
+            (15, 13),
+            (16, 10),
+            (17, 11),
+        ];
+        let path = |pid| {
+            Some(
+                match pid {
+                    11 | 17 => r"d:\apps\CHAT.exe",
+                    12 | 15 => r"C:\Edge\msedgewebview2.exe",
+                    13 => r"D:\Apps\Browser.exe",
+                    14 => r"D:\Apps\Chat.exe",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        };
+        let got = helpers(r"D:\Apps\Chat.exe", 10, &all, |_| Some(1), path);
+        assert_eq!(got, [11, 12, 17]);
     }
     #[test]
     fn rejects_missing_system_self_and_shell() {

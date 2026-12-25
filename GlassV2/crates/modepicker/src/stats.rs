@@ -3,8 +3,10 @@
 //! `Sampler::snapshot()`, which copies the last result under a short lock. Missing or stale
 //! readings are `None` ("unavailable"), never zero.
 
+mod health;
 mod win;
 pub(crate) use glass_sys::app_names::app_look;
+pub use health::day_text;
 pub use win::Windows;
 
 use std::{
@@ -32,6 +34,8 @@ pub struct Battery {
     pub remaining_mwh: Option<u32>,
     /// Full-charge capacity now (wears down over the years).
     pub full_mwh: Option<u32>,
+    /// What the processor package draws (mW), read only while the battery rests on the charger.
+    pub chip_mw: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,6 +145,10 @@ pub struct Stats {
     pub report: Option<Timed<Report>>,
     pub cpu_temp_c: Option<Timed<u8>>,
     pub memory: Option<Timed<Memory>>,
+    /// What "why is it slow" may say, judged over time by the sampler.
+    pub weak_charger: bool,
+    pub cpu_hot: bool,
+    pub memory_full: bool,
     /// Only sampled while wanted (`Sampler::want_apps`).
     pub apps: Option<Timed<Arc<Apps>>>,
     /// CPU temperature over the last 10 minutes, one reading per 10 s at most, oldest first.
@@ -150,6 +158,8 @@ pub struct Stats {
     pub summary: Option<Timed<Summary>>,
     /// Learned drain per mode, watts (V1 battery-stats.txt).
     pub watts: BTreeMap<i32, f64>,
+    /// (Unix day, health percent), one a week, oldest first (`health_history`).
+    pub health: Arc<Vec<(u32, u8)>>,
 }
 
 /// V1 Measured(): a measurement is used for 5 minutes.
@@ -206,6 +216,8 @@ pub struct Proc {
 pub trait Os: Send + 'static {
     fn battery(&mut self) -> Option<Battery>;
     fn cpu_temp(&mut self) -> Option<u8>;
+    /// mW of the processor package since the last call; the first call only starts the meter.
+    fn chip_mw(&mut self) -> Option<u32>;
     fn memory(&mut self) -> Option<Memory>;
     fn processes(&mut self) -> Option<Vec<Proc>>;
     /// pid -> dedicated bytes on the discrete GPU.
@@ -575,6 +587,7 @@ struct Run<O: Os> {
     os: O,
     cpus: usize,
     learned: Learned,
+    health: health::Health,
     last: Stats,
     prev_ac: Option<bool>,
     prev_pct: Option<u8>,
@@ -587,6 +600,10 @@ struct Run<O: Os> {
     /// The open run came from the file: what happened while the app was closed is unknown.
     resumed: bool,
     temps: VecDeque<(Instant, u8)>,
+    ticked: Option<Instant>,
+    /// Since when the charger has been too weak, and the CPU very hot.
+    weak_since: Option<Instant>,
+    hot_since: Option<Instant>,
     baseline: Option<(Instant, HashMap<String, Duration>)>,
     names: HashMap<String, (Option<PathBuf>, String)>,
     report_at: Instant,
@@ -595,6 +612,7 @@ struct Run<O: Os> {
 
 impl<O: Os> Run<O> {
     fn new(os: O, store: Option<PathBuf>, now: Instant, first_report: Duration) -> Self {
+        let health = health::Health::open(store.as_deref());
         let runs_path = store.as_ref().map(|s| s.with_file_name("battery-runs.txt"));
         let saved = runs_path.as_deref().map(read_saved);
         let readable = !matches!(saved, Some(None));
@@ -606,7 +624,11 @@ impl<O: Os> Run<O> {
                 path: store,
                 watts: None,
             },
-            last: Stats::default(),
+            last: Stats {
+                health: Arc::new(health.percents()),
+                ..Stats::default()
+            },
+            health,
             prev_ac: None,
             prev_pct: None,
             start: None,
@@ -616,6 +638,9 @@ impl<O: Os> Run<O> {
             runs_saved: SystemTime::UNIX_EPOCH,
             runs_retry: None,
             temps: VecDeque::new(),
+            ticked: None,
+            weak_since: None,
+            hot_since: None,
             baseline: None,
             names: HashMap::new(),
             report_at: now + first_report,
@@ -623,9 +648,45 @@ impl<O: Os> Run<O> {
         }
     }
 
+    /// "Why is it slow": each cause has to last, or clear by a margin, so the line does not flicker.
+    fn slow_causes(&mut self, now: Instant, b: Option<Battery>, temp: Option<u8>) {
+        // A long gap is sleep: what was true before it does not count.
+        if self
+            .ticked
+            .replace(now)
+            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(30))
+        {
+            (self.weak_since, self.hot_since) = (None, None);
+            (self.last.cpu_hot, self.last.memory_full) = (false, false);
+        }
+        fn lasted(since: &mut Option<Instant>, on: bool, now: Instant, secs: u64) -> bool {
+            if !on {
+                *since = None;
+                return false;
+            }
+            now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(secs)
+        }
+        let draining =
+            b.is_some_and(|b| b.ac == Some(true) && b.rate_mw.is_some_and(|r| r < -1000));
+        self.last.weak_charger = lasted(&mut self.weak_since, draining, now, 10);
+        let hot = crate::extras::hot_at(crate::extras::CPU_LIMIT);
+        let need = if self.last.cpu_hot { hot - 4 } else { hot };
+        let is_hot = temp.is_some_and(|t| t >= need);
+        // Once said, it stays until the temperature clears the lower value.
+        self.last.cpu_hot =
+            lasted(&mut self.hot_since, is_hot, now, 20) || (self.last.cpu_hot && is_hot);
+        let need = if self.last.memory_full { 87 } else { 90 };
+        self.last.memory_full = self.last.memory.is_some_and(|m| m.value.load_pct >= need);
+    }
+
     /// One sample. Returns true when only an app baseline was taken (sample again soon).
     fn tick(&mut self, now: Instant, wall: SystemTime, mode: i32, want_apps: bool) -> bool {
-        let b = self.os.battery();
+        let mut b = self.os.battery();
+        if let Some(b) = b.as_mut().filter(|b| b.ac == Some(true))
+            && crate::ui::battery_flow(*b).is_none()
+        {
+            b.chip_mw = self.os.chip_mw();
+        }
         self.last.battery = b.map(|value| Timed { value, at: now });
         self.battery_history(b.unwrap_or_default(), wall, now, mode);
         let temp = self.os.cpu_temp();
@@ -647,6 +708,7 @@ impl<O: Os> Run<O> {
         }
         self.last.temps = Arc::new(self.temps.iter().map(|t| t.1).collect());
         self.last.memory = self.os.memory().map(|value| Timed { value, at: now });
+        self.slow_causes(now, b, temp);
         let mut baseline_only = false;
         if !want_apps {
             self.baseline = None;
@@ -702,6 +764,11 @@ impl<O: Os> Run<O> {
                 }
             }
         }
+        if let (Some(r), Some(full)) = (self.last.report, b.and_then(|b| b.full_mwh))
+            && self.health.add(wall, full, r.value.design_mwh)
+        {
+            self.last.health = Arc::new(self.health.percents());
+        }
         self.last.watts = self.learned.load().cloned().unwrap_or_default();
         baseline_only
     }
@@ -750,6 +817,12 @@ impl<O: Os> Run<O> {
             return;
         };
         let resumed = std::mem::take(&mut self.resumed);
+        // -1: G-Helper not read yet, so the open run's mode still holds.
+        let open = self.runs.last().filter(|r| r.end.is_none());
+        let mode = match open.and_then(|r| r.points.last()) {
+            Some(p) if mode < 0 => p.mode,
+            _ => mode,
+        };
         let now = BatteryPoint {
             when: wall,
             percent,
@@ -832,6 +905,8 @@ struct Control {
     stop: bool,
     mode: i32,
     apps_until: Option<Instant>,
+    /// A panel or popup is on screen.
+    watched: bool,
 }
 struct Shared {
     stats: Mutex<Stats>,
@@ -842,11 +917,28 @@ struct Shared {
 /// Background sampler. Dropping it stops the thread (without waiting for a slow read).
 pub struct Sampler {
     shared: Arc<Shared>,
-    live: Duration,
+    interval: Duration,
+    /// Wakes the thread when the screen comes back.
+    _screen: glass_sys::screen::Watch,
 }
 
 /// V1 Measure(): CPU needs two readings a moment apart.
 const APP_BASELINE: Duration = Duration::from_millis(1500);
+const UNSEEN: Duration = Duration::from_secs(20);
+/// How long the sampler sleeps.
+fn wait_for(soon: bool, screen_off: bool, watched: bool, interval: Duration) -> Duration {
+    if soon {
+        APP_BASELINE.min(interval)
+    } else if screen_off {
+        // Nobody sees the numbers; 30 s or more would break the hot-CPU and weak-charger alerts.
+        interval.max(UNSEEN)
+    } else if watched {
+        interval
+    } else {
+        // Only the tray tip and the alerts read it: a fifth as often (10 s for the app's 2 s).
+        interval * 5
+    }
+}
 /// V1 rescanned a page after 30 s; keep sampling apps a while after the last request.
 const APPS_WANTED: Duration = Duration::from_secs(60);
 
@@ -859,6 +951,7 @@ impl Sampler {
                 stop: false,
                 mode: -1,
                 apps_until: None,
+                watched: false,
             }),
             wake: Condvar::new(),
         });
@@ -879,29 +972,52 @@ impl Sampler {
                 if c.stop {
                     return;
                 }
-                let wait = if soon {
-                    APP_BASELINE.min(interval)
-                } else {
-                    interval
-                };
+                let wait = wait_for(soon, glass_sys::screen::off(), c.watched, interval);
                 let _ = s.wake.wait_timeout(c, wait);
             }
         });
+        let s = shared.clone();
         Self {
             shared,
-            live: interval * 3,
+            interval,
+            _screen: glass_sys::screen::subscribe(move || s.wake.notify_all()),
         }
     }
 
     /// The last sample, with stale readings dropped. Cheap: a clone under a short lock.
     pub fn snapshot(&self) -> Stats {
         let s = lock(&self.shared.stats).clone();
-        s.fresh(Instant::now(), self.live)
+        // A reading is stale after three waits, so this follows the interval.
+        s.fresh(
+            Instant::now(),
+            wait_for(false, glass_sys::screen::off(), false, self.interval) * 3,
+        )
+    }
+
+    /// The last readings whatever their age, for the first frame of an opening panel: the next
+    /// `snapshot` (at most 2 s later) drops one that stays stale.
+    pub fn last(&self) -> Stats {
+        lock(&self.shared.stats)
+            .clone()
+            .fresh(Instant::now(), Duration::MAX)
     }
 
     /// The active mode (V1 GHelper.ActiveMode), used to label battery points and learned drain.
     pub fn set_mode(&self, mode: i32) {
         lock(&self.shared.control).mode = mode;
+    }
+
+    /// A panel or popup is on screen: sample at the full rate, starting now.
+    pub fn watch(&self, watched: bool) {
+        let mut c = lock(&self.shared.control);
+        if std::mem::replace(&mut c.watched, watched) != watched && watched {
+            self.shared.wake.notify_all();
+        }
+    }
+
+    /// Sample now: the PC woke or the power source changed.
+    pub fn poke(&self) {
+        self.shared.wake.notify_all();
     }
 
     /// A page listing apps (or Optimise) is open: sample apps for the next minute, starting now.
@@ -927,7 +1043,7 @@ mod tests {
     use std::sync::mpsc;
 
     #[derive(Default)]
-    struct Fake {
+    pub(super) struct Fake {
         battery: Option<Battery>,
         temp: Option<u8>,
         memory: Option<Memory>,
@@ -946,6 +1062,9 @@ mod tests {
         }
         fn cpu_temp(&mut self) -> Option<u8> {
             self.temp
+        }
+        fn chip_mw(&mut self) -> Option<u32> {
+            Some(14_000)
         }
         fn memory(&mut self) -> Option<Memory> {
             self.memory
@@ -980,6 +1099,53 @@ mod tests {
     }
 
     #[test]
+    fn slow_causes_need_time_and_do_not_flicker() {
+        let weak = |rate_mw| {
+            Some(Battery {
+                ac: Some(true),
+                rate_mw: Some(rate_mw),
+                ..Battery::default()
+            })
+        };
+        let memory = |load_pct| {
+            Some(Memory {
+                load_pct,
+                avail_bytes: 0,
+                total_bytes: 1,
+            })
+        };
+        let t = Instant::now();
+        let mut run = Run::new(Fake::default(), None, t, Duration::ZERO);
+        let at = |run: &mut Run<Fake>, s: u64| {
+            run.tick(t + Duration::from_secs(s), SystemTime::now(), 0, false);
+            (
+                run.last.weak_charger,
+                run.last.cpu_hot,
+                run.last.memory_full,
+            )
+        };
+        run.os.battery = weak(-5000);
+        run.os.temp = Some(92);
+        run.os.memory = memory(90);
+        assert_eq!(at(&mut run, 0), (false, false, true));
+        assert_eq!(at(&mut run, 8), (false, false, true));
+        assert_eq!(at(&mut run, 10), (true, false, true), "10 s of draining");
+        assert_eq!(at(&mut run, 20), (true, true, true), "20 s hot");
+        run.os.battery = weak(-500);
+        run.os.temp = Some(88);
+        run.os.memory = memory(87);
+        assert_eq!(at(&mut run, 22), (false, true, true), "a small dip stays");
+        run.os.temp = Some(87);
+        run.os.memory = memory(86);
+        assert_eq!(at(&mut run, 24), (false, false, false));
+        run.os.battery = weak(-5000);
+        run.os.temp = Some(95);
+        assert_eq!(at(&mut run, 26), (false, false, false));
+        assert_eq!(at(&mut run, 600), (false, false, false), "a sleep restarts");
+        assert_eq!(at(&mut run, 610), (true, false, false));
+    }
+
+    #[test]
     fn unavailable_is_not_zero() {
         let t = Instant::now();
         let mut run = Run::new(Fake::default(), None, t, Duration::ZERO);
@@ -1011,6 +1177,9 @@ mod tests {
             (Some(0), None, None)
         );
         assert_eq!(s.memory.expect("memory").value.load_pct, 0);
+        // An opening panel shows the last reading, however old (`last`).
+        let old = run.last.clone().fresh(t + APPS_MAX_AGE * 9, Duration::MAX);
+        assert!(old.battery.is_some() && old.memory.is_some());
         assert!(s.cpu_temp_c.is_none() && s.time_left_minutes(0, 12.).is_none());
     }
 
@@ -1165,6 +1334,39 @@ mod tests {
             run.last.time_left_minutes(2, 12.).is_none(),
             "no time left on AC"
         );
+    }
+
+    /// The health log is fed by the sampler's own tick, on the charger and off it, once a week.
+    #[test]
+    fn the_sampler_logs_battery_health_once_a_week() {
+        let dir = std::env::temp_dir().join(format!("mp-health-tick-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Some(dir.join("battery-stats.txt"));
+        let t = Instant::now();
+        let battery = Battery {
+            percent: Some(80),
+            ac: Some(true),
+            full_mwh: Some(72_000),
+            ..Battery::default()
+        };
+        let fake = Fake {
+            battery: Some(battery),
+            report: Some(Report {
+                design_mwh: 90_000,
+                cycles: None,
+            }),
+            ..Fake::default()
+        };
+        let mut run = Run::new(fake, store.clone(), t, Duration::ZERO);
+        for day in [20_000u64, 20_001, 20_007] {
+            let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(day * 86_400);
+            run.tick(t, wall, 2, false);
+        }
+        let logged = [(20_000, 80), (20_007, 80)];
+        assert_eq!(*run.last.health, logged);
+        let again = Run::new(Fake::default(), store, t, Duration::ZERO);
+        assert_eq!(*again.last.health, logged, "shown at once after a restart");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1389,7 +1591,10 @@ mod tests {
         );
         println!(
             "cpu temp {:?} memory {:?}",
-            w.cpu_temp(),
+            (w.cpu_temp(), w.chip_mw(), {
+                thread::sleep(Duration::from_secs(1));
+                w.chip_mw()
+            }),
             w.memory().map(|m| m.load_pct)
         );
         let procs = w.processes().expect("processes");
@@ -1406,4 +1611,48 @@ mod tests {
         println!("gpu pids {:?}", w.gpu_bytes().map(|g| g.len()));
         println!("report {:?}", w.battery_report());
     }
+
+    #[test]
+    fn the_sampler_slows_only_with_the_screen_off() {
+        let two = Duration::from_secs(2);
+        assert_eq!(wait_for(false, false, true, two), two);
+        assert_eq!(wait_for(true, false, true, two), APP_BASELINE);
+        assert_eq!(wait_for(false, true, true, two), Duration::from_secs(20));
+    }
+}
+
+#[test]
+fn sampling_rests_while_nothing_is_on_screen() {
+    let two = Duration::from_secs(2);
+    assert_eq!(wait_for(false, false, true, two), two);
+    assert_eq!(wait_for(false, false, false, two), Duration::from_secs(10));
+    assert_eq!(wait_for(false, true, false, two), UNSEEN);
+    assert_eq!(wait_for(true, false, false, two), APP_BASELINE);
+}
+
+/// The sampler starts before G-Helper was read (mode -1): the log keeps the run's mode.
+#[test]
+fn an_unread_mode_is_not_logged_as_a_change() {
+    let mut run = Run::new(
+        tests::Fake::default(),
+        None,
+        Instant::now(),
+        Duration::from_secs(9999),
+    );
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let steps = [(-1, 80), (2, 80), (-1, 80), (-1, 79), (2, 79), (0, 79)];
+    for (i, (mode, pct)) in steps.into_iter().enumerate() {
+        let b = Battery {
+            percent: Some(pct),
+            ac: Some(false),
+            ..Battery::default()
+        };
+        run.track_run(&b, t0 + Duration::from_secs(i as u64), mode, Instant::now());
+    }
+    let logged: Vec<_> = run.runs[0]
+        .points
+        .iter()
+        .map(|p| (p.mode, p.percent))
+        .collect();
+    assert_eq!(logged, [(-1, 80), (2, 80), (2, 79), (0, 79)]);
 }

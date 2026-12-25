@@ -92,9 +92,12 @@ impl Gpu {
                 ..Default::default()
             };
             let (mut swap, mut dev, mut ctx) = (None, None, None);
+            // The low-power adapter, as glass-ui asks: a wallpaper must not wake the big one.
+            let adapter: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory6>()?
+                .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)?;
             D3D11CreateDeviceAndSwapChain(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&[D3D_FEATURE_LEVEL_11_0]),

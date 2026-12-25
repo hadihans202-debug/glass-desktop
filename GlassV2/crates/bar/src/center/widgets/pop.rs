@@ -6,10 +6,11 @@ pub(super) const FIELD_W: u32 = 308;
 pub(super) const FIELD_H: u32 = 132;
 pub(super) const MENU_W: u32 = 196;
 pub(super) const MENU_ROWS: [&str; 4] = ["Open", "Show in folder", "Copy path", "Move to Trash"];
-pub(super) const EDIT: [&str; 6] = [
+pub(super) const EDIT: [&str; 7] = [
     "Small",
     "Medium",
     "Large",
+    "Widget Options",
     "Edit All Widgets…",
     "Glass Settings…",
     "Remove Widget",
@@ -93,6 +94,8 @@ pub(super) enum Pop {
         size: usize,
         hover: Option<usize>,
     },
+    /// Nothing to see: it holds the keyboard for a widget on its back (`flip`), for Escape.
+    Keys,
     /// A file's menu; `hover` is the row under the pointer.
     File { path: String, hover: Option<usize> },
 }
@@ -101,6 +104,7 @@ pub(super) struct Popup<'a> {
     pub focus: glass_ui::MenuFocus,
     pub surface: Surface<'a>,
     pub kind: Pop,
+    tone: Tone,
     /// The tree no longer shows `kind`.
     pub stale: bool,
 }
@@ -161,7 +165,7 @@ pub(super) fn field_tree(ui: &Ui, draft: &str, failed: bool, city: Option<usize>
         (
             14,
             82,
-            rect(FIELD_W - 28 - 64, 38, 0x27ffffff, 16.)?
+            rect(FIELD_W - 28 - 64, 38, thin(0x27ffffff), 16.)?
                 .keyed(18)
                 .with_children(vec![(
                     11,
@@ -200,7 +204,7 @@ pub(super) fn menu_tree(
         parts.push((
             6,
             6 + 32 * i as u32,
-            rect(MENU_W - 12, 32, 0x30ffffff, 10.)?.keyed(80),
+            rect(MENU_W - 12, 32, thin(0x30ffffff), 10.)?.keyed(80),
         ));
     }
     for (i, name) in rows.iter().enumerate() {
@@ -218,7 +222,7 @@ pub(super) fn menu_tree(
             y,
             rect(MENU_W - 12, 32, 0, 0.)?
                 .keyed(ROW + i)
-                .accessible(name, glass_ui::Role::Button),
+                .accessible(name, glass_ui::Role::MenuItem),
         ));
     }
     Ok(glass(MENU_W, height(rows.len()), 1)?.with_children(parts)?)
@@ -249,6 +253,7 @@ pub(super) fn tree(ui: &Ui, kind: &Pop) -> Result<Node> {
             menu_tree(ui, &rows, *hover, Some(rows.len() - EDIT.len() + *size))
         }
         Pop::File { hover, .. } => menu_tree(ui, &MENU_ROWS, *hover, None),
+        Pop::Keys => Ok(Node::leaf(1, 1, Paint::Empty)?.keyed(1).transparent()),
     }
 }
 pub(super) fn keys(kind: &Pop) -> Vec<usize> {
@@ -258,13 +263,18 @@ pub(super) fn keys(kind: &Pop) -> Vec<usize> {
             (ROW..ROW + EDIT.len() + links(*kind).len() + extra.len()).collect()
         }
         Pop::File { .. } => (ROW..ROW + MENU_ROWS.len()).collect(),
+        Pop::Keys => vec![],
     }
 }
 impl<'a> Popup<'a> {
     pub fn open(ui: &'a Ui, kind: Pop, origin: [i32; 2], motion: Motion) -> Result<Self> {
-        let tree = tree(ui, &kind)?;
-        let mut host = ui.host(Kind::Popup, &tree, 0, false)?;
-        host.exclude_capture()?;
+        let mut node = tree(ui, &kind)?;
+        let tone = look(origin, node.size());
+        if tone != worn() {
+            wear(tone);
+            node = tree(ui, &kind)?;
+        }
+        let mut host = ui.host(Kind::Popup, &node, 0, false)?;
         host.place(origin, 22., 0)?;
         host.seed(1, 0.96, 0.)?;
         let focus = host.show_menu()?;
@@ -276,18 +286,20 @@ impl<'a> Popup<'a> {
             focus,
             surface: Surface { host, input, keys },
             kind,
+            tone,
             stale: false,
         })
     }
     /// Show the current `kind` (typed text, hovered row) in place.
     pub fn refresh(&mut self, ui: &Ui, motion: Motion) -> Result<()> {
         self.stale = false;
+        wear(self.tone);
         let tree = tree(ui, &self.kind)?;
         match self.kind {
             Pop::Reminder { .. } | Pop::City { .. } => {
                 self.surface.host.set_tree(tree)?;
             }
-            Pop::Widget { .. } | Pop::File { .. } => {
+            Pop::Widget { .. } | Pop::File { .. } | Pop::Keys => {
                 self.surface.host.animate_tree(tree, motion)?;
             }
         }

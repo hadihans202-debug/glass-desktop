@@ -3,6 +3,8 @@
 //! target it was shown); it never sends a command. The snapshot text is scrubbed before it is kept.
 use super::ai::{Gemini, Net, Source, clean_text};
 use super::{DOT, Hog, Machine, RunMode, plan::power_name, scrub, sys};
+use crate::extras::os::Gate;
+use crate::helper::{Action, win};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -276,8 +278,9 @@ fn startups(out: &mut String, sn: &mut Snapshot) {
 }
 
 /// Reads the PC (about 10-25 s, read-only). Call off the UI thread. The top apps come from `m`;
-/// `has_window` says whether an app has a window: only yes/no is sent, never its title.
-pub fn collect(m: &Machine, has_window: impl Fn(&Hog) -> bool) -> Snapshot {
+/// `has_window` says whether an app has a window: only yes/no is sent. `titles` are the open
+/// windows' titles, masked out of everything else (an event message can name a document).
+pub fn collect(m: &Machine, has_window: impl Fn(&Hog) -> bool, titles: &[::ai::Title]) -> Snapshot {
     let mut sn = Snapshot::default();
     scrub::learn_this_pc();
     let jobs: Vec<_> = [EVENTS_SCRIPT, MACHINE_SCRIPT, DRIVER_SCRIPT, BATTERY_SCRIPT]
@@ -433,8 +436,14 @@ pub fn collect(m: &Machine, has_window: impl Fn(&Hog) -> bool) -> Snapshot {
         sn.summary
             .push(("Note".into(), "Windows did not answer in time".into()));
     }
-    sn.text = scrub::clean(&o);
+    sn.text = sendable(&o, titles);
     sn
+}
+
+/// What leaves the PC: open windows' titles are masked first, while the text still spells them
+/// as Windows does, then names, folders and secrets.
+fn sendable(raw: &str, titles: &[::ai::Title]) -> String {
+    scrub::clean(&::ai::gate::clean(raw, titles))
 }
 
 // ---- Asking ----
@@ -451,35 +460,59 @@ const SCHEMA: &str = "{\"type\":\"OBJECT\",\"properties\":{\"summary\":{\"type\"
 \"problem\":{\"type\":\"STRING\"},\"why\":{\"type\":\"STRING\"},\"fix_id\":{\"type\":\"STRING\",\"nullable\":true},\"target\":{\"type\":\"STRING\",\"nullable\":true},\"advice\":{\"type\":\"STRING\"},\
 \"sources\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"STRING\"}}},\"required\":[\"problem\",\"why\",\"advice\"]}}},\"required\":[\"findings\"]}";
 
-/// Gemini with web search (about 20 s), else once more without it. The note says what happened;
-/// None = nothing usable. Blocks: call off the UI thread.
-pub fn ask<T: Net>(ai: &mut Gemini<T>, sn: &Snapshot) -> (Option<CheckResult>, Option<String>) {
-    if let Some(p) = ai.unavailable() {
-        return (None, Some(format!("AI unavailable ({p})")));
-    }
-    let mut answer = Err(super::ai::Problem::SearchRefused);
-    if !ai.search_paused() {
-        answer = ai.ask_search(PROMPT, &sn.text, 3000, 20_000);
-    }
-    let searched = answer.is_ok();
-    if !searched {
-        answer = ai
-            .ask(Some(PROMPT), &sn.text, Some(SCHEMA), 3000, false, 25_000)
-            .map(|t| (t, Vec::new()));
-    }
-    let (text, sources) = match answer {
-        Ok(a) => a,
-        Err(p) => return (None, Some(format!("AI unavailable ({p})"))),
+/// Gemini with web search (about 20 s), else the shared AI layer's providers (about 25 s,
+/// no web search). The note says what happened; None = nothing usable. Blocks: call off the UI
+/// thread.
+pub fn ask<T: Net, N: ::ai::Net, G: std::ops::DerefMut<Target = ::ai::Ai<N>>>(
+    ai: &mut Gemini<T>,
+    cloud: impl FnOnce() -> Option<G>,
+    sn: &Snapshot,
+) -> (Option<CheckResult>, Option<String>) {
+    let search = match ai.unavailable() {
+        Some(p) => Err(p),
+        None if ai.search_paused() => Err(super::ai::Problem::SearchRefused),
+        None => ai.ask_search(PROMPT, &sn.text, 3000, 20_000),
+    };
+    let (text, sources, note) = match search {
+        Ok((text, sources)) => (text, sources, None),
+        Err(gemini) => {
+            // Locked only here: a working search must not hold up the other AI features.
+            let Some(mut held) = cloud() else {
+                return (None, Some("The check failed".into()));
+            };
+            // The same masks as Gemini's request; the layer adds its own on top.
+            let user = scrub::clean(&sn.text);
+            let answer = held.ask(&::ai::Request {
+                task: ::ai::Task::Plan,
+                system: PROMPT,
+                user: &user,
+                schema: Some(SCHEMA),
+                max_tokens: 3000,
+                timeout: Duration::from_secs(25),
+            });
+            match answer {
+                Ok(a) => {
+                    let note = format!("Answered by {}{DOT}no web search", a.provider);
+                    (a.text, Vec::new(), Some(note))
+                }
+                Err(e) => {
+                    // Nobody else to ask: Gemini's own reason says more than "no key".
+                    let p = if e == ::ai::Error::NoProvider {
+                        gemini
+                    } else {
+                        super::plan::problem(&e)
+                    };
+                    return (None, Some(format!("AI unavailable ({p})")));
+                }
+            }
+        }
     };
     let Some(mut r) = parse(&text, sn) else {
         return (None, Some("AI unavailable (no usable answer)".into()));
     };
-    r.searched = searched;
+    r.searched = note.is_none();
     r.sources = sources;
-    (
-        Some(r),
-        (!searched).then(|| "Answered without web search".into()),
-    )
+    (Some(r), note)
 }
 
 /// Keeps only what is allowed: an unknown fix id is dropped (the finding stays as advice), a
@@ -635,6 +668,65 @@ impl Drop for Busy {
     }
 }
 
+/// V1 Audio.Fix(): restart the services and wait 10 s for an output device; none: reset the
+/// Realtek device once and wait 15 s. Ok(false) = still no output.
+fn audio_flow(
+    restart: impl FnOnce() -> Result<(), String>,
+    realtek: impl FnOnce(),
+    mut back: impl FnMut(u64) -> bool,
+) -> Result<bool, String> {
+    restart()?;
+    Ok(back(10) || {
+        realtek();
+        back(15)
+    })
+}
+
+/// The one audio restart, for Tools and System check, through the admin helper's two fixed
+/// jobs. Call off the UI thread.
+pub(crate) fn restart_audio(gate: Gate) -> Result<bool, String> {
+    if AUDIO.swap(true, Ordering::SeqCst) {
+        return Err("err busy".into());
+    }
+    let _busy = Busy(&AUDIO);
+    let _com = glass_sys::status::Worker::new();
+    audio_flow(
+        || win::request(gate, &Action::RestartAudio, true).map(drop),
+        || {
+            // A game may have started during the wait: no admin prompt over it.
+            if !glass_sys::desktop::game_holds_screen() {
+                let _ = win::request(gate, &Action::RestartRealtek, true);
+            }
+        },
+        |secs| {
+            (0..secs * 2).any(|_| {
+                std::thread::sleep(Duration::from_millis(500));
+                glass_sys::status::audio().is_ok()
+            })
+        },
+    )
+}
+
+/// The fix as one of the admin helper's fixed jobs, when it has one.
+fn helper_job(id: FixId, target: &str) -> Option<Action> {
+    use crate::helper::{SERVICES, Svc};
+    let (op, name) = match id {
+        FixId::BluetoothRestart => (Svc::Restart, "BthServ"),
+        FixId::ServiceStart => (Svc::Start, target),
+        _ => return None,
+    };
+    let (listed, _) = SERVICES.iter().find(|(s, restart_only)| {
+        s.eq_ignore_ascii_case(name) && (op == Svc::Restart || !restart_only)
+    })?;
+    Some(Action::Service(op, (*listed).into()))
+}
+
+/// Runs a helper job for a fix the owner tapped (a UAC prompt when the helper is off).
+fn helper_fix(job: &Action) -> bool {
+    let _com = glass_sys::status::Worker::new();
+    win::request(Gate::new(true), job, true).is_ok()
+}
+
 /// The only way a fix runs. Refuses in preview, in tests, during a game and for anything that
 /// was not offered. Admin fixes run as V1 did: from this process, which only succeeds when the
 /// app itself was started elevated (no helper, no prompt).
@@ -658,14 +750,14 @@ pub fn run_fix(f: &Finding, sn: &Snapshot, run: RunMode, game_running: bool) -> 
         return FixOutcome::Refused(Refused::NotOffered);
     }
     let flag = match id {
-        FixId::SfcScan => &SFC,
-        FixId::AudioRestart => &AUDIO,
-        _ => &FIXING,
+        FixId::SfcScan => Some(&SFC),
+        FixId::AudioRestart => None, // restart_audio holds its own
+        _ => Some(&FIXING),
     };
-    if flag.swap(true, Ordering::SeqCst) {
+    if flag.is_some_and(|f| f.swap(true, Ordering::SeqCst)) {
         return FixOutcome::Refused(Refused::Busy);
     }
-    let _busy = Busy(flag);
+    let _busy = flag.map(Busy);
     let fail = |p: &str| FixOutcome::Failed(p.into());
     let done = |d: &str| FixOutcome::Done(d.into());
     match id {
@@ -677,8 +769,16 @@ pub fn run_fix(f: &Finding, sn: &Snapshot, run: RunMode, game_running: bool) -> 
             }
         }
         FixId::ServiceStart => {
-            let o = sys::tool_text("sc.exe", &["start", target], 20_000);
-            if o.contains("RUNNING") || o.contains("START_PENDING") || o.contains("1056") {
+            // shortcut: a service outside the helper's fixed list starts only when ModePicker
+            // itself runs elevated; widen `SERVICES` if one is ever needed.
+            let started = match helper_job(id, target) {
+                Some(job) => helper_fix(&job),
+                None => {
+                    let o = sys::tool_text("sc.exe", &["start", target], 20_000);
+                    o.contains("RUNNING") || o.contains("START_PENDING") || o.contains("1056")
+                }
+            };
+            if started {
                 FixOutcome::Done(format!("{target} is running"))
             } else {
                 fail("Windows would not start it")
@@ -713,23 +813,15 @@ pub fn run_fix(f: &Finding, sn: &Snapshot, run: RunMode, game_running: bool) -> 
                 fail("Explorer has not come back yet")
             }
         }
-        FixId::AudioRestart => {
-            sys::tool("net.exe", &["stop", "AudioEndpointBuilder", "/y"], 30_000); // also stops Windows Audio
-            sys::tool("net.exe", &["start", "AudioEndpointBuilder"], 30_000);
-            let audio = sys::tool_text("net.exe", &["start", "Audiosrv"], 30_000);
-            sys::tool("net.exe", &["stop", "RtkAudioUniversalService"], 20_000);
-            sys::tool("net.exe", &["start", "RtkAudioUniversalService"], 20_000);
-            // shortcut: V1 then waits for an output device and restarts the Realtek device if none
-            // comes back; that needs the audio endpoint list, which hw owns. Add when hw has it.
-            if net_started(&audio) {
-                done("Audio restarted")
-            } else {
-                fail("Windows would not start audio again")
-            }
-        }
+        // Preview, tests and games were refused above.
+        FixId::AudioRestart => match restart_audio(Gate::new(true)) {
+            Ok(true) => done("Sound is back"),
+            Ok(false) => fail("Still no sound device"),
+            Err(e) if e == "err busy" => FixOutcome::Refused(Refused::Busy),
+            Err(_) => fail("Audio was not restarted"),
+        },
         FixId::BluetoothRestart => {
-            sys::tool("net.exe", &["stop", "bthserv", "/y"], 20_000);
-            if net_started(&sys::tool_text("net.exe", &["start", "bthserv"], 20_000)) {
+            if helper_job(id, target).is_some_and(|job| helper_fix(&job)) {
                 done("Done")
             } else {
                 fail("Windows would not start it")
@@ -766,12 +858,6 @@ pub fn run_fix(f: &Finding, sn: &Snapshot, run: RunMode, game_running: bool) -> 
     }
 }
 
-/// `net start`'s output (stdout only: an error such as access denied leaves it empty).
-fn net_started(out: &str) -> bool {
-    let o = out.to_lowercase();
-    o.contains("started") || o.contains("already")
-}
-
 /// sfc's own words; None = it did not finish or could not start.
 fn sfc_outcome(text: Option<&str>) -> FixOutcome {
     let Some(t) = text.map(str::to_lowercase) else {
@@ -804,11 +890,52 @@ fn disable_startup(sn: &Snapshot, name: &str) -> bool {
     set_startup(place, name, false)
 }
 
+#[test]
+fn sfc_results_are_read_not_assumed() {
+    let failed = |o| matches!(o, FixOutcome::Failed(_));
+    assert!(failed(sfc_outcome(Some(
+        "You must be an administrator running a console session in order to use the sfc utility."
+    ))));
+    assert!(failed(sfc_outcome(None)));
+    assert!(failed(sfc_outcome(Some(
+        "Windows Resource Protection could not perform the requested operation."
+    ))));
+    assert_eq!(
+        sfc_outcome(Some(
+            "Windows Resource Protection did not find any integrity violations."
+        )),
+        FixOutcome::Done("No damaged system files".into())
+    );
+}
+
+#[test]
+fn service_fixes_go_through_the_admin_helper() {
+    use crate::helper::Svc;
+    let job = |op, n: &str| Some(Action::Service(op, n.into()));
+    assert_eq!(
+        helper_job(FixId::BluetoothRestart, ""),
+        job(Svc::Restart, "BthServ")
+    );
+    assert_eq!(
+        helper_job(FixId::ServiceStart, "spooler"),
+        job(Svc::Start, "Spooler")
+    );
+    // Not on the helper's list, or restart only: the helper would refuse it.
+    assert_eq!(helper_job(FixId::ServiceStart, "VendorUpdater"), None);
+    assert_eq!(helper_job(FixId::ServiceStart, "Dnscache"), None);
+    for id in [FixId::BluetoothRestart, FixId::ServiceStart] {
+        let a = helper_job(id, "WSearch").expect("job");
+        assert_eq!(crate::helper::parse(&a.line()), Ok(a));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::ai::Fail;
     use super::super::ai::fake::{Fake, reply};
     use super::*;
+    use crate::advisor::fake::cloud;
+    use std::sync::Mutex;
 
     #[test]
     fn startup_flag_keeps_task_managers_timestamp() {
@@ -914,6 +1041,23 @@ mod tests {
         assert!(cmd.findings.iter().all(|f| f.fix.is_none()));
     }
 
+    fn no_keys() -> ::ai::Ai<crate::advisor::fake::Fake> {
+        let mut c = cloud(Vec::new());
+        c.net.key = false;
+        c
+    }
+
+    #[test]
+    fn window_titles_never_leave_with_the_snapshot() {
+        let titles = [crate::advisor::fake::title(
+            "Quarterly Salary Plan - Word",
+            "Word",
+        )];
+        let out = sendable("EVT|Word could not save Quarterly Salary Plan", &titles);
+        assert!(!out.contains("Quarterly Salary"), "{out}");
+        assert!(out.contains("Word could not save"), "{out}");
+    }
+
     #[test]
     fn offline_and_missing_key_notes() {
         let sn = offered();
@@ -922,28 +1066,92 @@ mod tests {
             ..Fake::new(vec![])
         });
         assert_eq!(
-            ask(&mut ai, &sn),
+            ask(&mut ai, || Some(Box::new(no_keys())), &sn),
             (None, Some("AI unavailable (no key)".into()))
         );
-        let mut ai = Gemini::new(Fake::new(vec![Err(Fail::Offline), Err(Fail::Offline)]));
+        let mut ai = Gemini::new(Fake::new(vec![Err(Fail::Offline)]));
         assert_eq!(
-            ask(&mut ai, &sn).1.as_deref(),
+            ask(&mut ai, || Some(Box::new(cloud(Vec::new()))), &sn)
+                .1
+                .as_deref(),
             Some("AI unavailable (offline or too slow)")
         );
-        let mut ai = Gemini::new(Fake::new(vec![
-            Err(Fail::Status(400)),
-            reply("{\"findings\":[]}"),
-        ]));
-        let (r, note) = ask(&mut ai, &sn);
-        assert!(r.is_some_and(|r| !r.searched && r.findings.is_empty()));
-        assert_eq!(note.as_deref(), Some("Answered without web search"));
-        assert!(
-            ai.net.sent[0].contains("google_search") && !ai.net.sent[1].contains("google_search")
-        );
-        let mut ai = Gemini::new(Fake::new(vec![reply("I can't help"), reply("nope")]));
+        // Only Gemini's key, and the shared layer has none: Gemini's own reason stands.
+        let mut ai = Gemini::new(Fake::new(vec![Err(Fail::Offline)]));
         assert_eq!(
-            ask(&mut ai, &sn).1.as_deref(),
+            ask(&mut ai, || Some(Box::new(no_keys())), &sn).1.as_deref(),
+            Some("AI unavailable (offline or too slow)")
+        );
+        let mut ai = Gemini::new(Fake::new(vec![reply("I can't help")]));
+        assert_eq!(
+            ask(&mut ai, || Some(Box::new(no_keys())), &sn).1.as_deref(),
             Some("AI unavailable (no usable answer)")
+        );
+    }
+
+    #[test]
+    fn a_working_search_does_not_wait_for_the_shared_ai_lock() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(cloud(Vec::new())));
+        let held = shared.lock().expect("lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = shared.clone();
+        std::thread::spawn(move || {
+            let mut gem = Gemini::new(Fake::new(vec![reply("{\"findings\":[]}")]));
+            let _ = tx.send(ask(&mut gem, || other.lock().ok(), &offered()).0.is_some());
+        });
+        let answered = rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        assert_eq!(answered, Ok(true));
+    }
+
+    #[test]
+    fn check_runs_without_a_gemini_key() {
+        let mut gem = Gemini::new(Fake {
+            key: false,
+            ..Fake::new(vec![])
+        });
+        let shared = Mutex::new(cloud(vec![Ok("{\"findings\":[]}".into())]));
+        let (r, note) = ask(&mut gem, || shared.lock().ok(), &offered());
+        assert!(r.is_some_and(|r| !r.searched && r.sources.is_empty()));
+        let note = note.expect("note");
+        assert!(
+            note.starts_with("Answered by ") && note.ends_with("no web search"),
+            "{note}"
+        );
+        assert!(gem.net.sent.is_empty());
+    }
+
+    #[test]
+    fn gemini_search_goes_first_and_the_fallback_is_scrubbed() {
+        let mut sn = offered();
+        sn.text = "mail a.b@example.com file C:\\Users\\Someone\\x".into();
+        // A working search: nobody else is asked.
+        let mut gem = Gemini::new(Fake::new(vec![reply("{\"findings\":[]}")]));
+        let shared = Mutex::new(cloud(Vec::new()));
+        let (r, note) = ask(&mut gem, || shared.lock().ok(), &sn);
+        assert!(r.is_some_and(|r| r.searched) && note.is_none());
+        assert!(gem.net.sent[0].contains("google_search"));
+        assert!(shared.lock().expect("lock").net.sent.is_empty());
+        // A failed search: one search call, then the shared providers.
+        let mut gem = Gemini::new(Fake::new(vec![Err(Fail::Status(429))]));
+        let shared = Mutex::new(cloud(vec![Ok("{\"findings\":[]}".into())]));
+        let (r, _) = ask(&mut gem, || shared.lock().ok(), &sn);
+        assert!(r.is_some_and(|r| !r.searched));
+        assert_eq!(
+            (
+                gem.net.sent.len(),
+                shared.lock().expect("lock").net.sent.len()
+            ),
+            (1, 1)
+        );
+        let body = shared.lock().expect("lock").net.sent[0].clone();
+        assert!(
+            !body.contains("google_search") && !body.contains("\"tools\""),
+            "{body}"
+        );
+        assert!(
+            !body.contains("example.com") && !body.contains("Someone"),
+            "{body}"
         );
     }
 
@@ -997,30 +1205,29 @@ mod tests {
     }
 
     #[test]
-    fn fix_results_are_read_not_assumed() {
-        assert!(net_started(
-            "The Windows Audio service was started successfully.\r\n"
-        ));
-        assert!(net_started(
-            "The requested service has already been started."
-        ));
-        assert!(
-            !net_started(""),
-            "access denied goes to stderr: nothing on stdout"
+    fn audio_restart_waits_for_an_output() {
+        // (what `back` answers, the result, the waits asked for, Realtek resets)
+        for (answers, out, waits, resets) in [
+            (vec![true], true, vec![10], 0),
+            (vec![false, true], true, vec![10, 15], 1),
+            (vec![false, false], false, vec![10, 15], 1),
+        ] {
+            let (mut answers, mut asked, mut reset) = (answers.into_iter(), Vec::new(), 0);
+            let r = audio_flow(
+                || Ok(()),
+                || reset += 1,
+                |secs| {
+                    asked.push(secs);
+                    answers.next().expect("one wait too many")
+                },
+            );
+            assert_eq!((r, asked, reset), (Ok(out), waits, resets));
+        }
+        let r = audio_flow(
+            || Err("declined".into()),
+            || panic!("no reset"),
+            |_| panic!("no wait"),
         );
-        let failed = |o| matches!(o, FixOutcome::Failed(_));
-        assert!(failed(sfc_outcome(Some(
-            "You must be an administrator running a console session in order to use the sfc utility."
-        ))));
-        assert!(failed(sfc_outcome(None)));
-        assert!(failed(sfc_outcome(Some(
-            "Windows Resource Protection could not perform the requested operation."
-        ))));
-        assert_eq!(
-            sfc_outcome(Some(
-                "Windows Resource Protection did not find any integrity violations."
-            )),
-            FixOutcome::Done("No damaged system files".into())
-        );
+        assert_eq!(r, Err("declined".into()));
     }
 }

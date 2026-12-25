@@ -25,6 +25,14 @@ pub(crate) fn communications_changed() {
 pub fn communications_generation() -> u32 {
     COMMUNICATIONS.load(Relaxed)
 }
+static DEVICES: AtomicU32 = AtomicU32::new(0);
+/// A sound device came, went or became the default one.
+pub(crate) fn devices_changed() {
+    DEVICES.fetch_add(1, Relaxed);
+}
+pub fn devices_generation() -> u32 {
+    DEVICES.load(Relaxed)
+}
 pub(crate) fn output_changed() {
     OUTPUT.fetch_add(1, Relaxed);
 }

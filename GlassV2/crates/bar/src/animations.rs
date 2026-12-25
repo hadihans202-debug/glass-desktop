@@ -1,4 +1,5 @@
 //! Reconcile loop lifetimes and direct feedback only on state changes.
+use crate::moments::Moment;
 use crate::*;
 use glass_ui::{Host, Loop, Motion, Preset, Transform};
 thread_local! {
@@ -24,6 +25,147 @@ pub fn resolve(s: &Settings, d: &Data, preset: Preset, id: &str) -> Motion {
         d.on_battery,
         GAME.get(),
     )
+}
+/// Whether a one-off "alive" moment may move: its switch is live, the screen is lit and the
+/// battery is not low.
+pub(crate) fn alive(m: Motion, off: bool, ac: bool, battery: Option<u8>) -> bool {
+    m.live && !m.instant && !m.fade && !off && (ac || battery.is_none_or(|p| p > 20))
+}
+/// The motion of an "alive" moment under switch `id`, or None when it must not play.
+pub(crate) fn lively(s: &Settings, d: &Data, preset: Preset, id: &str) -> Option<Motion> {
+    let m = resolve(s, d, preset, id);
+    alive(m, glass_sys::screen::off(), d.ac, d.battery).then_some(m)
+}
+/// Alive 14: the new words come in from one side as the old leave by the other, on the island
+/// pill or the music card (whichever keys `host` has).
+pub(crate) fn slide(host: &Host, forward: bool, motion: Motion) -> Result<()> {
+    let side = if forward { 16. } else { -16. };
+    for (id, out) in [
+        (611, false),
+        (612, false),
+        (617, true),
+        (619, true),
+        (851, false),
+        (852, false),
+        (1190, true),
+        (1191, true),
+    ] {
+        if host.layer(id).is_ok() {
+            let (ms, x, curve) = if out {
+                (150., -side, glass_ui::Curve::Leave)
+            } else {
+                (220., side, glass_ui::Curve::Out)
+            };
+            let from = glass_ui::Appear {
+                ms,
+                delay: 0.,
+                offset: [x, 0.],
+                scale: 1.,
+                curve,
+            };
+            host.transition(id, from, out, motion)?;
+        }
+    }
+    Ok(())
+}
+/// Alive 19: after an unlock the bar's items rise in once, left to right.
+pub(crate) fn rise(host: &Host, p: &Placement, s: &Settings, motion: Motion) -> Result<()> {
+    // Status icons in one shared pill rise with it (draw::status).
+    let shared = !s.separate && !p.icons.iter().any(|(r, _)| *r == Route::Center);
+    let mut items: Vec<(u32, usize)> = p
+        .regions()
+        .filter(|(r, _)| !(shared && (r.status() || *r == Route::Center)))
+        .map(|(r, b)| (b.x, r.key()))
+        .chain(shared.then(|| (p.status.x, Route::Center.key())))
+        .chain(p.tray.iter().enumerate().map(|(i, b)| (b.x, TRAY_ID + i)))
+        .filter(|item| host.layer(item.1).is_ok())
+        .collect();
+    items.sort_unstable();
+    items.dedup();
+    for (i, &(_, id)) in items.iter().enumerate() {
+        let from = glass_ui::Appear {
+            ms: 220.,
+            delay: crate::preview::rise_delay(i, items.len()),
+            offset: [0., 12.],
+            scale: 1.,
+            curve: glass_ui::Curve::Enter,
+        };
+        host.transition(id, from, false, motion)?;
+    }
+    Ok(())
+}
+/// Alive 9: the old cover colour is wiped off the island, the new one under it.
+pub(crate) fn pour(host: &Host, motion: Motion) -> Result<()> {
+    if host.layer(616).is_ok() {
+        host.clip_to(616, 1., 0., glass_ui::Curve::Standard, motion)?;
+        host.clip_to(616, 0., 450., glass_ui::Curve::Standard, motion)?;
+    }
+    Ok(())
+}
+/// Alive 2: the island's rim lights once and fades.
+pub(crate) fn rim(host: &Host, motion: Motion) -> Result<()> {
+    if host.layer(618).is_ok() {
+        let fade = glass_ui::Appear {
+            ms: 900.,
+            delay: 0.,
+            offset: [0., 0.],
+            scale: 1.,
+            curve: glass_ui::Curve::Leave,
+        };
+        host.transition(618, fade, true, motion)?;
+    }
+    Ok(())
+}
+#[test]
+fn alive_moments_stay_still_when_nothing_may_move() {
+    let m = |live, fade, instant| Motion {
+        preset: Preset::Default,
+        live,
+        fade,
+        instant,
+        speed: 1.,
+    };
+    assert!(alive(m(true, false, false), false, true, Some(5)));
+    assert!(alive(m(true, false, false), false, false, Some(21)));
+    assert!(!alive(m(true, false, false), false, false, Some(20)), "low");
+    assert!(
+        !alive(m(true, false, false), true, true, None),
+        "screen off"
+    );
+    for still in [
+        m(false, false, false),
+        m(true, true, false),
+        m(true, false, true),
+    ] {
+        assert!(!alive(still, false, true, None));
+    }
+}
+/// The switch that times a bar redraw: a moved or resized island is "Island grows", a new wash
+/// "Glass colour change", anything else the layout.
+pub fn redraw_motion(s: &Settings, d: &Data, washed: bool, grown: bool) -> Motion {
+    let id = if grown {
+        "island"
+    } else if washed {
+        "glass_colour"
+    } else {
+        "layout"
+    };
+    resolve(s, d, Preset::Default, id)
+}
+/// A download's island ring follows "Downloads" (V1's row was the island's), other rings the bubbles.
+fn ring_motion(s: &Settings, d: &Data, p: &Placement, key: usize) -> Motion {
+    // Ring keys are the pill's or bubble's base + 1, in `items` order.
+    let owner = std::iter::once(Route::Song)
+        .chain(Route::SIDE)
+        .position(|r| draw::ring_key(r) == key);
+    let download = owner
+        .and_then(|i| p.items.get(i))
+        .is_some_and(|i| i.kind == activities::Kind::Download);
+    if download {
+        resolve(s, d, Preset::Default, "download")
+    } else {
+        resolve(s, d, Preset::Default, "live_bubbles")
+    }
 }
 /// music_bars_sound (V1 Spectrum): the island's bars move only while the speakers make sound.
 /// The default output's peak meter follows the selected bar rate only while music plays on screen;
@@ -51,6 +193,10 @@ fn center_peak(host: &Host, id: usize, factor: f32) -> Result<()> {
 }
 impl Sound {
     const SILENCE: std::time::Duration = std::time::Duration::from_millis(1500);
+    /// How often a silent meter is read: the bars are flat, so only the return of sound counts.
+    // shortcut: sound has no start event here, so the bars come back up to 100 ms late (a
+    // reading answers the request before it).
+    const RESTING: std::time::Duration = std::time::Duration::from_millis(50);
     /// Read the meter when due. True when `quiet` flipped (the bars start or rest).
     pub fn poll(&mut self, on: bool, now: std::time::Instant, fps: u32) -> bool {
         self.poll_endpoint(on, now, fps, false)
@@ -171,7 +317,7 @@ impl Sound {
         use glass_sys::meter::Sample;
         use std::time::Duration;
         self.next = Some(now + Duration::from_secs_f64(1. / f64::from(fps.clamp(15, 30))));
-        match sample {
+        let flipped = match sample {
             Sample::Pending => false,
             Sample::Level(peak) => {
                 self.failures = 0;
@@ -186,7 +332,11 @@ impl Sound {
                 self.dirty = self.level.take().is_some();
                 std::mem::replace(&mut self.quiet, false)
             }
+        };
+        if self.quiet {
+            self.next = Some(now + Self::RESTING);
         }
+        flipped
     }
     fn step(&mut self, on: bool, peak: Option<f32>, now: std::time::Instant) -> bool {
         if !on {
@@ -304,6 +454,14 @@ fn speaker_level_drives_existing_layers() -> Result<()> {
 /// Owner's music-bar periods (s): five bars that never fall into step.
 pub const BAR_PERIODS: [f32; 5] = [0.45, 0.53, 0.61, 0.68, 0.74];
 /// Start or stop (ease to rest) bar `i` of an equaliser on its own period.
+/// Bar `i`'s two colour layers: key, phase, period (s).
+fn flow(i: usize) -> [(usize, f32, f32); 2] {
+    let step = -0.2 * i as f32;
+    [
+        (draw::EQ_FLOW + i, step, 2.6),
+        (draw::EQ_FLOW + 10 + i, step + 0.5, 3.4),
+    ]
+}
 pub fn bar(host: &Host, id: usize, i: usize, fps: u32, on: bool) -> Result<()> {
     host.cycle(
         id,
@@ -313,31 +471,120 @@ pub fn bar(host: &Host, id: usize, i: usize, fps: u32, on: bool) -> Result<()> {
         fps,
         on,
     )?;
+    // Only the music bars carry colour layers (FRIDAY's share this loop).
+    if id == draw::EQ + i {
+        for (key, phase, period) in flow(i) {
+            if host.layer(key).is_err() {
+                continue;
+            }
+            if on {
+                host.cycle(key, Loop::Pulse, phase, period, fps, true)?;
+            } else {
+                // At rest the bar shows its own colour of the three.
+                host.seed(key, 1., 0.)?;
+            }
+        }
+    }
     Ok(())
 }
 /// What the status glyphs and the battery text show; a change crossfades them.
-/// (Wi-Fi, Bluetooth, sound glyph, battery %, mains power).
+/// (Wi-Fi, Bluetooth, sound glyph, battery %, mains power, headphones, Focus mode).
 type Status = (
-    (Option<bool>, Option<bool>, bool),
+    ((Option<bool>, bool), Option<bool>, bool, u8),
     (Option<bool>, bool),
     char,
     Option<u8>,
     bool,
+    bool,
+    Option<usize>,
 );
 #[derive(Default)]
 pub struct Effects {
+    /// The privacy dots showing (mic, camera) and whether they breathe: the bar's, the island's.
+    privacy: [Option<(bool, bool, bool)>; 2],
+    #[cfg(test)]
+    breathed: Vec<(usize, bool)>,
     status: Option<Status>,
     alternate: Option<activities::Kind>,
+    grow: Grow,
     tray_open: bool,
     on_battery: Option<bool>,
     pressed: Option<(Route, Transform)>,
     lit: Option<(usize, u8)>,
-    loops: Option<(bool, Charge, u32, bool, bool)>,
+    loops: Option<(bool, Charge, u32, bool, bool, bool)>,
     attention: Option<activities::Kind>,
     friday: Option<FridayState>,
+    /// Her turning rings: their island base, whether they turn, and how fast.
+    gyro: Option<(usize, bool, f32)>,
+    /// The voice levels of an assistant at the door, newest first; the bars grow out from it.
+    voice: [f32; 4],
     done: Option<activities::Kind>,
-    searching: bool,
+    /// A file tool with no known end works: its glyph pulses (and on battery).
+    working: (bool, bool),
+    /// The Wi-Fi and Bluetooth glyphs breathing.
+    searching: [bool; 2],
+    /// The mute stroke is on the bar (drawn once when it appears).
+    stroked: bool,
     tray_at: Option<std::time::Instant>,
+    /// The trash message whose page has fallen, and whether that page was mounted.
+    fell: (Option<String>, bool),
+    #[cfg(test)]
+    pub(crate) moments: Vec<Moment>,
+}
+/// What the island's front shows now against before: another activity, or new words of the same
+/// one (a file tool's or the shelf's; a clock's digits only tick).
+fn island_swap(was: Option<&activities::Item>, now: Option<&activities::Item>) -> [bool; 2] {
+    use activities::Kind::{Job, Shelf};
+    let Some(now) = now else {
+        return [false; 2];
+    };
+    let other = was.is_none_or(|w| w.kind != now.kind);
+    let said = matches!(now.kind, Job | Shelf) && was.is_some_and(|w| w.label != now.label);
+    [other, said && !other]
+}
+/// The island's width on its way, and whether its newest words were seen yet.
+#[derive(Clone, Copy, Default)]
+struct Grow {
+    /// From, to and since when.
+    flight: Option<(f32, f32, std::time::Instant)>,
+    /// Until then the words that came last still wait for their room.
+    unseen: Option<std::time::Instant>,
+}
+impl Grow {
+    /// The width on screen now (the springs that move it do not overshoot).
+    fn width(&self, m: Motion, now: std::time::Instant) -> Option<f32> {
+        let (from, to, at) = self.flight?;
+        let t = now.saturating_duration_since(at).as_secs_f32() * m.speed;
+        let x = std::f32::consts::TAU * t / m.preset.params().0;
+        Some(to + (from - to) * (1. + x) * (-x).exp())
+    }
+    /// The pill goes to `to` now; returns the width it has until then (0: it was not there).
+    fn go(&mut self, was: u32, to: u32, m: Motion, now: std::time::Instant) -> f32 {
+        let shown = self.width(m, now).unwrap_or(was as f32);
+        if self.flight.is_none_or(|f| f.1 != to as f32) {
+            self.flight = Some((shown, to as f32, now));
+        }
+        shown
+    }
+}
+#[test]
+fn a_pill_turned_round_on_its_way_still_has_its_room() {
+    let m = Motion {
+        preset: Preset::Default,
+        live: true,
+        fade: false,
+        instant: false,
+        speed: 1.,
+    };
+    let start = std::time::Instant::now();
+    let at = |ms| start + std::time::Duration::from_millis(ms);
+    let mut grow = Grow::default();
+    // Focus stops: the song's small pill for one frame, then "Focus off" in between.
+    assert_eq!(grow.go(120, 60, m, at(0)), 120.);
+    let shown = grow.go(60, 95, m, at(16));
+    assert!(shown > 110., "{shown}");
+    // At rest it has the width it went to.
+    assert!((grow.go(95, 200, m, at(2000)) - 95.).abs() < 0.1);
 }
 type FridayState = (
     usize,
@@ -346,12 +593,13 @@ type FridayState = (
     bool,
     u32,
     bool,
+    bool,
 );
 /// Start one FRIDAY state's loops with this motion, or stop them with None,
 /// on layers that exist (narrow islands skip the bars and the wash).
 fn friday_loops(
     host: &Host,
-    (id, phase, look, bubble, fps, _): FridayState,
+    (id, phase, look, bubble, fps, _, heard): FridayState,
     motion: Option<Motion>,
 ) -> Result<()> {
     use crate::friday::Phase::*;
@@ -363,6 +611,8 @@ fn friday_loops(
         Ok(())
     };
     let bars = |n: usize| {
+        // A level from the door moves them (`Effects::hear`); stopping still brings them to rest.
+        let n = if on && heard { 0 } else { n };
         (0..n).try_for_each(|i| {
             if host.layer(id + 5 + i).is_ok() {
                 bar(host, id + 5 + i, i, fps, on)?
@@ -393,22 +643,90 @@ fn friday_loops(
                 run(id + 14, Loop::Pulse, 0.)?
             }
         }
-        Speaking if !bubble => {
-            if look.speak_wave {
-                bars(7)?
-            } else {
-                bars(4)?
+        Speaking => {
+            if look.rings {
+                run(id + 2, Loop::Pulse, 0.)?
+            }
+            if !bubble {
+                bars(if look.speak_wave { 7 } else { 4 })?
             }
         }
         _ => {}
     }
     Ok(())
 }
+/// Her three rings turn about tilted axes in the ring's plane, `rate` turns in 4 s; a new rate
+/// goes on from the angle they have. Still, they rest as three leaning ellipses.
+fn gyro(host: &Host, id: usize, was: Option<bool>, turns: bool, rate: f32) -> Result<()> {
+    const POSES: [([f32; 2], f32); 3] = [([1., 0.], 1.), ([0.5, 0.87], 1.2), ([-0.5, 0.87], 0.8)];
+    for (ring, (axis, pose)) in draw::GYRO.into_iter().zip(POSES) {
+        let key = id + ring;
+        let Ok(layer) = host.layer(key) else {
+            continue;
+        };
+        if was != Some(turns) {
+            let mut about = layer.RotationAxis()?;
+            (about.X, about.Y, about.Z) = (axis[0], axis[1], 0.);
+            layer.SetRotationAxis(about)?;
+            host.widget_turn(key, pose, if turns { 4. } else { 0. })?;
+        }
+        if turns {
+            layer
+                .TryGetAnimationController(&"RotationAngle".into())?
+                .SetPlaybackRate(rate)?;
+        }
+    }
+    Ok(())
+}
 impl Effects {
+    /// A new voice level from an assistant at the door: the middle bars take it, the older ones
+    /// travel outwards. Between two levels the compositor eases; a level that stays moves nothing.
+    pub fn hear(&mut self, host: &Host, s: &Settings, d: &Data, level: f32) -> Result<()> {
+        self.voice.rotate_right(1);
+        self.voice[0] = level;
+        self.speak(host, s, d)
+    }
+    /// The bars at the heard levels (at rest, as drawn, when nothing may move).
+    fn speak(&self, host: &Host, s: &Settings, d: &Data) -> Result<()> {
+        use crate::friday::Phase::{Listening, Speaking};
+        let Some((id, phase, look, false, _, true, true)) = self.friday else {
+            return Ok(());
+        };
+        let n = match phase {
+            Listening if look.listen_bars => 5,
+            Speaking if look.speak_wave => 7,
+            Speaking => 4,
+            _ => return Ok(()),
+        };
+        let motion = resolve(s, d, Preset::Default, "friday");
+        for i in 0..n {
+            let key = id + 5 + i;
+            if host.layer(key).is_ok() {
+                let level = self.voice[(2 * i).abs_diff(n - 1).div_ceil(2)];
+                host.anchored(key, [0.5, 0.5])?;
+                host.ease(
+                    key,
+                    "Scale.Y",
+                    0.2 + 0.8 * level,
+                    80.,
+                    glass_ui::Curve::Out,
+                    motion,
+                )?;
+            }
+        }
+        Ok(())
+    }
     /// FRIDAY's loops, compositor-only, started when its phase or look changes.
     /// The old state's loops stop first: its ids are reused by whatever takes
     /// the island next (labels at +3, the charging bolt at +12, battery at +10).
-    fn friday(&mut self, host: &mut Host, new: &Placement, s: &Settings, d: &Data) -> Result<()> {
+    fn friday(
+        &mut self,
+        host: &mut Host,
+        new: &Placement,
+        s: &Settings,
+        d: &Data,
+        heard: bool,
+    ) -> Result<()> {
         let now = draw::friday_at(new).and_then(|(id, item, bubble)| {
             let phase = item.friday?;
             let name = if phase == crate::friday::Phase::Listening {
@@ -418,11 +736,39 @@ impl Effects {
             };
             let m = resolve(s, d, Preset::Default, name);
             let on = m.live && !m.instant && !m.fade;
-            Some(((id, phase, s.live.friday, bubble, s.fps, on), m))
+            Some(((id, phase, s.live.friday, bubble, s.fps, on, heard), m))
         });
         let state = now.map(|n| n.0);
+        // (Apart from the loops: another phase only changes how fast they turn.)
+        let rings = state
+            .filter(|n| host.layer(n.0 + draw::GYRO[0]).is_ok())
+            .map(|n| {
+                let m = resolve(s, d, Preset::Default, "friday_rings");
+                let turns = n.5 && m.live && !m.instant && !m.fade;
+                let rate = if n.1 == crate::friday::Phase::Thinking {
+                    3.
+                } else {
+                    1.
+                };
+                (n.0, turns, rate * m.speed)
+            });
+        if !heard {
+            self.voice = [0.; 4]
+        }
+        // (A layer mounted anew lies flat again: its axis points out of the bar.)
+        let flat = rings.is_some_and(|n| {
+            let ring = host.layer(n.0 + draw::GYRO[0]);
+            ring.is_ok_and(|l| l.RotationAxis().is_ok_and(|a| a.Z != 0.))
+        });
+        if self.gyro != rings || flat {
+            if let Some((id, turns, rate)) = rings {
+                let was = self.gyro.filter(|g| g.0 == id && !flat).map(|g| g.1);
+                gyro(host, id, was, turns, rate)?
+            }
+            self.gyro = rings;
+        }
         if self.friday == state {
-            return Ok(());
+            return self.speak(host, s, d);
         }
         if let Some(old) = self.friday.take() {
             friday_loops(host, old, None)?
@@ -431,6 +777,45 @@ impl Effects {
             friday_loops(host, new, Some(m))?
         }
         self.friday = state;
+        self.speak(host, s, d)
+    }
+    /// Play `moment` on the pill or bubble at `base`, or with no motion leave everything at
+    /// rest. The page never stays: at rest it is hidden.
+    fn moment(
+        &mut self,
+        host: &Host,
+        base: usize,
+        moment: Moment,
+        motion: Option<Motion>,
+    ) -> Result<()> {
+        use glass_ui::{Appear, Curve};
+        let key = base + draw::PAGE;
+        let Some(motion) = motion else {
+            if moment == Moment::Drop {
+                let still = resolve(&Settings::default(), &Data::default(), Preset::Default, "");
+                let still = Motion {
+                    instant: true,
+                    ..still
+                };
+                host.transition(key, Appear::NONE, true, still)?;
+            }
+            return Ok(());
+        };
+        #[cfg(test)]
+        self.moments.push(moment);
+        if moment == Moment::Drop {
+            let fall = Appear {
+                ms: 320.,
+                delay: 80.,
+                offset: [0., 10.],
+                scale: 0.5,
+                curve: Curve::Leave,
+            };
+            host.transition(key, Appear::NONE, false, motion)?;
+            host.transition(key, fall, true, motion)?;
+        } else {
+            moment.play(host, base, motion)?;
+        }
         Ok(())
     }
     pub fn apply(
@@ -464,7 +849,7 @@ impl Effects {
                 Route::Song => Route::Song.key(),
                 r if Route::SIDE.contains(&r) => r.key(),
                 _ if new.full => 31,
-                Route::Logo | Route::Search | Route::App => draw::LEFT,
+                Route::Logo | Route::Search | Route::Grab | Route::App => draw::LEFT,
                 _ if s.enabled(BUBBLES) => s.route(route).key(),
                 _ => draw::STATUS,
             };
@@ -518,6 +903,41 @@ impl Effects {
                 body.opacity(1., notice)?;
             }
         }
+        let moment = lively(s, d, Preset::Bouncy, "island_moments");
+        let island = draw::island_base();
+        // What only happens on battery keeps its move there; the rest follows the "alive" rule.
+        let on_battery = resolve(s, d, Preset::Bouncy, "island_moments");
+        let on_battery = (!on_battery.instant && !on_battery.fade && !glass_sys::screen::off())
+            .then_some(on_battery);
+        let may = |m: Moment| if m.of_battery() { on_battery } else { moment };
+        // (A bar just made shows what is there; none of it is an event.)
+        if let (Some(old), Some((_, toast))) = (old, &new.toast)
+            && let Some(m) = Moment::of_toast(old.toast.as_ref().map(|t| &t.1), toast)
+        {
+            self.moment(host, draw::toast_glyph() - 2, m, may(m))?;
+        }
+        let mut front_moves = false;
+        for (i, item) in new.items.iter().enumerate().take(1 + new.spread) {
+            if let Some(old) = old
+                && let Some(m) = Moment::arrival(&old.items, item)
+            {
+                let base = match i {
+                    0 => island,
+                    i => draw::ring_key(Route::SIDE[i - 1]) - 1,
+                };
+                front_moves |= i == 0 && may(m).is_some();
+                self.moment(host, base, m, may(m))?;
+            }
+        }
+        let trash = new.alternate().filter(|i| draw::trashed(i));
+        let trash = trash.map(|i| i.label.clone());
+        let page = host.layer(draw::island_base() + draw::PAGE).is_ok();
+        // Another message plays; a page mounted again under the same one only has to be hidden.
+        if page && self.fell != (trash.clone(), true) {
+            let told = self.fell.0 == trash;
+            self.moment(host, island, Moment::Drop, moment.filter(|_| !told))?;
+        }
+        self.fell = (trash, page);
         let ticks = resolve(s, d, Preset::Default, "clock");
         if let Some(prior) = old {
             // Skip rolling after a suspended or occluded bar catches up.
@@ -544,11 +964,18 @@ impl Effects {
         }
         // Status glyphs, the battery % and the island's activity crossfade on change.
         let status = (
-            (d.wifi, d.wifi_enabled, d.wifi_local_only),
+            (
+                (d.wifi, d.linking[0]),
+                d.wifi_enabled,
+                d.wifi_local_only,
+                d.wifi_step,
+            ),
             (d.bluetooth, d.bluetooth_connected),
             draw::status_symbol(Route::Sound, d, s, 0).0,
             d.battery,
             d.ac,
+            d.headphones,
+            d.focus,
         );
         let swap = resolve(s, d, Preset::Default, "status");
         if let Some(prior) = self.status.filter(|p| *p != status) {
@@ -556,6 +983,8 @@ impl Effects {
                 (Route::Wifi, prior.0 != status.0),
                 (Route::Bluetooth, prior.1 != status.1),
                 (Route::Sound, prior.2 != status.2),
+                // (From off it comes in with the row instead.)
+                (Route::Focus, prior.6.is_some() && prior.6 != status.6),
             ] {
                 if changed && host.layer(route.key() + 1000).is_ok() {
                     host.reveal(route.key() + 1000, false, swap)?
@@ -569,6 +998,14 @@ impl Effects {
             if !prior.1.1 && status.1.1 && host.layer(bt).is_ok() {
                 host.pop(bt, 0.7, Preset::Bouncy, swap)?
             }
+            // Headphones taking over the sound: one small pop (alive 18).
+            let sound = Route::Sound.key() + 1000;
+            if prior.5 != status.5
+                && alive(swap, glass_sys::screen::off(), d.ac, d.battery)
+                && host.layer(sound).is_ok()
+            {
+                host.pop(sound, 0.7, Preset::Bouncy, swap)?
+            }
             // Plugging in or out morphs the battery: a small bouncy pop (280 ms class).
             let battery = Route::Battery.key();
             if prior.4 != status.4 && host.layer(battery).is_ok() {
@@ -576,15 +1013,35 @@ impl Effects {
             }
         }
         self.status = Some(status);
-        // Wi-Fi state unknown (looking for a network): the arcs breathe until it settles.
-        let searching = d.wifi.is_none()
-            && d.wifi_enabled != Some(false)
-            && swap.live
-            && !swap.fade
-            && !swap.instant;
+        // Muting draws a line across the speaker (alive 16); it leaves with the usual fade.
+        let line = host.layer(draw::MUTE_LINE).is_ok();
+        if line && !self.stroked {
+            let id = draw::MUTE_LINE;
+            host.anchored(id, [0.5, 0.5])?;
+            let turn = std::f32::consts::FRAC_PI_4;
+            host.ease(id, "RotationAngle", turn, 0., glass_ui::Curve::Out, swap)?;
+            host.clip_to(id, 0., 0., glass_ui::Curve::Out, swap)?;
+            host.clip_to(id, 1., 250., glass_ui::Curve::Out, swap)?;
+        }
+        self.stroked = line;
+        // Wi-Fi state unknown (looking for a network), or a network or device clicked in Control
+        // Center on its way: the glyph breathes until it settles.
+        let moves = swap.live && !swap.fade && !swap.instant;
+        let searching = [
+            moves && d.wifi_enabled != Some(false) && (d.wifi.is_none() || d.linking[0]),
+            moves && d.bluetooth == Some(true) && d.linking[1],
+        ];
         // Loops pick their keys by power source: restart on a change.
         let power = self.on_battery.is_some_and(|b| b != d.on_battery);
-        if searching != self.searching || (searching && power) {
+        if searching[1] != self.searching[1] || (searching[1] && power) {
+            let glyph = Route::Bluetooth.key() + 1000;
+            if host.layer(glyph).is_ok() {
+                host.repeat(glyph, Loop::Pulse, 0., s.fps, searching[1])?;
+            }
+            self.searching[1] = searching[1];
+        }
+        let (searching, was) = (searching[0], &mut self.searching[0]);
+        if searching != *was || (searching && power) {
             let glyph = Route::Wifi.key() + 1000;
             if host.layer(glyph).is_ok() {
                 host.repeat(glyph, Loop::Pulse, 0., s.fps, searching)?;
@@ -595,21 +1052,79 @@ impl Effects {
                     host.repeat(920 + i, Loop::Pulse, -0.15 * i as f32, s.fps, searching)?;
                 }
             }
-            self.searching = searching;
+            *was = searching;
         }
-        let alternate = new.alternate().map(|i| i.kind);
-        if old.is_some()
-            && alternate.is_some()
-            && self.alternate.is_some()
-            && alternate != self.alternate
-        {
+        let front = new.alternate();
+        let alternate = front.map(|i| i.kind);
+        let [other, said] = island_swap(old.and_then(Placement::alternate), front);
+        let island = redraw_motion(s, d, false, true);
+        let now = std::time::Instant::now();
+        let was = old.map_or(new.music.w, |p| p.music.w);
+        // (The room it has now: two changes in a row find the pill still on its way.)
+        let shown = self.grow.go(was, new.music.w, island, now);
+        let unseen = self.grow.unseen.is_some_and(|t| now < t);
+        let words = |p: &Placement| p.alternate().map(|i| i.label.clone());
+        let ticked = unseen && old.and_then(words) != words(new);
+        if let Some(front) = front.filter(|_| old.is_some() && (other || said || ticked)) {
             let swap = resolve(s, d, Preset::Default, "live_bubbles");
             let id = draw::island_base();
-            for key in [id + 2, id + 3] {
-                if host.layer(key).is_ok() {
-                    host.reveal(key, false, swap)?
+            let grows = new.music.w as f32 > shown + 24.;
+            let worded = self.alternate.is_some();
+            // The old words are gone before the new ones come, and a pill that grows a lot has
+            // made room by then: words are never drawn over words or cut by its end.
+            let mut wait = if grows { island } else { swap };
+            if worded && grows {
+                wait.preset = Preset::Snappy
+            } else if worded {
+                // Out and in within the 150 ms of a label swap.
+                wait.preset = Preset::Press;
+                wait.speed *= 1.75;
+            }
+            // `reveal_after_layout` waits this long.
+            let hold = 800. * wait.preset.params().0;
+            let change = |host: &mut Host, key: usize| -> Result<()> {
+                if unseen {
+                    // What it replaces never came into sight and must not flash up to leave.
+                    let come = glass_ui::Appear {
+                        delay: if grows { hold } else { 0. },
+                        scale: 1.,
+                        ..glass_ui::Appear::ENTER
+                    };
+                    host.transition(key, come, false, wait)?
+                } else {
+                    host.reveal_after_layout(key, wait)?
+                }
+                Ok(())
+            };
+            if other && worded && host.layer(id + 2).is_ok() {
+                // A working glyph pulses, a finished one hops, a moment plays: those start at once.
+                if front_moves || front.working() || front.progress.is_some_and(|p| p >= 0.999) {
+                    host.reveal(id + 2, false, swap)?
+                } else {
+                    change(host, id + 2)?
                 }
             }
+            if (grows || worded) && host.layer(id + 3).is_ok() {
+                change(host, id + 3)?;
+            }
+            // (Half their fade more: until then they are too faint to be seen leaving.)
+            let waits = (grows || worded && !unseen) && !wait.fade && !wait.instant;
+            self.grow.unseen = waits.then(|| {
+                now + std::time::Duration::from_secs_f32((hold + 60.) / wait.speed / 1000.)
+            });
+        }
+        // The glow is a picture and cannot stretch with its pill: after a big change of width
+        // it comes back once the pill is nearly there.
+        let glow = draw::halo_key(Route::Song.key());
+        if old.is_some_and(|p| p.music.w > 0 && new.music.w.abs_diff(p.music.w) > 24)
+            && host.layer(glow).is_ok()
+        {
+            let late = glass_ui::Appear {
+                delay: 160.,
+                scale: 1.,
+                ..glass_ui::Appear::ENTER
+            };
+            host.transition(glow, late, false, redraw_motion(s, d, false, true))?;
         }
         self.alternate = alternate;
         // The tray chevron turns over while its menu is open (L245).
@@ -641,11 +1156,44 @@ impl Effects {
         // restart them all when the power source changes.
         if self.on_battery.is_some_and(|b| b != d.on_battery) {
             self.loops = None;
+            // Keep "breathing" (.2), so the check below stops or restarts the running loops.
+            for p in self.privacy.iter_mut().flatten() {
+                (p.0, p.1) = (false, false);
+            }
             if let Some(old) = self.friday.take() {
                 friday_loops(host, old, None)?
             }
+            self.gyro = None;
         }
         self.on_battery = Some(d.on_battery);
+        // Mic and camera in use: each dot breathes once and rests (V1 Privacy.cs), on the
+        // compositor. A still dot is never touched; a breathing one swaps its entrance fade for the loop.
+        let privacy = resolve(s, d, Preset::Default, "privacy");
+        let breathe = privacy.live && !privacy.fade && !privacy.instant;
+        let shown = new.rect(Route::Privacy).is_some();
+        let island = [draw::island_base() + 23, draw::island_base() + 24];
+        let groups = [
+            (
+                [330, 331],
+                [shown && d.mic && !d.mic_muted, shown && d.camera],
+            ),
+            (island, island.map(|key| host.layer(key).is_ok())),
+        ];
+        for (group, (keys, shown)) in groups.into_iter().enumerate() {
+            let dots = (shown[0], shown[1], breathe);
+            let prior = self.privacy[group];
+            if prior != Some(dots) {
+                let was = prior.is_some_and(|p| p.2);
+                for (key, shown) in keys.into_iter().zip(shown) {
+                    if shown && (breathe || was) && host.layer(key).is_ok() {
+                        host.repeat(key, Loop::Breathe, 0., s.fps, breathe)?;
+                        #[cfg(test)]
+                        self.breathed.push((key, breathe));
+                    }
+                }
+                self.privacy[group] = Some(dots);
+            }
+        }
         let attention = resolve(s, d, Preset::Snappy, "live_bubbles");
         let alert = new
             .alternate()
@@ -675,15 +1223,15 @@ impl Effects {
         let eq = h.player.playing(d.playing)
             && !d.quiet
             && resolve(s, d, Preset::Default, "now_bars").live;
-        let charge = if d.charging && resolve(s, d, Preset::Default, "charging").live {
+        let charge = if d.charging && resolve(s, d, Preset::Default, "battery_charge").live {
             s.charge
         } else {
             Charge::None
         };
-        self.friday(host, new, s, d)?;
+        let heard = h.activities.friday_now().is_some_and(|f| f.level.is_some());
+        self.friday(host, new, s, d, heard)?;
         // Island rings stroke on the compositor (H-B1-2): countdowns glide linearly to
         // each 1 s sample, other progress eases; a new colour crossfades 200 ms.
-        let rings = resolve(s, d, Preset::Default, "live_bubbles");
         for &(key, progress, argb, clock) in &new.rings {
             if host.layer(key).is_ok() {
                 let (ms, curve) = if clock {
@@ -694,29 +1242,47 @@ impl Effects {
                 let ring = glass_ui::Ring {
                     progress,
                     argb,
-                    width: draw::RING_W,
+                    width: draw::ring_width(key),
                     ms,
                     curve,
                 };
-                host.ring(key, ring, rings)?;
+                host.ring(key, ring, ring_motion(s, d, new, key))?;
             }
         }
         // A finished transfer pops its glyph (download look: tick pop).
         let done = new
             .alternate()
             .filter(|i| {
-                matches!(i.kind, activities::Kind::Download | activities::Kind::Copy)
-                    && i.progress.is_some_and(|p| p >= 0.999)
+                matches!(
+                    i.kind,
+                    activities::Kind::Download | activities::Kind::Copy | activities::Kind::Job
+                ) && i.progress.is_some_and(|p| p >= 0.999)
             })
             .map(|i| i.kind);
         if done.is_some() && self.done != done {
             let key = draw::island_base() + 2;
             if host.layer(key).is_ok() {
-                host.pop(key, 0.6, Preset::Bouncy, rings)?;
+                // The pill's tick pops with its ring's switch.
+                let ring = ring_motion(s, d, new, draw::ring_key(Route::Song));
+                host.pop(key, 0.6, Preset::Bouncy, ring)?;
+                let base = draw::island_base();
+                self.moment(host, base, Moment::Tick, moment.filter(|_| !ring.instant))?;
             }
         }
         self.done = done;
-        let state = (eq, charge, s.fps, song, battery);
+        let working = new.alternate().is_some_and(|i| i.working())
+            && lively(s, d, Preset::Default, "live_bubbles").is_some();
+        let working = (working, d.on_battery);
+        if self.working != working {
+            let glyph = draw::island_base() + 2;
+            if (working.0 || self.working.0) && host.layer(glyph).is_ok() {
+                host.repeat(glyph, Loop::Pulse, 0., s.fps, working.0)?;
+            }
+            self.working = working;
+        }
+        // (Colour layers mounted after the loops started need their own start.)
+        let flowing = host.layer(draw::EQ_FLOW).is_ok();
+        let state = (eq, charge, s.fps, song, battery, flowing);
         if self.loops != Some(state) {
             if song {
                 for i in 0..BAR_PERIODS.len() {
@@ -777,6 +1343,116 @@ fn interruptions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn battery_while_charging_follows_its_row() -> Result<()> {
+    use glass_ui::{Kind, Ui};
+    let ui = Ui::new()?;
+    let mut s = Settings::default();
+    s.options.insert("anim_follow_windows".into(), "0".into());
+    s.charge = Charge::Pulse;
+    let mut d = Data::fixture(true);
+    (d.charging, d.on_battery) = (true, false);
+    for (row, charge) in [(None, Charge::Pulse), (Some("0"), Charge::None)] {
+        if let Some(v) = row {
+            s.options.insert("anim_battery_charge".into(), v.into());
+        }
+        let mut fx = Effects::default();
+        let h = Interaction::default();
+        let (p, n) = draw::render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 0)?;
+        let mut host = ui.host(Kind::Bar, &n, 100, false)?;
+        fx.apply(&mut host, None, &p, &s, &d, &h)?;
+        assert_eq!(fx.loops.map(|v| v.1), Some(charge));
+    }
+    Ok(())
+}
+
+#[test]
+fn bar_redraws_and_download_rings_follow_their_rows() -> Result<()> {
+    use glass_ui::Ui;
+    let ui = Ui::new()?;
+    let mut s = Settings::default();
+    s.options.insert("anim_follow_windows".into(), "0".into());
+    let mut d = Data::fixture(true);
+    d.on_battery = false;
+    let h = Interaction {
+        activities: activities::Deck::preview("download", 0),
+        ..Default::default()
+    };
+    let (p, _) = draw::render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 0)?;
+    let key = p.rings.first().ok_or("no download ring")?.0;
+    for (row, washed, grown, ring) in [
+        ("anim_island", false, true, false),
+        ("anim_glass_colour", true, false, false),
+        ("anim_download", false, false, true),
+    ] {
+        assert!(!redraw_motion(&s, &d, washed, grown).instant);
+        assert!(!ring_motion(&s, &d, &p, key).instant);
+        s.options.insert(row.into(), "0".into());
+        assert_eq!(redraw_motion(&s, &d, washed, grown).instant, !ring, "{row}");
+        assert_eq!(ring_motion(&s, &d, &p, key).instant, ring, "{row}");
+        assert!(!redraw_motion(&s, &d, false, false).instant, "{row}");
+        s.options.remove(row);
+    }
+    Ok(())
+}
+#[test]
+fn privacy_dots_breathe_until_their_row_or_reduce_motion_stops_them() -> Result<()> {
+    use glass_ui::{Kind, Ui};
+    let ui = Ui::new()?;
+    let mut s = Settings::default();
+    s.options.insert("anim_follow_windows".into(), "0".into());
+    let mut d = Data::fixture(true);
+    (d.mic, d.mic_muted, d.camera, d.on_battery) = (true, false, true, false);
+    let h = Interaction::default();
+    let mut fx = Effects::default();
+    let (p, n) = draw::render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 0)?;
+    let mut host = ui.host(Kind::Bar, &n, 100, false)?;
+    fx.apply(&mut host, None, &p, &s, &d, &h)?;
+    assert_eq!(fx.privacy[0], Some((true, true, true)));
+    s.options.insert("anim_privacy".into(), "0".into());
+    fx.apply(&mut host, Some(&p), &p, &s, &d, &h)?;
+    assert_eq!(fx.privacy[0], Some((true, true, false)));
+    s.options.remove("anim_privacy");
+    s.reduce = true;
+    fx.apply(&mut host, Some(&p), &p, &s, &d, &h)?;
+    assert_eq!(fx.privacy[0], Some((true, true, false)));
+    // Unplugged while breathing: the running loops are stopped.
+    s.reduce = false;
+    fx.apply(&mut host, Some(&p), &p, &s, &d, &h)?;
+    fx.breathed.clear();
+    d.on_battery = true;
+    fx.apply(&mut host, Some(&p), &p, &s, &d, &h)?;
+    assert_eq!(fx.breathed, [(330, false), (331, false)]);
+    Ok(())
+}
+#[test]
+fn island_privacy_dots_breathe_like_the_bars_own() -> Result<()> {
+    use glass_ui::{Kind, Ui};
+    let ui = Ui::new()?;
+    let mut s = Settings::default();
+    s.options.insert("anim_follow_windows".into(), "0".into());
+    let mut d = Data::fixture(true);
+    (d.mic, d.mic_muted, d.camera, d.on_battery) = (true, false, true, false);
+    let h = Interaction {
+        activities: activities::Deck::preview("timer", 0),
+        ..Default::default()
+    };
+    let mut fx = Effects::default();
+    let (p, n) = draw::render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 0)?;
+    let mut host = ui.host(Kind::Bar, &n, 100, false)?;
+    fx.apply(&mut host, None, &p, &s, &d, &h)?;
+    let island = [draw::island_base() + 23, draw::island_base() + 24];
+    for key in island {
+        assert!(fx.breathed.contains(&(key, true)), "{:?}", fx.breathed);
+    }
+    fx.breathed.clear();
+    s.reduce = true;
+    fx.apply(&mut host, Some(&p), &p, &s, &d, &h)?;
+    for key in island {
+        assert!(fx.breathed.contains(&(key, false)), "{:?}", fx.breathed);
+    }
+    Ok(())
+}
 #[test]
 fn fan_retargets_without_losing_hit_regions() -> Result<()> {
     use glass_ui::{Kind, Ui};
@@ -916,12 +1592,20 @@ fn status_glyph_swaps_crossfade_and_power_restarts_loops() -> Result<()> {
         d.muted = i % 3 == 0;
         d.battery = Some(40 + i as u8);
         d.on_battery = i >= 3;
+        d.focus = [None, Some(0), Some(1), Some(1), None, Some(3)][i as usize];
         h.card = (i % 2 == 1).then_some(Route::Tray);
         let (q, n) = draw::render(&ui, 1280, &s, &d, Time::SAMPLE, &h, i * 100)?;
         host.animate_tree(n, resolve(&s, &d, Preset::Default, "layout"))?;
         fx.apply(&mut host, Some(&p), &q, &s, &d, &h)?;
         // Only the outgoing and the incoming picture, never a pile-up.
-        for key in [Route::Wifi.key() + 1000, Route::Sound.key() + 1000, 714] {
+        let focus = Route::Focus.key() + 1000;
+        assert_eq!(host.layer(focus).is_ok(), d.focus.is_some());
+        for key in [
+            Route::Wifi.key() + 1000,
+            Route::Sound.key() + 1000,
+            focus,
+            714,
+        ] {
             if let Ok(layer) = host.layer(key) {
                 assert!(layer.Children()?.Count()? <= 2, "key {key}");
             }
@@ -976,4 +1660,170 @@ fn island_call_meter_clears_on_loss_without_audio() {
     assert!(meter.dirty && meter.peaks.iter().all(|v| *v == 0.));
     meter.receive_call(Sample::Level(0.5), now, 30);
     assert!(meter.peaks[0] > 0. && meter.peaks[1..].iter().all(|v| *v == 0.));
+}
+
+#[test]
+fn equaliser_colours_drift_slowly_and_one_bar_after_another() {
+    for i in 0..BAR_PERIODS.len() {
+        let [second, third] = flow(i);
+        assert_eq!(
+            (second.0, third.0),
+            (draw::EQ_FLOW + i, draw::EQ_FLOW + 10 + i)
+        );
+        assert!(
+            second.2 >= 2. && third.2 > second.2,
+            "slow, and not in step"
+        );
+        if i > 0 {
+            assert!(
+                flow(i - 1)[0].1 > second.1,
+                "the wave travels along the bars"
+            );
+        }
+    }
+}
+#[test]
+fn the_mute_stroke_and_the_unlock_rise_run_on_the_bar() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let s = Settings::default();
+    let mut d = Data::fixture(false);
+    (d.muted, d.mute_line, d.headphones, d.wifi_step) = (true, true, true, 1);
+    let h = Interaction::default();
+    let (p, tree) = draw::render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 0)?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+    Effects::default().apply(&mut host, None, &p, &s, &d, &h)?;
+    let motion = Motion {
+        preset: Preset::Default,
+        live: true,
+        fade: false,
+        instant: false,
+        speed: 1.,
+    };
+    rise(&host, &p, &s, motion)
+}
+#[test]
+fn a_silent_meter_is_read_less_often() {
+    use glass_sys::meter::Sample;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut s = Sound::default();
+    s.receive(Sample::Level(0.), t, 30);
+    let later = t + Sound::SILENCE;
+    s.receive(Sample::Level(0.), later, 30);
+    assert!(s.quiet);
+    assert_eq!(s.due(), Some(later + Sound::RESTING));
+    // A reading answers the request before it: two gaps must stay within 100 ms.
+    assert!(2 * Sound::RESTING <= Duration::from_millis(100));
+    s.receive(Sample::Pending, later, 30);
+    assert_eq!(s.due(), Some(later + Sound::RESTING));
+    // The first sound brings the full rate back.
+    s.receive(Sample::Level(0.5), later, 30);
+    assert!(!s.quiet);
+    assert_eq!(s.due(), Some(later + Duration::from_secs_f64(1. / 30.)));
+}
+/// M1: the bolt drops, the tick hops and the page falls, once per event; the page is never
+/// left over the bin, whatever the switch, Reduce motion or a new mount says.
+#[test]
+fn each_island_moment_plays_once_and_the_page_is_never_left() -> Result<()> {
+    use glass_sys::live::{Confirm, Request};
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut s = Settings::default();
+    s.options.insert("anim_follow_windows".into(), "0".into());
+    let mut d = Data::fixture(false);
+    (d.on_battery, d.ac, d.battery) = (false, true, Some(80));
+    let trash = |n: u32| {
+        let mut h = Interaction::default();
+        for _ in 0..n {
+            h.activities.request(
+                Request::Confirm(Confirm {
+                    what: "trash".into(),
+                    count: 1,
+                    ..Default::default()
+                }),
+                0,
+            );
+        }
+        h
+    };
+    let toast = |label: &str, p: &mut Placement| {
+        if let Some((_, item)) = &mut p.toast {
+            (item.label, item.glyph) = (label.into(), '\u{e945}');
+        }
+    };
+    // Bolt: only as "Plugged in" appears.
+    let mut h = Interaction {
+        activities: activities::Deck::preview("toast", 0),
+        ..Default::default()
+    };
+    let (mut p, tree) = draw::render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 0)?;
+    assert!(p.toast.is_some());
+    let mut host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+    let mut fx = Effects::default();
+    toast("Unplugged", &mut p);
+    fx.apply(&mut host, None, &p, &s, &d, &h)?;
+    assert!(fx.moments.is_empty());
+    let (mut before, _) = draw::render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 0)?;
+    toast("Unplugged", &mut before);
+    toast("Plugged in · 64%", &mut p);
+    fx.apply(&mut host, Some(&before), &p, &s, &d, &h)?;
+    fx.apply(&mut host, Some(&p), &p, &s, &d, &h)?;
+    assert_eq!(std::mem::take(&mut fx.moments), [Moment::Bolt]);
+    // Page: once per message, again for a second file.
+    let page = draw::island_base() + draw::PAGE;
+    for n in [1, 1, 2] {
+        h = trash(n);
+        let (q, tree) = draw::render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 1)?;
+        host.animate_tree(tree, resolve(&s, &d, Preset::Default, "layout"))?;
+        assert!(host.layer(page).is_ok(), "no page");
+        fx.apply(&mut host, Some(&p), &q, &s, &d, &h)?;
+        p = q;
+    }
+    assert_eq!(std::mem::take(&mut fx.moments), [Moment::Drop; 2]);
+    // Switch off, or Reduce motion: hidden at once, and a page mounted anew too.
+    for reduce in [false, true] {
+        s.reduce = reduce;
+        let off = if reduce { "1" } else { "0" };
+        s.options.insert("anim_island_moments".into(), off.into());
+        let (q, tree) = draw::render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 1)?;
+        let mut host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+        let mut fx = Effects::default();
+        fx.apply(&mut host, None, &q, &s, &d, &h)?;
+        assert!(fx.moments.is_empty());
+        assert_eq!(host.layer(page)?.Opacity()?, 0., "a page over the bin");
+    }
+    s.reduce = false;
+    s.options.remove("anim_island_moments");
+    let (q, tree) = draw::render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 1)?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+    let mut again = Effects {
+        fell: (fx.fell.0.clone(), false),
+        ..Default::default()
+    };
+    again.apply(&mut host, None, &q, &s, &d, &h)?;
+    assert!(again.moments.is_empty(), "the same message fell already");
+    assert_eq!(host.layer(page)?.Opacity()?, 0.);
+    Ok(())
+}
+#[test]
+fn the_done_tick_hops_with_both_its_switches_on() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut d = Data::fixture(false);
+    (d.on_battery, d.ac, d.battery) = (false, true, Some(80));
+    let h = Interaction {
+        activities: activities::Deck::preview("download", 0),
+        ..Default::default()
+    };
+    for (off, hops) in [("", 1), ("anim_download", 0), ("anim_island_moments", 0)] {
+        let mut s = Settings::default();
+        s.options.insert("anim_follow_windows".into(), "0".into());
+        s.options.insert(off.into(), "0".into());
+        let (mut p, tree) = draw::render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 0)?;
+        let mut host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+        let mut fx = Effects::default();
+        p.items[0].progress = Some(1.);
+        fx.apply(&mut host, None, &p, &s, &d, &h)?;
+        fx.apply(&mut host, Some(&p), &p, &s, &d, &h)?;
+        assert_eq!(fx.moments, vec![Moment::Tick; hops], "off: {off}");
+    }
+    Ok(())
 }

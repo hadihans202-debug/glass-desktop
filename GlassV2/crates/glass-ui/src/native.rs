@@ -232,7 +232,7 @@ pub struct Ui {
     removal: RefCell<Removal>,
     formats: RefCell<HashMap<(u32, i32, bool), IDWriteTextFormat>>,
     write: IDWriteFactory,
-    graphics: CompositionGraphicsDevice,
+    pub(crate) graphics: CompositionGraphicsDevice,
     device: RefCell<ID3D11Device>,
     replaced: std::sync::mpsc::Receiver<()>,
     token: std::cell::Cell<i64>,
@@ -296,14 +296,35 @@ pub(crate) type RingParts = (
 #[derive(Default)]
 struct MountPass {
     index: usize,
-    tint: Option<(ColorKeyFrameAnimation, CompositionEasingFunction)>,
+    /// Where the parent of the nodes now mounting lies in the window, in px.
+    origin: Vector2,
+    /// The nodes now mounting sit in a material plate with nothing opaque between.
+    under: bool,
+    /// The plates (true) and opaque fills (false) painted so far beside or below them.
+    covers: Vec<([f32; 4], bool)>,
+    tint: Option<ColorKeyFrameAnimation>,
 }
 impl MountPass {
+    /// Glass, not an opaque fill, is what lies right under `at`.
+    fn on_glass(&self, at: Vector2) -> bool {
+        self.covers
+            .iter()
+            .rev()
+            .find(|([x, y, w, h], _)| (*x..x + w).contains(&at.X) && (*y..y + h).contains(&at.Y))
+            .map_or(self.under, |(_, glass)| *glass)
+    }
+    /// An opaque fill of this window is what lies right under `at`.
+    fn on_solid(&self, at: Vector2) -> bool {
+        let over = |([x, y, w, h], _): &&([f32; 4], bool)| {
+            (*x..x + w).contains(&at.X) && (*y..y + h).contains(&at.Y)
+        };
+        self.covers.iter().rev().find(over).is_some_and(|c| !c.1)
+    }
     fn tint(
         &mut self,
         c: &Compositor,
         brush: &CompositionColorBrush,
-        fill: u32,
+        [from, fill]: [u32; 2],
         ms: u16,
         motion: crate::Motion,
     ) -> Result<()> {
@@ -322,13 +343,10 @@ impl MountPass {
             return brush.SetColor(rgba(fill));
         }
         if self.tint.is_none() {
-            self.tint = Some((
-                c.CreateColorKeyFrameAnimation()?,
-                crate::Curve::Standard.easing(c)?,
-            ));
+            self.tint = Some(colour_animation(c)?);
         }
-        let (a, curve) = self.tint.as_ref().ok_or(E_FAIL)?;
-        a.InsertKeyFrameWithEasingFunction(1., rgba(fill), curve)?;
+        let a = self.tint.as_ref().ok_or(E_FAIL)?;
+        colour_frames(c, a, from, fill, crate::Curve::Standard)?;
         a.SetDuration(d)?;
         brush.StartAnimation(h!("Color"), a)
     }
@@ -343,20 +361,36 @@ pub struct Host<'a> {
     layers: HashMap<usize, ContainerVisual>,
     // At most one outgoing sprite for each label replaced by the latest update.
     pub(crate) outgoing: HashMap<usize, Visual>,
-    labels: HashMap<usize, Visual>,
+    pub(crate) labels: HashMap<usize, Visual>,
+    /// The colour each fill was last tinted to (`tint_ends`).
+    tinted: std::cell::RefCell<HashMap<usize, Tinted>>,
+    /// Text layers baked with a halo: over a material plate, no opaque fill between.
+    halos: std::collections::HashSet<usize>,
     pub(crate) departing: HashMap<usize, crate::effects::Exit>,
     // When each layer's transition (false) or arrival (true) lands, for retargeting.
     pub(crate) settling: RefCell<HashMap<(usize, bool), std::time::Instant>>,
+    // How long each layer that arrived with the latest update waits for the old content.
+    pub(crate) holds: HashMap<usize, f32>,
+    // The live offset (px) of each scrolling content layer, while its `Scroll` exists.
+    pub(crate) scrolls: RefCell<HashMap<usize, std::sync::Weak<std::sync::atomic::AtomicU32>>>,
+    // The root clip's rounded rectangle and the spring that follows a new panel size.
+    clip_geo: RefCell<Option<CompositionRoundedRectangleGeometry>>,
+    clip_flight: RefCell<Option<crate::Transform>>,
     // Last window size, margin and clip radius applied, so equal layouts skip SetWindowPos.
     window_key: std::cell::Cell<Option<(Vector2, i32, f32)>>,
-    lighting: HashMap<usize, crate::liquid::Lighting>,
+    pub(crate) lighting: HashMap<usize, crate::liquid::Lighting>,
     fills: HashMap<usize, CompositionColorBrush>,
     flips: HashMap<usize, crate::Transform>,
+    // `tilt` and `turn` state. Unlike `flips` it outlives repaints and DPI changes:
+    // a lean must stay known for as long as its layer can still be drawn.
+    pub(crate) leans: HashMap<usize, crate::Transform>,
     geometry: HashMap<usize, (CompositionRoundedRectangleGeometry, ContainerVisual)>,
     // Fills a glide owns: Some(target) from `fill_track_to`, None from `fill_seek`.
     glides: RefCell<HashMap<usize, Option<f32>>>,
     pub(crate) rings: RefCell<HashMap<usize, RingParts>>,
     pub(crate) clips: RefCell<HashMap<usize, InsetClip>>,
+    // The mask picture `sweep` slides over a text leaf, and what it was drawn for.
+    pub(crate) ramp: RefCell<Option<([u32; 3], u64, CompositionDrawingSurface)>>,
     // Smallest window content (DIP): page changes inside it never resize the window.
     reserve: [u32; 2],
     unclipped: bool,
@@ -365,6 +399,10 @@ pub struct Host<'a> {
     root: ContainerVisual,
     backdrop: Option<ContainerVisual>,
     refresh_backdrop: bool,
+    /// Every plate mounts again at the next layout (another theme or power source).
+    remount: bool,
+    /// A desktop widget (`desktop`): it lies on the wallpaper, whatever its surface.
+    on_desktop: std::cell::Cell<bool>,
     accessible_margin: u16,
     theme: u64,
     pub(crate) generation: u64,
@@ -372,6 +410,8 @@ pub struct Host<'a> {
     margin_dip: u16,
     radius: f32,
     scale_before: f32,
+    /// The last mount failed part-way (see `update_from`).
+    broken: bool,
     scale: f32,
     hidden: bool,
     pub(crate) ui: &'a Ui,
@@ -382,6 +422,10 @@ thread_local! {static CLOSING:std::cell::RefCell<HashMap<usize,bool>>=std::cell:
 impl Drop for Host<'_> {
     fn drop(&mut self) {
         CLOSING.with_borrow_mut(|m| m.remove(&(self.hwnd().0 as usize)));
+        crate::liquid::sample::mark_popup(self.hwnd(), false);
+        if self.catches_empty() {
+            CATCH.set(HWND::default());
+        }
         crate::edit::forget(self.hwnd());
         REGIONS.with_borrow_mut(|map| {
             map.remove(&(self.hwnd().0 as usize));
@@ -393,7 +437,9 @@ impl Drop for Host<'_> {
         self.departing.clear();
         self.lighting.clear();
         self.fills.clear();
+        self.tinted.get_mut().clear();
         self.flips.clear();
+        self.leans.clear();
         self.geometry.clear();
         self.rings.get_mut().clear();
         self.clips.get_mut().clear();
@@ -425,9 +471,11 @@ impl Ui {
         Ok(ui)
     }
     pub fn new() -> Result<Self> {
-        // Start only the opt-in privacy check while the graphics device is built.
-        // No pixel read happens until a guarded panel reveal.
-        crate::liquid::sample::warm();
+        // Start the privacy check while the graphics device is built, on a thread that said it
+        // draws a big panel. No pixel read happens until a guarded panel reveal.
+        if crate::liquid::keeps_still(glass_sys::tint::drawing()) {
+            crate::liquid::sample::warm();
+        }
         // SAFETY: create a single-threaded dispatcher before all compositor objects.
         unsafe {
             let aware = || {
@@ -646,6 +694,12 @@ impl Ui {
         {
             return Err(E_INVALIDARG.into());
         }
+        // Small words one step heavier: thin strokes are the first to go over a busy picture.
+        let weight = if !symbol && size < 15. && weight == 400 {
+            500
+        } else {
+            weight
+        };
         let mut formats = self.formats.borrow_mut();
         let key = (size.to_bits(), weight, symbol);
         let label = LabelKey {
@@ -812,6 +866,13 @@ impl Ui {
                 });
             }
             SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA)?;
+            // An elevated process (ModePicker) would otherwise never hear a drag.
+            let _ = ChangeWindowMessageFilterEx(
+                window.0,
+                glass_sys::tint::message(),
+                MSGFLT_ALLOW,
+                None,
+            );
             let target = self
                 .c
                 .cast::<ICompositorDesktopInterop>()?
@@ -838,31 +899,45 @@ impl Ui {
             layers: HashMap::new(),
             outgoing: HashMap::new(),
             labels: HashMap::new(),
+            tinted: Default::default(),
+            halos: Default::default(),
             departing: HashMap::new(),
             settling: Default::default(),
+            holds: HashMap::new(),
+            scrolls: Default::default(),
+            clip_geo: Default::default(),
+            clip_flight: Default::default(),
             window_key: Default::default(),
             lighting: HashMap::new(),
             fills: HashMap::new(),
             flips: HashMap::new(),
+            leans: HashMap::new(),
             geometry: HashMap::new(),
             glides: Default::default(),
             rings: Default::default(),
             clips: Default::default(),
+            ramp: Default::default(),
             reserve: [0, 0],
             unclipped: false,
             moving: Default::default(),
             root: self.c.CreateContainerVisual()?,
             backdrop: None,
             refresh_backdrop: true,
+            remount: false,
+            on_desktop: Default::default(),
             accessible_margin: 0,
-            theme: THEME.get(),
+            theme: preferences_epoch(),
             generation: self.generation.get(),
             margin: 0,
             margin_dip: 0,
             radius: 12.,
             scale_before: 0.,
+            broken: false,
             ui: self,
         };
+        if glass_sys::tint::drawing() == Some(glass_sys::tint::Surface::Menus) {
+            crate::liquid::sample::mark_popup(host.hwnd(), true);
+        }
         host.set_tree(node.clone())?;
         Ok(host)
     }
@@ -888,14 +963,27 @@ impl Ui {
             )
         })
     }
+    pub(crate) fn materials(&self) -> &crate::liquid::Materials {
+        &self.materials
+    }
     pub(crate) fn proof_materials(&self) -> bool {
         self.materials.proof
     }
     pub(crate) fn raster(&self, node: &Node, scale: f32) -> Result<CompositionDrawingSurface> {
+        self.raster_halo(node, scale, None)
+    }
+    /// [`Self::raster`], with text ringed in `halo` (rgb) on a surface `halo_pad` larger.
+    fn raster_halo(
+        &self,
+        node: &Node,
+        scale: f32,
+        halo: Option<u32>,
+    ) -> Result<CompositionDrawingSurface> {
         let v = extent(node, scale);
+        let pad = halo.map_or(0., |_| halo_pad(scale));
         let size = Size {
-            Width: v.X,
-            Height: v.Y,
+            Width: v.X + 2. * pad,
+            Height: v.Y + 2. * pad,
         };
         self.rasters.set(self.rasters.get() + 1);
         let drawing = self.graphics.CreateDrawingSurface(
@@ -914,10 +1002,11 @@ impl Ui {
             let result = paint(
                 &dc,
                 node,
-                offset.x as f32 / scale - node.x as f32,
-                offset.y as f32 / scale - node.y as f32,
+                (offset.x as f32 + pad) / scale - node.x as f32,
+                (offset.y as f32 + pad) / scale - node.y as f32,
                 scale,
                 None,
+                halo,
             );
             drop(dc);
             surface.EndDraw()?;
@@ -1018,9 +1107,41 @@ const STILL: crate::Motion = crate::Motion {
     instant: true,
     speed: 1.,
 };
+/// The frosted root sheet: only a tree with no glass plate of its own wants it (under a
+/// clear plate it is a white sheet behind the text), and never a `transparent` root.
+fn sheet(tree: &Node) -> bool {
+    fn glass(n: &Node) -> bool {
+        n.material.is_some() || n.children.iter().any(glass)
+    }
+    !tree.transparent && !glass(tree)
+}
+/// The halo's colour for this ink, opposite in luminance (`None`: invisible ink).
+fn halo_of(argb: u32) -> Option<u32> {
+    let [a, r, g, b] = argb.to_be_bytes();
+    let linear = |v: u8| {
+        let v = f32::from(v) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let y = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    (a > 0).then_some(if y > 0.18 { 0 } else { 0xffffff })
+}
 fn same_material(a: Option<crate::Material>, b: Option<crate::Material>) -> bool {
     let style = |v: crate::Material| crate::Material { active: false, ..v };
     a.map(style) == b.map(style)
+}
+/// The corner of the circular clip a resizing node gets (`flip`). On a squircle it has to lie
+/// outside the drawn outline, or it cuts the fill and bare backdrop shows beside the shadow: a
+/// circle of 0.54 of the superellipse's radius does.
+fn clip_radius(corner: u32, continuous: bool, circular: f32) -> f32 {
+    if continuous {
+        corner as f32 * 0.54
+    } else {
+        circular
+    }
 }
 /// Whether a child of a rounded node (corner `r` DIP) reaches into a corner's
 /// curve, so the subtree needs the rounded clip.
@@ -1037,6 +1158,114 @@ fn spills(node: &Node, r: f32) -> bool {
                 dx * dx + dy * dy > r * r + 0.01
             })
     })
+}
+/// A colour fade that mixes red, green and blue. Windows' own choice goes round the hues: white
+/// back to a dark blue showed pink, then purple.
+pub(crate) fn colour_animation(c: &Compositor) -> Result<ColorKeyFrameAnimation> {
+    let a = c.CreateColorKeyFrameAnimation()?;
+    a.SetInterpolationColorSpace(CompositionColorSpace::Rgb)?;
+    Ok(a)
+}
+/// `from` to `to` at `p` of the way, each end's colour weighted by its alpha, as the eye mixes two
+/// fills. Windows mixes the straight channels: an opaque white fading to a faint ink went through
+/// a grey darker than either (row icons at the end of a hover).
+fn mix(from: u32, to: u32, p: f32) -> u32 {
+    let (a, b) = (from.to_be_bytes(), to.to_be_bytes());
+    let [x, y] = [f32::from(a[0]) * (1. - p), f32::from(b[0]) * p];
+    let alpha = x + y;
+    let channel = |i: usize| {
+        let v = if alpha > 0. {
+            (f32::from(a[i]) * x + f32::from(b[i]) * y) / alpha
+        } else {
+            f32::from(b[i])
+        };
+        v.round() as u8
+    };
+    u32::from_be_bytes([alpha.round() as u8, channel(1), channel(2), channel(3)])
+}
+#[test]
+fn a_fade_weighs_each_colour_by_its_alpha() {
+    // A white disc fading to a faint ink: white all the way, only thinner.
+    let half = mix(0xffff_ffff, 0x1c0e_1a32, 0.5).to_be_bytes();
+    assert_eq!(half[0], 142);
+    assert!(half[1] > 220, "{half:?}");
+    assert_eq!(
+        (mix(0x80ff_0000, 0, 0.), mix(0x80ff_0000, 0x00ff_0000, 1.)),
+        (0x80ff_0000, 0x00ff_0000)
+    );
+}
+/// A fill's last fade, so the next one starts from what is on screen.
+#[derive(Clone, Copy)]
+pub(crate) struct Tinted {
+    from: u32,
+    to: u32,
+    at: std::time::Instant,
+    ms: f32,
+    curve: crate::Curve,
+}
+impl Tinted {
+    fn new(from: u32, to: u32, d: windows::Foundation::TimeSpan, curve: crate::Curve) -> Self {
+        Self {
+            from,
+            to,
+            at: std::time::Instant::now(),
+            ms: d.Duration as f32 / 10_000.,
+            curve,
+        }
+    }
+    fn now(&self) -> u32 {
+        let t = self.at.elapsed().as_secs_f32() * 1000. / self.ms.max(1.);
+        mix(self.from, self.to, self.curve.at(t))
+    }
+}
+/// Key `a` from `from` to `to` along `curve`, mixed by `mix`. The curve is in the keys, so the
+/// frames between run straight.
+pub(crate) fn colour_frames(
+    c: &Compositor,
+    a: &ColorKeyFrameAnimation,
+    from: u32,
+    to: u32,
+    curve: crate::Curve,
+) -> Result<()> {
+    let straight = c.CreateLinearEasingFunction()?;
+    // Close keys: between two of them Windows mixes straight again, over too short a step to see.
+    for i in 0..=32 {
+        let t = i as f32 / 32.;
+        let colour = rgba(mix(from, to, curve.at(t)));
+        a.InsertKeyFrameWithEasingFunction(t, colour, &straight)?;
+    }
+    Ok(())
+}
+/// A fade between colours runs over their straight channels, so a clear end that is black (or
+/// any other colour) flashes it half way: hovers showed dark grey, then white. A clear end
+/// therefore takes the other end's colour. Returns what to set on the brush first (only one
+/// still resting as mounted, never a moving one) and where the fade goes.
+pub(crate) fn tint_ends(from: u32, painted: bool, to: u32) -> (Option<u32>, u32) {
+    if to >> 24 == 0 {
+        (None, from & 0x00ff_ffff)
+    } else {
+        (
+            (!painted && from >> 24 == 0).then_some(to & 0x00ff_ffff),
+            to,
+        )
+    }
+}
+#[test]
+fn a_fade_to_or_from_clear_keeps_one_colour() {
+    assert_eq!(
+        tint_ends(0, false, 0x80ff_ffff),
+        (Some(0x00ff_ffff), 0x80ff_ffff)
+    );
+    assert_eq!(tint_ends(0x80ff_ffff, true, 0), (None, 0x00ff_ffff));
+    // Hovered again while fading out: nothing is set, the fade turns round where it is.
+    assert_eq!(
+        tint_ends(0x00ff_ffff, true, 0x80ff_ffff),
+        (None, 0x80ff_ffff)
+    );
+    assert_eq!(
+        tint_ends(0x4010_2030, false, 0x80ff_ffff),
+        (None, 0x80ff_ffff)
+    );
 }
 pub(crate) fn rgba(argb: u32) -> windows::UI::Color {
     let [a, r, g, b] = argb.to_be_bytes();
@@ -1062,18 +1291,97 @@ fn target(hwnd: HWND, x: i32, y: i32) -> Option<Option<usize>> {
         })
     })
 }
+/// Moves when the Windows theme or power state does, or one of the two appearance switches.
 pub fn preferences_epoch() -> u64 {
-    THEME.get()
+    THEME.get() + (u64::from(glass_sys::tint::switches()) << 32)
+}
+/// A material plate's brush: the colour at full alpha, its strength is the sprite's opacity
+/// (`liquid::Tune`); with "Reduce transparency" nearly opaque (V1: 245/255).
+fn plate_fill(argb: u32) -> u32 {
+    let a = argb >> 24;
+    let a = if a == 0 {
+        0
+    } else if glass_sys::tint::solid() {
+        a.max(245)
+    } else {
+        255
+    };
+    (argb & 0xffffff) | (a << 24)
 }
 /// The Dock pumps its own window messages before pacing each active frame.
 pub fn display_generation() -> u64 {
     DISPLAY_GENERATION.get()
+}
+/// The front window is one of Glass's own (any process).
+fn glass_front(hwnd: HWND) -> bool {
+    let mut name = [0; 16];
+    // SAFETY: reads the class of a borrowed handle into a stack buffer.
+    let n = unsafe { GetClassNameW(hwnd, &mut name) };
+    String::from_utf16_lossy(&name[..n.max(0) as usize]) == "GlassV2.Host"
+}
+/// An empty spot normally passes the click on. The bar keeps it while a Glass menu is in
+/// front (`catch_empty`), so that the click can close the menu.
+fn keeps_empty(hwnd: HWND, catcher: HWND, glass_in_front: bool) -> bool {
+    hwnd == catcher && glass_in_front
+}
+/// The press that took a menu's focus landed on the window that opens it.
+fn pressed_on_opener(down: bool, under: HWND, catcher: HWND) -> bool {
+    down && !catcher.is_invalid() && under == catcher
+}
+/// The buttons and the window under the pointer, as they are now.
+fn click_on_opener() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    let mut at = POINT::default();
+    // SAFETY: reads the buttons, the pointer and a borrowed window handle.
+    unsafe {
+        let down =
+            GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 || GetAsyncKeyState(VK_RBUTTON.0.into()) < 0;
+        down && GetCursorPos(&mut at).is_ok()
+            && pressed_on_opener(down, WindowFromPoint(at), CATCH.get())
+    }
+}
+/// How long a sliding layer takes to get out of the way, in ms at speed 1 (`effects::time`
+/// scales the delay it becomes).
+fn travel(m: crate::Motion) -> f32 {
+    if m.fade {
+        0.
+    } else {
+        m.preset.params().0 * 450.
+    }
+}
+thread_local! {static CATCH:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
+/// Marks our own "you are inactive" (`dismiss`): meant, whatever the buttons say.
+const DISMISSED: isize = 1;
+fn dismiss(hwnd: HWND) {
+    if glass_front(hwnd) {
+        // "You are inactive": its `MenuFocus::lost` turns true and it closes itself.
+        // SAFETY: a posted message with no pointers, to a window of our own class.
+        let _ = unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_ACTIVATE,
+                WPARAM(WA_INACTIVE as usize),
+                LPARAM(DISMISSED),
+            )
+        };
+    }
+}
+/// Close the Glass menu or panel in front, of any process, as a click elsewhere would.
+pub fn dismiss_front_menu() {
+    // SAFETY: reads a borrowed foreground handle.
+    dismiss(unsafe { GetForegroundWindow() });
 }
 thread_local! {static DISPLAY_GENERATION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 thread_local! {static THEME:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: called synchronously by Windows on the window thread. Use only the numeric DPI.
     unsafe {
+        // Registered messages start at 0xC000: a failed registration (0) never matches.
+        if msg >= 0xc000 && msg == glass_sys::tint::message() {
+            // A slider dragged in another Glass process: only a clamped look value.
+            glass_sys::tint::set_liquid(w.0.min(100) as u8);
+            return LRESULT(0);
+        }
         if msg == WM_NCHITTEST {
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_ok() {
@@ -1093,7 +1401,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if dx * dx + dy * dy > i64::from(r * r) {
                     return LRESULT(HTTRANSPARENT as isize);
                 }
-                if target(hwnd, x, y) == Some(None) {
+                if target(hwnd, x, y) == Some(None)
+                    && !keeps_empty(hwnd, CATCH.get(), glass_front(GetForegroundWindow()))
+                {
                     return LRESULT(HTTRANSPARENT as isize);
                 }
                 return LRESULT(HTCLIENT as isize);
@@ -1105,6 +1415,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     FRONTED.set(hwnd)
                 }
             } else if FRONTED.get() == hwnd {
+                // A press on the window that opens this menu: that window closes or
+                // swaps it, so the menu keeps the front instead of closing and then
+                // opening again on the release.
+                if l.0 != DISMISSED && click_on_opener() {
+                    ACTIVATING.set(hwnd);
+                    let _ = PostMessageW(Some(hwnd), ACTIVATE_LATER, WPARAM(0), LPARAM(0));
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
                 // Only a menu that really had the front loses it. One Windows refused the
                 // front is activated in the background and dropped at once: that is not
                 // a click elsewhere, and it used to close every menu opened over an app.
@@ -1180,6 +1498,28 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         DefWindowProcW(hwnd, msg, w, l)
     }
 }
+#[cfg(test)]
+thread_local!(static FAIL_MOUNT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) });
+#[cfg(test)]
+thread_local!(static FORCE_GAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+thread_local!(static OVER_GAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Lets this UI thread's windows show over a game, or closes that gate again. Two callers:
+/// Force Quit opened by the owner's own shortcut (in its own process), and the bar while the
+/// Windows key shows it. Nothing else may use it.
+pub fn allow_over_game(on: bool) {
+    OVER_GAME.set(on);
+}
+/// The shared game gate of every show path. Tests force it on their own thread.
+fn game_holds_screen() -> bool {
+    if OVER_GAME.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if FORCE_GAME.get() {
+        return true;
+    }
+    glass_sys::desktop::game_holds_screen()
+}
 /// A menu opened by a click on the no-activate bar. A shell started by Task Scheduler has
 /// no foreground right of its own (a terminal-started preview inherits its terminal's),
 /// so Windows refuses a plain SetForegroundWindow: then borrow the front app's input
@@ -1187,7 +1527,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 fn take_front(menu: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     // A queued activation can outlive the click that requested it.
-    if glass_sys::desktop::game_holds_screen() {
+    if game_holds_screen() {
         DEACTIVATED.set(menu);
         // SAFETY: only the menu owned by this UI thread, without activation.
         unsafe {
@@ -1203,7 +1543,10 @@ fn take_front(menu: HWND) {
         if GetForegroundWindow() != menu
             && front != 0
             && front != me
-            && !glass_sys::desktop::game_holds_screen()
+            && !game_holds_screen()
+            // Joining a frozen app's input queue would freeze this window with it.
+            && answers(GetForegroundWindow())
+            && may_join(glass_sys::desktop::over_game(), glass_sys::desktop::start_front())
             && AttachThreadInput(me, front, true).as_bool()
         {
             let _ = BringWindowToTop(menu);
@@ -1214,6 +1557,70 @@ fn take_front(menu: HWND) {
             FRONTED.set(menu)
         }
     }
+}
+/// The Menus animation settings, read now (a menu is opening).
+fn menu_motion() -> crate::Motion {
+    let text = glass_sys::settings_text();
+    crate::Motion::current(crate::Preset::Snappy, "menus", |key| {
+        crate::input::setting(&text, key)
+    })
+}
+/// While the bar shows over a game, the only input queue a menu may borrow is Start's or
+/// Search's, never the game's.
+fn may_join(over_game: bool, start_front: bool) -> bool {
+    !over_game || start_front
+}
+/// A round trip through the window's thread. IsHungAppWindow alone misses a freeze of less
+/// than 5 seconds.
+fn answers(window: HWND) -> bool {
+    // SAFETY: a borrowed handle; WM_NULL carries nothing and does nothing.
+    unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            200,
+            None,
+        )
+        .0 != 0
+    }
+}
+#[test]
+fn a_window_that_just_froze_does_not_answer() {
+    use std::sync::mpsc::channel;
+    let (made, window) = channel();
+    let (release, frozen) = channel::<()>();
+    let thread = std::thread::spawn(move || {
+        // SAFETY: a never-shown window of this thread, which then stops pumping.
+        unsafe {
+            let w = CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("window");
+            made.send(w.0 as usize).expect("send");
+            let _ = frozen.recv();
+            let _ = DestroyWindow(w);
+        }
+    });
+    let w = HWND(window.recv().expect("window") as _);
+    let answered = answers(w);
+    release.send(()).expect("release");
+    thread.join().expect("thread");
+    // Windows calls a window hung only after 5 seconds of silence.
+    assert!(!answered);
 }
 const ACTIVATE_LATER: u32 = WM_APP + 0x47;
 thread_local! {static ACTIVATING:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
@@ -1261,6 +1668,32 @@ fn desktop_binding_releases_after_swipe_and_never_follows_a_picker() {
     assert_eq!(desktop_binding(desktop, widget, widget, None, true), None);
 }
 
+/// `hwnd` stands over the desktop with nothing in between but what `passes`. `above`: the
+/// windows over the desktop, nearest first.
+fn seated(
+    mut above: impl Iterator<Item = HWND>,
+    hwnd: HWND,
+    passes: impl Fn(HWND) -> bool,
+) -> bool {
+    above.find(|&h| h == hwnd || !passes(h)) == Some(hwnd)
+}
+#[test]
+fn a_seated_widget_is_left_where_it_is() {
+    let [first, second, app] = [1, 2, 3].map(|n| HWND(std::ptr::without_provenance_mut(n)));
+    let ours = |h| h != app;
+    // The one above a sibling: not restacked, so the two never swap on each look.
+    assert!(seated([first, second, app].into_iter(), second, ours));
+    assert!(seated([first, second].into_iter(), first, ours));
+    assert!(
+        !seated([first, app, second].into_iter(), second, ours),
+        "an app under it"
+    );
+    assert!(
+        !seated([first].into_iter(), second, ours),
+        "not there at all"
+    );
+}
+
 // During mount, reflow or drop the current HWND can still be at its
 // previous location. Probe only the destination that SetWindowPos will use.
 fn widget_probe(position: [i32; 2], old: RECT) -> POINT {
@@ -1291,6 +1724,15 @@ fn swipe_anchor_requires_a_direct_desktop_cover() {
 }
 
 impl Host<'_> {
+    /// Opt in (the bar): take presses on empty space. They arrive as
+    /// `Event::Press(usize::MAX)` with no capture and no `Activate`.
+    /// One host per thread; call it again on a rebuilt host.
+    pub fn catch_empty(&self) {
+        CATCH.set(self.hwnd());
+    }
+    pub(crate) fn catches_empty(&self) -> bool {
+        CATCH.get() == self.hwnd()
+    }
     /// Explicit logical hit areas for stationary targets or transparent gaps.
     pub fn regions(&self, areas: &[(usize, [u32; 4])]) -> Result<()> {
         // Validate before touching the live map. Animated hit targets retain capacity.
@@ -1357,11 +1799,6 @@ impl Host<'_> {
     pub(crate) fn region_hit(&self, x: i32, y: i32) -> Option<Option<usize>> {
         target(self.hwnd(), x, y)
     }
-    /// Read back capture protection on our own visible fixture.
-    pub fn exclude_capture(&self) -> Result<()> {
-        // SAFETY: the current process owns this host.
-        unsafe { SetWindowDisplayAffinity(self.hwnd(), WDA_EXCLUDEFROMCAPTURE) }
-    }
     pub fn capture_excluded(&self) -> Result<bool> {
         let mut affinity = 0;
         // SAFETY: query our own visible host and a stack-owned integer.
@@ -1369,6 +1806,11 @@ impl Host<'_> {
             GetWindowDisplayAffinity(self.hwnd(), &mut affinity)?;
         }
         Ok(affinity == WDA_EXCLUDEFROMCAPTURE.0)
+    }
+    /// Marks a host that is on its way out, so what opens over it cuts its glass from what
+    /// lies behind both; `false` once it is parked.
+    pub fn out_of_reads(&self, on: bool) {
+        crate::liquid::sample::mark_popup(self.hwnd(), on);
     }
     /// Explorer teardown may destroy a popup it owned. Only the creating
     /// thread may reuse or position its own hosts.
@@ -1391,6 +1833,9 @@ impl Host<'_> {
 
     /// Keep our tool window in the non-topmost band directly above the desktop.
     pub fn desktop(&self, position: [i32; 2], dim: bool) -> Result<()> {
+        if !self.on_desktop.replace(true) {
+            crate::liquid::sample::mark_popup(self.hwnd(), false);
+        }
         // SAFETY: only the owned host is modified. Explorer handles are Z-order anchors.
         unsafe {
             let hwnd = self.hwnd();
@@ -1400,7 +1845,6 @@ impl Host<'_> {
             if self.hidden || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 {
                 return Err(E_INVALIDARG.into());
             }
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
             let flags = SWP_NOACTIVATE | SWP_NOSIZE;
             if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
                 // Demote directly to the bottom. A stale Explorer anchor below
@@ -1527,6 +1971,23 @@ impl Host<'_> {
                 anchor = GetWindow(a, GW_HWNDPREV).ok();
             }
             let anchor = anchor.filter(|v| !topmost(*v));
+            // In place already, above a sibling or not: moving it would only trade places with
+            // the others, one reorder each on every look.
+            let above = std::iter::successors(GetWindow(desktop, GW_HWNDPREV).ok(), |&h| {
+                GetWindow(h, GW_HWNDPREV).ok()
+            });
+            let ours = |h: HWND| {
+                !topmost(h)
+                    && GetWindowThreadProcessId(h, None)
+                        == windows::Win32::System::Threading::GetCurrentThreadId()
+            };
+            let anchor = if seated(above.take(512), hwnd, |h| {
+                !IsWindowVisible(h).as_bool() || ours(h)
+            }) {
+                Some(hwnd)
+            } else {
+                anchor
+            };
             let (anchor, flags) = match anchor {
                 Some(a) if a == hwnd => (None, flags | SWP_NOZORDER),
                 Some(a) => (Some(a), flags),
@@ -1601,6 +2062,10 @@ impl Host<'_> {
             drop(self.ui.c.RequestCommitAsync()?);
             return Ok(());
         }
+        // A parked window counts as visible, so uncloaking it skips show_inactive's gate.
+        if on && game_holds_screen() {
+            return Ok(());
+        }
         // SAFETY: only change the mouse pass-through flag on our own layered tool host.
         unsafe {
             let h = self.hwnd();
@@ -1620,7 +2085,7 @@ impl Host<'_> {
 
         use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
         if !on {
-            self.clear_lens();
+            self.drop_lens();
         } else if self.visible() {
             self.prepare_lens();
         }
@@ -1645,7 +2110,7 @@ impl Host<'_> {
     /// A resident surface keeps its redirection target initialized. The caller
     /// has released focus and capture before parking it.
     pub fn park(&self) {
-        self.clear_lens();
+        self.drop_lens();
         if ACTIVATING.get() == self.hwnd() {
             ACTIVATING.set(HWND::default());
         }
@@ -1655,7 +2120,7 @@ impl Host<'_> {
         if !self.visible() {
             // A pre-warm that was never shown: show it once behind the cloak, so DWM sets
             // up the window now and the first open is an uncloak (Apps 18 ms -> ~5 ms).
-            if self.parked.get() || glass_sys::desktop::game_holds_screen() {
+            if self.parked.get() || game_holds_screen() {
                 return;
             }
             // SAFETY: only our own interactive tool window is shown, cloaked and inactive.
@@ -1699,13 +2164,63 @@ impl Host<'_> {
         self.parked.set(false);
         Ok(true)
     }
+    /// What lies behind changes (a drag): the pictures at the rims fade into live glass, or
+    /// just go on a hidden host.
     pub fn clear_lens(&self) {
+        if !crate::liquid::sample::on_screen(self.hwnd()) {
+            return self.drop_lens();
+        }
+        for light in self.lighting.values() {
+            light.fade_picture();
+        }
+    }
+    /// The window is about to go: nothing of the screen stays behind on it.
+    pub(crate) fn drop_lens(&self) {
         for light in self.lighting.values() {
             light.clear_sample();
         }
     }
+    /// Proof pictures only: this hidden host's big-panel plate takes its still sample from
+    /// `wall` (packed BGRA of `size` pixels under the content), never from the screen. A live
+    /// surface takes none, as on the desktop.
+    pub fn proof_lens(&self, wall: &[u8], size: [u32; 2]) -> Result<()> {
+        if !self.hidden || !self.ui.materials.proof {
+            return Err(E_INVALIDARG.into());
+        }
+        crate::liquid::sample::proof_lens(
+            self.ui,
+            self.hwnd(),
+            &self.tree,
+            &self.lighting,
+            self.scale,
+            self.margin,
+            (wall, size),
+        )
+    }
+    /// Tests: `prepare_lens` without its hidden/proof gate (`capture` is faked there).
+    #[cfg(test)]
+    pub(crate) fn sample_now(&self) -> Result<()> {
+        crate::liquid::sample::prepare(
+            self.ui,
+            self.hwnd(),
+            &self.tree,
+            &self.lighting,
+            self.scale,
+            self.margin,
+        )
+    }
+    /// Tests: what a theme or power change does to every plate.
+    #[cfg(test)]
+    pub(crate) fn remount_plates(&mut self) -> Result<()> {
+        self.remount = true;
+        self.set_tree(self.tree.clone()).map(drop)
+    }
     pub fn prepare_lens(&self) {
-        if self.hidden || self.ui.materials.proof || !glass_sys::tint::lens_sample() {
+        if self.hidden
+            || self.on_desktop.get()
+            || self.ui.materials.proof
+            || !glass_sys::tint::lens_sample()
+        {
             return;
         }
         let _ = crate::liquid::sample::prepare(
@@ -1726,7 +2241,7 @@ impl Host<'_> {
             }
             // Backstop for every surface: nothing shows itself over a game (a topmost
             // window there knocked V1's games out of fullscreen). It stays hidden.
-            if glass_sys::desktop::game_holds_screen() {
+            if game_holds_screen() {
                 return Ok(());
             }
             if !self.visible() || self.parked.get() {
@@ -1751,7 +2266,6 @@ impl Host<'_> {
         if !(0.0..=4096.).contains(&radius) || margin > 256 {
             return Err(E_INVALIDARG.into());
         }
-        self.clear_lens();
         let m = (margin as f32 * self.scale).round() as i32;
         self.radius = radius;
         self.margin = m;
@@ -1767,8 +2281,36 @@ impl Host<'_> {
                 0,
                 0,
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-            )
+            )?;
         }
+        self.settle_lens();
+        Ok(())
+    }
+    /// A picture whose plate moved or changed size fades; on a hidden host it just goes.
+    fn settle_lens(&self) {
+        crate::liquid::sample::drop_moved(
+            self.ui,
+            self.hwnd(),
+            &self.tree,
+            &self.lighting,
+            self.scale,
+            self.margin,
+        );
+    }
+    /// For a surface that is always up (menu bar, Dock, desktop widget): `clear` says that no
+    /// app window lies behind it ([`crate::backing_step`]), so its rim bends the wallpaper there.
+    /// Call it at a layout, a cover change and a wallpaper change; the same answer again costs a
+    /// compare. False: the wallpaper is still being read, call again at the next wake (one comes).
+    pub fn backing(&self, clear: bool) -> Result<bool> {
+        crate::liquid::wall::back(
+            self.ui,
+            self.hwnd(),
+            &self.tree,
+            &self.lighting,
+            (self.scale, self.margin),
+            clear,
+            self.on_desktop.get(),
+        )
     }
     pub(crate) fn inset(&self) -> i32 {
         self.margin
@@ -1843,6 +2385,10 @@ impl Host<'_> {
             );
         }
         geo.SetCornerRadius(Vector2::new(r, r))?;
+        // A new rectangle starts a new spring from the size the panel had.
+        self.clip_flight.take();
+        self.clip_geo
+            .replace((!self.unclipped).then(|| geo.clone()));
         if self.unclipped {
             root.SetClip(None::<&CompositionClip>)?;
         } else {
@@ -1878,7 +2424,6 @@ impl Host<'_> {
     /// trim a bottom-anchored panel from the top after its shrink has landed.
     /// `origin` is the physical panel origin, as for `place`.
     pub fn set_tree_at(&mut self, tree: Node, origin: [i32; 2]) -> Result<()> {
-        self.clear_lens();
         self.moving.set(Some(origin));
         let result = self.set_tree(tree).map(|_| ());
         self.moving.set(None);
@@ -1892,34 +2437,29 @@ impl Host<'_> {
         {
             self.resize_window(self.room(extent(&self.tree, self.scale)))?;
             self.trim = None;
+            // The window shrank round a plate that stayed: its picture is still true.
+            self.settle_lens();
         }
         let generation = self.ui.recover(false)?;
         self.observe_hour();
-        let rebuild = self.generation != generation || self.theme != THEME.get();
-        if self.generation != generation {
-            fn refresh(host: &Host, node: &Node, index: &mut usize) -> Result<()> {
-                let key = node.id(*index);
-                *index += 1;
-                if matches!(node.paint, Paint::Text { .. } | Paint::Image { .. }) {
-                    host.redraw(host.layer(key)?, node)?
-                }
-                for child in &node.children {
-                    refresh(host, child, index)?
-                }
-                Ok(())
-            }
-            refresh(self, &self.tree, &mut 0)?;
+        let replaced = self.generation != generation;
+        if replaced {
+            // Every surface, corner masks included, went with the old device: an unknown
+            // scale mounts and draws the whole tree again, and keeps doing so until one works.
+            self.scale_before = 0.;
             self.labels.clear();
-            self.outgoing.clear();
-            self.generation = generation;
         }
-        if rebuild {
+        if replaced || self.theme != preferences_epoch() {
             self.refresh_backdrop = true;
-            self.theme = THEME.get();
-            if !self.lighting.is_empty() || !self.tree.transparent {
-                self.lighting.clear();
+            self.theme = preferences_epoch();
+            if replaced || !self.lighting.is_empty() || !self.tree.transparent {
+                if replaced {
+                    self.lighting.clear();
+                }
+                self.remount = true;
                 self.set_tree(self.tree.clone())?;
             }
+            self.generation = generation;
         }
         // SAFETY: this private class stores only the most recent pending DPI in user data.
         let dpi = unsafe { SetWindowLongPtrW(self.window.0, GWLP_USERDATA, 0) };
@@ -1947,11 +2487,28 @@ impl Host<'_> {
         // selects): the engine's default press stays off that event.
         crate::motion::touch(true);
         let retarget = self.tree.size() != tree.size();
+        let before = self.room(extent(&self.tree, self.scale));
+        let grown = !self.layers.is_empty() && self.scale_before == self.scale;
         let changes = self.update(tree, Some(motion))?;
         let deferred = self.root.Size()? != self.room(extent(&self.tree, self.scale));
         if !deferred || retarget {
             self.trim = None;
         }
+        // The panel's edge moves with its content: the clip springs from the old size to the
+        // new one, so nothing is left outside a panel that already shrank.
+        let after = self.room(extent(&self.tree, self.scale));
+        let resize = (grown && before != after && !motion.instant && !motion.fade)
+            .then(|| self.clip_geo.borrow().clone())
+            .flatten();
+        let resize_clip = |host: &mut Self| -> Result<()> {
+            let Some(geo) = &resize else { return Ok(()) };
+            let mut flight = host.clip_flight.borrow_mut();
+            if flight.is_none() {
+                *flight = Some(crate::Transform::owned(&host.root)?);
+            }
+            let flight = flight.as_mut().ok_or(E_FAIL)?;
+            flight.resize(geo, [before.X, before.Y], [after.X, after.Y], motion)
+        };
         // A hover or clock refresh with the same destination must not finish an ongoing shrink.
         if deferred && self.trim.is_none() {
             let batch = self
@@ -1971,9 +2528,11 @@ impl Host<'_> {
                     }
                     Ok(())
                 }));
-            let result = changes
-                .into_iter()
-                .try_for_each(|(key, change)| self.flip(key, change, motion));
+            let result = resize_clip(self).and_then(|()| {
+                changes
+                    .into_iter()
+                    .try_for_each(|(key, change)| self.flip(key, change, motion))
+            });
             batch.End()?;
             self.trim = Some(PendingTrim {
                 batch,
@@ -1982,6 +2541,7 @@ impl Host<'_> {
             });
             result
         } else {
+            resize_clip(self)?;
             changes
                 .into_iter()
                 .try_for_each(|(key, change)| self.flip(key, change, motion))
@@ -1989,10 +2549,17 @@ impl Host<'_> {
     }
     fn update(
         &mut self,
-        tree: Node,
+        mut tree: Node,
         animate: Option<crate::Motion>,
     ) -> Result<HashMap<usize, (crate::Bounds, crate::Bounds)>> {
         crate::motion::touch(false);
+        // A surface that only re-presents (a switch moved) remounts its plates here.
+        if self.theme != preferences_epoch() {
+            self.theme = preferences_epoch();
+            self.remount = true;
+            self.refresh_backdrop = true;
+        }
+        tree.stamp();
         // Borrow the old tree during reconciliation without cloning artwork.
         let previous = std::mem::replace(&mut self.tree, Node::leaf(1, 1, Paint::Empty)?);
         let result = self.update_from(&previous, tree, animate);
@@ -2012,7 +2579,9 @@ impl Host<'_> {
         index_tree(&tree, self.scale, None, [0, 0], &mut next)?;
         let mut old = HashMap::new();
         if !self.layers.is_empty() {
-            index_tree(previous, self.scale_before, None, [0, 0], &mut old)?
+            index_tree(previous, self.scale_before, None, [0, 0], &mut old)?;
+            // A failed update may have dropped a layer of the tree it restored: that node is new.
+            old.retain(|id, _| self.layers.contains_key(id));
         }
         let mut stop = crate::Motion::resolve(
             crate::Preset::Default,
@@ -2043,7 +2612,26 @@ impl Host<'_> {
             }
             dropped.push(id);
         }
+        let moving = animate.filter(|m| !m.instant && !old.is_empty());
+        let plan = moving.map_or_else(Default::default, |m| {
+            let scrolls = self.scrolls.borrow();
+            crate::handoff::plan(previous, &tree, travel(m), &|id| {
+                scrolls.get(&id).and_then(|y| y.upgrade()).map_or(0., |y| {
+                    f32::from_bits(y.load(std::sync::atomic::Ordering::Relaxed)) / self.scale
+                })
+            })
+        });
+        // A flight that carried a layer out of sight still holds it there: land it in its new
+        // place now, because a layer that arrives in place gets no flight of its own.
+        for id in &plan.enter {
+            if let (Some(flight), Some(node)) = (self.flips.get_mut(id), next.get(id)) {
+                flight.target(node.rect.origin, [1., 1.], stop)?;
+            }
+        }
+        self.holds = plan.hold;
         let mut changed = HashMap::new();
+        // Other words (at another width) are not the old label moved: they swap in place.
+        let mut swapped = Vec::new();
         for (&id, node) in &next {
             if self.scale_before == self.scale
                 && let Some(prev) = old.get(&id)
@@ -2054,6 +2642,21 @@ impl Host<'_> {
                 // reflow, otherwise FLIP grows its fill to the old tile size.
                 if node.progress.is_some() {
                     a.size = b.size;
+                }
+                // Out of sight a moment ago: it arrives where it belongs.
+                if plan.enter.contains(&id) {
+                    a = b;
+                }
+                if matches!(prev.node.paint, Paint::Text { .. })
+                    && matches!(node.node.paint, Paint::Text { .. })
+                    && prev.node.paint != node.node.paint
+                    && a.size != b.size
+                {
+                    swapped.push((id, [a.origin[0] - b.origin[0], a.origin[1] - b.origin[1]]));
+                    if let Some(flight) = self.flips.get_mut(&id) {
+                        flight.target(b.origin, [1., 1.], stop)?;
+                    }
+                    a = b;
                 }
                 if a.origin != b.origin || a.size != b.size {
                     changed.insert(id, (a, b));
@@ -2074,11 +2677,11 @@ impl Host<'_> {
         self.resize_window(viewport)?;
         let c = &self.ui.c;
         let root = self.root.clone();
-        if self.refresh_backdrop || tree.transparent != previous.transparent {
+        if self.refresh_backdrop || sheet(&tree) != self.backdrop.is_some() {
             if let Some(previous) = self.backdrop.take() {
                 root.Children()?.Remove(&previous)?;
             }
-            if !tree.transparent {
+            if sheet(&tree) {
                 let group = c.CreateContainerVisual()?;
                 group.SetRelativeSizeAdjustment(Vector2::new(1., 1.))?;
                 blur::apply(&self.ui.materials, c, self.window.0, &group)?;
@@ -2130,7 +2733,9 @@ impl Host<'_> {
                     // Carried inside a departing ancestor.
                 } else if let Some((m, n, a)) = leave.filter(|(_, _, a)| a.ms > 0.) {
                     // A label in a resizing parent holds until the clip has hidden it.
+                    // Not when something arrives over it: that would be text over text.
                     let hold = n.exit.is_none()
+                        && !plan.crowded.contains(&id)
                         && matches!(n.paint, Paint::Text { .. })
                         && n.parent.and_then(|p| changed.get(&p)).is_some_and(
                             |(a, b): &(crate::Bounds, crate::Bounds)| a.size != b.size,
@@ -2146,6 +2751,7 @@ impl Host<'_> {
                 }
                 self.lighting.remove(&id);
                 self.fills.remove(&id);
+                self.tinted.get_mut().remove(&id);
                 self.geometry.remove(&id);
                 self.glides.get_mut().remove(&id);
                 self.rings.get_mut().remove(&id);
@@ -2159,20 +2765,53 @@ impl Host<'_> {
                     .is_some_and(|n| matches!(n.paint, Paint::Text { .. }))
         });
         self.layers.retain(|k, _| next.contains_key(k));
+        self.halos.retain(|k| next.contains_key(k));
+        self.scrolls.get_mut().retain(|k, _| next.contains_key(k));
         let root_id = tree.id(0);
-        self.mount(
+        let mounted = self.mount(
             &tree,
             &mut MountPass::default(),
             &old,
             &next,
             animate,
             &revived,
-        )?;
+        );
+        // A mount that stopped half-way may have cleared layers whose paint did not change:
+        // the next one repaints them all.
+        self.broken = mounted.is_err();
+        mounted?;
+        self.remount = false;
+        if let Some(m) = moving {
+            for (id, [x, y]) in swapped {
+                // The old words fade out where they stood, the new fade in where they are.
+                if let Some(old) = self.outgoing.get(&id).cloned() {
+                    old.SetOffset(Vector3::new(x, y, 0.))?;
+                    self.reveal(id, false, m)?;
+                    // Kept for a caller's own reveal (roll, after layout): without it that one
+                    // drops the old words in one frame.
+                    self.outgoing.insert(id, old);
+                }
+            }
+            for &id in &plan.enter {
+                let rise = crate::Appear {
+                    ms: 220.,
+                    offset: [0., 8.],
+                    scale: 1.,
+                    ..crate::Appear::ENTER
+                };
+                self.transition(id, rise, false, m)?;
+            }
+            for &id in &plan.leave {
+                self.fade_away(id, m)?;
+            }
+        }
         // Mount must not overwrite the final component keyframes with vector
         // setters in this same compositor commit (it freezes the current sample).
         for id in dropped {
             self.flips.remove(&id);
         }
+        self.leans
+            .retain(|id, _| self.layers.contains_key(id) || self.departing.contains_key(id));
         if !old.contains_key(&root_id) || old[&root_id].parent.is_some() {
             attach(&root, &self.layers[&root_id], None)?;
         }
@@ -2193,7 +2832,18 @@ impl Host<'_> {
         }
         self.tree = tree;
         self.scale_before = self.scale;
+        self.settle_lens();
         Ok(changed)
+    }
+    /// A layer sliding out of sight: gone in 100 ms, whole again once nobody can see it.
+    fn fade_away(&self, id: usize, motion: crate::Motion) -> Result<()> {
+        let v = self.layer(id)?;
+        let fade = v.Compositor()?.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrame(0.2, 0.)?;
+        fade.InsertKeyFrame(0.99, 0.)?;
+        fade.InsertKeyFrame(1., 1.)?;
+        fade.SetDuration(crate::effects::time(500., motion))?;
+        v.StartAnimation(windows::core::h!("Opacity"), &fade)
     }
     fn mount(
         &mut self,
@@ -2206,6 +2856,22 @@ impl Host<'_> {
     ) -> Result<()> {
         let id = node.id(pass.index);
         pass.index += 1;
+        let rect = next[&id].rect;
+        let size = Vector2::new(rect.size[0], rect.size[1]);
+        let at = Vector2::new(
+            pass.origin.X + rect.origin[0],
+            pass.origin.Y + rect.origin[1],
+        );
+        let middle = Vector2::new(at.X + size.X / 2., at.Y + size.Y / 2.);
+        let halo = pass.on_glass(middle)
+            && matches!(node.paint, Paint::Text { .. })
+            && !glass_sys::tint::solid()
+            && (self.ui.materials.proof || self.ui.materials.effects());
+        let halo_changed = if halo {
+            self.halos.insert(id)
+        } else {
+            self.halos.remove(&id)
+        };
         let c = &self.ui.c;
         let s = self.scale;
         let existing = self.layers.get(&id);
@@ -2213,20 +2879,19 @@ impl Host<'_> {
             Some(v) => v.clone(),
             None => c.CreateContainerVisual()?,
         };
-        let rect = next[&id].rect;
-        let size = Vector2::new(rect.size[0], rect.size[1]);
         let prev = old.get(&id);
-        if self.scale_before != s
-            || (!self.flips.contains_key(&id) && prev.is_none_or(|n| n.rect.origin != rect.origin))
+        // A node still in `flips` has its new offset as constant keyframes, at any scale.
+        if !self.flips.contains_key(&id)
+            && (self.scale_before != s || prev.is_none_or(|n| n.rect.origin != rect.origin))
         {
             let [x, y] = rect.origin;
             v.SetOffset(Vector3::new(x, y, 0.))?;
         }
-        if node.tint_ms == 0
-            || existing.is_none()
-            || self.scale_before != s
-            || prev.is_none_or(|p| p.rect.size != rect.size)
-        {
+        // A plate in flight takes its size from its geometry (`flip`): setting it again
+        // would snap the material to the end.
+        let resized = self.scale_before != s || prev.is_none_or(|p| p.rect.size != rect.size);
+        let following = self.flips.contains_key(&id) && self.lighting.contains_key(&id);
+        if existing.is_none() || resized || (node.tint_ms == 0 && !following) {
             v.SetSize(size)?;
         }
         if existing.is_none() {
@@ -2248,24 +2913,48 @@ impl Host<'_> {
             && a != z
             && r == x
             && b == y
-            && previous.tint_cap == node.tint_cap
             && same_material(previous.material, node.material)
             && let Some(brush) = self.fills.get(&id)
         {
-            let fill = if node.material.is_some() {
-                (*z & 0xffffff) | ((*z >> 24).min(node.tint_cap as _) << 24)
-            } else {
-                *z
+            let plate = |argb| {
+                if node.material.is_some() {
+                    plate_fill(argb)
+                } else {
+                    argb
+                }
             };
             if let Some(motion) = animate.filter(|m| !m.instant) {
+                // The same rule as a hover (`tint_ends`): a rebuild that changes a fill fades it
+                // too. (The old tree is out of `self.tree` here, so `tint_for` cannot look.)
                 if node.tint_ms == 0 {
-                    self.tint(id, fill, motion)?;
+                    // (`tint_for` finds the old colour: the last fade's, else this tree's.)
+                    if !self.tinted.borrow().contains_key(&id) {
+                        let still = Tinted::new(*a, *a, Default::default(), crate::Curve::Out);
+                        self.tinted.borrow_mut().insert(id, still);
+                    }
+                    self.tint(id, *z, motion)?;
                 } else {
-                    pass.tint(c, brush, fill, node.tint_ms, motion)?;
+                    let last = self.tinted.borrow().get(&id).copied();
+                    let shown = last.map_or(*a, |t| t.to);
+                    let (start, to) = tint_ends(shown, last.is_some(), *z);
+                    let from = start.unwrap_or_else(|| last.map_or(*a, |t| t.now()));
+                    let d = if motion.fade {
+                        motion.fade_duration()
+                    } else {
+                        crate::effects::time(f32::from(node.tint_ms), motion)
+                    };
+                    let faded = Tinted::new(from, to, d, crate::Curve::Standard);
+                    self.tinted.borrow_mut().insert(id, faded);
+                    pass.tint(c, brush, [plate(from), plate(to)], node.tint_ms, motion)?;
                 }
             } else {
+                // Lands at once: the next fade starts from the tree's colour again.
+                self.tinted.borrow_mut().remove(&id);
                 brush.StopAnimation(windows::core::h!("Color"))?;
-                brush.SetColor(rgba(fill))?;
+                brush.SetColor(rgba(plate(*z)))?;
+            }
+            if let Some(light) = self.lighting.get(&id) {
+                light.set_colour(*z, node.ink())?;
             }
             true
         } else {
@@ -2281,24 +2970,34 @@ impl Host<'_> {
             )),
             _ => None,
         };
-        let remount = prev.is_none_or(|n| {
-            (!retained && (n.paint != node.paint || n.inset != node.inset))
-                || (corner(node.size()).is_some()
-                    && (self.scale_before != s || corner(n.size()) != corner(node.size())))
-                || n.progress.is_some() != node.progress.is_some()
-                || n.continuous != node.continuous
-                || (node.continuous && (n.size() != node.size() || self.scale_before != s))
-                || n.tint_cap != node.tint_cap
-                || !same_material(n.material, node.material)
-                || (node.material.is_some()
-                    && (self.lighting.get(&id).is_none_or(|light| {
-                        light.refract
-                            != node.material.map_or(crate::liquid::Lens::Off, |style| {
-                                crate::liquid::live_lens(size, s, style, self.ui.materials.proof)
+        let remount = self.broken
+            || prev.is_none_or(|n| {
+                (!retained && (n.paint != node.paint || n.inset != node.inset))
+                    || (corner(node.size()).is_some()
+                        && (self.scale_before != s || corner(n.size()) != corner(node.size())))
+                    || (matches!(node.paint, Paint::Shadow { .. }) && self.scale_before != s)
+                    || n.progress.is_some() != node.progress.is_some()
+                    || n.continuous != node.continuous
+                    || (node.continuous && (n.size() != node.size() || self.scale_before != s))
+                    || !same_material(n.material, node.material)
+                    || (node.material.is_some()
+                        && (self.remount
+                            || self.lighting.get(&id).is_none_or(|light| {
+                                light.refract
+                                    != node.material.map_or(crate::liquid::Lens::Off, |style| {
+                                        crate::liquid::live_lens(light.surface(), size, s, style)
+                                    })
                             })
-                    }) || self.scale_before != s
-                        || (n.size() != node.size() && node.material.is_some_and(|m| m.squircle))))
-        });
+                            || self.scale_before != s
+                            || (n.size() != node.size()
+                                && node.material.is_some_and(|m| m.squircle))))
+            });
+        if !remount
+            && prev.is_some_and(|n| n.fill != node.fill)
+            && let Some(light) = self.lighting.get(&id)
+        {
+            light.set_fill(node.fill)?;
+        }
         if !remount
             && prev.is_some_and(|n| n.size() != node.size())
             && let Some(light) = self.lighting.get(&id)
@@ -2306,11 +3005,20 @@ impl Host<'_> {
             light.resize(size)?;
         }
         if remount {
-            self.lighting.remove(&id);
+            let kept = (self.lighting.remove(&id)).and_then(|light| light.release_picture());
             self.fills.remove(&id);
+            self.tinted.get_mut().remove(&id);
             self.geometry.remove(&id);
+            if let Some(flight) = self.flips.get_mut(&id) {
+                flight.forget_size();
+            }
             v.SetClip(None::<&CompositionClip>)?;
             v.Children()?.RemoveAll()?;
+            #[cfg(test)]
+            if FAIL_MOUNT.get() == Some(id) {
+                FAIL_MOUNT.set(None);
+                return Err(E_FAIL.into());
+            }
             match &node.paint {
                 Paint::Empty => {}
                 Paint::Rect {
@@ -2324,14 +3032,16 @@ impl Host<'_> {
                     shape.SetSize(size)?;
                     let geo = c.CreateRoundedRectangleGeometry()?;
                     geo.SetSize(size)?;
-                    geo.SetCornerRadius(Vector2::new(radius * s, radius * s))?;
                     let squircle = node.material.map_or(node.continuous, |m| m.squircle);
                     let (corner, continuous) =
                         crate::liquid::Materials::rect_corner(size, *radius * s, s, squircle);
-                    let mut source = rgba(*argb);
-                    if node.material.is_some() {
-                        source.A = source.A.min(node.tint_cap as _)
-                    }
+                    let r = clip_radius(corner, continuous, radius * s);
+                    geo.SetCornerRadius(Vector2::new(r, r))?;
+                    let source = rgba(if node.material.is_some() {
+                        plate_fill(*argb)
+                    } else {
+                        *argb
+                    });
                     let brush = c.CreateColorBrushWithColor(source)?;
                     // The vector stroke was clipped to the outline on squircles and plates.
                     let outer = !continuous && node.material.is_none();
@@ -2371,6 +3081,7 @@ impl Host<'_> {
                             shape.Children()?.InsertAtTop(&sprite)
                         };
                     paint(&brush, None)?;
+                    let fill: Visual = shape.Children()?.First()?.Current()?;
                     self.fills.insert(id, brush);
                     if let Some(color) = border {
                         paint(&c.CreateColorBrushWithColor(rgba(*color))?, Some(outer))?;
@@ -2389,8 +3100,17 @@ impl Host<'_> {
                                 *radius * s,
                                 s,
                                 style,
+                                Some((fill, node.fill, *argb)),
                             )?,
                         );
+                        if let Some(light) = self.lighting.get(&id) {
+                            if node.fill == crate::liquid::Fill::Song {
+                                light.set_ink(node.ink())?;
+                            }
+                            if let Some(kept) = kept {
+                                light.adopt(kept)?;
+                            }
+                        }
                     }
                     // Clips cost DWM CPU every dirty frame: only when a child reaches a corner.
                     if (node.material.is_some() || continuous) && spills(node, corner as f32 / s) {
@@ -2415,6 +3135,40 @@ impl Host<'_> {
                     }
                     self.geometry.insert(id, (geo, shape));
                 }
+                Paint::Shadow { radius } => {
+                    let shape = c.CreateContainerVisual()?;
+                    shape.SetSize(size)?;
+                    // The animated model, as a Rect's: `flip` resizes it with the plate.
+                    let geo = c.CreateRoundedRectangleGeometry()?;
+                    geo.SetSize(size)?;
+                    let reach = (crate::SHADOW_REACH as f32 * s).round();
+                    let drop = (crate::SHADOW_DROP as f32 * s).round() as u32;
+                    let plate = Vector2::new(size.X - 2. * reach, size.Y - 2. * reach);
+                    let (corner, continuous) = crate::liquid::Materials::rect_corner(
+                        plate,
+                        *radius * s,
+                        s,
+                        node.continuous,
+                    );
+                    let masked = c.CreateMaskBrush()?;
+                    masked.SetSource(&c.CreateColorBrushWithColor(rgba(0x3000_0000))?)?;
+                    masked.SetMask(&self.ui.materials.shadow_mask(
+                        self.ui,
+                        c,
+                        corner,
+                        continuous,
+                        (reach as u32, drop),
+                    )?)?;
+                    let sprite = c.CreateSpriteVisual()?;
+                    sprite.SetBrush(&masked)?;
+                    let follow =
+                        c.CreateExpressionAnimationWithExpression(windows::core::h!("g.Size"))?;
+                    follow.SetReferenceParameter(windows::core::h!("g"), &geo)?;
+                    sprite.StartAnimation(windows::core::h!("Size"), &follow)?;
+                    shape.Children()?.InsertAtTop(&sprite)?;
+                    v.Children()?.InsertAtTop(&shape)?;
+                    self.geometry.insert(id, (geo, shape));
+                }
                 _ => {
                     if let Some(label) = self.labels.remove(&id)
                         && animate.is_some_and(|m| !m.instant)
@@ -2422,22 +3176,38 @@ impl Host<'_> {
                     {
                         self.outgoing.insert(id, label);
                     }
-                    self.redraw(&v, node)?;
+                    self.redraw(&v, node, halo)?;
                     if id < crate::POSITION && matches!(node.paint, Paint::Text { .. }) {
                         self.labels.insert(id, v.Children()?.First()?.Current()?);
                     }
                 }
             }
         } else if self.scale_before != s || prev.is_none_or(|n| n.rect.size != rect.size) {
-            if let Paint::Rect { radius, .. } = node.paint {
+            if let Paint::Rect { radius, .. } | Paint::Shadow { radius } = node.paint {
                 let (geo, shape) = self.geometry.get(&id).ok_or(E_FAIL)?;
                 shape.SetSize(size)?;
                 if !self.flips.contains_key(&id) {
                     geo.SetSize(size)?;
                 }
-                geo.SetCornerRadius(Vector2::new(radius * s, radius * s))?;
+                let squircle = node.material.map_or(node.continuous, |m| m.squircle);
+                let (corner, continuous) =
+                    crate::liquid::Materials::rect_corner(size, radius * s, s, squircle);
+                let r = clip_radius(corner, continuous, radius * s);
+                geo.SetCornerRadius(Vector2::new(r, r))?;
             } else if !matches!(node.paint, Paint::Empty) {
-                self.redraw(&v, node)?
+                self.redraw(&v, node, halo)?
+            }
+        }
+        if !self.ui.materials.proof
+            && let Some(light) = self.lighting.get(&id)
+        {
+            light.cover(pass.on_solid(middle));
+        }
+        // The plate or fill above it changed: the same words need (or lose) their halo.
+        if !remount && halo_changed && matches!(node.paint, Paint::Text { .. }) {
+            self.redraw(&v, node, halo)?;
+            if let Some(label) = self.labels.get_mut(&id) {
+                *label = v.Children()?.First()?.Current()?;
             }
         }
         if let Some(style) = node.material
@@ -2487,6 +3257,20 @@ impl Host<'_> {
         // reparented or reordered layers below their next stable sibling.
         let mut order = 0;
         let mut pending = Vec::new();
+        let cover = if node.material.is_some() {
+            Some(true)
+        } else {
+            matches!(node.paint, Paint::Rect { argb, .. } if argb >> 24 >= 0xc0).then_some(false)
+        };
+        // Scrolled content is laid out past its viewport: all of it sits on what that sits on.
+        let scrolls =
+            (node.children.iter()).any(|n| n.width > node.width || n.height > node.height);
+        let scope = cover.or_else(|| scrolls.then(|| pass.on_glass(middle)));
+        let outside = scope.map(|under| {
+            let covers = std::mem::take(&mut pass.covers);
+            (std::mem::replace(&mut pass.under, under), covers)
+        });
+        let origin = std::mem::replace(&mut pass.origin, at);
         for child in &node.children {
             let key = child.id(pass.index);
             self.mount(child, pass, old, next, animate, revived)?;
@@ -2505,6 +3289,13 @@ impl Host<'_> {
         }
         for moved in pending {
             attach(&v, &self.layers[&moved], None)?;
+        }
+        pass.origin = origin;
+        if let Some(outside) = outside {
+            (pass.under, pass.covers) = outside;
+        }
+        if let Some(glass) = cover {
+            pass.covers.push(([at.X, at.Y, size.X, size.Y], glass));
         }
         Ok(())
     }
@@ -2618,6 +3409,17 @@ impl Host<'_> {
             shape.SetSize(wide)?;
             layer.SetClip(&self.ui.c.CreateGeometricClipWithGeometry(geo)?)?;
             transform.resize(geo, first.size, last.size, motion)?;
+            // The blur, rim and shadow follow the layer's size, so they shrink and grow
+            // with the tint instead of swapping at once.
+            // shortcut: the live lens bands still take the new size at once; bind them
+            // too if their edge is ever seen to jump.
+            if self.lighting.contains_key(&id) && !motion.instant && !motion.fade {
+                let follow = layer
+                    .Compositor()?
+                    .CreateExpressionAnimationWithExpression(windows::core::h!("g.Size"))?;
+                follow.SetReferenceParameter(windows::core::h!("g"), geo)?;
+                layer.StartAnimation(windows::core::h!("Size"), &follow)?;
+            }
         }
         transform.flip(first, last, motion)
     }
@@ -2695,6 +3497,33 @@ impl Host<'_> {
         }
         Feedback::Engine(if w.max(h) <= 48 { 0.94 } else { 0.97 })
     }
+    /// The engine's hover tint, for a surface that redraws on `Event::Hover` (which keeps
+    /// [`crate::Input`] from tinting): 100 ms in, 200 ms back to rest, kept by a later redraw
+    /// of the same colour. False when `id` has no plain fill to tint.
+    pub fn hover(&self, id: usize, on: bool, motion: crate::Motion) -> Result<bool> {
+        let Some(argb) = self.fill(id) else {
+            return Ok(false);
+        };
+        let (to, ms) = if on {
+            (crate::input::lift(argb), 100.)
+        } else {
+            (argb, 200.)
+        };
+        self.tint_to(id, to, ms, crate::Curve::Out, motion)?;
+        Ok(true)
+    }
+    /// "Glass catches the light": an opening panel's plates start a little bright and settle.
+    /// Nothing with motion off, Reduce motion or transparency, on battery or over a game.
+    /// Returns how many plates were lit.
+    fn catch_light(&self, motion: crate::Motion) -> usize {
+        if !motion.live || glass_sys::tint::solid() || glass_sys::desktop::over_game() {
+            return 0;
+        }
+        self.lighting
+            .values()
+            .filter(|light| light.catch_light(motion).unwrap_or(false))
+            .count()
+    }
     /// The resting colour of a plain filled target (no glass plate), for hover tints.
     pub(crate) fn fill(&self, id: usize) -> Option<u32> {
         match locate(&self.tree, id, &mut 0)?.0 {
@@ -2726,7 +3555,7 @@ impl Host<'_> {
                 leaf.paint = node.paint.clone();
                 leaf.inset = node.inset;
                 let v = self.layer(id)?.clone();
-                self.redraw(&v, &node)?;
+                self.redraw(&v, &node, self.halos.contains(&id))?;
                 if let Some(label) = self.labels.get_mut(&id) {
                     *label = v.Children()?.First()?.Current()?;
                 }
@@ -2756,11 +3585,28 @@ impl Host<'_> {
         self.set_tree(next)?;
         Ok(())
     }
-    fn redraw(&self, v: &ContainerVisual, node: &Node) -> Result<()> {
+    fn redraw(&self, v: &ContainerVisual, node: &Node, halo: bool) -> Result<()> {
         let c = &self.ui.c;
         let sprite = c.CreateSpriteVisual()?;
-        sprite.SetSize(v.Size()?)?;
-        let brush = c.CreateSurfaceBrushWithSurface(&self.ui.raster(node, self.scale)?)?;
+        let halo = match node.paint {
+            Paint::Text { argb, .. } if halo => halo_of(argb),
+            _ => None,
+        };
+        let size = v.Size()?;
+        let surface = if halo.is_some() {
+            // The surface is 4 DIP (`halo_pad`) larger all round. Anchored, not offset: label reveals
+            // animate `Offset` from zero.
+            let pad = halo_pad(self.scale);
+            let e = extent(node, self.scale);
+            let full = Vector2::new(e.X + 2. * pad, e.Y + 2. * pad);
+            sprite.SetSize(full)?;
+            sprite.SetAnchorPoint(Vector2::new(pad / full.X, pad / full.Y))?;
+            self.ui.raster_halo(node, self.scale, halo)?
+        } else {
+            sprite.SetSize(size)?;
+            self.ui.raster(node, self.scale)?
+        };
+        let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
         sprite.SetBrush(&brush)?;
         v.Children()?.RemoveAll()?;
         v.Children()?.InsertAtTop(&sprite)
@@ -2809,12 +3655,37 @@ impl Host<'_> {
         use windows::core::h;
         crate::motion::touch(false);
         let brush = self.fills.get(&id).ok_or(E_INVALIDARG)?;
+        let last = self.tinted.borrow().get(&id).copied();
+        let painted = last.is_some();
+        let tree = || match locate(&self.tree, id, &mut 0)?.0.paint {
+            Paint::Rect { argb, .. } => Some(argb),
+            _ => None,
+        };
+        let shown = last.map(|t| t.to).or_else(tree).unwrap_or(color);
+        let (start, color) = tint_ends(shown, painted, color);
+        if let Some(start) = start {
+            brush.SetColor(rgba(start))?;
+        }
+        // From what is on screen now: a fade turned round half way starts there.
+        let from = start.unwrap_or_else(|| last.map_or(shown, |t| t.now()));
+        self.tinted
+            .borrow_mut()
+            .insert(id, Tinted::new(from, color, d, curve));
+        // A plate's brush follows the same rule on a hover or selection.
+        let plate = |argb| {
+            if self.lighting.contains_key(&id) {
+                plate_fill(argb)
+            } else {
+                argb
+            }
+        };
+        let (from, color) = (plate(from), plate(color));
         if motion.instant || d.Duration < 10_000 {
             brush.StopAnimation(h!("Color"))?;
             return brush.SetColor(rgba(color));
         }
-        let a = self.ui.c.CreateColorKeyFrameAnimation()?;
-        a.InsertKeyFrameWithEasingFunction(1., rgba(color), &curve.easing(&self.ui.c)?)?;
+        let a = colour_animation(&self.ui.c)?;
+        colour_frames(&self.ui.c, &a, from, color, curve)?;
         a.SetDuration(d)?;
         brush.StartAnimation(h!("Color"), &a)
     }
@@ -2835,6 +3706,14 @@ impl Host<'_> {
         }
         let t = self.flips.get_mut(&id).ok_or(E_FAIL)?;
         t.pop(from, crate::Motion { preset, ..motion })
+    }
+    /// A fill's colour is on its way.
+    #[cfg(test)]
+    pub(crate) fn fill_moving(&self, id: usize) -> Result<bool> {
+        let brush = self.fills.get(&id).ok_or(E_INVALIDARG)?;
+        Ok(brush
+            .TryGetAnimationController(windows::core::h!("Color"))
+            .is_ok())
     }
     pub fn layer(&self, id: usize) -> Result<&ContainerVisual> {
         self.layers.get(&id).ok_or(E_INVALIDARG.into())
@@ -2863,6 +3742,15 @@ impl Host<'_> {
         }
         Ok(pixels)
     }
+    /// The graphics device is gone and waits for a pump to repair it. The signal stays on until
+    /// then: a loop that goes back to sleep without pumping would spin.
+    pub fn device_lost(&self) -> bool {
+        // SAFETY: the event this host's `Ui` owns, read without waiting.
+        unsafe {
+            windows::Win32::System::Threading::WaitForSingleObject(self.ui.removed_event(), 0).0
+                == 0
+        }
+    }
     pub fn hwnd(&self) -> HWND {
         self.window.0
     }
@@ -2871,7 +3759,6 @@ impl Host<'_> {
         unsafe { self.device().cast::<IDXGIDevice>()?.GetAdapter()?.cast() }
     }
     pub(crate) fn wait_limit(&self, timeout: std::time::Duration) -> std::time::Duration {
-        let timeout = crate::liquid::sample::guard_wait(timeout);
         let left = self.ui.hourly.borrow().remaining(std::time::Instant::now());
         if self.hidden || left.is_zero() {
             timeout
@@ -2902,6 +3789,13 @@ impl Host<'_> {
     pub fn animate_close(&self) {
         CLOSING.with_borrow_mut(|m| m.insert(self.hwnd().0 as usize, false));
     }
+    /// This window's own close request, as Windows would send it (tests of the animated close).
+    pub fn request_close(&self) {
+        // SAFETY: a synchronous message to this live host's own window on its thread.
+        unsafe {
+            SendMessageW(self.hwnd(), WM_CLOSE, None, None);
+        }
+    }
     pub(crate) fn take_close(&self) -> bool {
         CLOSING.with_borrow_mut(|m| {
             m.get_mut(&(self.hwnd().0 as usize))
@@ -2912,6 +3806,17 @@ impl Host<'_> {
         // SAFETY: host retains its window.
         unsafe { IsWindowVisible(self.window.0).as_bool() }
     }
+}
+/// Room round a halo's text surface: 4 DIP in whole pixels.
+fn halo_pad(scale: f32) -> f32 {
+    (4. * scale).ceil()
+}
+/// The text shadow: rings of copies, (DIP out, alpha of one copy).
+const HALO: [(f32, u32); 3] = [(1., 0x2c), (2., 0x1c), (3.5, 0x0e)];
+/// The least alpha of the text shadow right beside a stroke, at every glass value: what a
+/// contrast check of words on glass may count on.
+pub fn halo_shade() -> u8 {
+    0x8a
 }
 fn color(argb: u32) -> D2D1_COLOR_F {
     let [a, r, g, b] = argb.to_be_bytes().map(|c| c as f32 / 255.);
@@ -2924,6 +3829,7 @@ fn paint(
     y: f32,
     scale: f32,
     parent_height: Option<u32>,
+    halo: Option<u32>,
 ) -> Result<()> {
     let x = x + node.x as f32;
     let y = y + node.y as f32;
@@ -2957,7 +3863,8 @@ fn paint(
     // SAFETY: draw within the BeginDraw lifetime. Immutable validated nodes own image bytes.
     unsafe {
         match &node.paint {
-            Paint::Empty => {}
+            // shortcut: the raster path (proof pictures, `pixels`) leaves the shadow out.
+            Paint::Empty | Paint::Shadow { .. } => {}
             Paint::Rect {
                 argb,
                 radius,
@@ -3002,6 +3909,26 @@ fn paint(
                 }
             }
             Paint::Text { layout, argb } => {
+                // A soft shadow: rings of faint copies that overlap beside a stroke
+                // (`halo_shade`) and thin out over 3.5 DIP, so no outline shows. One blur of a
+                // thin glyph would keep only a quarter of that. The same at every glass value.
+                if let Some(rgb) = halo {
+                    for (out, alpha) in HALO {
+                        let brush = dc.CreateSolidColorBrush(&color(alpha << 24 | rgb), None)?;
+                        for i in 0..8 {
+                            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                            dc.DrawTextLayout(
+                                Vector2::new(
+                                    x + node.inset as f32 + out * a.cos(),
+                                    y + out * a.sin(),
+                                ),
+                                layout,
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                        }
+                    }
+                }
                 let brush = dc.CreateSolidColorBrush(&color(*argb), None)?;
                 dc.DrawTextLayout(
                     Vector2::new(x + node.inset as f32, y),
@@ -3052,7 +3979,7 @@ fn paint(
     let result = node
         .children
         .iter()
-        .try_for_each(|child| paint(dc, child, x, y, scale, Some(node.height)));
+        .try_for_each(|child| paint(dc, child, x, y, scale, Some(node.height), halo));
     if clipped {
         // SAFETY: same context and exactly one matching clip.
         unsafe { dc.PopAxisAlignedClip() };
@@ -3212,9 +4139,9 @@ fn retained_layout() -> Result<()> {
     many.push(item(40)?);
     let layer = h.layer(12)?.clone();
     h.set_tree(row(many.clone())?)?;
-    let transient = h.layer(crate::POSITION | 12)?.clone();
+    let transient = h.layer(Node::placed(10, 10))?.clone();
     h.set_tree(row(many)?)?;
-    assert_eq!(transient, *h.layer(crate::POSITION | 12)?);
+    assert_eq!(transient, *h.layer(Node::placed(10, 10))?);
     assert_eq!(layer, *h.layer(12)?);
     h.set_tree(row(vec![item(40)?])?)?;
     let brush = h.fills[&12].clone();
@@ -3292,16 +4219,6 @@ fn retained_layout() -> Result<()> {
     assert_eq!(h.generation, before + 1);
     h.sync_dpi()?;
     assert_eq!(h.generation, before + 1);
-    let mut edit_host = ui.host(Kind::Panel, &diagnostics::panel(&ui)?, 100, false)?;
-    let collection = edit_host.layer(1005)?.Children()?;
-    let original = collection.Count()?;
-    for _ in 0..4 {
-        let mut edit = TextBox::new(&mut edit_host, "Sample", [16, 48, 368, 32])?;
-        edit.begin_motion(1005)?;
-        assert_eq!(collection.Count()?, original + 1);
-        drop(edit);
-        assert_eq!(collection.Count()?, original);
-    }
     Ok(())
 }
 
@@ -3347,6 +4264,43 @@ fn only_a_real_app_switch_counts() {
     assert!(!front_switched(&mut last, 0, 0, 1)); // nobody has the front
 }
 
+#[test]
+fn the_bar_keeps_an_empty_click_only_with_a_glass_menu_in_front() {
+    let at = |n: usize| HWND(std::ptr::without_provenance_mut(n));
+    assert!(keeps_empty(at(1), at(1), true));
+    assert!(!keeps_empty(at(1), at(1), false), "as today");
+    assert!(!keeps_empty(at(2), at(1), true), "not the bar");
+}
+
+#[test]
+fn a_dismissed_menu_loses_focus_like_a_click_elsewhere() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let tree = crate::Node::leaf(40, 40, Paint::Empty)?;
+    let host = ui.host(Kind::Bar, &tree, 100, false)?;
+    assert!(glass_front(host.hwnd()));
+    assert!(!glass_front(HWND::default()));
+    // As after `show_menu` put it in front.
+    FRONTED.set(host.hwnd());
+    let menu = MenuFocus {
+        menu: host.hwnd(),
+        prior: HWND::default(),
+        thread: 0,
+    };
+    dismiss(host.hwnd());
+    let mut msg = MSG::default();
+    // SAFETY: this test thread's own queue.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+    let lost = menu.lost();
+    FRONTED.set(HWND::default());
+    DEACTIVATED.set(HWND::default());
+    assert!(lost);
+    Ok(())
+}
+
 /// A focus loan belongs to one menu. Never take focus back from a different app.
 pub struct MenuFocus {
     menu: HWND,
@@ -3384,6 +4338,16 @@ impl Drop for MenuFocus {
     }
 }
 impl Host<'_> {
+    /// A card shown on hover never takes the keyboard. Pinned by a click it may, in the same
+    /// window: this only lets it, nothing is activated here.
+    pub fn take_keys(&self) {
+        let card = self.hwnd();
+        // SAFETY: a style bit of our own window.
+        unsafe {
+            let style = GetWindowLongW(card, GWL_EXSTYLE);
+            SetWindowLongW(card, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as i32));
+        }
+    }
     pub fn show_menu(&self) -> Result<MenuFocus> {
         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
         let menu = self.hwnd();
@@ -3393,7 +4357,7 @@ impl Host<'_> {
             if self.hidden || flags & WS_EX_NOACTIVATE.0 != 0 || flags & WS_EX_TOOLWINDOW.0 == 0 {
                 return Err(E_INVALIDARG.into());
             }
-            if glass_sys::desktop::game_holds_screen() {
+            if game_holds_screen() {
                 // A refused open is a normal dismissal, not a shell error.
                 DEACTIVATED.set(menu);
                 return Ok(MenuFocus {
@@ -3404,6 +4368,7 @@ impl Host<'_> {
             }
             if !self.visible() || self.parked.get() {
                 self.prepare_lens();
+                self.catch_light(menu_motion());
             }
             self.unpark()?;
             let prior = GetForegroundWindow();
@@ -3465,7 +4430,66 @@ fn reparented_unkeyed_text_survives() -> Result<()> {
     let mut h = ui.host(Kind::Panel, &tree(10, "Coming soon")?, 100, false)?;
     h.animate_tree(tree(11, "Coming soon")?, m)?;
     h.animate_tree(tree(12, "Other")?, m)?;
-    h.layer(crate::POSITION | 2)?.Offset()?;
+    h.layer(Node::placed(12, 0))?.Offset()?;
+    Ok(())
+}
+
+/// A label stays where it is when something else is added to its tree (a menu's hover fill),
+/// and other words of another width swap in place: neither ever flies across the surface.
+#[test]
+fn a_redrawn_label_never_travels() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = crate::Motion::resolve(
+        crate::Preset::Default,
+        "test",
+        |_| None,
+        false,
+        false,
+        false,
+    );
+    let ink = |w| {
+        let paint = Paint::Rect {
+            argb: u32::MAX,
+            border: None,
+            radius: 0.,
+        };
+        Node::leaf(w, 10, paint)
+    };
+    let sheet = |lit: bool| -> Result<Node> {
+        let mut parts = vec![];
+        if lit {
+            parts.push((4, 4, ink(194)?.keyed(3)));
+        }
+        for i in 0..2 {
+            let row = Node::leaf(194, 36, Paint::Empty)?
+                .keyed(10 + i)
+                .with_children(vec![(12, 8, ink(60)?), (174, 8, ink(9)?)])?;
+            parts.push((4, 4 + i as u32 * 36, row));
+        }
+        Node::leaf(202, 80, Paint::Empty)?
+            .keyed(1)
+            .with_children(parts)
+    };
+    let mut h = ui.host(Kind::Panel, &sheet(false)?, 100, false)?;
+    let label = h.layer(Node::placed(10, 0))?.clone();
+    assert!(h.set_tree(sheet(true)?)?.is_empty(), "nothing moved");
+    assert_eq!(label, *h.layer(Node::placed(10, 0))?);
+    // A centred name that is replaced by a longer one.
+    let name = |text: &str| -> Result<Node> {
+        let label = ui.label(text, 12., 600, 200, false, u32::MAX)?.keyed(2);
+        let x = (200 - label.size().0) / 2;
+        Node::leaf(200, 20, Paint::Empty)?
+            .keyed(1)
+            .with_children(vec![(x, 0, label)])
+    };
+    h.set_tree(name("shell")?)?;
+    h.animate_tree(name("Windows PowerShell")?, m)?;
+    assert!(!h.flips.contains_key(&2), "it must not slide");
+    let at = h.layer(2)?.Offset()?.X;
+    assert_eq!(at, h.tree.children()[0].origin().0 as f32 * h.scale);
+    // The caller's own reveal keeps the old words fading under the new ones.
+    h.reveal(2, true, m)?;
+    assert_eq!(h.layer(2)?.Children()?.Count()?, 2);
     Ok(())
 }
 
@@ -3571,6 +4595,140 @@ fn unmounted_trim_releases_layouts_and_can_redraw() -> Result<()> {
     assert!(ui.labels.borrow().is_empty());
     assert!(ui.formats.borrow().is_empty());
     assert_eq!(render()?, pixels);
+    Ok(())
+}
+
+#[cfg(test)]
+fn still() -> crate::Motion {
+    let mut m = crate::Motion::resolve(
+        crate::Preset::Default,
+        "layout",
+        |_| None,
+        false,
+        false,
+        false,
+    );
+    m.instant = true;
+    m
+}
+#[test]
+fn reduce_transparency_mounts_a_solid_plate() -> Result<()> {
+    use glass_sys::tint;
+    let ui = Ui::new_proof()?;
+    let plate = |argb| {
+        let paint = Paint::Rect {
+            argb,
+            radius: 8.,
+            border: None,
+        };
+        Ok::<_, windows::core::Error>(
+            Node::leaf(64, 64, paint)?
+                .keyed(1)
+                .material(Default::default()),
+        )
+    };
+    let mut host = ui.host(crate::Kind::Bar, &plate(0x40ffffff)?, 100, false)?;
+    let look = |host: &Host| -> Result<(u8, bool)> {
+        Ok((host.fills[&1].Color()?.A, host.lighting[&1].frosts()))
+    };
+    let glass = look(&host)?;
+    assert_eq!(
+        glass,
+        (255, true),
+        "the sprite, not the brush, thins the fill"
+    );
+    let epoch = preferences_epoch();
+    tint::force_switches(Some(tint::SOLID));
+    assert_ne!(preferences_epoch(), epoch, "open windows hear of it");
+    // The very same tree: only the switch moved.
+    host.set_tree(plate(0x40ffffff)?)?;
+    let solid = look(&host)?;
+    assert!(solid.0 >= 245 && !solid.1, "{solid:?}");
+    host.set_tree(plate(0x40000000)?)?;
+    assert!(look(&host)?.0 >= 245, "a recolour stays solid");
+    host.tint_to(1, 0x20ffffff, 0., crate::Curve::Linear, still())?;
+    assert!(look(&host)?.0 >= 245, "a hover stays solid");
+    tint::force_switches(None);
+    host.set_tree(plate(0x40ffffff)?)?;
+    assert_eq!(look(&host)?, glass);
+    Ok(())
+}
+
+#[test]
+fn plain_fills_survive_a_device_replacement() -> Result<()> {
+    use crate::{Input, diagnostics::Observer};
+    let ui = Ui::new_proof()?;
+    let fill = Node::leaf(
+        64,
+        64,
+        Paint::Rect {
+            argb: u32::MAX,
+            radius: 8.,
+            border: None,
+        },
+    )?
+    .keyed(2);
+    let tree = Node::leaf(64, 64, Paint::Empty)?
+        .keyed(1)
+        .transparent()
+        .with_children(vec![(0, 0, fill)])?;
+    let mut host = ui.host(crate::Kind::Popup, &tree, 100, false)?;
+    let centre = |host: &Host| -> Result<u8> {
+        let mut observer = Observer::proof(host)?;
+        let start = std::time::Instant::now();
+        let mut alpha = 0;
+        while alpha < 240 && start.elapsed() < std::time::Duration::from_secs(2) {
+            Input::pump(&mut [])?;
+            Input::wait(host, std::time::Duration::from_millis(5))?;
+            observer.inspect_fixture(None, |w, h, px| {
+                alpha = px[((h / 2 * w + w / 2) * 4 + 3) as usize];
+            })?;
+        }
+        Ok(alpha)
+    };
+    assert!(centre(&host)? >= 240, "drawn before");
+    ui.simulate_replacement()?;
+    host.sync_dpi()?;
+    assert!(centre(&host)? >= 240, "drawn after the new device");
+    Ok(())
+}
+
+#[test]
+fn a_failed_update_does_not_lose_a_removed_layer() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let item = |key| {
+        Node::leaf(
+            20,
+            20,
+            Paint::Rect {
+                argb: u32::MAX,
+                radius: 4.,
+                border: None,
+            },
+        )
+        .map(|n| n.keyed(key))
+    };
+    let page = |second: Node| {
+        Node::leaf(64, 64, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(0, 0, item(2)?), (30, 0, second)])
+    };
+    let good = page(item(3)?)?;
+    let mut host = ui.host(crate::Kind::Popup, &good, 100, false)?;
+    // Key 3 leaves, then a sibling too large for any surface fails the mount.
+    let mut bad = page(Node::leaf(20, 20, Paint::Empty)?.keyed(4))?;
+    let huge = &mut bad.children[1];
+    huge.width = 100_000;
+    huge.height = 100_000;
+    huge.paint = Paint::Image {
+        width: 1,
+        height: 1,
+        bgra: vec![0; 4].into(),
+    };
+    assert!(host.set_tree(bad).is_err());
+    host.set_tree(good)?;
+    assert_eq!(host.layer(3)?.Parent()?, *host.layer(1)?);
     Ok(())
 }
 
@@ -3828,18 +4986,799 @@ fn pulse_tint_reuses_one_template_and_respects_instant() -> Result<()> {
     );
     motion.instant = false;
     motion.fade = false;
-    pass.tint(c, &brush, 0xff224466, 450, motion)?;
+    pass.tint(c, &brush, [0, 0xff224466], 450, motion)?;
     let template = pass.tint.clone().ok_or(E_FAIL)?;
     for i in 1..224 {
-        pass.tint(c, &brush, 0xff224466 + i, 450, motion)?;
+        pass.tint(c, &brush, [0, 0xff224466 + i], 450, motion)?;
         assert_eq!(pass.tint.as_ref(), Some(&template));
     }
     motion.fade = true;
-    pass.tint(c, &brush, 0xff335577, 450, motion)?;
-    assert_eq!(template.0.Duration()?, motion.fade_duration());
+    pass.tint(c, &brush, [0, 0xff335577], 450, motion)?;
+    assert_eq!(template.Duration()?, motion.fade_duration());
     motion.instant = true;
-    pass.tint(c, &brush, 0xff123456, 450, motion)?;
+    pass.tint(c, &brush, [0, 0xff123456], 450, motion)?;
     assert_eq!(brush.Color()?, rgba(0xff123456));
-    assert!(pass.tint(c, &brush, 0xff000000, 10_001, motion).is_err());
+    assert!(
+        pass.tint(c, &brush, [0, 0xff000000], 10_001, motion)
+            .is_err()
+    );
+    Ok(())
+}
+
+/// Never on screen, so a broken gate cannot put a window in front of anyone.
+#[cfg(test)]
+fn offscreen_host<'a>(ui: &'a Ui, kind: Kind, preview: bool) -> Result<Host<'a>> {
+    // Percent 0 (interactive) or preview: a "hidden" host returns before the gate.
+    let shape = ui.symbol('\u{e701}', 14., 0xffffffff)?;
+    let host = ui.host(kind, &shape, if preview { 100 } else { 0 }, preview)?;
+    assert!(!host.hidden && !host.visible());
+    // SAFETY: moves our own hidden window.
+    unsafe {
+        SetWindowPos(
+            host.hwnd(),
+            None,
+            -16000,
+            -16000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(host)
+}
+
+#[test]
+fn every_host_show_path_refuses_in_a_game() -> Result<()> {
+    let ui = Ui::new()?;
+    let bar = offscreen_host(&ui, Kind::Bar, true)?;
+    let menu = offscreen_host(&ui, Kind::Popup, false)?;
+    FORCE_GAME.set(true);
+
+    bar.show_inactive()?;
+    assert!(!bar.visible(), "show_inactive");
+    bar.park();
+    assert!(!bar.visible() && !bar.parked.get(), "park pre-warm");
+    DEACTIVATED.set(HWND::default());
+    let focus = menu.show_menu()?;
+    assert!(focus.lost() && !menu.visible(), "show_menu");
+    DEACTIVATED.set(HWND::default());
+    take_front(menu.hwnd());
+    assert!(
+        DEACTIVATED.get() == menu.hwnd() && FRONTED.get() != menu.hwnd() && !menu.visible(),
+        "take_front"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_opted_in_thread_may_show_over_a_game() -> Result<()> {
+    let ui = Ui::new()?;
+    let bar = offscreen_host(&ui, Kind::Bar, true)?;
+    FORCE_GAME.set(true);
+    allow_over_game(true);
+    bar.show_inactive()?;
+    assert!(bar.visible(), "show_inactive after the opt-in");
+    // The opt-in is this thread's only.
+    std::thread::spawn(|| {
+        FORCE_GAME.set(true);
+        assert!(game_holds_screen());
+    })
+    .join()
+    .map_err(|_| windows::Win32::Foundation::E_FAIL)?;
+    Ok(())
+}
+
+#[test]
+fn the_over_game_switch_turns_off_again() -> Result<()> {
+    let ui = Ui::new()?;
+    let bar = offscreen_host(&ui, Kind::Bar, true)?;
+    FORCE_GAME.set(true);
+    allow_over_game(true);
+    allow_over_game(false);
+    bar.show_inactive()?;
+    assert!(!bar.visible(), "the gate is closed again");
+    Ok(())
+}
+
+#[test]
+fn a_games_input_queue_is_never_joined() {
+    assert!(may_join(false, false), "the desktop is as before");
+    assert!(may_join(true, true), "Start in front over a game");
+    assert!(!may_join(true, false), "the game is in front");
+    let code = include_str!("native.rs");
+    assert!(code.contains(concat!(
+        "may_join(glass_sys::desktop::over_game(), ",
+        "glass_sys::desktop::start_front())"
+    )));
+}
+
+#[test]
+fn host_hover_lifts_a_fill_and_a_redraw_keeps_it() -> Result<()> {
+    use crate::*;
+    let ui = Ui::new()?;
+    let tree = Node::leaf(
+        40,
+        40,
+        Paint::Rect {
+            argb: 0,
+            radius: 6.,
+            border: None,
+        },
+    )?
+    .keyed(2);
+    let mut host = ui.host(Kind::Bar, &tree, 100, false)?;
+    let m = Motion::resolve(Preset::Default, "buttons", |_| None, true, false, true);
+    let color = |h: &Host| h.fills[&2].Color();
+    assert!(host.hover(2, true, m)?);
+    let lit = color(&host)?;
+    assert!(lit.A > 0, "no tint");
+    host.set_tree(tree.clone())?;
+    assert_eq!(color(&host)?, lit, "a redraw dropped the tint");
+    assert!(host.hover(2, false, m)?);
+    assert_eq!(color(&host)?.A, 0);
+    assert!(!host.hover(99, true, m)?, "nothing to tint");
+    Ok(())
+}
+
+#[test]
+fn a_failed_mount_is_repainted_by_the_next_one() -> Result<()> {
+    use crate::*;
+    let ui = Ui::new()?;
+    let shape = Node::leaf(
+        40,
+        24,
+        Paint::Rect {
+            argb: u32::MAX,
+            radius: 6.,
+            border: None,
+        },
+    )?
+    .keyed(12);
+    let mut host = ui.host(Kind::Bar, &shape, 100, false)?;
+    let painted = |h: &Host| h.layer(12)?.Children()?.Count();
+    let before = painted(&host)?;
+    assert!(before > 0);
+    FAIL_MOUNT.set(Some(12));
+    assert!(host.set_tree(shape.clone().filled(0.5)?).is_err());
+    assert_eq!(painted(&host)?, 0, "the failure was not mid-repaint");
+    host.set_tree(shape)?;
+    assert_eq!(painted(&host)?, before, "the surface stayed blank");
+    assert!(host.fills.contains_key(&12));
+    Ok(())
+}
+
+#[test]
+fn an_opening_panel_catches_the_light_once_and_only_when_motion_is_on() -> Result<()> {
+    use crate::*;
+    let ui = Ui::new_proof()?;
+    let plate = Node::leaf(
+        200,
+        120,
+        Paint::Rect {
+            argb: 0x30ffffff,
+            radius: 12.,
+            border: None,
+        },
+    )?
+    .material(Default::default())
+    .keyed(3)
+    .transparent();
+    let host = ui.host(Kind::Popup, &plate, 100, false)?;
+    let m = |windows, battery, game| {
+        Motion::resolve(Preset::Snappy, "menus", |_| None, windows, battery, game)
+    };
+    let rest = |h: &Host| h.lighting[&3].key_intensity();
+    let before = rest(&host);
+    assert_eq!(host.catch_light(m(true, false, false)), 1);
+    host.ui.c.RequestCommitAsync()?;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    Input::wait(&host, std::time::Duration::ZERO)?;
+    assert_eq!(host.catch_light(m(true, false, false)), 1);
+    assert_eq!(
+        rest(&host),
+        before,
+        "each open started from a brighter rest"
+    );
+    assert_eq!(host.catch_light(m(false, false, false)), 0, "reduce motion");
+    assert_eq!(host.catch_light(m(true, true, false)), 0, "on battery");
+    assert_eq!(host.catch_light(m(true, false, true)), 0, "in a game");
+    glass_sys::desktop::set_over_game(true);
+    let peeked = host.catch_light(m(true, false, false));
+    glass_sys::desktop::set_over_game(false);
+    assert_eq!(peeked, 0, "the bar peeked over a game");
+    // Its one call site is the menu's open.
+    let code = include_str!("native.rs");
+    assert!(code.contains(concat!("self.catch_", "light(menu_motion())")));
+    Ok(())
+}
+
+#[test]
+fn a_parked_panel_stays_cloaked_in_a_game() -> Result<()> {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let ui = Ui::new()?;
+    let panel = offscreen_host(&ui, Kind::Bar, true)?;
+    let cloaked = || {
+        let mut v = 0u32;
+        // SAFETY: four bytes of state from our own window.
+        unsafe { DwmGetWindowAttribute(panel.hwnd(), DWMWA_CLOAKED, (&raw mut v).cast(), 4) }
+            .map(|()| v != 0)
+    };
+    panel.park();
+    assert!(panel.visible() && cloaked()?, "parked");
+    FORCE_GAME.set(true);
+    panel.panel_visible(true, 192.)?;
+    assert!(cloaked()?, "panel_visible uncloaked over a game");
+    Ok(())
+}
+
+#[test]
+fn a_hidden_host_never_shows_its_text_field() -> Result<()> {
+    let ui = Ui::new()?;
+    let mut host = offscreen_host(&ui, Kind::Bar, true)?;
+    let field = crate::TextBox::new(&mut host, "Field", [0, 0, 92, 20])?;
+    field.show();
+    // SAFETY: our own edit control and its backing window.
+    let shown = unsafe { IsWindowVisible(GetParent(field.hwnd())?).as_bool() };
+    assert!(!shown, "the topmost backing showed over a hidden host");
+    Ok(())
+}
+
+#[test]
+fn a_long_value_is_read_whole() -> Result<()> {
+    let ui = Ui::new()?;
+    let mut host = offscreen_host(&ui, Kind::Bar, true)?;
+    let field = crate::TextBox::new(&mut host, "Field", [0, 0, 92, 20])?;
+    let long: Vec<u16> = "a".repeat(1000).encode_utf16().chain([0]).collect();
+    // SAFETY: our own edit control and a NUL-terminated buffer.
+    unsafe { SetWindowTextW(field.hwnd(), windows::core::PCWSTR(long.as_ptr()))? };
+    assert_eq!(field.text().len(), 1000);
+    Ok(())
+}
+
+/// Alt+F4 inside a box reaches its backing window. Destroyed, the box would read as empty.
+#[test]
+fn closing_a_text_field_asks_its_window_instead() -> Result<()> {
+    let ui = Ui::new()?;
+    let mut host = offscreen_host(&ui, Kind::Bar, true)?;
+    let owner = host.hwnd();
+    let field = crate::TextBox::new(&mut host, "Field", [0, 0, 92, 20])?;
+    let edit = field.hwnd();
+    // SAFETY: messages to and from this test's own hidden windows.
+    unsafe {
+        SendMessageW(GetParent(edit)?, WM_CLOSE, None, None);
+        assert!(IsWindow(Some(edit)).as_bool(), "the box was destroyed");
+        let mut msg = MSG::default();
+        assert!(
+            PeekMessageW(&mut msg, Some(owner), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool(),
+            "the window was not asked"
+        );
+    }
+    Ok(())
+}
+
+/// The scale change must land a node that is mid-move, not just an unscaled reflow.
+#[test]
+fn a_scale_change_mid_move_lands_the_destination() -> Result<()> {
+    use crate::{Input, Motion, Preset, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let ui = Ui::new_proof()?;
+    let page = |top, height| -> Result<Node> {
+        let card = Node::leaf(
+            300,
+            height,
+            Paint::Rect {
+                argb: u32::MAX,
+                radius: 16.,
+                border: None,
+            },
+        )?
+        .keyed(2);
+        Node::leaf(320, 760, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(10, top, card)])
+    };
+    let sample = |host: &Host, ms| -> Result<Option<(usize, usize)>> {
+        let mut observer = Observer::proof(host)?;
+        let mut last = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            std::thread::sleep(Duration::from_millis(5));
+            observer.inspect_fixture(None, |w, _, px| {
+                let mut rows = px
+                    .chunks_exact(w as usize * 4)
+                    .enumerate()
+                    .filter(|(_, r)| r[w as usize * 2 + 3] > 200)
+                    .map(|(y, _)| y);
+                last = rows.next().map(|a| (a, rows.next_back().unwrap_or(a)));
+            })?;
+        }
+        Ok(last)
+    };
+    // The destination of the move itself, and a different one.
+    for (top, height) in [(220, 320), (10, 740)] {
+        let mut host = ui.host(Kind::Popup, &page(0, 760)?, 200, false)?;
+        sample(&host, 220)?;
+        host.animate_tree(
+            page(220, 320)?,
+            Motion {
+                preset: Preset::Gentle,
+                fade: false,
+                live: true,
+                instant: false,
+                speed: 1.,
+            },
+        )?;
+        let mid = sample(&host, 95)?;
+        host.scale = 1.5;
+        host.set_tree(page(top, height)?)?;
+        let end = sample(&host, 550)?;
+        let want = (top as usize * 3 / 2, (top + height) as usize * 3 / 2 - 1);
+        assert!(
+            end.is_some_and(|(a, b)| a.abs_diff(want.0) <= 1 && b.abs_diff(want.1) <= 1),
+            "want {want:?}, bounds {mid:?} -> {end:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_press_on_the_opener_is_not_a_click_elsewhere() {
+    let h = |v: usize| HWND(std::ptr::without_provenance_mut(v));
+    assert!(pressed_on_opener(true, h(1), h(1)));
+    assert!(!pressed_on_opener(true, h(2), h(1)), "another window");
+    assert!(
+        !pressed_on_opener(false, h(1), h(1)),
+        "Alt+Tab over the bar"
+    );
+    assert!(!pressed_on_opener(true, h(0), h(0)), "no opener");
+    assert!(include_str!("native.rs").contains(concat!("!= DISMISSED && click_on_", "opener()")));
+}
+#[test]
+fn glass_stays_in_screenshots() -> Result<()> {
+    let ui = Ui::new()?;
+    let host = offscreen_host(&ui, Kind::Popup, false)?;
+    assert!(!host.capture_excluded()?);
+    Ok(())
+}
+#[test]
+fn a_replaced_page_makes_the_new_one_wait() -> Result<()> {
+    let ui = Ui::new()?;
+    let page = |key| -> Result<Node> {
+        Node::leaf(100, 100, Paint::Empty)?
+            .keyed(1)
+            .with_children(vec![(0, 0, Node::leaf(100, 40, Paint::Empty)?.keyed(key))])
+    };
+    let mut host = ui.host(Kind::Bar, &page(2)?, 100, false)?;
+    let motion = crate::Motion {
+        preset: crate::Preset::Default,
+        live: true,
+        fade: false,
+        instant: false,
+        speed: 1.,
+    };
+    host.animate_tree(page(3)?, motion)?;
+    assert_eq!(host.holds.get(&3), Some(&90.));
+    host.set_tree(page(3)?)?;
+    assert!(host.holds.is_empty());
+    Ok(())
+}
+#[test]
+fn a_row_waits_for_the_one_leaving_at_every_animation_speed() {
+    let at = |speed| {
+        let m = crate::Motion {
+            speed,
+            ..crate::Motion::resolve(
+                crate::Preset::Default,
+                "layout",
+                |_| None,
+                true,
+                false,
+                false,
+            )
+        };
+        // What `appear` makes of the delay: `effects::time` divides by the speed once.
+        crate::effects::time(travel(m), m).Duration
+    };
+    let [slow, normal, fast] = [0.5, 1., 2.].map(at);
+    assert!((slow - 2 * normal).abs() < 100, "{slow} {normal}");
+    assert!((2 * fast - normal).abs() < 100, "{fast} {normal}");
+}
+
+/// The one clear-glass rules a mounted host keeps (the value's own table: `liquid::look`).
+#[cfg(test)]
+mod clear_glass {
+    use super::*;
+    use crate::{Kind, Material};
+
+    fn rect(w: u32, h: u32, argb: u32) -> Result<Node> {
+        let paint = Paint::Rect {
+            argb,
+            radius: 12.,
+            border: None,
+        };
+        Node::leaf(w, h, paint)
+    }
+
+    #[test]
+    fn only_a_tree_without_glass_gets_the_frosted_root_sheet() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let plate = |argb| Ok::<_, windows::core::Error>(rect(200, 80, argb)?.keyed(2));
+        let plain = plate(0xff202020)?;
+        let root_glass = plate(0x40172648)?.material(Material::default());
+        let inner_glass = Node::leaf(240, 100, Paint::Empty)?
+            .keyed(1)
+            .with_children(vec![(
+                10,
+                10,
+                plate(0x40172648)?.material(Material::default()),
+            )])?;
+        let mut host = ui.host(Kind::Bar, &plain, 100, false)?;
+        assert!(
+            host.backdrop.is_some(),
+            "no plate: the sheet is the backdrop"
+        );
+        for tree in [root_glass, inner_glass] {
+            host.set_tree(tree)?;
+            assert!(host.backdrop.is_none(), "a white sheet under clear glass");
+        }
+        host.set_tree(plain)?;
+        assert!(host.backdrop.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn text_on_glass_is_baked_with_a_halo() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let glyph =
+            |id| Ok::<_, windows::core::Error>(ui.symbol('\u{e768}', 16., 0xffffffff)?.keyed(id));
+        let tree = |chosen: u32| -> Result<Node> {
+            let tile = rect(80, 40, chosen)?
+                .keyed(5)
+                .with_children(vec![(4, 4, glyph(6)?)])?;
+            let plate = rect(200, 80, 0x40172648)?
+                .keyed(2)
+                .material(Material::default())
+                .with_children(vec![(8, 8, glyph(3)?), (100, 20, tile)])?;
+            Node::leaf(240, 140, Paint::Empty)?
+                .keyed(1)
+                .transparent()
+                .with_children(vec![(0, 0, plate), (8, 100, glyph(4)?)])
+        };
+        let mut host = ui.host(Kind::Bar, &tree(0x30ffffff)?, 200, false)?;
+        // Extra width of the text sprite over its layer: 4 DIP each side at 200%.
+        let extra = |host: &Host, id| -> Result<f32> {
+            let layer = host.layer(id)?;
+            Ok(layer.Children()?.First()?.Current()?.Size()?.X - layer.Size()?.X)
+        };
+        assert_eq!(extra(&host, 3)?, 16., "on the plate");
+        assert_eq!(extra(&host, 6)?, 16., "a faint tile is still glass");
+        assert_eq!(extra(&host, 4)?, 0., "not on a plate");
+        host.set_tree(tree(0xff0a84ff)?)?;
+        assert_eq!(
+            extra(&host, 6)?,
+            0.,
+            "an opaque fill needs none, same words"
+        );
+        host.set_tree(tree(0x30ffffff)?)?;
+        assert_eq!(extra(&host, 6)?, 16.);
+        host.replace(3, glyph(3)?)?;
+        assert_eq!(extra(&host, 3)?, 16., "a repaint in place keeps it");
+        Ok(())
+    }
+
+    /// Most surfaces draw the plate as a leaf and their words beside it, above it.
+    #[test]
+    fn words_beside_their_plate_get_the_halo_too() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let glyph =
+            |id| Ok::<_, windows::core::Error>(ui.symbol('\u{e768}', 16., 0xffffffff)?.keyed(id));
+        let row = |id, w, h, x, y, glyphs| {
+            Node::leaf(w, h, Paint::Empty)?
+                .keyed(id)
+                .with_children(vec![(x, y, glyphs)])
+        };
+        let rows = Node::leaf(100, 400, Paint::Empty)?
+            .keyed(12)
+            .with_children(vec![(4, 4, glyph(6)?), (4, 360, glyph(7)?)])?;
+        let plate = |opaque| {
+            let plate = rect(200, 80, 0x40172648)?.keyed(2);
+            Ok::<_, windows::core::Error>(if opaque {
+                plate
+            } else {
+                plate.material(Material::default())
+            })
+        };
+        let tree = |plain| {
+            Node::leaf(240, 200, Paint::Empty)?
+                .keyed(1)
+                .transparent()
+                .with_children(vec![
+                    (10, 10, plate(plain)?),
+                    (16, 16, glyph(3)?),
+                    // One layer over the whole window, as ModePicker's rows and the bar's halves.
+                    (0, 0, row(10, 240, 200, 60, 16, glyph(4)?)?),
+                    (0, 0, row(11, 240, 200, 60, 150, glyph(5)?)?),
+                    // Scrolled rows are laid out past their viewport.
+                    (100, 14, rows.clone().viewport(60)?.keyed(13)),
+                    // An accent button and its icon, both beside the plate.
+                    (20, 50, rect(40, 30, 0xff0a84ff)?.keyed(14)),
+                    (30, 56, glyph(8)?),
+                ])
+        };
+        let mut host = ui.host(Kind::Bar, &tree(false)?, 200, false)?;
+        let extra = |host: &Host, id| -> Result<f32> {
+            let layer = host.layer(id)?;
+            Ok(layer.Children()?.First()?.Current()?.Size()?.X - layer.Size()?.X)
+        };
+        for (id, want, why) in [
+            (3, 16., "beside the plate"),
+            (4, 16., "in a layer beside the plate"),
+            (5, 0., "the same layer, off the plate"),
+            (6, 16., "a scrolled row"),
+            (7, 16., "a row below the fold"),
+            (8, 0., "on an opaque button"),
+        ] {
+            assert_eq!(extra(&host, id)?, want, "{why}");
+        }
+        host.set_tree(tree(true)?)?;
+        for id in 3..=8 {
+            assert_eq!(extra(&host, id)?, 0., "{id}: no glass under it any more");
+        }
+        Ok(())
+    }
+
+    /// The pixels, not the constant: the 1 px ring beside a thin glyph, over the plate's fill
+    /// at its strength over a black or a white window.
+    #[test]
+    fn halo_keeps_text_readable_over_black_and_white() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let linear = |v: f32| {
+            let v = v / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        // Greys only, so one channel is the luminance.
+        for (ink, plate) in [(0xffffffffu32, 0x10u32), (0xff131313, 0xff)] {
+            let text = ui.label("l", 13., 400, 128, false, ink)?;
+            let scale = 2.;
+            let drawn = |halo| -> Result<(Vec<u8>, usize)> {
+                let surface = ui.raster_halo(&text, scale, halo)?;
+                let e = extent(&text, scale);
+                let pad = if halo.is_some() {
+                    2. * halo_pad(scale)
+                } else {
+                    0.
+                };
+                let size = Size {
+                    Width: e.X + pad,
+                    Height: e.Y + pad,
+                };
+                let pixels = d2d_locked(&ui.d2d.borrow(), || {
+                    readback(&ui.device.borrow(), &surface.cast()?, size)
+                })?;
+                Ok((pixels, size.Width as usize))
+            };
+            let (bare, w) = drawn(None)?;
+            let (ringed, wide) = drawn(halo_of(ink))?;
+            let pad = halo_pad(scale) as usize;
+            let row = bare.len() / 4 / w / 2;
+            let alpha = |x: usize| bare[(row * w + x) * 4 + 3];
+            let first = (0..w).find(|&x| alpha(x) > 128).expect("a stroke");
+            let last = (0..w).rfind(|&x| alpha(x) > 128).expect("a stroke");
+            // The first pixel on each side the ink itself does not cover.
+            let ring = [
+                (0..first).rfind(|&x| alpha(x) < 16),
+                (last + 1..w).find(|&x| alpha(x) < 16),
+            ];
+            let ink_y = linear((ink & 255) as f32);
+            // A shadow, not an outline: strong at the stroke, softer with every DIP, gone
+            // inside its room, and never a hard step.
+            let left = ring[0].expect("a pixel beside the stroke");
+            let shade = |out: usize| ringed[((row + pad) * wide + left + pad - out) * 4 + 3];
+            assert!(shade(0) >= halo_shade(), "{} at the stroke", shade(0));
+            let steps: Vec<u8> = (0..left.min(7) + pad).map(shade).collect();
+            assert!(steps.windows(2).all(|w| w[0] + 2 >= w[1]), "{steps:?}");
+            assert!(
+                steps.windows(2).all(|w| w[0].saturating_sub(w[1]) < 90),
+                "{steps:?}"
+            );
+            assert!(
+                steps[4] > 8 && steps[4] < 70,
+                "2 DIP further out: {steps:?}"
+            );
+            assert!(steps[pad - 1] < 8, "gone inside its room: {steps:?}");
+            for at in ring {
+                let at = ((row + pad) * wide + at.map_or(0, |x| x + pad)) * 4;
+                let (c, a) = (f32::from(ringed[at]), f32::from(ringed[at + 3]) / 255.);
+                for g in [0, 25, 50, 75, 100] {
+                    let fill = crate::liquid::fill_opacity(g, Default::default());
+                    for window in [0., 255.] {
+                        let under = window * (1. - fill) + plate as f32 * fill;
+                        let seen = linear(c + under * (1. - a));
+                        let (hi, lo) = (seen.max(ink_y) + 0.05, seen.min(ink_y) + 0.05);
+                        assert!(
+                            hi / lo >= 4.5,
+                            "ink {ink:x} g {g} window {window}: {:.2}, halo {a:.2}",
+                            hi / lo
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Windows' backdrop shows what is behind the window, not the black bar a pill lies on.
+    #[test]
+    fn a_plate_on_an_opaque_fill_draws_no_backdrop() {
+        let at = |x, y| Vector2::new(x, y);
+        let mut pass = MountPass::default();
+        assert!(!pass.on_solid(at(5., 5.)), "nothing under it");
+        pass.covers.push(([0., 0., 100., 30.], false));
+        assert!(pass.on_solid(at(5., 5.)) && !pass.on_solid(at(5., 40.)));
+        pass.covers.push(([0., 0., 50., 30.], true));
+        assert!(!pass.on_solid(at(5., 5.)), "glass on top of it");
+    }
+
+    /// Both tones at the liquid end: the ink over the brightest (or darkest) picture its tone
+    /// is chosen for, dimmed by the plate, reads even without the shadow's help at 3:1, and
+    /// with it (`halo_shade`) at 4.5:1; over any picture at all it still does with it.
+    #[test]
+    fn each_tone_reads_over_its_pictures() {
+        use crate::{Behind, Tone, tone};
+        let linear = |v: f64| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let ratio = |a: f64, b: f64| {
+            let (a, b) = (linear(a) + 0.05, linear(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        let grey = |argb: u32| f64::from(argb >> 8 & 255) / 255.;
+        let shade = f64::from(halo_shade()) / 255.;
+        for windows in [Tone::Dark, Tone::Light] {
+            for picture in 0..=100 {
+                let picture = f64::from(picture) / 100.;
+                let t = tone(Behind::Picture(picture as f32), windows);
+                let dim = f64::from(crate::plate_alpha(100, false)) / 255.;
+                let (plate, halo) = match t {
+                    Tone::Dark => (grey(0x0c1016), 0.),
+                    Tone::Light => (1., 1.),
+                };
+                let under = picture * (1. - dim) + plate * dim;
+                let ink = grey(t.ink());
+                assert!(
+                    ratio(ink, under) >= 3.,
+                    "{t:?} over {picture}: {}",
+                    ratio(ink, under)
+                );
+                let soft = under * (1. - shade) + halo * shade;
+                assert!(
+                    ratio(ink, soft) >= 4.5,
+                    "{t:?} over {picture}: {}",
+                    ratio(ink, soft)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_shadow_follows_its_plate_under_one_key() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let tree = |h: u32| -> Result<Node> {
+            let plate = rect(200, h, 0x40172648)?
+                .keyed(2)
+                .material(Material::default());
+            let shadow = Node::shadow(200, h, 12.)?;
+            Node::leaf(240, 240, Paint::Empty)?
+                .keyed(1)
+                .transparent()
+                .with_children(vec![
+                    (
+                        20 - crate::SHADOW_REACH,
+                        20 - crate::SHADOW_REACH + crate::SHADOW_DROP,
+                        shadow,
+                    ),
+                    (20, 20, plate),
+                ])
+        };
+        let mut host = ui.host(Kind::Bar, &tree(80)?, 100, false)?;
+        let layer = host.layer(crate::SHADOW)?.clone();
+        let geo = |host: &Host| host.geometry[&crate::SHADOW].0.Size();
+        assert_eq!(geo(&host)?, Vector2::new(216., 96.));
+        host.set_tree(tree(160)?)?;
+        assert_eq!(geo(&host)?, Vector2::new(216., 176.));
+        assert!(
+            *host.layer(crate::SHADOW)? == layer,
+            "retained, not remounted"
+        );
+        Ok(())
+    }
+}
+
+/// Frame by frame over white: a fill that rests clear never darkens on its way to white, and
+/// white back to a dark blue never passes through pink (a mix round the hues did).
+#[test]
+fn a_fill_fades_straight_to_its_new_colour() -> Result<()> {
+    use crate::{Curve, Input, Motion, Preset, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let ui = Ui::new_proof()?;
+    let page = |argb| -> Result<Node> {
+        let flat = |argb| Paint::Rect {
+            argb,
+            radius: 0.,
+            border: None,
+        };
+        Node::leaf(64, 64, flat(u32::MAX))?
+            .keyed(1)
+            .with_children(vec![(0, 0, Node::leaf(64, 64, flat(argb))?.keyed(2))])
+    };
+    let m = Motion {
+        preset: Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    // [blue, green, red] of the middle, frame by frame.
+    let watch = |host: &Host| -> Result<Vec<[i32; 3]>> {
+        let mut observer = Observer::proof(host)?;
+        let (mut out, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(500) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(5))?;
+            observer.inspect_fixture(None, |w, h, px| {
+                let at = ((h / 2 * w + w / 2) * 4) as usize;
+                out.push([0, 1, 2].map(|i| i32::from(px[at + i])));
+            })?;
+        }
+        Ok(out)
+    };
+    let mut host = ui.host(crate::Kind::Bar, &page(0)?, 100, false)?;
+    watch(&host)?;
+    host.animate_tree(page(u32::MAX)?, m)?;
+    let seen = watch(&host)?;
+    assert!(
+        seen.iter().all(|p| p[1] >= 250),
+        "dark on the way: {seen:?}"
+    );
+    host.set_tree(page(0xf2ff_ffff)?)?;
+    watch(&host)?;
+    host.tint_to(2, 0x1c0e_1a32, 400., Curve::Out, m)?;
+    let seen = watch(&host)?;
+    assert!(seen.iter().all(|p| p[2] <= p[1] + 3), "pink: {seen:?}");
+    // A row icon's hover, ending and starting: never darker than the faint end it rests at.
+    let rest = seen.last().copied().unwrap_or_default()[1];
+    assert!(seen.iter().all(|p| p[1] >= rest - 3), "grey: {seen:?}");
+    host.tint_to(2, u32::MAX, 400., Curve::Out, m)?;
+    let seen = watch(&host)?;
+    assert!(seen.iter().all(|p| p[1] >= rest - 3), "grey: {seen:?}");
+    assert!(seen.last().is_some_and(|p| p[1] >= 253), "lands: {seen:?}");
+    Ok(())
+}
+
+/// Hidden: only the no-keyboard bit goes.
+#[test]
+fn a_pinned_card_may_take_the_keyboard() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let tree = crate::Node::leaf(4, 4, crate::Paint::Empty)?;
+    let host = ui.host(crate::Kind::Popup, &tree, 100, false)?;
+    let hwnd = host.hwnd();
+    // SAFETY: the style bits of this test's own hidden window.
+    let [was, is] = unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE.0 as i32;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, style);
+        host.take_keys();
+        [style, GetWindowLongW(hwnd, GWL_EXSTYLE)]
+    };
+    assert_eq!(is, was & !(WS_EX_NOACTIVATE.0 as i32));
     Ok(())
 }

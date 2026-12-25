@@ -39,6 +39,7 @@ const NIF_ICON: u32 = 0x2;
 const NIF_TIP: u32 = 0x4;
 const NIF_STATE: u32 = 0x8;
 const NIF_GUID: u32 = 0x20;
+const NIF_SHOWTIP: u32 = 0x80;
 /// What Shell_NotifyIcon sends (the same layout from 32- and 64-bit apps; handles as u32).
 const TRAYDATA: usize = 964;
 
@@ -114,6 +115,13 @@ fn key(guid: Option<GUID>, hwnd: u32, id: u32) -> String {
     }
 }
 
+/// Stores `value`; true when it is another one.
+fn put<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    *slot = value;
+    changed
+}
+
 /// Every icon the host holds, in the order apps first added them.
 #[derive(Default)]
 struct State {
@@ -123,7 +131,8 @@ struct State {
 }
 impl State {
     /// V1 `Apply`. `owner` gives the pid and exe of a window the first time it's seen.
-    /// True when the list changed.
+    /// True when the list changed: many apps send the same icon and tip again every second, and
+    /// each published list draws the bar again.
     fn apply(
         &mut self,
         n: &Note,
@@ -146,6 +155,7 @@ impl State {
                     callback: 0,
                     id: n.id,
                     version: 0,
+                    show_tip: false,
                     pid,
                     hidden: false,
                     first,
@@ -163,25 +173,27 @@ impl State {
         };
         let e = &mut self.held[i];
         // (an icon added by GUID may come back from a new window of its app)
-        e.hwnd = n.hwnd as isize;
-        e.id = n.id;
+        let mut changed =
+            found.is_none() | put(&mut e.hwnd, n.hwnd as isize) | put(&mut e.id, n.id);
         if n.message == NIM_SETVERSION {
-            e.version = n.version;
+            changed |= put(&mut e.version, n.version);
         }
         if n.flags & NIF_MESSAGE != 0 {
-            e.callback = n.callback;
+            changed |= put(&mut e.callback, n.callback);
         }
-        if let Some(img) = image {
+        if let Some(img) = image.filter(|img| e.icon.image.as_ref() != Some(img)) {
             e.icon.inverted = tray::ink(&img);
             e.icon.image = Some(img);
+            changed = true;
         }
         if let Some(tip) = &n.tip {
-            e.icon.tip.clone_from(tip);
+            changed |= put(&mut e.icon.tip, tip.clone());
+            changed |= put(&mut e.show_tip, n.flags & NIF_SHOWTIP != 0);
         }
         if let Some(h) = n.hidden {
-            e.hidden = h;
+            changed |= put(&mut e.hidden, h);
         }
-        true
+        changed
     }
     /// Icons whose app ended without removing them. True when any went.
     fn drop_dead(&mut self, alive: impl Fn(isize) -> bool) -> bool {
@@ -284,15 +296,30 @@ fn trays() -> Vec<HWND> {
     }
     list
 }
-/// Explorer's real taskbar window (looked up again each time: Explorer restarts).
+/// Explorer's real taskbar window. Every app's tray call asks: the last answer stands while that
+/// window lives (Explorer restarts), then all of them are looked through again.
 pub(crate) fn explorer() -> Option<HWND> {
-    trays().into_iter().find(|&h| {
+    static LAST: AtomicIsize = AtomicIsize::new(0);
+    let last = HWND(LAST.load(Relaxed) as _);
+    if is_tray(last) {
+        return Some(last);
+    }
+    let found = trays().into_iter().find(|&h| {
         crate::desktop::process_file(owner_pid(h)).is_ok_and(|f| {
             f.rsplit('\\')
                 .next()
                 .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
         })
-    })
+    });
+    LAST.store(found.map_or(0, |h| h.0 as isize), Relaxed);
+    found
+}
+/// A live window that is a taskbar (a dead one's handle may name any other window later).
+fn is_tray(h: HWND) -> bool {
+    let mut class = [0u16; 16];
+    // SAFETY: any handle value is accepted; the class goes into a sized buffer.
+    let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..n]) == "Shell_TrayWnd"
 }
 /// Another app (V1 Glass) already hosts the tray: never take it from it.
 fn foreign_host() -> bool {
@@ -411,16 +438,29 @@ fn keep_on_top(h: HWND) {
                 let _ = SetPropW(h, w!("TaskbandHWND"), Some(band));
             }
         }
-        let _ = SetWindowPos(
-            h,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let first = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+        if lost_top(first.map(|f| f.0 as isize), h.0 as isize) {
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
+}
+/// Apps find the tray by class name, topmost first: move only when ours is no longer it.
+fn lost_top(first: Option<isize>, me: isize) -> bool {
+    first != Some(me)
+}
+#[test]
+fn the_host_reorders_only_when_it_lost_the_top() {
+    assert!(!lost_top(Some(7), 7));
+    assert!(lost_top(Some(8), 7));
+    assert!(lost_top(None, 7), "unknown: put it back");
 }
 fn publish() {
     let list = STATE.with(|s| s.borrow().held.clone());
@@ -776,6 +816,10 @@ mod tests {
             e.icon.image.is_some() && e.icon.inverted.is_some(),
             "kept, inked"
         );
+        // The same call again: nothing to publish, so the bar is not drawn again.
+        assert!(!s.apply(&tip, || unreachable!(), Some(red.clone())));
+        assert!(s.apply(&tip, || unreachable!(), Some(img(2, 2, None))));
+        assert!(s.apply(&tip, || unreachable!(), Some(red)));
         // A second app, then the first restarts with a new window: it keeps its first place.
         let two = parse(&note(NIM_ADD, 6, 1, 0, "two")).expect("two");
         assert!(s.apply(&two, || (43, r"C:\Apps\Two.exe".into()), None));

@@ -59,7 +59,7 @@ fn job() -> Option<OwnedHandle> {
         Some(guard)
     }
 }
-fn start(child: &std::process::Child, job: &OwnedHandle) -> Option<()> {
+pub(crate) fn start(child: &std::process::Child, job: &OwnedHandle) -> Option<()> {
     // SAFETY: only the freshly spawned suspended child's initial thread may resume.
     // Parent retains the process and job handles until completion.
     unsafe {

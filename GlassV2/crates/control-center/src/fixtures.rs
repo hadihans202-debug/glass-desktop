@@ -78,12 +78,12 @@ pub fn sample() -> State {
     s.playing = true;
     s.eq_running = true;
     s.accent = Some(0xffd35d83);
-    let mut bgra = Vec::with_capacity(4096);
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            let edge = |v: i32| (v - 24).max(7 - v).max(0);
+    let mut bgra = Vec::with_capacity(7744);
+    for y in 0..44i32 {
+        for x in 0..44i32 {
+            let edge = |v: i32| (v - 36).max(7 - v).max(0);
             let inside = edge(x).pow(2) + edge(y).pow(2) <= 49;
-            let ridge = y > 21 - (x - 12).abs() / 2;
+            let ridge = y > 29 - (x - 16).abs() / 2;
             bgra.extend(if !inside {
                 [0, 0, 0, 0]
             } else if ridge {
@@ -94,16 +94,17 @@ pub fn sample() -> State {
         }
     }
     s.cover = glass_ui::Node::leaf(
-        32,
-        32,
+        crate::render::COVER,
+        crate::render::COVER,
         glass_ui::Paint::Image {
-            width: 32,
-            height: 32,
+            width: 44,
+            height: 44,
             bgra: bgra.into(),
         },
     )
     .ok();
     s.song = "Midnight Bloom".into();
+    s.artist = "Nova Field".into();
     let rows = |names: [&str; 3]| {
         names
             .iter()
@@ -393,7 +394,7 @@ fn review_music(
         {
             return Err("edit targets".into());
         }
-        if (!edit || reduce) && host.layer(k)?.RotationAngle()? != 0. {
+        if (!edit || reduce) && host.layer(k + crate::render::TILE)?.RotationAngle()? != 0. {
             return Err("wobble cleanup".into());
         }
     }
@@ -708,6 +709,8 @@ fn page_pictures() -> crate::ui::Result<()> {
     ] {
         let mut s = sample();
         s.grid = Grid::parse(&DEFAULT.replace("buttons:w", "saver:s,nearby:s,buttons:w"));
+        s.presenting = true;
+        s.running = "2 downloads \u{b7} call".into();
         s.open(page);
         picture(&ui, &dir.join(format!("cc-{name}.png")), &s, false)?;
         if page == Page::Focus {
@@ -733,11 +736,6 @@ fn wifi_pictures() -> crate::ui::Result<()> {
     let mut s = sample();
     s.open(Page::Wifi);
     s.live = true;
-    s.pending = Some("Loft".into());
-    s.message = "Connecting…";
-    shot("list-joining", &s, false)?;
-    s.pending = None;
-    s.message = "";
     s.tools = true;
     shot("tools", &s, false)?;
     shot("tools-light", &s, true)?;
@@ -761,14 +759,93 @@ fn wifi_pictures() -> crate::ui::Result<()> {
     shot("join-shown", &s, false)?;
     join.show = false;
     join.waiting = true;
-    s.message = "Connecting…";
     s.join = Some(join.clone());
     shot("join-connecting", &s, false)?;
     join.waiting = false;
     join.error = "Wrong password. Check it and try again.";
-    s.message = join.error;
     s.join = Some(join.clone());
     shot("join-wrong", &s, false)
+}
+
+/// Every state of a clicked row (hidden: nothing on screen), driven by made-up answers, on both
+/// pages, alone and under the tile, dark and light, into `ROW_PICTURES`.
+#[test]
+#[ignore = "writes pictures; run by hand with ROW_PICTURES set"]
+fn row_pictures() -> crate::ui::Result<()> {
+    use crate::ui::Action;
+    use glass_sys::controls::{Command, Failure};
+    let dir = std::path::PathBuf::from(std::env::var("ROW_PICTURES")?);
+    std::fs::create_dir_all(&dir)?;
+    let ui = glass_ui::Ui::new()?;
+    for (page, name) in [(Page::Wifi, "wifi"), (Page::Bluetooth, "bluetooth")] {
+        let wifi = page == Page::Wifi;
+        for (look, light, root) in [("dark", false, page), ("light", true, Page::Center)] {
+            let start = || {
+                let mut s = sample();
+                s.live = true;
+                s.data.devices[0].level = Some(80);
+                s.open(root);
+                if root != page {
+                    s.dispatch(Action::Open(page), 0, |_| false);
+                }
+                s
+            };
+            let shot = |state: &str, s: &State| {
+                picture(
+                    &ui,
+                    &dir.join(format!("{name}-{state}-{look}.png")),
+                    s,
+                    light,
+                )
+            };
+            // Row 1 is known and not connected, row 0 is the one in use, row 2 is new.
+            let click = |s: &mut State, i: usize| {
+                let mut sent = None;
+                let action = if wifi {
+                    Action::Network(i)
+                } else {
+                    Action::Device(i)
+                };
+                s.dispatch(action, 0, |c| {
+                    sent = Some(c);
+                    true
+                });
+                sent.expect("sent")
+            };
+            let mut s = start();
+            shot("idle", &s)?;
+            let sent = click(&mut s, 1);
+            shot("connecting", &s)?;
+            s.settle(&sent, Ok(()));
+            shot("connected", &s)?;
+            for (why, e) in [
+                ("no-answer", Failure::TimedOut),
+                ("wont", Failure::Unavailable),
+                ("out-of-range", Failure::OutOfRange),
+            ] {
+                let mut s = start();
+                let sent = click(&mut s, 1);
+                s.settle(&sent, Err(e));
+                shot(why, &s)?;
+            }
+            let mut s = start();
+            let sent = click(&mut s, 0);
+            shot("disconnecting", &s)?;
+            s.settle(&sent, Ok(()));
+            shot("disconnected", &s)?;
+            let mut s = start();
+            let sent = click(&mut s, 2);
+            // (A device pairs; an open network joins.)
+            s.search(true, std::time::Instant::now());
+            shot("new-while-searching", &s)?;
+            assert!(wifi || matches!(sent, Command::PairDevice(_)));
+            s.open(Page::Center);
+            shot("tile-working", &s)?;
+            s.settle(&sent, Err(Failure::TimedOut));
+            shot("tile-failed", &s)?;
+        }
+    }
+    Ok(())
 }
 
 /// Live fixes D (hidden: nothing on screen): pictures of the Control Center, Studio and Wi-Fi
@@ -812,7 +889,11 @@ fn live_d_pictures() -> crate::ui::Result<()> {
     let mut fx = Effects::default();
     fx.apply(&host, &f, &s, None, 30, m)?;
     let mut o = Observer::proof(&host)?;
-    for (page, name) in [(Page::Studio, "studio"), (Page::Wifi, "wifi")] {
+    for (page, name) in [
+        (Page::Studio, "studio"),
+        (Page::Wifi, "wifi"),
+        (Page::Battery, "battery"),
+    ] {
         for (action, way) in [(Action::Open(page), "in"), (Action::Back, "back")] {
             s.dispatch(action, 0, |_| false);
             let f = render(&ui, &s, theme, 760)?;
@@ -975,7 +1056,7 @@ fn panel_actions_and_spacing() -> crate::ui::Result<()> {
     assert!(recent.windows(2).all(|p| p[0].r.bottom() <= p[1].r.y));
     s.open(Page::Tray);
     let tray = frame(&s)?;
-    assert_eq!(tray.tree.size().0, 260 + 2 * crate::ui::OUTER);
+    assert_eq!(tray.tree.size().0, 256 + 2 * crate::ui::OUTER);
     let cells: Vec<_> = tray
         .hits
         .iter()

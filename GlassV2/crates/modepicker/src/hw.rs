@@ -4,6 +4,7 @@
 
 use crate::core::{Backend, Battery, Fault, Picker, Reading, Requests, State, ULTIMATE};
 use crate::core::{ECO, STANDARD, parse_config};
+use crate::lid::{Host, Look};
 use crate::stats::{self, Os};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,9 +36,25 @@ pub fn state_dir() -> Option<PathBuf> {
 /// A game (or anything fullscreen) holds the screen. Window queries only: cheap enough for the UI.
 pub fn game_screen() -> bool {
     glass_sys::desktop::Fullscreen::default()
-        .active(&[])
+        .active(&glass_sys::desktop::owner_games())
         .unwrap_or(false)
         || glass_sys::desktop::game_foreground()
+}
+
+/// Grab is open: it listens for its name as long as it runs (`glass_sys::companion::start` asks
+/// it to close that way). Only looks, never signals.
+pub fn grab_open() -> bool {
+    listened("grab")
+}
+fn listened(name: &str) -> bool {
+    use windows::Win32::{Foundation::CloseHandle, System::Threading::*};
+    let id = windows::core::HSTRING::from(format!(r"Local\GlassV2.Surface.route-{name}.false"));
+    // SAFETY: an existence check of a named event, closed before returning.
+    unsafe {
+        OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &id)
+            .and_then(|h| CloseHandle(h))
+            .is_ok()
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -259,10 +276,6 @@ pub fn set_fan_curve(
         return Err(Fault::Preview);
     }
     write_fan_curve(f, c)
-}
-/// Ungated charge limit for the elevated helper.
-pub(crate) fn write_charge(percent: u32) -> Result<(), Fault> {
-    devs(BATTERY_LIMIT, percent.clamp(40, 100))
 }
 
 // ---- ASUS HID: keyboard light and the Slash strip (facts from G-Helper's AsusHid / SlashDevice) ----
@@ -600,11 +613,6 @@ pub const SLASH_MODES: [u8; 19] = [
     0x10, 0x12, 0x13, 0x1D, 0x1A, 0x19, 0x25, 0x24, 0x26, 0x32, 0x33, 0x34, 0x42, 0x43, 0x44, 0x06,
     0x60, 0x61, 0x62,
 ];
-pub const SLASH_LOADING: u8 = 0x13;
-pub const SLASH_BITSTREAM: u8 = 0x1D;
-pub const SLASH_FLUX: u8 = 0x25;
-pub const SLASH_HAZARD: u8 = 0x32;
-
 /// The lid strip: the Aura interface (0x19B6, report 0x5D) first, then 0x193B with 0x5E.
 fn slash() -> Option<hid::Dev> {
     hid::open(&[0x19b6], 0x5D, 128)
@@ -612,68 +620,112 @@ fn slash() -> Option<hid::Dev> {
         .next()
         .or_else(|| hid::open(&[0x193b], 0x5E, 128).into_iter().next())
 }
-fn slash_mode(d: &hid::Dev, mode: u8) {
+/// The strip's feature reports (a fake one in tests).
+trait Strip {
+    fn send(&self, cmd: &[u8]) -> bool;
+    fn set(&self, buf: &[u8]) -> bool;
+    fn get(&self) -> Option<Vec<u8>>;
+}
+impl Strip for hid::Dev {
+    fn send(&self, cmd: &[u8]) -> bool {
+        hid::Dev::send(self, cmd)
+    }
+    fn set(&self, buf: &[u8]) -> bool {
+        hid::Dev::set(self, buf)
+    }
+    fn get(&self) -> Option<Vec<u8>> {
+        hid::Dev::get(self)
+    }
+}
+fn slash_mode(d: &impl Strip, mode: u8) -> bool {
     d.send(&[0xD7, 0x00, 0x00, 0x01, 0xAC]);
     d.send(&[0xD2, 0x02, 0x01, 0x08, 0xAB]);
     d.send(&[0xD2, 0x03, 0x00, 0x0C]);
     match d.get().filter(|r| r.len() > 6 && r[5] == 0x01) {
         Some(mut r) => {
             (r[1], r[2], r[6]) = (0xD3, 0x04, mode);
-            d.set(&r);
+            d.set(&r)
         }
-        None => {
-            d.send(&[
-                0xD3, 0x04, 0x00, 0x0C, 0x01, mode, 0x02, 0x42, 0x03, 0x13, 0x04, 0x11, 0x05, 0x12,
-                0x06, 0x13,
-            ]);
-        }
+        None => d.send(&[
+            0xD3, 0x04, 0x00, 0x0C, 0x01, mode, 0x02, 0x42, 0x03, 0x13, 0x04, 0x11, 0x05, 0x12,
+            0x06, 0x13,
+        ]),
     }
 }
-fn slash_options(d: &hid::Dev, brightness: u8, interval: u8) {
+fn slash_options(d: &impl Strip, brightness: u8, interval: u8) -> bool {
     let b = (f32::from(brightness.min(3)) * 85.333) as u8;
     d.send(&[
         0xD3, 0x03, 0x01, 0x08, 0xAB, 0xFF, 0x01, 0x01, 0x06, b, 0xFF, interval,
-    ]);
+    ])
 }
-/// What G-Helper's lighting is set to, if an alert may borrow the strip and put it back: off,
-/// "off on battery" while unplugged, and the battery/audio/custom patterns can't be put back.
-pub fn slash_restore(cfg: &serde_json::Value, ac: bool) -> Option<(u8, u8, u8)> {
+/// One look on the strip, in G-Helper's order: off, or on, pattern, options. Never saved in the
+/// strip (its 0xD4), so a restart is G-Helper's look again.
+fn slash_show(d: &impl Strip, look: Look) -> bool {
+    match look {
+        Look::Off => d.send(&[0xD8, 0x02, 0x00, 0x01, 0x80]),
+        Look::Show {
+            pattern,
+            brightness,
+            pause,
+        } => {
+            d.send(&[0xD8, 0x02, 0x00, 0x01, 0x00])
+                && slash_mode(d, SLASH_MODES[usize::from(pattern)])
+                && slash_options(d, brightness, pause)
+        }
+    }
+}
+/// What G-Helper's settings say about the strip.
+fn slash_host(cfg: &serde_json::Value, present: bool) -> Host {
     let get = |k: &str| cfg.get(k).and_then(serde_json::Value::as_i64).unwrap_or(0);
-    let (brightness, running) = (get("matrix_brightness"), get("matrix_running"));
-    if brightness <= 0 || (get("matrix_auto") == 1 && !ac) {
-        return None;
+    let running = get("matrix_running");
+    let base = if get("matrix_brightness") <= 0 {
+        Some(Look::Off)
+    } else if running == 15 && cfg.get("slash_custom").is_some() {
+        None
+    } else {
+        (u8::try_from(running).ok())
+            .filter(|r| usize::from(*r) < SLASH_MODES.len())
+            .map(|pattern| Look::Show {
+                pattern,
+                brightness: get("matrix_brightness").min(3) as u8,
+                pause: get("matrix_interval").clamp(0, 5) as u8,
+            })
+    };
+    Host {
+        present,
+        base,
+        battery_off: get("matrix_auto") == 1,
+        closed_off: get("matrix_lid") == 1,
     }
-    if running == 15 && cfg.get("slash_custom").is_some() {
-        return None;
-    }
-    let mode = *SLASH_MODES.get(usize::try_from(running).ok()?)?;
-    Some((
-        mode,
-        brightness.min(3) as u8,
-        get("matrix_interval").clamp(0, 255) as u8,
-    ))
 }
-/// Plays `mode` at full brightness for 6 s, then puts G-Helper's lighting back (V1 Slash.Play).
-/// Blocks for the 6 s: call it on a thread.
-pub fn slash_play(gate: crate::extras::os::Gate, mode: u8, ac: bool) -> Result<(), Fault> {
+fn config() -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(config_path()?).ok()?).ok()
+}
+/// The strip and G-Helper's settings for it. `present`: looked for before (it does not come and
+/// go). Settings that can't be read leave the strip alone.
+pub fn slash_read(present: Option<bool>) -> Host {
+    let present = present.unwrap_or_else(|| slash().is_some());
+    match config() {
+        Some(c) => slash_host(&c, present),
+        None => Host {
+            present,
+            ..Host::default()
+        },
+    }
+}
+/// The one way to the strip: `look`, or G-Helper's own (None). Call it on a thread.
+pub fn slash_write(gate: crate::extras::os::Gate, look: Option<Look>) -> Result<(), Fault> {
     if !gate.allow() {
         return Err(Fault::Preview);
     }
-    let text = std::fs::read_to_string(config_path().ok_or(Fault::Unavailable)?)
-        .map_err(|_| Fault::Unavailable)?;
-    let cfg: serde_json::Value = serde_json::from_str(&text).map_err(|_| Fault::Unavailable)?;
-    let (back, brightness, interval) = slash_restore(&cfg, ac).ok_or(Fault::Unsupported)?;
-    {
-        let d = slash().ok_or(Fault::Unsupported)?;
-        d.send(&[0xD8, 0x02, 0x00, 0x01, 0x00]);
-        slash_mode(&d, mode);
-        slash_options(&d, 3, 0);
-    }
-    std::thread::sleep(Duration::from_secs(6));
+    // One look at a time: the reports of two would mix.
+    static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let base = slash_read(Some(true)).base.ok_or(Fault::Unsupported)?;
     let d = slash().ok_or(Fault::Unavailable)?;
-    slash_mode(&d, back);
-    slash_options(&d, brightness, interval);
-    Ok(())
+    slash_show(&d, look.unwrap_or(base))
+        .then_some(())
+        .ok_or(Fault::Rejected)
 }
 
 /// The RTX's clock now and its cap, from nvidia-smi (no admin needed to read).
@@ -848,6 +900,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_program_is_open_while_it_listens() -> windows::core::Result<()> {
+        let name = format!("mp-test-{}", std::process::id());
+        assert!(!listened(&name));
+        let open = glass_sys::preview::listen(&name)?;
+        assert!(listened(&name));
+        assert!(
+            open.is_some_and(|o| !o.requested()),
+            "it was only looked at"
+        );
+        assert!(!listened(&name), "closed");
+        Ok(())
+    }
+
+    /// A windowed game the owner added by hand counts too.
+    #[test]
+    fn the_game_check_knows_hand_added_games() {
+        let src = include_str!("hw.rs");
+        let gate = &src[src.find("pub fn game_screen").expect("gate")..];
+        let gate = &gate[..gate.find("\n}").expect("end")];
+        assert!(gate.contains(".active(&glass_sys::desktop::owner_games())"));
+    }
+
+    #[test]
     fn keyboard_arg_takes_0_to_3_only() {
         assert_eq!(keyboard_arg(Some("0")), Some(0));
         assert_eq!(keyboard_arg(Some("3")), Some(3));
@@ -876,32 +951,114 @@ mod tests {
             Err(Fault::Preview)
         );
         assert_eq!(set_keyboard_light(g, 2), Err(Fault::Preview));
-        assert_eq!(slash_play(g, SLASH_HAZARD, true), Err(Fault::Preview));
+        assert_eq!(slash_write(g, Some(Look::new(9))), Err(Fault::Preview));
     }
 
     #[test]
     fn slash_puts_back_only_what_it_can() {
-        let cfg = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap_or_default();
-        let on = cfg(r#"{"matrix_brightness":2,"matrix_running":12,"matrix_interval":1}"#);
-        assert_eq!(slash_restore(&on, true), Some((0x42, 2, 1)));
-        assert_eq!(
-            slash_restore(&cfg(r#"{"matrix_brightness":0}"#), true),
-            None
-        );
-        let auto = cfg(r#"{"matrix_brightness":2,"matrix_auto":1}"#);
-        assert_eq!(
-            (
-                slash_restore(&auto, false),
-                slash_restore(&auto, true).is_some()
-            ),
-            (None, true)
-        );
-        assert_eq!(
-            slash_restore(&cfg(r#"{"matrix_brightness":1,"matrix_running":19}"#), true),
-            None
-        );
-        let custom = cfg(r#"{"matrix_brightness":1,"matrix_running":15,"slash_custom":"x"}"#);
-        assert_eq!(slash_restore(&custom, true), None);
+        let host = |s: &str| slash_host(&serde_json::from_str(s).unwrap_or_default(), true);
+        let on = host(r#"{"matrix_brightness":2,"matrix_running":12,"matrix_interval":1}"#);
+        let look = Look::Show {
+            pattern: 12,
+            brightness: 2,
+            pause: 1,
+        };
+        assert_eq!(on.base, Some(look));
+        assert!(on.on() && on.blocked(false).is_none());
+        // Off in G-Helper: off is what goes back.
+        let off = host(r#"{"matrix_brightness":0,"matrix_running":19}"#);
+        assert_eq!((off.base, off.on()), (Some(Look::Off), false));
+        let auto = host(r#"{"matrix_brightness":2,"matrix_auto":1,"matrix_lid":1}"#);
+        assert!(auto.blocked(false).is_some() && auto.blocked(true).is_none());
+        assert!(auto.hides(crate::lid::Moment::Closed).is_some());
+        for theirs in [
+            r#"{"matrix_brightness":1,"matrix_running":19}"#,
+            r#"{"matrix_brightness":1,"matrix_running":15,"slash_custom":"x"}"#,
+        ] {
+            assert!(host(theirs).blocked(true).is_some());
+        }
+    }
+
+    /// A strip that keeps the reports it was sent.
+    #[derive(Default)]
+    struct Fake {
+        sent: std::cell::RefCell<Vec<Vec<u8>>>,
+        answer: Option<Vec<u8>>,
+        broken: bool,
+    }
+    impl Strip for Fake {
+        fn send(&self, cmd: &[u8]) -> bool {
+            self.sent.borrow_mut().push(cmd.to_vec());
+            !self.broken
+        }
+        fn set(&self, buf: &[u8]) -> bool {
+            self.send(&buf[1..])
+        }
+        fn get(&self) -> Option<Vec<u8>> {
+            self.answer.clone()
+        }
+    }
+    #[test]
+    fn every_look_sends_ghelpers_reports() {
+        assert_eq!(crate::lid::NAMES.len(), SLASH_MODES.len());
+        let f = Fake::default();
+        assert!(slash_show(&f, Look::Off));
+        assert_eq!(*f.sent.borrow(), [[0xD8, 2, 0, 1, 0x80]]);
+        for (i, code) in SLASH_MODES.into_iter().enumerate() {
+            let look = Look::Show {
+                pattern: i as u8,
+                brightness: 1,
+                pause: 4,
+            };
+            // The strip hands out its record, and without one.
+            for answer in [None, Some(vec![0x5D, 0xD2, 3, 0, 0x0C, 1, 0xEE, 2, 0x42])] {
+                let f = Fake {
+                    answer,
+                    ..Fake::default()
+                };
+                assert!(slash_show(&f, look));
+                let sent = f.sent.borrow();
+                assert_eq!(sent.len(), 6);
+                assert_eq!(sent[0], [0xD8, 2, 0, 1, 0]);
+                assert_eq!((sent[4][0], sent[4][1], sent[4][5]), (0xD3, 4, code));
+                assert_eq!(sent[5], [0xD3, 3, 1, 8, 0xAB, 0xFF, 1, 1, 6, 85, 0xFF, 4]);
+                assert!(sent.iter().all(|r| r[0] != 0xD4), "never saved");
+            }
+        }
+        let f = Fake {
+            broken: true,
+            ..Fake::default()
+        };
+        assert!(!slash_show(&f, Look::Off) && !slash_show(&f, Look::new(3)));
+    }
+
+    /// The real strip, by hand only: another pattern for 3 s, then the saved one back.
+    #[test]
+    #[ignore = "live: writes to the lid light"]
+    fn live_lid_light_shows_one_pattern_and_puts_the_saved_one_back() {
+        let mut watch = Hw::preview();
+        assert!(!watch.game_running() && !game_screen(), "not in a game");
+        let host = slash_read(None);
+        println!("{host:?}");
+        assert!(host.present, "no lid light");
+        let ac = watch.battery().ac.unwrap_or(false);
+        assert_eq!(host.blocked(ac), None);
+        let base = host.base.expect("a look to put back");
+        let other = Look::new(if base == Look::new(5) { 8 } else { 5 });
+        let mut lid = crate::lid::Lid::default();
+        let picks = [None; crate::lid::COUNT];
+        let start = std::time::Instant::now();
+        lid.try_out(0, other, 0);
+        while start.elapsed() < Duration::from_secs(5) {
+            let now = start.elapsed().as_millis() as u64;
+            if let Some(look) = lid.next(now, &picks, true, false) {
+                let ok = slash().is_some_and(|d| slash_show(&d, look.unwrap_or(base)));
+                println!("{now} ms: {:?} -> {ok}", look.unwrap_or(base));
+                lid.wrote(ok, start.elapsed().as_millis() as u64);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!lid.ours(), "the saved look is back");
     }
 
     #[test]

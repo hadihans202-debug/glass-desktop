@@ -12,33 +12,12 @@ use windows::{
     core::{IUnknown, Result, implement, w},
 };
 
-// A motion picture belongs exclusively to its edit. Detach and close it
-// even on a scale change or an interrupted animation that never reaches end_motion.
-struct EditPicture {
-    visual: windows::UI::Composition::SpriteVisual,
-    surface: windows::UI::Composition::CompositionDrawingSurface,
-}
-impl Drop for EditPicture {
-    fn drop(&mut self) {
-        if let Ok(parent) = self.visual.Parent()
-            && let Ok(children) = parent.Children()
-        {
-            let _ = children.Remove(&self.visual);
-        }
-        let _ = self.visual.Close();
-        let _ = self.surface.Close();
-    }
-}
-
 /// Native single-line control. No polling or logging of the entered text.
 pub struct TextBox<'a, 'ui> {
     hwnd: HWND,
     backing: HWND,
     host: &'a mut Host<'ui>,
-    rect: [i32; 4],
-    point: POINT,
     font: HFONT,
-    snapshot: Option<(usize, EditPicture)>,
     edit_provider: IRawElementProviderSimple,
 }
 impl<'a, 'ui> TextBox<'a, 'ui> {
@@ -92,10 +71,7 @@ impl<'a, 'ui> TextBox<'a, 'ui> {
                 backing,
                 hwnd,
                 host,
-                rect,
-                point,
                 font,
-                snapshot: None,
                 edit_provider: Provider {
                     hwnd,
                     name: name.to_owned().into(),
@@ -146,44 +122,8 @@ impl<'a, 'ui> TextBox<'a, 'ui> {
     pub fn host(&self) -> &Host<'ui> {
         self.host
     }
-    pub fn sync_layout(&mut self) -> Result<bool> {
-        let old = self.host.scale();
-        let generation = self.host.generation;
-        self.host.sync_dpi()?;
-        if (generation != self.host.generation || old != self.host.scale())
-            && let Some((slot, v)) = self.snapshot.take()
-        {
-            drop(v);
-            self.begin_motion(slot)?;
-        }
-        let scale = self.host.scale();
-        let [x, y, w, h] = self.rect.map(|v| (v as f32 * scale).round() as i32);
-        let mut point = POINT {
-            x: x + self.host.inset(),
-            y: y + self.host.inset(),
-        };
-        // SAFETY: both windows are held on this STA. Replace the font before freeing its predecessor.
-        unsafe {
-            ClientToScreen(self.host.hwnd(), &mut point).ok()?;
-            if point != self.point || old != scale {
-                let flags = SWP_NOACTIVATE | SWP_NOZORDER;
-                SetWindowPos(self.backing, None, point.x, point.y, w, h, flags)?;
-                SetWindowPos(self.hwnd, None, 0, 0, w, h, flags)?;
-                self.point = point;
-            }
-            if old != scale {
-                let font = Self::font(scale);
-                SendMessageW(
-                    self.hwnd,
-                    WM_SETFONT,
-                    Some(WPARAM(font.0 as usize)),
-                    Some(LPARAM(1)),
-                );
-                let _ = DeleteObject(self.font.into());
-                self.font = font;
-            }
-        }
-        Ok(old != scale)
+    pub(crate) fn host_mut(&mut self) -> &mut Host<'ui> {
+        self.host
     }
     /// Only after a user click or Tab. The owner and native backing are separate top-level windows.
     pub fn focus(&self, editor: bool) -> Result<()> {
@@ -201,63 +141,12 @@ impl<'a, 'ui> TextBox<'a, 'ui> {
         }
         Ok(())
     }
-    /// Bracket a panel animation with begin_motion and end_motion. The snapshot
-    /// belongs to the edit slot and inherits its parent's compositor transform.
-    pub fn begin_motion(&mut self, slot: usize) -> Result<()> {
-        if self.snapshot.is_some() {
-            return Ok(());
-        }
-        let layer = self.host.layer(slot)?;
-        let c = layer.Compositor()?;
-        let v = c.CreateSpriteVisual()?;
-        v.SetSize(layer.Size()?)?;
-        let ui = self.host.ui;
-        let width = self.rect[2] as u32;
-        let text = ui.label(
-            &String::from_utf16_lossy(&self.text()),
-            16.,
-            400,
-            width,
-            false,
-            0xffedf3ff,
-        )?;
-        let plate = crate::Node::leaf(
-            width,
-            self.rect[3] as u32,
-            crate::Paint::Rect {
-                argb: 0xff1c293b,
-                radius: 0.,
-                border: None,
-            },
-        )?;
-        let tree = crate::Node::group(
-            crate::Flow::Stack,
-            0,
-            0,
-            crate::Align::Start,
-            vec![plate, text],
-        )?;
-        let surface = ui.raster(&tree, self.host.scale())?;
-        v.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
-        layer.Children()?.InsertAtTop(&v)?;
-        self.snapshot = Some((slot, EditPicture { visual: v, surface }));
-        // SAFETY: hide only the textbox backing on our STA.
-        unsafe {
-            let _ = ShowWindow(self.backing, SW_HIDE);
-        }
-        Ok(())
-    }
-    pub fn end_motion(&mut self) -> Result<()> {
-        self.sync_layout()?;
-        if let Some((_, v)) = self.snapshot.take() {
-            drop(v);
-            if self.host.visible() {
-                self.show()
-            }
-        }
-        Ok(())
-    }
     pub fn show(&self) {
+        // Backstop only: a host that never showed (a refused open) gets no topmost field over
+        // it. A parked, cloaked host still counts as visible, so callers check the refusal.
+        if !self.host.visible() {
+            return;
+        }
         // SAFETY: only show our own owned backing window, never activate on show.
         unsafe {
             let _ = ShowWindow(self.backing, SW_SHOWNOACTIVATE);
@@ -272,7 +161,9 @@ impl<'a, 'ui> TextBox<'a, 'ui> {
         pair >> 16 != pair & 65535
     }
     pub fn text(&self) -> Vec<u16> {
-        let mut text = vec![0; 513];
+        // SAFETY: a length query on our own control.
+        let len = unsafe { GetWindowTextLengthW(self.hwnd) };
+        let mut text = vec![0; len.max(0) as usize + 1];
         // SAFETY: buffer length includes the terminating NUL.
         let n = unsafe { GetWindowTextW(self.hwnd, &mut text) };
         text.truncate(n as usize);
@@ -342,7 +233,6 @@ fn delete_range(text: &[u16], mut a: usize, mut b: usize, back: bool) -> (usize,
 }
 impl Drop for TextBox<'_, '_> {
     fn drop(&mut self) {
-        drop(self.snapshot.take());
         // SAFETY: remove our annotations before destroying the edit and freeing its font.
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(provider_proc), 1);
@@ -439,6 +329,13 @@ unsafe extern "system" fn colors(
 ) -> LRESULT {
     // SAFETY: the backing receives a borrowed paint DC from its own EDIT child.
     unsafe {
+        // Alt+F4 in the box: ask the window behind it. Destroyed, the box would read as empty.
+        if msg == WM_CLOSE {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                let _ = PostMessageW(Some(owner), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
         if msg == WM_CTLCOLOREDIT {
             let dc = HDC(w.0 as _);
             let bg = COLORREF(0x003b291c);

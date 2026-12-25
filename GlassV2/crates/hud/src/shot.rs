@@ -1,7 +1,7 @@
 //! The screenshot thumbnail (owner's pick: flash + thumbnail): a glass card bottom right,
-//! above the Dock. Click opens the picture, drag puts the file into any app, swipe right
+//! above the Dock. Click opens its editor, drag puts the file into any app, swipe right
 //! (or the x) dismisses it; on hover a Copy / Delete pill (Delete: Recycle Bin only). Never
-//! activated, never in a screen capture.
+//! activated. It is put away before a new capture starts (lib.rs).
 use crate::look::{Look, rect};
 use crate::sys::{self, Clip, Picture};
 use glass_ui::{Event, Host, Input, Kind, Motion, Node, Paint, Ui};
@@ -29,19 +29,25 @@ pub const COPY: usize = 8;
 pub const DELETE: usize = 9;
 const COPY_HI: usize = 10;
 pub const DELETE_HI: usize = 11;
+pub const COVER: usize = 12;
+const COVER_HI: usize = 13;
+/// Every pill button with its highlight.
+const BUTTONS: [(&str, usize, usize); 3] = [
+    ("Copy", COPY, COPY_HI),
+    ("Cover", COVER, COVER_HI),
+    ("Delete", DELETE, DELETE_HI),
+];
 const PILL_H: u32 = 26;
 
 /// The hover pill (V1: 12 DIP corners, 2 DIP padding, 11.5 DIP words, 9 DIP side padding),
 /// 13 DIP above the card's bottom. Returns it with its buttons' areas inside the card.
 type Area = (usize, [u32; 4]);
-fn pill(ui: &Ui, look: &Look, card: (u32, u32)) -> Result<(Node, [Area; 2])> {
+/// `cover`: with "Cover" between the other two.
+fn pill(ui: &Ui, look: &Look, card: (u32, u32), cover: bool) -> Result<(Node, Vec<Area>)> {
     let mut x = 2;
     let mut kids = vec![];
-    let mut areas = [(COPY, [0; 4]), (DELETE, [0; 4])];
-    for (i, (word, key, hi)) in [("Copy", COPY, COPY_HI), ("Delete", DELETE, DELETE_HI)]
-        .into_iter()
-        .enumerate()
-    {
+    let mut areas = vec![];
+    for (word, key, hi) in BUTTONS.into_iter().filter(|b| cover || b.1 != COVER) {
         let label = ui.label(word, 11.5, 400, 80, false, look.ink())?;
         let (lw, lh) = label.size();
         let w = lw + 18;
@@ -50,7 +56,7 @@ fn pill(ui: &Ui, look: &Look, card: (u32, u32)) -> Result<(Node, [Area; 2])> {
             (9, (PILL_H - 4).saturating_sub(lh) / 2, label),
         ])?;
         kids.push((x, 2, button));
-        areas[i].1 = [x, 2, w, PILL_H - 4];
+        areas.push((key, [x, 2, w, PILL_H - 4]));
         x += w;
     }
     let w = x + 2;
@@ -62,14 +68,14 @@ fn pill(ui: &Ui, look: &Look, card: (u32, u32)) -> Result<(Node, [Area; 2])> {
         a.1[0] += px;
         a.1[1] += py;
     }
-    // Over the picture, not the wallpaper: the glass tint made nearly opaque so the words
+    // Over the picture, not the wallpaper: the glass tint with enough body for the words to
     // read on any screenshot (V1: the bar's own fill).
     let fill = glass_core::glass_fill(look.wash, look.tone, look.frosted);
     let node = Node::leaf(
         w,
         PILL_H,
         Paint::Rect {
-            argb: (fill & 0x00ff_ffff) | 0xeb00_0000,
+            argb: (fill & 0x00ff_ffff) | pill_alpha() << 24,
             radius: (PILL_H / 2) as f32,
             border: Some(if look.light() { 0x26000000 } else { 0x40ffffff }),
         },
@@ -79,10 +85,54 @@ fn pill(ui: &Ui, look: &Look, card: (u32, u32)) -> Result<(Node, [Area; 2])> {
     Ok((node, areas))
 }
 
-pub fn card_size(p: &Picture) -> (u32, u32) {
-    ((p.dip.0 + 2 * PAD).max(90), p.dip.1 + 2 * PAD)
+/// Nearly opaque when frosted, thinner as the glass clears.
+fn pill_alpha() -> u32 {
+    0xeb - ((0xeb - 0x60) as f32 * glass_ui::CLEAR_END * glass_ui::optical_mix()) as u32
 }
-pub fn tree(ui: &Ui, look: &Look, p: &Picture, flash: bool) -> Result<Node> {
+#[test]
+fn the_pill_thins_with_the_glass_and_reads_on_any_picture() {
+    use glass_core::luminance;
+    use glass_sys::tint;
+    use glass_ui::over;
+    let mut last = 0xff;
+    for g in [0, 50, 100] {
+        tint::force_liquid(Some(g));
+        assert!(pill_alpha() < last, "g {g}");
+        last = pill_alpha();
+        for tone in [0xffeeeeee, 0xff182233] {
+            let look = Look {
+                wash: 0,
+                frosted: false,
+                tone,
+            };
+            let fill = glass_core::glass_fill(look.wash, look.tone, look.frosted);
+            // The halo glass-ui bakes round words on glass, opposite to the ink.
+            let halo =
+                u32::from(glass_ui::halo_shade()) << 24 | if look.light() { 0xffffff } else { 0 };
+            for picture in [0xff000000, 0xffffffff] {
+                let seen = over(fill & 0xffffff | last << 24, picture);
+                let back = luminance(over(halo, seen)) + 0.05;
+                let ink = luminance(look.ink()) + 0.05;
+                assert!(ink.max(back) / ink.min(back) >= 4.5, "g {g} {picture:x}");
+            }
+        }
+    }
+    tint::force_liquid(None);
+    // 100 has the frost of the old 40 (`CLEAR_END`).
+    assert_eq!(last, 180, "still a body over a picture");
+}
+pub fn card_size(p: &Picture) -> (u32, u32) {
+    ((p.dip.0 + 2 * PAD).max(150), p.dip.1 + 2 * PAD)
+}
+/// "Cover" only where its editor would open: the switch, not as administrator, a still picture
+/// (a clipboard shot, `None`, is one). Reads the settings file: once per card.
+fn can_cover(file: Option<&std::path::Path>) -> bool {
+    use glass_sys::file_tools::{Item, Tool, enabled};
+    file.is_none_or(|f| Tool::Cover.fits(&[Item::new(f, false)]))
+        && enabled()
+        && glass_sys::lyrics_server::script::elevated() == Some(false)
+}
+pub fn tree(ui: &Ui, look: &Look, p: &Picture, flash: bool, cover: bool) -> Result<Node> {
     let (w, h) = card_size(p);
     let image = Node::leaf(
         p.dip.0,
@@ -117,7 +167,7 @@ pub fn tree(ui: &Ui, look: &Look, p: &Picture, flash: bool) -> Result<Node> {
         (20 - xh.min(20)) / 2,
         x,
     )])?;
-    let (pill, areas) = pill(ui, look, (w, h))?;
+    let (pill, areas) = pill(ui, look, (w, h), cover)?;
     let card = look.glass(w, h, 16., BODY)?.with_children(vec![
         ((w - p.dip.0) / 2, PAD, frame),
         (areas[0].1[0] - 2, areas[0].1[1] - 2, pill),
@@ -155,13 +205,25 @@ impl<'a> Thumb<'a> {
         motion: Motion,
     ) -> Result<Self> {
         let flash = !motion.instant;
-        let mut host = ui.host(Kind::Bar, &tree(ui, look, picture, flash)?, 0, false)?;
-        let (_, buttons) = pill(ui, look, card_size(picture))?;
-        let room = |(id, [x, y, w, h]): (usize, [u32; 4])| (id, [x + ROOM, y + ROOM, w, h]);
-        host.exclude_capture()?;
-        let (w, h) = card_size(picture);
-        let s = host.scale();
         let d = glass_sys::preview::display();
+        let (w, h) = card_size(picture);
+        // The card's own place, looked at before it is there: its tone and its rim's picture.
+        let s = d.percent as f32 / 100.;
+        let px = |v: u32| (v as f32 * s).round() as i32;
+        let look = &look.worn(glass_ui::tone_at(
+            [
+                d.pixels - px(w + ROOM),
+                glass_sys::preview::screen_height() as i32 - px(ABOVE_DOCK + h),
+                px(w),
+                px(h),
+            ],
+            s,
+        ));
+        let cover = can_cover(file.as_deref());
+        let mut host = ui.host(Kind::Bar, &tree(ui, look, picture, flash, cover)?, 0, false)?;
+        let (_, buttons) = pill(ui, look, (w, h), cover)?;
+        let room = |(id, [x, y, w, h]): (usize, [u32; 4])| (id, [x + ROOM, y + ROOM, w, h]);
+        let s = host.scale();
         let px = |v: u32| (v as f32 * s).round() as i32;
         host.place(
             [
@@ -171,14 +233,14 @@ impl<'a> Thumb<'a> {
             0.,
             0,
         )?;
-        host.regions(&[
-            (CLOSE, [ROOM + 3, ROOM + 3, 20, 20]),
-            room(buttons[0]),
-            room(buttons[1]),
-            (BODY, [ROOM, ROOM, w, h]),
-        ])?;
+        let mut areas = vec![(CLOSE, [ROOM + 3, ROOM + 3, 20, 20])];
+        areas.extend(buttons.into_iter().map(room));
+        areas.push((BODY, [ROOM, ROOM, w, h]));
+        host.regions(&areas)?;
+        let keys: Vec<usize> = areas.iter().map(|a| a.0).collect();
         let base = host.layer(BODY)?.Offset()?;
-        for key in [CLOSE, PILL, COPY_HI, DELETE_HI] {
+        let lights = BUTTONS.iter().filter(|b| keys.contains(&b.1)).map(|b| b.2);
+        for key in [CLOSE, PILL].into_iter().chain(lights) {
             host.seed(key, 1., 0.)?;
         }
         if flash {
@@ -207,7 +269,7 @@ impl<'a> Thumb<'a> {
         Ok(Self {
             host,
             input: Input::default(),
-            keys: vec![CLOSE, COPY, DELETE, BODY],
+            keys,
             lit: None,
             file,
             clip,
@@ -282,9 +344,12 @@ impl<'a> Thumb<'a> {
                         .anchored(key, [0.5, 0.5])?
                         .opacity(on, self.motion)?;
                 }
-                let lit = id.filter(|i| [COPY, DELETE].contains(i));
+                let lit = id.filter(|i| [COPY, COVER, DELETE].contains(i));
                 if lit != self.lit {
-                    for (key, hi) in [(COPY, COPY_HI), (DELETE, DELETE_HI)] {
+                    for (_, key, hi) in BUTTONS {
+                        if !self.keys.contains(&key) {
+                            continue;
+                        }
                         let to = if lit == Some(key) { 1. } else { 0. };
                         self.host
                             .anchored(hi, [0.5, 0.5])?
@@ -350,10 +415,22 @@ impl<'a> Thumb<'a> {
             Some(Event::Activate(CLOSE)) => self.dismiss()?,
             // V1: the picture and its file go to the clipboard; the card leaves.
             Some(Event::Activate(COPY)) => {
-                if let Some(f) = self.saved() {
-                    sys::copy_out(self.host.hwnd(), &f);
+                // The card stays when nothing was copied, so it can be tried again.
+                if self
+                    .saved()
+                    .is_some_and(|f| sys::copy_out(self.host.hwnd(), &f))
+                {
+                    self.dismiss()?;
                 }
-                self.dismiss()?;
+            }
+            // The card stays when saving or opening failed; the covered copy makes its own card.
+            Some(Event::Activate(COVER)) => {
+                if self
+                    .saved()
+                    .is_some_and(|f| glass_sys::file_tools::cover::open(&f).is_ok())
+                {
+                    self.dismiss()?;
+                }
             }
             // To the Recycle Bin only (it can be put back); a clipboard-only shot has no file.
             Some(Event::Activate(DELETE)) => {
@@ -369,7 +446,7 @@ impl<'a> Thumb<'a> {
             Some(Event::Activate(BODY)) => {
                 self.pressed = false;
                 if let Some(f) = self.saved() {
-                    sys::shell_open(&f.to_string_lossy());
+                    sys::edit(&f);
                 }
                 self.dismiss()?;
             }
@@ -444,5 +521,35 @@ fn card_geometry() {
         bgra: vec![0; 16].into(),
     };
     assert_eq!(tall.dip.1, MAX_PIC);
-    assert_eq!(card_size(&tall).0, 90, "narrow pictures keep a 90 DIP card");
+    assert_eq!(
+        card_size(&tall).0,
+        150,
+        "narrow pictures keep a 150 DIP card"
+    );
+}
+#[test]
+fn three_buttons_fit_the_narrowest_card() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let look = Look {
+        wash: 0,
+        frosted: false,
+        tone: 0xff182233,
+    };
+    for (cover, want) in [
+        (true, vec![COPY, COVER, DELETE]),
+        (false, vec![COPY, DELETE]),
+    ] {
+        let (node, areas) = pill(&ui, &look, (150, 80), cover)?;
+        assert!(node.size().0 <= 150, "{} wide", node.size().0);
+        assert_eq!(areas.iter().map(|a| a.0).collect::<Vec<_>>(), want);
+        assert!(areas.windows(2).all(|a| a[0].1[0] + a[0].1[2] <= a[1].1[0]));
+        assert!(areas.iter().all(|(_, [x, _, w, _])| x + w <= 150));
+    }
+    Ok(())
+}
+#[test]
+fn cover_is_offered_on_still_pictures_only() {
+    let path = std::path::Path::new;
+    assert!(!can_cover(Some(path(r"C:\x\a.gif"))));
+    assert!(!can_cover(Some(path(r"C:\x\a.mp4"))));
 }

@@ -1,11 +1,14 @@
 //! The window's state machine (`State`, testable without a window) and its runtime (`run`).
+use crate::plate::{self, Plate};
 use crate::{
     art::{self, Bitmap},
     model::{self, Filter, Prefs, Sort, Title},
+    moments::Moment,
     pictures, ui,
     ui::{Key, Result, Theme},
 };
 use glass_ui::{Appear, Event, Host, Input, Kind, Motion, Preset, Transform, Ui};
+mod flight;
 /// A sheet rises 32 px while it fades in. `transition` moves a relative shift, so the
 /// centred panel stays centred (`arrive` springs the layer's own offset to 0, the top).
 const SHEET_IN: Appear = Appear {
@@ -26,6 +29,12 @@ use windows::UI::Composition::ContainerVisual;
 pub enum Sheet {
     Covers {
         key: String,
+        /// The banner chooser (`games_heroes`) instead of the cover one.
+        wide: bool,
+        /// Still waiting for SteamGridDB.
+        loading: bool,
+        /// False when SteamGridDB could not be reached or its pictures did not load.
+        loaded: bool,
         files: Vec<String>,
         options: Vec<Bitmap>,
         pick: usize,
@@ -35,6 +44,8 @@ pub enum Sheet {
         focus: Option<usize>,
         cover: Option<String>,
         error: String,
+        /// The program path of the added game being edited.
+        old: Option<String>,
     },
     Settings {
         key: KeyEntry,
@@ -65,9 +76,66 @@ pub enum Effect {
     /// Launch the game with this key (inert in fixture mode).
     Launch(String),
     Pick(Pick),
-    FindCovers(String),
+    /// Game key, and whether it is the banner.
+    FindCovers(String, bool),
+    OpenFolder(String),
+    /// The picture or clip at this place in the open game's row.
+    OpenMoment(usize),
     Rescan,
     SaveKey(String),
+}
+/// Does focus going elsewhere (`lost`) close the window? Not while a sheet holds something
+/// typed or chosen, except for a game: the window is topmost and must never stay over one.
+fn leaves(lost: bool, sheet: Option<&Sheet>, game: impl FnOnce() -> bool) -> bool {
+    let keeps = matches!(
+        sheet,
+        Some(
+            Sheet::Add { .. }
+                | Sheet::Covers { .. }
+                | Sheet::Game { .. }
+                | Sheet::Settings {
+                    key: KeyEntry::Editing(_)
+                }
+        )
+    );
+    lost && (!keeps || game())
+}
+/// A field left with Esc stays boxless only while its sheet is up.
+fn still_dismissed(dismissed: Option<usize>, sheet: Option<&Sheet>) -> Option<usize> {
+    dismissed.filter(|_| sheet.is_some())
+}
+/// Blank space, the scrim and the banner are targets, not buttons: no press.
+fn sinks(id: usize) -> bool {
+    !matches!(id, ui::PAGE | ui::PANEL | ui::SCRIM | ui::BANNER)
+}
+/// Does a press here close the window when it is let go? Only on the page's own empty space.
+fn blank(id: usize, [x, y]: [f32; 2], solid: &[[u32; 4]]) -> bool {
+    let on = |&[l, t, w, h]: &[u32; 4]| {
+        (l as f32..(l + w) as f32).contains(&x) && (t as f32..(t + h) as f32).contains(&y)
+    };
+    id == ui::PAGE && !solid.iter().any(on)
+}
+/// A press that may close the window when let go: on empty space, and not the second click of
+/// a double click that just closed a sheet.
+fn arms(id: usize, at: [f32; 2], solid: &[[u32; 4]], sheet_left: Option<Duration>) -> bool {
+    blank(id, at, solid) && sheet_left.is_none_or(|t| t >= DOUBLE)
+}
+#[test]
+fn only_a_fresh_press_on_empty_space_may_close() {
+    let solid = [[0, 0, 10, 10]];
+    let ago = |ms| Some(Duration::from_millis(ms));
+    assert!(
+        arms(ui::PAGE, [50., 50.], &solid, None) && arms(ui::PAGE, [50., 50.], &solid, ago(600))
+    );
+    assert!(!arms(ui::PAGE, [50., 50.], &solid, ago(100)));
+    assert!(!arms(ui::PAGE, [5., 5.], &solid, None) && !arms(ui::PANEL, [50., 50.], &solid, None));
+}
+/// The second click of a double click on a sheet's button or scrim lands on the page this
+/// soon after the sheet left: it closes nothing.
+const DOUBLE: Duration = Duration::from_millis(500);
+/// When the window leaves after Play: once the card's hop is over, never if nothing started.
+fn close_at(started: bool, hops: bool, now: Instant) -> Option<Instant> {
+    started.then(|| if hops { now + HOP } else { now })
 }
 pub struct State {
     pub prefs: Prefs,
@@ -82,8 +150,21 @@ pub struct State {
     /// Rescans asked for; a result tagged with an older number is dropped.
     pub scans: u64,
     scanned: Vec<Title>,
+    /// No library is known yet (the first open on this PC): the window says so, and nothing
+    /// takes a place or the banner that the scan would change.
+    pub looking: bool,
     /// Covers found for games with none of their own (SteamGridDB, cached): game -> file.
     pub found: HashMap<String, String>,
+    /// Typed to find a game. In memory only: never saved, never logged.
+    pub query: String,
+    /// Enter was used up: a held key repeats, and must not start a game (again).
+    entered: bool,
+    /// The cover between its card and its game's sheet.
+    pub flying: Option<flight::Flying>,
+    /// The open game's captures; `None` inside: still looking.
+    pub moments: Option<(String, Option<Vec<Moment>>)>,
+    /// A game whose captures nobody looks for yet: the loop takes it once.
+    pub look: Option<String>,
 }
 pub fn now() -> u64 {
     SystemTime::now()
@@ -104,7 +185,13 @@ impl State {
             plans: vec![],
             scans: 0,
             scanned,
+            looking: false,
             found: HashMap::new(),
+            query: String::new(),
+            entered: false,
+            flying: None,
+            moments: None,
+            look: None,
         };
         s.refresh();
         s
@@ -115,11 +202,25 @@ impl State {
         for t in merged.iter_mut().filter(|t| t.cover.is_none()) {
             t.cover = self.found.get(&t.key).cloned();
         }
+        if self.looking {
+            merged.clear();
+        }
         self.titles = model::sorted(merged, self.sort());
     }
     pub fn rescanned(&mut self, scanned: Vec<Title>) {
         self.scanned = scanned;
+        self.looking = false;
         self.refresh();
+    }
+    /// Is `exe` already a game in the library (its program, or under its folder)?
+    fn listed(&self, exe: &str) -> bool {
+        self.titles.iter().any(|t| {
+            t.location.eq_ignore_ascii_case(exe)
+                || t.folder.as_ref().is_some_and(|f| {
+                    exe.to_lowercase()
+                        .starts_with(&format!("{}\\", f.trim_end_matches('\\').to_lowercase()))
+                })
+        })
     }
     fn compact(&self) -> bool {
         self.prefs.on("games_compact")
@@ -146,8 +247,130 @@ impl State {
     fn pin(&self) -> &str {
         self.prefs.get("games_cover_pin")
     }
-    pub fn visible(&self) -> Vec<&Title> {
+    /// The chosen files a cache tidy must never delete.
+    fn keep_files(&self) -> Vec<String> {
+        let heroes = glass_core::decode(self.prefs.get("games_heroes"), 2)
+            .into_iter()
+            .map(|mut r| r.remove(1));
+        // Saved choices too: a game missing from this scan keeps its picture.
+        let covers = glass_core::decode(self.prefs.get("games_covers"), 2)
+            .into_iter()
+            .map(|mut r| r.remove(1));
+        self.titles
+            .iter()
+            .filter_map(|t| t.cover.clone())
+            .chain(covers)
+            .chain(heroes)
+            .collect()
+    }
+    fn chosen(&self, key: &str, wide: bool) -> Option<String> {
+        if wide {
+            self.prefs.hero(key)
+        } else {
+            self.prefs.cover(key)
+        }
+    }
+    /// Stores `file` as the choice, as a copy a later search cannot overwrite.
+    fn choose(&mut self, key: &str, wide: bool, file: &str) {
+        let r = crate::covers::keep(key, file).and_then(|f| {
+            if wide {
+                self.prefs.set_hero(key, Some(&f))
+            } else {
+                self.prefs.set_cover(key, Some(&f))
+            }
+        });
+        self.write(r);
+    }
+    /// A choice an older build stored as a numbered download is copied before a new search.
+    fn own_choice(&mut self, key: &str, wide: bool) {
+        if let Some(file) = self.chosen(key, wide) {
+            self.choose(key, wide, &file);
+        }
+    }
+    /// A finished artwork search fills the chooser still waiting for it; a closed or different
+    /// sheet ignores it, so a late reply never opens anything.
+    fn found_art(
+        &mut self,
+        key: String,
+        wide: bool,
+        mut files: Vec<String>,
+        mut options: Vec<Bitmap>,
+        loaded: bool,
+    ) {
+        let chosen = self.chosen(&key, wide);
+        let Some(Sheet::Covers {
+            key: open,
+            wide: open_wide,
+            loading,
+            loaded: ok,
+            files: own,
+            options: own_options,
+            pick,
+        }) = &mut self.sheet
+        else {
+            return;
+        };
+        if *open != key || *open_wide != wide || !*loading {
+            return;
+        }
+        // Files already picked from the PC keep their places at the end, and the pick.
+        let keep = 8 - own.len().min(8);
+        files.truncate(keep);
+        options.truncate(keep);
+        *pick = if own.is_empty() {
+            files
+                .iter()
+                .position(|f| Some(f) == chosen.as_ref())
+                .unwrap_or(0)
+        } else {
+            files.len() + *pick
+        };
+        files.append(own);
+        options.append(own_options);
+        (*own, *own_options, *loading, *ok) = (files, options, false, loaded);
+    }
+    /// The status when it is a failure, for the grid and the chooser.
+    pub fn problem(&self) -> &str {
+        if self.status.starts_with("Couldn't") {
+            &self.status
+        } else {
+            ""
+        }
+    }
+    /// The games of the picked chip.
+    fn library(&self) -> Vec<&Title> {
         model::shown(&self.titles, self.filter, self.prefs.on("games_showhidden"))
+    }
+    /// The games the grid shows: the library, or what was typed, best match first.
+    pub fn visible(&self) -> Vec<&Title> {
+        let mut all = self.library();
+        let q = self.query.trim().to_lowercase();
+        match q.chars().count() {
+            0 => all,
+            // Spotlight's matcher starts at two letters.
+            1 => {
+                all.retain(|t| {
+                    (t.name.to_lowercase().split(|c: char| !c.is_alphanumeric()))
+                        .any(|w| w.starts_with(&q))
+                });
+                all
+            }
+            _ => {
+                let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+                spotlight::picks::games(&q, &names)
+                    .into_iter()
+                    .filter_map(|p| match p.action {
+                        spotlight::picks::Action::Game(i) => Some(all[i]),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+    }
+    /// Shows the whole library again.
+    fn clear_search(&mut self) {
+        self.query.clear();
+        self.entered = false;
     }
     pub fn counts(&self) -> [usize; 3] {
         let all = model::shown(&self.titles, Filter::All, self.prefs.on("games_showhidden")).len();
@@ -167,9 +390,65 @@ impl State {
         }
         self.refresh();
     }
+    /// A game's page opens: ask for its captures if it can have any ("Clips and screenshots").
+    fn look_for(&mut self, key: &str) {
+        let can = self.prefs.get("games_moments") != "0"
+            && (key.starts_with("steam:") || !self.prefs.sessions_of(key).is_empty());
+        self.moments = can.then(|| (key.to_owned(), None));
+        self.look = can.then(|| key.to_owned());
+    }
+    /// A finished look, unless its page has closed or another game's is open.
+    fn found_moments(&mut self, key: &str, list: Vec<Moment>) {
+        if let Some((open, found)) = &mut self.moments
+            && open == key
+        {
+            *found = Some(list);
+        }
+    }
+    /// The pictures go with their page.
+    fn drop_moments(&mut self) {
+        let open = match &self.sheet {
+            Some(Sheet::Game { key, .. }) => Some(key),
+            _ => None,
+        };
+        if self.moments.as_ref().map(|m| &m.0) != open {
+            (self.moments, self.look) = (None, None);
+        }
+    }
+    fn moment(&self, i: usize) -> Option<&Moment> {
+        self.moments.as_ref()?.1.as_ref()?.get(i)
+    }
+    /// The game whose card `id` is, while no sheet covers the library.
+    fn under(&self, id: usize) -> Option<&str> {
+        if self.sheet.is_some() {
+            return None;
+        }
+        self.dealt(id).map(|t| t.key.as_str())
+    }
+    /// The game the grid shows on card `id`.
+    fn dealt(&self, id: usize) -> Option<&Title> {
+        (self.visible().into_iter()).find(|t| ui::card(&t.key) == id)
+    }
+    /// The cards of these grid rows.
+    fn cards(&self, rows: &std::ops::Range<usize>) -> Vec<usize> {
+        let (all, cols) = (self.visible(), self.cols());
+        (all.iter().skip(rows.start * cols))
+            .take(rows.len().saturating_mul(cols))
+            .map(|t| ui::card(&t.key))
+            .collect()
+    }
+    #[cfg(test)]
+    fn card_at(&self, i: usize) -> usize {
+        ui::card(&self.visible()[i].key)
+    }
     pub fn act(&mut self, id: usize, context: bool) -> Effect {
         use ui::*;
-        if self.sheet.is_none() && matches!(id, HERO_PLAY | HERO_PLAN) {
+        if !self.problem().is_empty() {
+            self.status.clear();
+        }
+        if self.sheet.is_none()
+            && (matches!(id, HERO_PLAY | HERO_PLAN) || (id == BANNER && context))
+        {
             let visible = self.visible();
             let Some(game) = hero_for(&visible, self.pin()) else {
                 return Effect::None;
@@ -178,6 +457,7 @@ impl State {
                 return Effect::Launch(game.key.clone());
             }
             let key = game.key.clone();
+            self.look_for(&key);
             self.sheet = Some(Sheet::Game {
                 args: self.prefs.args(&key),
                 key,
@@ -186,10 +466,9 @@ impl State {
             return Effect::Redraw;
         }
         if context {
-            if let Some(i) = id.checked_sub(CARD).map(|v| v / STRIDE)
-                && let Some(t) = self.visible().get(i)
-            {
+            if let Some(t) = self.dealt(id) {
                 let (key, args) = (t.key.clone(), self.prefs.args(&t.key));
+                self.look_for(&key);
                 self.sheet = Some(Sheet::Game {
                     key,
                     args,
@@ -203,7 +482,11 @@ impl State {
             return self.sheet_act(sheet, id);
         }
         match id {
-            CLOSE => Effect::Close,
+            CLOSE | PAGE => Effect::Close,
+            CLEAR => {
+                self.clear_search();
+                Effect::Redraw
+            }
             LAYOUT => {
                 let next = if self.compact() { "0" } else { "1" };
                 let r = self.prefs.set("games_compact", next);
@@ -216,6 +499,7 @@ impl State {
                     focus: Some(0),
                     cover: None,
                     error: String::new(),
+                    old: None,
                 });
                 Effect::Redraw
             }
@@ -238,16 +522,11 @@ impl State {
                 self.filter = [Filter::All, Filter::Favourites, Filter::Hidden][id - CHIP];
                 Effect::Redraw
             }
-            _ if (RECENT..RECENT + 3).contains(&id) => model::recent(&self.titles)
-                .get(id - RECENT)
+            _ if (PILL..PILL + (1 << 32)).contains(&id) => model::recent(&self.titles)
+                .iter()
+                .find(|t| pill(&t.key) == id)
                 .map_or(Effect::None, |t| Effect::Launch(t.key.clone())),
-            _ if id >= CARD => {
-                let i = (id - CARD) / STRIDE;
-                self.visible()
-                    .get(i)
-                    .map_or(Effect::None, |t| Effect::Launch(t.key.clone()))
-            }
-            _ => Effect::None,
+            _ => (self.dealt(id)).map_or(Effect::None, |t| Effect::Launch(t.key.clone())),
         }
     }
     fn sheet_act(&mut self, mut sheet: Sheet, id: usize) -> Effect {
@@ -263,20 +542,27 @@ impl State {
             }
             (
                 Sheet::Covers {
-                    key, files, pick, ..
+                    key,
+                    wide,
+                    files,
+                    pick,
+                    ..
                 },
                 OK,
             ) => {
                 // Nothing to use (none found, none chosen from a file): only closes.
                 if let Some(file) = files.get(*pick) {
-                    let r = self.prefs.set_cover(key, Some(file));
-                    self.write(r);
+                    self.choose(key, *wide, file);
                 }
                 return Effect::Redraw;
             }
             (Sheet::Covers { .. }, CHOOSE_FILE) => Effect::Pick(Pick::Picture),
-            (Sheet::Covers { key, .. }, RESET) => {
-                let r = self.prefs.set_cover(key, None);
+            (Sheet::Covers { key, wide, .. }, RESET) => {
+                let r = if *wide {
+                    self.prefs.set_hero(key, None)
+                } else {
+                    self.prefs.set_cover(key, None)
+                };
                 self.write(r);
                 return Effect::Redraw;
             }
@@ -291,6 +577,7 @@ impl State {
                     fields,
                     cover,
                     error,
+                    old,
                     ..
                 },
                 OK,
@@ -300,12 +587,15 @@ impl State {
                 } else {
                     fields[0].clone()
                 };
-                match self.prefs.save_manual(None, &fields[1], &name, &fields[2]) {
+                match self
+                    .prefs
+                    .save_manual(old.as_deref(), &fields[1], &name, &fields[2])
+                {
                     Ok(key) => {
                         let r = self.prefs.set_cover(&key, cover.as_deref());
                         self.write(r);
-                        return if cover.is_none() && !self.fixture {
-                            Effect::FindCovers(key)
+                        return if old.is_none() && cover.is_none() && !self.fixture {
+                            Effect::FindCovers(key, false)
                         } else {
                             Effect::Redraw
                         };
@@ -341,9 +631,6 @@ impl State {
                 let v = if self.learn() { "0" } else { "1" };
                 let r = self.prefs.set("games_learn", v);
                 self.write(r);
-                if !self.fixture {
-                    crate::session::learn(self.learn());
-                }
                 Effect::Redraw
             }
             (Sheet::Settings { .. }, RESCAN) => Effect::Rescan,
@@ -427,7 +714,32 @@ impl State {
                 self.write(r);
                 Effect::Redraw
             }
-            (Sheet::Game { key, .. }, CHOOSE_COVER) => Effect::FindCovers(key.clone()),
+            (Sheet::Game { key, args, .. }, CHOOSE_COVER | CHOOSE_BANNER) => {
+                // The chooser replaces this sheet: what was typed is saved first.
+                let r = self.prefs.set_args(key, args);
+                self.write(r);
+                Effect::FindCovers(key.clone(), id == CHOOSE_BANNER)
+            }
+            (Sheet::Game { key, .. }, EDIT) => {
+                if let Some(t) = self.title(key).filter(|t| t.is_manual()) {
+                    self.sheet = Some(Sheet::Add {
+                        fields: [t.name.clone(), t.location.clone(), self.prefs.args(key)],
+                        focus: Some(0),
+                        cover: self.prefs.cover(key),
+                        error: String::new(),
+                        old: Some(t.location.clone()),
+                    });
+                    return Effect::Redraw;
+                }
+                Effect::None
+            }
+            (Sheet::Game { key, .. }, OPEN_FOLDER) => self
+                .title(key)
+                .and_then(Title::program_folder)
+                .map_or(Effect::None, Effect::OpenFolder),
+            (Sheet::Game { .. }, _) if (MOMENT..MOMENT + 6).contains(&id) => {
+                Effect::OpenMoment(id - MOMENT)
+            }
             (Sheet::Game { key, .. }, REMOVE) => {
                 let r = self.prefs.remove_manual(key);
                 self.write(r);
@@ -476,9 +788,20 @@ impl State {
     /// to the next field, Esc keeps what was there, a click away keeps the text.
     pub fn edited(&mut self, text: &str, end: crate::edit::End) -> Effect {
         use crate::edit::End;
-        if end != End::Escape
-            && let Some(s) = self.target()
-        {
+        if end == End::Escape {
+            // Esc closes Add at once (one press) and leaves the key field.
+            match &mut self.sheet {
+                Some(Sheet::Add { .. }) => self.sheet = None,
+                Some(Sheet::Settings { key }) => {
+                    *key = if self.saved_key {
+                        KeyEntry::Saved
+                    } else {
+                        KeyEntry::Missing
+                    };
+                }
+                _ => {}
+            }
+        } else if let Some(s) = self.target() {
             *s = text.chars().filter(|c| !c.is_control()).take(512).collect();
         }
         match (end, &mut self.sheet) {
@@ -491,23 +814,16 @@ impl State {
         Effect::Redraw
     }
     pub fn type_char(&mut self, c: u16) -> Effect {
+        if self.sheet.is_none() {
+            return self.search_char(c);
+        }
         let Some(s) = self.target() else {
             return Effect::None;
         };
         match c {
-            8 => {
-                s.pop();
-            }
-            22 => {
-                if let Some(text) = glass_sys::lyrics_paste::read() {
-                    s.extend(
-                        text.chars()
-                            .filter(|c| !c.is_control())
-                            .take(512 - s.chars().count().min(512)),
-                    );
-                }
-            }
             13 => {
+                // Held on after the sheet has closed, it repeats into the grid.
+                self.entered = true;
                 let id = if matches!(self.sheet, Some(Sheet::Settings { .. })) {
                     ui::KEY_SAVE
                 } else {
@@ -515,13 +831,56 @@ impl State {
                 };
                 return self.act(id, false);
             }
-            _ => match char::from_u32(u32::from(c)) {
-                Some(ch) if !ch.is_control() && s.chars().count() < 512 => s.push(ch),
-                _ => return Effect::None,
-            },
+            _ if !put(s, c, 512) => return Effect::None,
+            _ => {}
         }
         Effect::Redraw
     }
+    /// Once Enter is let go, the next one counts again.
+    fn enter_released(&mut self, held: bool) {
+        self.entered &= held;
+    }
+    /// With no sheet up, typing finds a game and Enter plays the first one.
+    fn search_char(&mut self, c: u16) -> Effect {
+        if c == 13 {
+            if self.query.is_empty() || std::mem::replace(&mut self.entered, true) {
+                return Effect::None;
+            }
+            let first = self.visible().first().map(|t| t.key.clone());
+            return first.map_or(Effect::None, Effect::Launch);
+        }
+        let mut q = self.query.clone();
+        put(&mut q, c, 64);
+        let q = q.trim_start();
+        if q == self.query {
+            return Effect::None;
+        }
+        self.query = q.into();
+        self.entered = false;
+        Effect::Redraw
+    }
+}
+/// One typed character into `s` (8 deletes, 22 pastes), at most `max` long. False: it was no text.
+fn put(s: &mut String, c: u16, max: usize) -> bool {
+    match c {
+        8 => {
+            s.pop();
+        }
+        22 => {
+            if let Some(text) = glass_sys::lyrics_paste::read() {
+                s.extend(
+                    text.chars()
+                        .filter(|c| !c.is_control())
+                        .take(max - s.chars().count().min(max)),
+                );
+            }
+        }
+        _ => match char::from_u32(u32::from(c)) {
+            Some(ch) if !ch.is_control() && s.chars().count() < max => s.push(ch),
+            _ => return false,
+        },
+    }
+    true
 }
 
 /// Fixture launches are inert: they never reach the shell, power modes or the settings file.
@@ -537,13 +896,32 @@ pub fn launch(state: &mut State, key: &str) -> bool {
     crate::session::play(t, state.prefs.args(key), state.prefs.plan(key));
     true
 }
-/// A chooser option's pixels: 96x144 DIP, 12 DIP corners.
-fn option_size(scale: f32) -> (u32, u32, f32) {
+/// A chooser option's pixels: a cover 96x144 DIP, a banner (`wide`) 328x66, 12 DIP corners.
+fn option_size(scale: f32, wide: bool) -> (u32, u32, f32) {
+    let (w, h) = if wide { ui::BANNER_TILE } else { (96, 144) };
     (
-        (96. * scale).round() as u32,
-        (144. * scale).round() as u32,
+        (w as f32 * scale).round() as u32,
+        (h as f32 * scale).round() as u32,
         12. * scale,
     )
+}
+/// Why the chooser has no pictures, and what to do about it.
+fn art_note(loading: bool, saved_key: bool, loaded: bool) -> (&'static str, &'static str) {
+    if loading {
+        ("Looking for artwork\u{2026}", "")
+    } else if !saved_key {
+        (
+            "No SteamGridDB key is set.",
+            "Add one in Games settings, or choose a file.",
+        )
+    } else if !loaded {
+        (
+            "Couldn't load artwork from SteamGridDB.",
+            "Check your connection or key, or choose a file.",
+        )
+    } else {
+        ("No artwork found.", "You can choose a file instead.")
+    }
 }
 pub enum Msg {
     /// A rescan's results, tagged so an older scan finishing late is dropped.
@@ -552,10 +930,13 @@ pub enum Msg {
     Covers(u64, Vec<(String, String)>),
     /// A decoded cover: game, the file it came from, the picture (none if unreadable).
     Cover(String, String, Option<Bitmap>),
-    Options(String, Vec<String>, Vec<Bitmap>),
+    /// Game, banner or cover, files, pictures, whether SteamGridDB loaded.
+    Options(String, bool, Vec<String>, Vec<Bitmap>, bool),
     /// A picture chosen from a file for the cover chooser: its copy and preview, or none.
-    Own(String, Option<(String, Bitmap)>),
+    Own(String, bool, Option<(String, Bitmap)>),
     Picked(Pick, Option<String>),
+    /// A game's captures, newest first.
+    Moments(String, Vec<Moment>),
     Session(crate::session::Note),
     Status(String),
 }
@@ -567,6 +948,10 @@ struct Window<'a> {
     /// Springs per card and button, each with the layer it drives: kept across redraws
     /// while that layer lives, so a hover or press in flight keeps its velocity.
     lifts: HashMap<usize, (ContainerVisual, Transform)>,
+    /// Where each grid card sits in the tree (DIP), for the lean; empty in the list.
+    covers_at: HashMap<usize, [u32; 4]>,
+    /// Where the page is not empty although nothing answers there (`ui::SOLID`, DIP).
+    solid: Vec<[u32; 4]>,
     plays: HashMap<usize, Transform>,
     presses: HashMap<usize, (ContainerVisual, Transform)>,
     hover: Option<usize>,
@@ -589,6 +974,26 @@ struct Window<'a> {
     /// The grid's scroll while a sheet has the band, and when it was given back.
     grid_at: f32,
     restored: Option<Instant>,
+    /// The page's scale spring, and the display scale it was measured at.
+    back: Option<(f32, Transform)>,
+    flight: Option<flight::Flight>,
+    /// Flights so far: each takes the other of two layer ids.
+    flights: usize,
+    /// The cover's place in the open game sheet (DIP).
+    sheet_cover: Option<[u32; 4]>,
+    /// "Game colour wash": the colour shown, which of the two layers has it, when it was
+    /// asked for, and the display scale it was painted at.
+    washed: Option<u32>,
+    side: usize,
+    washed_at: Option<Instant>,
+    wash_scale: f32,
+}
+/// A cover rested on this long gives its colour.
+const REST: f32 = 250.;
+/// The colour to show: none with the switch or motion off, on battery, in a game or with
+/// "Reduce transparency".
+fn wash_target(colour: Option<u32>, live: bool, solid: bool) -> Option<u32> {
+    colour.filter(|_| live && !solid)
 }
 impl<'a> Window<'a> {
     fn new(host: Host<'a>, keys: Vec<usize>, close: u32, anim: Anim) -> Self {
@@ -597,6 +1002,8 @@ impl<'a> Window<'a> {
             input: Input::default(),
             keys,
             lifts: HashMap::new(),
+            covers_at: HashMap::new(),
+            solid: vec![],
             plays: HashMap::new(),
             presses: HashMap::new(),
             hover: None,
@@ -611,7 +1018,76 @@ impl<'a> Window<'a> {
             band: None,
             grid_at: 0.,
             restored: None,
+            back: None,
+            flight: None,
+            flights: 0,
+            sheet_cover: None,
+            washed: None,
+            side: 0,
+            washed_at: None,
+            wash_scale: 0.,
         }
+    }
+    /// The library takes `next`, a cover's colour, once the pointer has rested on it: the wait
+    /// and both fades are the compositor's.
+    /// shortcut: follows the pointer only, a cover that scrolls under it gives no colour.
+    fn wash(&mut self, next: Option<u32>) -> Result<()> {
+        let m = self.anim.get(Preset::Default, "cover_wash");
+        let next = wash_target(next, m.live, glass_sys::tint::solid());
+        // Another display scale paints both layers again, without a colour.
+        if self.wash_scale != self.host.scale() {
+            self.wash_scale = self.host.scale();
+            self.washed = None;
+        }
+        if next == self.washed {
+            return Ok(());
+        }
+        if self.washed.is_some() {
+            let out = Appear {
+                ms: 200.,
+                ..Appear::EXIT
+            };
+            self.host.transition(ui::WASH + self.side, out, true, m)?;
+        }
+        if let Some(colour) = next {
+            // Still waiting unseen: that layer takes the new colour, so a sweep over many
+            // covers never recolours the one fading out.
+            let rest = Duration::from_secs_f32(REST / 1000. / m.speed.clamp(0.5, 2.));
+            if self.washed_at.is_none_or(|t| t.elapsed() >= rest) {
+                self.side ^= 1;
+            }
+            let id = ui::WASH + self.side;
+            self.host.tint(id, colour, Motion { instant: true, ..m })?;
+            let come = Appear {
+                ms: 300.,
+                delay: REST,
+                scale: 1.,
+                ..Appear::ENTER
+            };
+            self.host.transition(id, come, false, m)?;
+            self.washed_at = Some(Instant::now());
+        }
+        self.washed = next;
+        Ok(())
+    }
+    /// The colour of the cover the pointer is on, if any: after a hover, and after a redraw
+    /// that may have put another cover, or a closed page's own, under a still pointer.
+    fn wash_under(&mut self, s: &State, covers: &Covers) -> Result<()> {
+        let colour = (self.hover.and_then(|id| s.under(id)))
+            .and_then(|key| covers.get(key))
+            .and_then(art::wash);
+        self.wash(colour)
+    }
+    /// The grid lists other games now: back to its top, nothing lifted.
+    fn scroll_to_top(&mut self) -> Result<()> {
+        self.hover(None)?;
+        self.wash(None)?;
+        self.grid_at = 0.;
+        self.restored = Some(Instant::now());
+        if let Some(sc) = self.input.scroller() {
+            sc.drag_to(0.)?;
+        }
+        Ok(())
     }
     /// The scrolling band for what is showing: the grid (below `pad + TOP`), the folder list
     /// while settings are open, nothing under another sheet, so a scrolled grid never moves
@@ -679,8 +1155,17 @@ impl<'a> Window<'a> {
         }
     }
 }
+/// How far a cover leans (radians). shortcut: more would clip the top row's hovered
+/// cover by the grid's edge; widen the gap above it first.
+const LEAN: f32 = 0.08;
+/// [rx, ry] that turns a cover's face toward a pointer at `local` (DIP inside it).
+fn lean(local: [f32; 2]) -> [f32; 2] {
+    let [x, y] = [0, 1].map(|i| (local[i] / ui::COVER[i] as f32 * 2. - 1.).clamp(-1., 1.));
+    [-LEAN * y, LEAN * x]
+}
 /// Steam, Epic and every games folder on a worker; the window keeps answering meanwhile.
-fn scan(s: &mut State, tx: &mpsc::Sender<Msg>) {
+/// `library`: where the list is kept for the next open.
+fn scan(s: &mut State, tx: &mpsc::Sender<Msg>, library: PathBuf) {
     s.scans += 1;
     let (tag, tx) = (s.scans, tx.clone());
     let folders: Vec<String> = s.prefs.set_of("games_folders").into_iter().collect();
@@ -698,13 +1183,10 @@ fn scan(s: &mut State, tx: &mpsc::Sender<Msg>) {
             .iter()
             .chain(&manual)
             .filter(|t| t.cover.is_none() && !chosen.contains(&t.key))
-            .map(|t| games::Game {
-                key: t.key.clone(),
-                name: t.name.clone(),
-                location: String::new(),
-                cover: None,
-            })
+            .map(coverless)
             .collect();
+        // Without it the next open only waits for its own scan.
+        let _ = model::save_library(&library, &v);
         if tx.send(Msg::Scanned(tag, v)).is_err() || todo.is_empty() {
             return;
         }
@@ -713,7 +1195,7 @@ fn scan(s: &mut State, tx: &mpsc::Sender<Msg>) {
         // every open (no key, offline or nothing found: the placeholder stays).
         let (old, new): (Vec<_>, Vec<_>) = todo
             .into_iter()
-            .partition(|g| crate::covers::cached(&g.key, &dir).is_some());
+            .partition(|g| crate::covers::cached(g, &dir).is_some());
         for list in [old, new] {
             let v: Vec<(String, String)> = list
                 .iter()
@@ -724,6 +1206,30 @@ fn scan(s: &mut State, tx: &mpsc::Sender<Msg>) {
             }
         }
     });
+}
+/// What a cover is looked up by.
+fn coverless(t: &Title) -> games::Game {
+    games::Game {
+        key: t.key.clone(),
+        name: t.name.clone(),
+        location: String::new(),
+        cover: None,
+    }
+}
+/// The library the last scan found, with the covers fetched for it, or `looking`.
+fn remember(s: &mut State, library: &std::path::Path, covers: Option<PathBuf>) {
+    match model::load_library(library) {
+        Some(v) => s.rescanned(v),
+        None => s.looking = true,
+    }
+    s.refresh();
+    if let Some(dir) = covers {
+        let found: Vec<_> = (s.titles.iter().filter(|t| t.cover.is_none()))
+            .filter_map(|t| Some((t.key.clone(), crate::covers::cached(&coverless(t), &dir)?)))
+            .collect();
+        s.found.extend(found);
+        s.refresh();
+    }
 }
 /// Where downloaded and chosen covers live.
 fn covers_dir() -> Option<PathBuf> {
@@ -791,14 +1297,6 @@ fn press_depth(id: usize) -> f32 {
     }
 }
 /// `top` drawn over an opaque `bottom`, opaque: the native box can't be translucent.
-fn over(top: u32, bottom: u32) -> u32 {
-    let a = (top >> 24) as f32 / 255.;
-    let ch = |sh: u32| {
-        let (t, b) = ((top >> sh) & 0xff, (bottom >> sh) & 0xff);
-        ((t as f32 * a + b as f32 * (1. - a)).round() as u32) << sh
-    };
-    0xff000000 | ch(16) | ch(8) | ch(0)
-}
 /// Which switch a tree change animates: controls that glide obey "Switches".
 fn glide(id: usize) -> &'static str {
     let switch = id == ui::LAYOUT
@@ -822,6 +1320,110 @@ fn cache(tx: &mpsc::Sender<Msg>) -> Covers {
             let _ = done.send(Msg::Cover(k, p, b));
         }),
     )
+}
+const PLATE: Plate = Plate(crate::WINDOW);
+/// The Games window stands: another start of Games closes it.
+pub fn is_open() -> bool {
+    PLATE.is_open()
+}
+/// The window's first frame (its words and the places of its pictures), shown by the running
+/// shell while the window's own process starts and builds its graphics device: half a second
+/// with nothing on screen. It stands where the window will, which takes over there. `show` false
+/// only builds it, to have the glass ready.
+pub fn plate(ui: &Ui, show: bool, stopped: &dyn Fn() -> bool) -> Result<()> {
+    if show && PLATE.is_open() {
+        return Ok(());
+    }
+    let previous = glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Games));
+    let result = plate_here(ui, show, stopped);
+    glass_sys::tint::draw_as(previous);
+    result
+}
+/// The plate never has a play circle: the window shows one under the pointer (`Window::bind`
+/// hides the rest), and nothing follows the pointer here.
+fn plate_tree(ui: &Ui, t: &Theme, s: &State, places: &Covers) -> Result<glass_ui::Node> {
+    Ok(build_with(ui, t, s, places, false)?.0)
+}
+fn plate_here(ui: &Ui, show: bool, stopped: &dyn Fn() -> bool) -> Result<()> {
+    let dir = games_dir()?;
+    let mut s = State::new(open_prefs(&dir)?, vec![], false, now());
+    remember(&mut s, &dir.join("library.txt"), covers_dir());
+    let mut theme = Theme::new(glass_ui::Tone::windows().ground(), 0, false);
+    let covers = places(&s);
+    let tree = plate_tree(ui, &theme, &s, &covers)?;
+    let mut host = ui.host(Kind::Popup, &tree, 0, false)?;
+    let scale = host.scale();
+    let [x, y] = origin(ui::W, ui::H, scale);
+    host.place([x, y], ui::RADIUS, 0)?;
+    if !show || PLATE.arriving() {
+        return Ok(());
+    }
+    let [w, h] = [ui::W, ui::H].map(|v| (v as f32 * scale) as i32);
+    theme = Theme::new(glass_ui::tone_at([x, y, w, h], scale).ground(), 0, false);
+    host.set_tree(plate_tree(ui, &theme, &s, &covers)?)?;
+    host.prepare_lens();
+    let mut anim = Anim::load();
+    let m = anim.get(Preset::Default, "windows");
+    let Some(opening) = PLATE.open(&mut host, ui::ROOT, OPEN, m)? else {
+        return Ok(());
+    };
+    let mut input = Input::default();
+    if plate::hold(&mut host, &mut input, opening, stopped)? {
+        // No window came: it leaves as the window does.
+        anim.refresh();
+        let m = anim.get(Preset::Default, "windows");
+        let done = host.batched(|h| h.transition(ui::ROOT, CLOSE, true, m))?;
+        while !done.finished() {
+            while input.poll(&mut host, &[])?.is_some() {}
+            Input::wait(&host, done.left())?;
+        }
+    }
+    Ok(())
+}
+fn games_dir() -> Result<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("no local folder")?;
+    Ok(PathBuf::from(local).join(r"GlassV2\Games"))
+}
+fn open_prefs(dir: &std::path::Path) -> Result<Prefs> {
+    let v1 = std::path::Path::new(glass_core::V1_SETTINGS);
+    Ok(Prefs::open(dir, Some(v1))?)
+}
+/// The first screen with every picture still on its way.
+fn places(s: &State) -> Covers {
+    let mut covers = Covers::places(1., visible_rows(s, 0., 1.));
+    want(&mut covers, s);
+    covers
+}
+/// The covers of the first screen, asked for before there is a window.
+fn first_covers(s: &State, tx: &mpsc::Sender<Msg>, scale: f32) -> Covers {
+    let mut covers = cache(tx);
+    covers.scale = scale;
+    covers.rows = visible_rows(s, 0., 1.);
+    want(&mut covers, s);
+    covers
+}
+/// The longest the first frame waits for a picture still being read (a slow or sleeping disk).
+const PICTURES: Duration = Duration::from_millis(150);
+/// Puts every picture of the first screen in the first frame, not only `REVEAL` of them: they
+/// are read since before there was a window. The other messages are for the loop.
+fn ready(covers: &mut Covers, rx: &mpsc::Receiver<Msg>) -> Vec<Msg> {
+    let (mut later, until) = (vec![], Instant::now() + PICTURES);
+    loop {
+        // (what has arrived already is taken without a wait)
+        let left = match covers.waiting() {
+            0 => Duration::ZERO,
+            _ => until.saturating_duration_since(Instant::now()),
+        };
+        match rx.recv_timeout(left) {
+            Ok(Msg::Cover(k, p, b)) => {
+                covers.arrived(k, p, b);
+            }
+            Ok(m) => later.push(m),
+            Err(_) => break,
+        }
+    }
+    covers.reveal(usize::MAX);
+    later
 }
 /// The window's ears go when it closes; sessions carry on and offers wait for the next one.
 struct Quiet;
@@ -855,11 +1457,25 @@ fn wanted(s: &State, rows: &std::ops::Range<usize>) -> Vec<(String, Option<Strin
         .iter()
         .map(|t| (t.key.clone(), t.cover.clone()))
         .collect();
+    // The library's, also behind a search that hides it: it is there when the search is cleared.
     if !s.compact()
         && rows.start == 0
-        && let Some(t) = ui::hero_for(&visible, s.pin())
+        && let Some(t) = ui::hero_for(&s.library(), s.pin())
     {
-        out.insert(0, (format!("hero:{}", t.key), t.cover.clone()));
+        // A chosen banner is a new path, so the open window decodes it; a deleted file
+        // falls back to the automatic art.
+        let chosen = s
+            .prefs
+            .hero(&t.key)
+            .filter(|f| f.starts_with("fixture:") || std::path::Path::new(f).is_file())
+            .map(|f| format!("wide:{f}"));
+        out.insert(
+            0,
+            (
+                format!("hero:{}", t.key),
+                chosen.or_else(|| t.cover.clone()),
+            ),
+        );
     }
     if let Some(Sheet::Game { key, .. }) = &s.sheet
         && let Some(t) = s.title(key)
@@ -878,8 +1494,27 @@ fn folder_top(tree: &glass_ui::Node) -> Option<u32> {
     crate::edit::bounds(tree, ui::FOLDER_VIEW).map(|r| r[1].max(0) as u32)
 }
 fn build(ui: &Ui, t: &Theme, s: &State, c: &Covers) -> Result<(glass_ui::Node, Vec<usize>)> {
+    build_with(ui, t, s, c, true)
+}
+/// `play`: every cover has its play circle, for a window that fades them (`Window::bind`).
+fn build_with(
+    ui: &Ui,
+    t: &Theme,
+    s: &State,
+    c: &Covers,
+    play: bool,
+) -> Result<(glass_ui::Node, Vec<usize>)> {
     let visible = s.visible();
     let cover = |g: &Title| c.get(&g.key);
+    let flying = s.flying.as_ref().and_then(|f| {
+        Some(ui::Flyer {
+            id: f.id,
+            at: f.at,
+            art: c.get(&f.key)?,
+            home: f.home,
+        })
+    });
+    let flown = flying.as_ref().is_some_and(|f| !f.home);
     let grid = ui::Grid {
         compact: s.compact(),
         pinned: s.pin(),
@@ -889,10 +1524,15 @@ fn build(ui: &Ui, t: &Theme, s: &State, c: &Covers) -> Result<(glass_ui::Node, V
         filter: s.filter,
         now: s.now,
         cover: &cover,
-        play: &|_| true,
+        loading: &|key| c.loading(key),
+        looking: s.looking,
+        play: &|_| play,
         rows: c.rows.clone(),
         recent: &model::recent(&s.titles),
         banner: ui::hero_for(&visible, s.pin()).and_then(|g| c.get(&format!("hero:{}", g.key))),
+        problem: s.problem(),
+        query: &s.query,
+        flying,
     };
     let thumb = |k: &str| c.get(k);
     let plans: Vec<(u8, &str)> = s.plans.iter().map(|(i, n)| (*i, n.as_str())).collect();
@@ -900,23 +1540,31 @@ fn build(ui: &Ui, t: &Theme, s: &State, c: &Covers) -> Result<(glass_ui::Node, V
     let sheet = match &s.sheet {
         None => None,
         Some(Sheet::Covers {
-            key, options, pick, ..
+            key,
+            wide,
+            loading,
+            loaded,
+            options,
+            pick,
+            ..
         }) => Some(ui::covers(
             ui,
             t,
             s.title(key).map_or("", |g| g.name.as_str()),
             options,
             *pick,
+            *wide,
+            art_note(*loading, s.saved_key, *loaded),
+            s.problem(),
         )?),
         Some(Sheet::Add {
             fields,
             focus,
             error,
             cover,
-            ..
+            old,
         }) => {
             let f = [fields[0].as_str(), fields[1].as_str(), fields[2].as_str()];
-            let note = if cover.is_some() { 1 } else { 0 };
             Some(ui::add_game(
                 ui,
                 t,
@@ -924,7 +1572,8 @@ fn build(ui: &Ui, t: &Theme, s: &State, c: &Covers) -> Result<(glass_ui::Node, V
                     fields: f,
                     focus: *focus,
                     cover: None,
-                    found: note,
+                    chosen: cover.as_deref(),
+                    editing: old.is_some(),
                     error,
                 },
             )?)
@@ -960,6 +1609,10 @@ fn build(ui: &Ui, t: &Theme, s: &State, c: &Covers) -> Result<(glass_ui::Node, V
                     plans: &plans,
                     plan: s.prefs.plan(key),
                     now: s.now,
+                    flown,
+                    moments: (s.moments.as_ref())
+                        .filter(|m| m.0 == *key)
+                        .map(|m| m.1.as_deref()),
                 },
             )?),
             None => None,
@@ -994,10 +1647,7 @@ const TOAST_OUT: Appear = Appear {
 };
 impl Window<'_> {
     fn bind(&mut self, s: &State, rows: &std::ops::Range<usize>) -> Result<()> {
-        let n = s.visible().len();
-        let live: Vec<usize> = ((rows.start * s.cols()).min(n)..(rows.end * s.cols()).min(n))
-            .map(ui::card)
-            .collect();
+        let live = s.cards(rows);
         let host = &self.host;
         let same = |id: usize, v: &ContainerVisual| host.layer(id).is_ok_and(|l| l == v);
         self.lifts
@@ -1022,35 +1672,44 @@ impl Window<'_> {
         }
         Ok(())
     }
+    /// Note where the grid's cards are, before the tree goes to the host.
+    fn locate(&mut self, s: &State, tree: &glass_ui::Node, rows: &std::ops::Range<usize>) {
+        self.solid = ui::SOLID.iter().filter_map(|&k| tree.rect_of(k)).collect();
+        self.covers_at.clear();
+        if s.compact() {
+            return;
+        }
+        for id in s.cards(rows) {
+            if let Some(at) = tree.rect_of(id) {
+                self.covers_at.insert(id, at);
+            }
+        }
+    }
+    /// "Game covers": lean the hovered cover toward the pointer (window DIP). None when
+    /// `id` is no grid cover or its motion is off.
+    /// shortcut: a cover scrolling under a still pointer keeps its angle until it moves.
+    fn lean_to(&mut self, id: usize, [px, py]: [f32; 2]) -> Result<Option<[f32; 2]>> {
+        let m = self.anim.get(Preset::Press, "cover_tilt");
+        let Some(&[x, y, ..]) = self.covers_at.get(&id) else {
+            return Ok(None);
+        };
+        if !m.live || !self.lifts.contains_key(&id) {
+            return Ok(None);
+        }
+        let scroll = self.grid() / self.host.scale();
+        let [rx, ry] = lean([px - x as f32, py + scroll - y as f32]);
+        self.host.tilt(id + ui::LIFT, rx, ry, m)?;
+        Ok(Some([rx, ry]))
+    }
     fn hover(&mut self, next: Option<usize>) -> Result<()> {
-        let snappy = self.anim.get(Preset::Snappy, "buttons");
-        let scale = self.host.scale();
-        if let Some(old) = self.hover.take() {
-            if let Some((_, l)) = self.lifts.get_mut(&old) {
-                self.host.tint(old + ui::SHADE, 0, snappy)?;
-                l.target([0., 0.], [1., 1.], snappy)?;
-            }
-            if let Some(p) = self.plays.get(&old) {
-                p.opacity(0., snappy)?;
-            }
-            if old == ui::CLOSE {
-                self.host.tint(ui::CLOSE, self.close_fill(), snappy)?;
-            }
+        Hover {
+            lifts: &mut self.lifts,
+            plays: &self.plays,
+            hover: &mut self.hover,
+            anim: &self.anim,
+            close: self.close,
         }
-        if let Some(id) = next {
-            if let Some((_, l)) = self.lifts.get_mut(&id) {
-                self.host.tint(id + ui::SHADE, 0x33000000, snappy)?;
-                l.target([0., -4. * scale], [1.03, 1.03], snappy)?;
-            }
-            if let Some(p) = self.plays.get(&id) {
-                p.opacity(1., snappy)?;
-            }
-            if id == ui::CLOSE {
-                self.host.tint(ui::CLOSE, 0xffff5f57, snappy)?;
-            }
-        }
-        self.hover = next;
-        Ok(())
+        .to(&mut self.host, next)
     }
     /// Spring the held button back: released after the pointer moved > 3 px, or cancelled.
     fn let_go(&mut self) -> Result<()> {
@@ -1059,10 +1718,10 @@ impl Window<'_> {
             None => Ok(()),
         }
     }
-    fn close_fill(&self) -> u32 {
-        self.close
-    }
     fn press(&mut self, id: usize, down: bool) -> Result<()> {
+        if !sinks(id) {
+            return Ok(());
+        }
         let m = self.anim.get(Preset::Press, "buttons");
         self.held = if down {
             Some(id)
@@ -1094,10 +1753,11 @@ impl Window<'_> {
     }
     /// The Dock's launch hop, unless "App launch" is off, motion is reduced or simplified:
     /// keyframed on the compositor (up 22, down, up 12, rest on the hover lift).
-    fn launch_bounce(&mut self, id: usize) {
+    /// True if the card hops (for `HOP`).
+    fn launch_bounce(&mut self, id: usize) -> bool {
         let m = self.anim.get(Preset::Bouncy, "dock_launch");
-        if !m.live {
-            return;
+        if !m.live || !self.lifts.contains_key(&id) {
+            return false;
         }
         let s = self.host.scale();
         let rest = if self.hover == Some(id) { -4. * s } else { 0. };
@@ -1106,25 +1766,75 @@ impl Window<'_> {
                 ([0., -22. * s], 220.),
                 ([0., 0.], 470.),
                 ([0., -12. * s], 680.),
-                ([0., rest], 900.),
+                ([0., rest], HOP.as_millis() as f32),
             ];
             let _ = l.hop(&keys, m);
         }
+        true
+    }
+}
+/// The launch hop's length.
+const HOP: Duration = Duration::from_millis(900);
+/// What a hover change touches, apart from the host: the typing loop holds the host.
+struct Hover<'a> {
+    lifts: &'a mut HashMap<usize, (ContainerVisual, Transform)>,
+    plays: &'a HashMap<usize, Transform>,
+    hover: &'a mut Option<usize>,
+    anim: &'a Anim,
+    /// The close button's resting fill.
+    close: u32,
+}
+impl Hover<'_> {
+    fn to(&mut self, host: &mut Host, next: Option<usize>) -> Result<()> {
+        let snappy = self.anim.get(Preset::Snappy, "buttons");
+        let scale = host.scale();
+        if let Some(old) = self.hover.take() {
+            if let Some((_, l)) = self.lifts.get_mut(&old) {
+                let m = self.anim.get(Preset::Press, "cover_tilt");
+                host.tilt(old + ui::LIFT, 0., 0., m)?;
+                host.tint(old + ui::SHADE, 0, snappy)?;
+                l.target([0., 0.], [1., 1.], snappy)?;
+            }
+            if let Some(p) = self.plays.get(&old) {
+                p.opacity(0., snappy)?;
+            }
+            if old == ui::CLOSE {
+                host.tint(ui::CLOSE, self.close, snappy)?;
+            }
+        }
+        if let Some(id) = next {
+            if let Some((_, l)) = self.lifts.get_mut(&id) {
+                host.tint(id + ui::SHADE, 0x33000000, snappy)?;
+                l.target([0., -4. * scale], [1.03, 1.03], snappy)?;
+            }
+            if let Some(p) = self.plays.get(&id) {
+                p.opacity(1., snappy)?;
+            }
+            if id == ui::CLOSE {
+                host.tint(ui::CLOSE, 0xffff5f57, snappy)?;
+            }
+        }
+        *self.hover = next;
+        Ok(())
     }
 }
 
 /// Open the Games window. `fixture`: synthetic library, inert launches, no file or key writes.
+/// Runs `load` whenever the settings folder changes, while the window is open.
+fn level_watch(
+    dir: Option<std::path::PathBuf>,
+    load: impl FnMut() + Send + 'static,
+) -> Option<glass_sys::preview::Changes> {
+    dir.and_then(|d| glass_sys::preview::Changes::new(&d, load).ok())
+}
 pub fn run(fixture: bool) -> Result<()> {
     // Its own process: read the Glass slider and glass level (the shell's load is not shared).
     glass_sys::tint::load();
     glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Games));
-    let ui = Ui::new()?;
-    let tone = glass_sys::preview::wallpaper_tone().unwrap_or(0x30343c);
-    let theme = Theme::new(tone, 0, false);
-    let dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("no local folder")?
-        .join(r"GlassV2\Games");
+    let tone = glass_ui::Tone::windows().ground();
+    // Its cards thin with the glass, so a moved slider makes it again.
+    let theme = std::cell::RefCell::new(Theme::new(tone, 0, false));
+    let dir = games_dir()?;
     let (prefs, scanned) = if fixture {
         (
             Prefs::memory(&[
@@ -1138,8 +1848,8 @@ pub fn run(fixture: bool) -> Result<()> {
         )
     } else {
         (
-            Prefs::open(&dir, Some(std::path::Path::new(glass_core::V1_SETTINGS)))?,
-            // Games added by hand show at once; the stores and folders arrive from a worker.
+            open_prefs(&dir)?,
+            // `remember` fills it; a worker looks at the stores and folders again.
             vec![],
         )
     };
@@ -1149,16 +1859,6 @@ pub fn run(fixture: bool) -> Result<()> {
         fixture,
         if fixture { pictures::NOW } else { now() },
     );
-    s.saved_key = if fixture {
-        true
-    } else {
-        crate::sys::key().is_some()
-    };
-    s.plans = if fixture {
-        pictures::plans()
-    } else {
-        crate::sys::plans()
-    };
     // Workers post to `tx`; one small thread forwards each message and wakes the UI thread,
     // so an idle window sleeps until something happens instead of polling.
     let (tx, inbox) = mpsc::channel::<Msg>();
@@ -1172,37 +1872,48 @@ pub fn run(fixture: bool) -> Result<()> {
             wake();
         }
     });
+    let library = dir.join("library.txt");
     if !fixture {
-        scan(&mut s, &tx);
-        // Sessions outlive the window and tell it what changed while it is open.
-        let tx = std::sync::Mutex::new(tx.clone());
-        crate::session::listen(Some(Box::new(move |n| {
-            let _ = tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send(Msg::Session(n));
-        })));
-        crate::session::learn(s.learn());
+        remember(&mut s, &library, covers_dir());
     }
-    for (exe, secs) in crate::session::offers() {
-        let _ = tx.send(Msg::Session(crate::session::Note::Offer(exe, secs)));
-    }
-    let mut covers = cache(&tx);
-    covers.rows = visible_rows(&s, 0., 1.);
-    let (tree, keys) = build(&ui, &theme, &s, &covers)?;
+    // Read while the graphics device and the window are made, which takes longer.
+    let percent = glass_sys::preview::display().percent;
+    let mut covers = first_covers(&s, &tx, percent as f32 / 100.);
+    let ui = Ui::new()?;
+    let (tree, keys) = build(&ui, &theme.borrow(), &s, &covers)?;
     let anim = Anim::load();
     let mut host = ui.host(Kind::Popup, &tree, 0, false)?;
     covers.scale = host.scale();
     let _quiet = Quiet;
-    host.place(origin(ui::W, ui::H, host.scale()), ui::RADIUS, 0)?;
-    let mut w = Window::new(host, keys, theme.control, anim.clone());
-    want(&mut covers, &s);
+    let [x, y] = origin(ui::W, ui::H, host.scale());
+    host.place([x, y], ui::RADIUS, 0)?;
+    // The shell's glass, out of the picture this window's own is cut from.
+    let plate = if fixture {
+        None
+    } else {
+        PLATE.announce(host.hwnd());
+        PLATE.take()
+    };
+    // Dark or light from what is behind it, before the first frame; it stays while open.
+    let tone = if fixture {
+        tone
+    } else {
+        let [w, h] = [ui::W, ui::H].map(|v| (v as f32 * host.scale()) as i32);
+        glass_ui::tone_at([x, y, w, h], host.scale()).ground()
+    };
+    theme.replace(Theme::new(tone, 0, false));
+    let mut w = Window::new(host, keys, theme.borrow().control, anim.clone());
+    // `lean_to` decides; a move costs one pass of this loop.
+    w.input.report_moves(true);
     let redraw = |w: &mut Window, s: &State, covers: &Covers, animate: bool| -> Result<()> {
-        let (tree, keys) = build(&ui, &theme, s, covers)?;
+        let (tree, keys) = build(&ui, &theme.borrow(), s, covers)?;
         let folders = folder_top(&tree);
+        w.dismissed = still_dismissed(w.dismissed, s.sheet.as_ref());
         w.field = s
             .editing()
             .and_then(|(id, ..)| crate::edit::bounds(&tree, id).map(|r| (id, r)));
+        w.locate(s, &tree, &covers.rows);
+        w.sheet_cover = tree.rect_of(ui::SHEET_COVER);
         if animate {
             let m = w
                 .anim
@@ -1216,33 +1927,74 @@ pub fn run(fixture: bool) -> Result<()> {
         w.edges();
         w.bind(s, &covers.rows)
     };
+    // Covers that are ready are in the first frame; the others fade in. Over the shell's glass
+    // the first frame is what stands there, with no wait, and every cover fades in.
+    let mut later = match plate {
+        None => ready(&mut covers, &rx),
+        Some(_) => vec![],
+    };
     redraw(&mut w, &s, &covers, false)?;
-    w.host.transition(
-        ui::ROOT,
-        OPEN,
-        false,
-        w.anim.get(Preset::Default, "windows"),
-    )?;
+    if plate.is_none() {
+        w.host.transition(
+            ui::ROOT,
+            OPEN,
+            false,
+            w.anim.get(Preset::Default, "windows"),
+        )?;
+    }
     let focus = w.host.show_menu()?;
+    if let Some(plate) = plate {
+        plate::ask_aside(plate, false);
+        plate::end(plate)?;
+    }
     if !fixture {
         crate::sys::ask_on_close(w.host.hwnd());
+        // A second start finds it by this name and closes it.
+        crate::sys::name_window(w.host.hwnd(), crate::WINDOW);
+        // The window stands: only now what its first frame does not show. The scan took the
+        // disk and the processor from the pictures while the window was being made.
+        glass_ui::flush_frame()?;
+        scan(&mut s, &tx, library.clone());
+        // Sessions outlive the window and tell it what changed while it is open.
+        let tx = std::sync::Mutex::new(tx.clone());
+        crate::session::listen(Some(Box::new(move |n| {
+            let _ = tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(Msg::Session(n));
+        })));
     }
+    (s.saved_key, s.plans) = if fixture {
+        (true, pictures::plans())
+    } else {
+        (crate::sys::key().is_some(), crate::sys::plans())
+    };
     let mut sheet_open = false;
+    // Which look for captures is the newest; an older worker stops.
+    let looks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // One drag out per press.
+    let mut dragged = false;
     let mut prompt: Option<(Host, Input, String)> = None;
     // A dismissed learn card runs its exit, then its host goes.
     let mut leaving: Option<(Host, glass_ui::Done)> = None;
     let mut version = glass_sys::tint::generation();
-    let _tint_watch = if fixture {
-        None
-    } else {
-        glass_core::settings_dir()
-            .and_then(|dir| glass_sys::preview::Changes::new(&dir, glass_sys::tint::load).ok())
-    };
+    // A game was started: the window leaves when its card has hopped.
+    let mut closing: Option<Instant> = None;
+    // The held press began on empty space: Enter and Space on it close nothing.
+    let mut empty = false;
+    let mut sheet_left: Option<Instant> = None;
+    let _tint_watch = level_watch(
+        (!fixture).then(glass_core::settings_dir).flatten(),
+        glass_sys::tint::load,
+    );
     'window: loop {
         let mut dirty = false;
         let current = glass_sys::tint::generation();
         let refreshed = std::mem::replace(&mut version, current) != current;
-        while let Ok(m) = rx.try_recv() {
+        if refreshed {
+            theme.replace(Theme::new(tone, 0, false));
+        }
+        for m in std::mem::take(&mut later).into_iter().chain(rx.try_iter()) {
             match m {
                 Msg::Covers(tag, v) if tag == s.scans => {
                     s.found.extend(v);
@@ -1252,48 +2004,44 @@ pub fn run(fixture: bool) -> Result<()> {
                     s.rescanned(v);
                     s.status = "Library is up to date".into();
                     let games: Vec<String> = s.titles.iter().map(|t| t.key.clone()).collect();
-                    let chosen: Vec<String> =
-                        s.titles.iter().filter_map(|t| t.cover.clone()).collect();
+                    let chosen = s.keep_files();
                     let covers_dir = dir.join("covers");
                     std::thread::spawn(move || crate::covers::tidy(&covers_dir, &games, &chosen));
+                    // Saved by the shell; asked now that the library says what is known.
+                    if !fixture
+                        && prompt.is_none()
+                        && s.learn()
+                        && let Some(d) = crate::session::dir()
+                        && let Ok(Some((exe, secs))) = crate::model::update(&d, |p| {
+                            crate::session::take_offer(p, |exe, _| !s.listed(exe))
+                        })
+                    {
+                        let _ = tx.send(Msg::Session(crate::session::Note::Offer(exe, secs)));
+                    }
                 }
                 Msg::Scanned(..) | Msg::Covers(..) => continue,
                 Msg::Cover(k, p, b) => {
-                    // Shown a few per frame below.
+                    // Shown a few per frame below. One that cannot be read is drawn now: its
+                    // "no picture" sign, not an empty place.
+                    dirty |= b.is_none();
                     covers.arrived(k, p, b);
                     continue;
                 }
-                Msg::Options(k, files, options) => {
-                    // V1's picker: it opens even with nothing found, so a file can still be used.
-                    if files.is_empty() {
-                        s.status = if s.saved_key {
-                            "No covers found: choose a file".into()
-                        } else {
-                            "Add a SteamGridDB key in Settings, or choose a file".into()
-                        };
-                    }
-                    let chosen = s.prefs.cover(&k);
-                    let pick = files
-                        .iter()
-                        .position(|f| Some(f) == chosen.as_ref())
-                        .unwrap_or(0);
-                    s.sheet = Some(Sheet::Covers {
-                        key: k,
-                        files,
-                        options,
-                        pick,
-                    });
+                Msg::Options(k, wide, files, options, loaded) => {
+                    s.found_art(k, wide, files, options, loaded);
                 }
-                Msg::Own(k, got) => match (&mut s.sheet, got) {
+                Msg::Own(k, wide, got) => match (&mut s.sheet, got) {
                     (
                         Some(Sheet::Covers {
                             key,
+                            wide: open,
                             files,
                             options,
                             pick,
+                            ..
                         }),
                         Some((file, b)),
-                    ) if *key == k => {
+                    ) if *key == k && *open == wide => {
                         // The chooser shows eight: the file takes the last place.
                         files.truncate(7);
                         options.truncate(7);
@@ -1303,7 +2051,7 @@ pub fn run(fixture: bool) -> Result<()> {
                         s.status = "Picture from your PC selected".into();
                     }
                     (_, None) => {
-                        s.status = "Couldn't read the image. Choose an image under 6 MB".into();
+                        s.status = "Couldn't read the image. Choose an image under 8 MB".into();
                     }
                     _ => {}
                 },
@@ -1316,9 +2064,10 @@ pub fn run(fixture: bool) -> Result<()> {
                         let _ = cover;
                     }
                     (Some(Sheet::Add { cover, .. }), Pick::Picture) => *cover = Some(path),
-                    (Some(Sheet::Covers { key, .. }), Pick::Picture) => {
+                    (Some(Sheet::Covers { key, wide, .. }), Pick::Picture) => {
                         let (tx, key, covers_dir) = (tx.clone(), key.clone(), dir.join("covers"));
-                        let size = option_size(covers.scale);
+                        let wide = *wide;
+                        let size = option_size(covers.scale, wide);
                         std::thread::spawn(move || {
                             let _com = glass_sys::status::Worker::new();
                             let got =
@@ -1331,17 +2080,18 @@ pub fn run(fixture: bool) -> Result<()> {
                                         }
                                         Some((f.to_string_lossy().into_owned(), b?))
                                     });
-                            let _ = tx.send(Msg::Own(key, got));
+                            let _ = tx.send(Msg::Own(key, wide, got));
                         });
                     }
                     (_, Pick::Folder) if !s.prefs.set_of("games_folders").contains(&path) => {
                         let r = s.prefs.flip("games_folders", &path);
                         s.write(r);
-                        scan(&mut s, &tx);
+                        scan(&mut s, &tx, library.clone());
                     }
                     _ => {}
                 },
                 Msg::Picked(_, None) => {}
+                Msg::Moments(key, list) => s.found_moments(&key, list),
                 Msg::Session(crate::session::Note::Changed) => {
                     // The session wrote the file: show its play time and last start.
                     if let Some(d) = crate::session::dir()
@@ -1353,18 +2103,11 @@ pub fn run(fixture: bool) -> Result<()> {
                     }
                 }
                 Msg::Session(crate::session::Note::Failed) => {
+                    closing = None;
                     s.status = "Couldn't start the game".into();
                 }
                 Msg::Session(crate::session::Note::Offer(exe, secs)) => {
-                    let known = s.titles.iter().any(|t| {
-                        t.location.eq_ignore_ascii_case(&exe)
-                            || t.folder.as_ref().is_some_and(|f| {
-                                exe.to_lowercase().starts_with(&format!(
-                                    "{}\\",
-                                    f.trim_end_matches('\\').to_lowercase()
-                                ))
-                            })
-                    });
+                    let known = s.listed(&exe);
                     let windows = std::env::var("SystemRoot").unwrap_or_default();
                     if prompt.is_none()
                         && model::worth(
@@ -1375,31 +2118,37 @@ pub fn run(fixture: bool) -> Result<()> {
                             &windows,
                         )
                     {
-                        let (tree, _) =
-                            ui::learn_prompt(&ui, &theme, &model::guess_name(&exe), secs / 60)?;
-                        let mut h = ui.host(Kind::Bar, &tree, 0, false)?;
-                        h.exclude_capture()?;
-                        let r = glass_sys::desktop::work_area().unwrap_or_default();
-                        h.place(
-                            [
-                                r.right - (376. * h.scale()) as i32,
-                                r.top + (16. * h.scale()) as i32,
-                            ],
-                            20.,
-                            0,
-                        )?;
-                        h.transition(
-                            ui::ROOT,
-                            Appear {
-                                ms: 220.,
-                                offset: [0., -16.],
-                                scale: 1.,
-                                ..Appear::ENTER
-                            },
-                            false,
-                            w.anim.get(Preset::Default, "windows"),
-                        )?;
-                        h.show_inactive()?;
+                        let name = model::guess_name(&exe);
+                        let (tree, _) = ui::learn_prompt(&ui, &theme.borrow(), &name, secs / 60)?;
+                        let h = as_popup(|| {
+                            let size = tree.size();
+                            let mut h = ui.host(Kind::Bar, &tree, 0, false)?;
+                            let r = glass_sys::desktop::work_area().unwrap_or_default();
+                            let px = |v: f32| (v * h.scale()) as i32;
+                            let at = [r.right - px(376.), r.top + px(16.)];
+                            let [pw, ph] = [size.0, size.1].map(|v| px(v as f32));
+                            h.place(at, 20., 0)?;
+                            // Its own corner decides its look, not the window's.
+                            if !fixture {
+                                let s = h.scale();
+                                let own = glass_ui::tone_at([at[0], at[1], pw, ph], s).ground();
+                                let t = Theme::new(own, 0, false);
+                                h.set_tree(ui::learn_prompt(&ui, &t, &name, secs / 60)?.0)?;
+                            }
+                            h.transition(
+                                ui::ROOT,
+                                Appear {
+                                    ms: 220.,
+                                    offset: [0., -16.],
+                                    scale: 1.,
+                                    ..Appear::ENTER
+                                },
+                                false,
+                                w.anim.get(Preset::Default, "windows"),
+                            )?;
+                            h.show_inactive()?;
+                            Ok(h)
+                        })?;
                         prompt = Some((h, Input::default(), exe));
                     }
                 }
@@ -1417,11 +2166,44 @@ pub fn run(fixture: bool) -> Result<()> {
             && w.dismissed != Some(id)
             && Instant::now() >= w.calm
             && !dirty
+            // A kept sheet must not take the keyboard back from the app now in front.
+            && crate::sys::foreground_is_ours()
         {
-            let bg = over(theme.field, theme.sheet);
-            let (t, end) =
-                crate::edit::type_in(&mut w.host, rect, "Text", &text, secret, bg, theme.ink)?;
-            if matches!(end, crate::edit::End::Escape | crate::edit::End::Away) {
+            let theme = *theme.borrow();
+            let bg = theme.edit_box();
+            // Buttons behind the box keep their hover.
+            let behind = std::cell::RefCell::new((
+                &mut w.input,
+                Hover {
+                    lifts: &mut w.lifts,
+                    plays: &w.plays,
+                    hover: &mut w.hover,
+                    anim: &w.anim,
+                    close: w.close,
+                },
+            ));
+            let (t, end) = crate::edit::type_in_with(
+                &mut w.host,
+                rect,
+                "Text",
+                &text,
+                secret,
+                bg,
+                theme.ink,
+                &Default::default(),
+                &|host, msg| {
+                    let (input, hover) = &mut *behind.borrow_mut();
+                    // Cosmetic: a failed tint must not end typing.
+                    let _ = input.pointer(host, &w.keys, msg, |host, e| {
+                        if let Event::Hover(h) = e {
+                            let _ = hover.to(host, h);
+                        }
+                        Ok(())
+                    });
+                },
+            )?;
+            use crate::edit::End;
+            if matches!(end, End::Escape | End::Away | End::Left) {
                 w.dismissed = Some(id);
             }
             typed = Some(s.edited(&t, end));
@@ -1462,25 +2244,58 @@ pub fn run(fixture: bool) -> Result<()> {
                     }
                     continue;
                 }
-                match e {
+                let asked = s.query.clone();
+                let effect = match e {
                     Event::Close if s.sheet.is_some() => {
                         s.sheet = None;
                         Effect::Redraw
                     }
+                    // shortcut: Alt+F4 looks like Esc here and clears first too; tell them apart
+                    // in glass-ui if that bothers him.
+                    Event::Close if !s.query.is_empty() => {
+                        s.clear_search();
+                        Effect::Redraw
+                    }
                     Event::Close => Effect::Close,
                     Event::Hover(h) => {
+                        let h = w.unless_away(h);
                         w.hover(h)?;
+                        w.wash_under(&s, &covers)?;
+                        if let Some(id) = h {
+                            w.lean_to(id, w.input.position())?;
+                        }
+                        Effect::None
+                    }
+                    Event::Move(id) if w.away(id) => Effect::None,
+                    Event::Move(id) => {
+                        w.lean_to(id, w.input.position())?;
                         Effect::None
                     }
                     Event::Press(id) => {
+                        dragged = false;
+                        let left = sheet_left.map(|t| t.elapsed());
+                        empty = arms(id, w.input.position(), &w.solid, left);
                         w.press(id, true)?;
+                        Effect::None
+                    }
+                    Event::Drag(id, ..) if (ui::MOMENT..ui::MOMENT + 6).contains(&id) => {
+                        if !std::mem::replace(&mut dragged, true)
+                            && !fixture
+                            && let Some(m) = s.moment(id - ui::MOMENT)
+                        {
+                            // Blocks until dropped; a copy, the file stays.
+                            glass_sys::live::drag_out(w.host.hwnd(), &m.path);
+                            w.let_go()?;
+                        }
                         Effect::None
                     }
                     // Released after the pointer moved > 3 px, or cancelled: spring the held one back.
                     Event::Release(_) | Event::Cancel => {
+                        empty = false;
                         w.let_go()?;
                         Effect::None
                     }
+                    Event::Activate(ui::PAGE) if !std::mem::take(&mut empty) => Effect::None,
                     Event::Activate(id) => {
                         w.press(id, false)?;
                         w.glide = glide(id);
@@ -1491,18 +2306,30 @@ pub fn run(fixture: bool) -> Result<()> {
                             || (ui::CHIP..ui::CHIP + 3).contains(&id)
                             || (ui::SORT..ui::SORT + 3).contains(&id)
                         {
-                            w.hover(None)?;
-                            w.grid_at = 0.;
-                            w.restored = Some(Instant::now());
-                            if let Some(sc) = w.input.scroller() {
-                                sc.drag_to(0.)?;
-                            }
+                            w.scroll_to_top()?;
+                        }
+                        if !s.query.is_empty() && s.sheet.is_none() {
+                            // The next Space types, it does not press this again; an Enter that
+                            // pressed it and is still held starts no game.
+                            w.input.set_navigation_focus(None);
+                            s.entered |= crate::sys::enter_held();
                         }
                         s.act(id, false)
                     }
                     Event::Context(id) => s.act(id, true),
-                    Event::Character(c) => s.type_char(c),
+                    Event::Character(c) => {
+                        if s.sheet.is_none() {
+                            // Or Enter and Space would press what was clicked last.
+                            w.input.set_navigation_focus(None);
+                        }
+                        s.type_char(c)
+                    }
                     Event::Wheel(_, d) => {
+                        // The card a returning cover is flying to moves away.
+                        if s.flying.as_ref().is_some_and(|f| f.home) {
+                            w.end_flight(&mut s, true)?;
+                            dirty = true;
+                        }
                         // The grid, or the folder list in settings; other sheets don't scroll.
                         if let Some(scroll) = w.input.scroller() {
                             scroll.wheel(
@@ -1515,7 +2342,11 @@ pub fn run(fixture: bool) -> Result<()> {
                         Effect::None
                     }
                     _ => Effect::None,
+                };
+                if s.query != asked {
+                    w.scroll_to_top()?;
                 }
+                effect
             } else {
                 typed.take().unwrap_or(Effect::None)
             };
@@ -1523,20 +2354,50 @@ pub fn run(fixture: bool) -> Result<()> {
                 Effect::None => {}
                 Effect::Close => break 'window,
                 Effect::Redraw => dirty = true,
+                // Already leaving: a second click must not start the game again.
+                Effect::Launch(_) if closing.is_some() => {}
                 Effect::Launch(key) => {
-                    if let Some(i) = s.visible().iter().position(|t| t.key == key) {
-                        w.launch_bounce(ui::card(i));
+                    let mut hops = false;
+                    // The card hops: never beside a second cover.
+                    w.end_flight(&mut s, true)?;
+                    if s.visible().iter().any(|t| t.key == key) {
+                        hops = w.launch_bounce(ui::card(&key));
                         w.anim.refresh();
                     }
-                    launch(&mut s, &key);
+                    let started = launch(&mut s, &key);
+                    closing = close_at(started, hops, Instant::now());
                     dirty = s.sheet.is_none() || s.fixture;
+                }
+                Effect::OpenFolder(folder) => {
+                    // The window is topmost: it leaves so Explorer can be seen.
+                    if !fixture
+                        && std::path::Path::new(&folder).is_dir()
+                        && crate::sys::launch(&folder, None, None)
+                    {
+                        break 'window;
+                    }
+                    if !fixture {
+                        s.status = "Couldn't open the folder".into();
+                        dirty = true;
+                    }
+                }
+                Effect::OpenMoment(i) => {
+                    // Its viewer comes to the front, so this window leaves as for any other app.
+                    if !fixture
+                        && let Some(m) = s.moment(i)
+                        && !crate::sys::launch(&m.path.to_string_lossy(), None, None)
+                    {
+                        s.status = "Couldn't open the picture".into();
+                        dirty = true;
+                    }
                 }
                 Effect::Pick(kind) => {
                     if fixture {
                         s.status = "Preview: file pickers are off".into();
                     } else {
                         let tx = tx.clone();
-                        let rx = crate::sys::pick(kind == Pick::Folder);
+                        let owner = w.host.hwnd().0 as isize;
+                        let rx = crate::sys::pick(kind == Pick::Folder, owner);
                         std::thread::spawn(move || {
                             if let Ok(p) = rx.recv() {
                                 let _ = tx.send(Msg::Picked(kind, p));
@@ -1544,47 +2405,56 @@ pub fn run(fixture: bool) -> Result<()> {
                         });
                     }
                 }
-                Effect::FindCovers(key) => {
-                    let options_size = option_size(covers.scale);
-                    if fixture {
+                Effect::FindCovers(key, wide) => {
+                    let size = option_size(covers.scale, wide);
+                    let found = if fixture {
                         let options = (0..6)
-                            .map(|i| {
-                                art::cover(i + 3, options_size.0, options_size.1, options_size.2)
-                            })
+                            .map(|i| art::cover(i + 3, size.0, size.1, size.2))
                             .collect();
+                        let files = (0..6).map(|i| format!("fixture:{}", i + 3)).collect();
+                        Some((files, options))
+                    } else {
+                        None
+                    };
+                    let game = s.title(&key).map(|t| games::Game {
+                        location: t.location.clone(),
+                        ..coverless(t)
+                    });
+                    if let Some(game) = game {
+                        // The sheet opens at once and says it is looking.
                         s.sheet = Some(Sheet::Covers {
                             key,
-                            files: (0..6).map(|i| format!("fixture:{}", i + 3)).collect(),
-                            options,
+                            wide,
+                            loading: true,
+                            loaded: true,
+                            files: vec![],
+                            options: vec![],
                             pick: 0,
                         });
                         dirty = true;
-                    } else if let Some(t) = s.title(&key) {
-                        let game = games::Game {
-                            key: t.key.clone(),
-                            name: t.name.clone(),
-                            location: t.location.clone(),
-                            cover: None,
-                        };
-                        let (tx, covers_dir) = (tx.clone(), dir.join("covers"));
-                        s.status = "Looking for covers…".into();
-                        std::thread::spawn(move || {
-                            let _com = glass_sys::status::Worker::new();
-                            let files = crate::covers::find(&game, &covers_dir);
-                            let (mut keep, mut options) = (vec![], vec![]);
-                            for f in files {
-                                if let Some(b) = crate::sys::decode(
-                                    &f,
-                                    options_size.0,
-                                    options_size.1,
-                                    options_size.2,
-                                ) {
-                                    keep.push(f.to_string_lossy().into_owned());
-                                    options.push(b);
+                        if let Some((files, options)) = found {
+                            s.found_art(game.key, wide, files, options, true);
+                        } else {
+                            s.own_choice(&game.key, wide);
+                            let chosen = s.chosen(&game.key, wide);
+                            let (tx, covers_dir) = (tx.clone(), dir.join("covers"));
+                            std::thread::spawn(move || {
+                                let _com = glass_sys::status::Worker::new();
+                                let (mut files, loaded) =
+                                    crate::covers::find(&game, &covers_dir, wide);
+                                crate::covers::as_chosen(&mut files, chosen.as_deref());
+                                let (mut keep, mut options) = (vec![], vec![]);
+                                for f in files {
+                                    if let Some(b) = crate::sys::decode(&f, size.0, size.1, size.2)
+                                    {
+                                        keep.push(f.to_string_lossy().into_owned());
+                                        options.push(b);
+                                    }
                                 }
-                            }
-                            let _ = tx.send(Msg::Options(game.key, keep, options));
-                        });
+                                let _ =
+                                    tx.send(Msg::Options(game.key, wide, keep, options, loaded));
+                            });
+                        }
                     }
                 }
                 Effect::Rescan => {
@@ -1594,7 +2464,7 @@ pub fn run(fixture: bool) -> Result<()> {
                         dirty = true;
                     } else {
                         s.status = "Scanning…".into();
-                        scan(&mut s, &tx);
+                        scan(&mut s, &tx, library.clone());
                     }
                 }
                 Effect::SaveKey(key) => {
@@ -1616,12 +2486,19 @@ pub fn run(fixture: bool) -> Result<()> {
                 }
             }
         }
+        // After the events: a press and its release can arrive together.
+        s.enter_released(crate::sys::enter_held());
         // V1 Deactivated: a click outside (another app comes to the front) closes it with its
-        // exit. Its own pickers, typing box and cards are this process; typing keeps it (V1 editor).
-        if focus.lost() && s.editing().is_none() && !crate::sys::foreground_is_ours() {
+        // exit. Its own pickers, typing box and cards are this process.
+        let away = focus.lost() && !crate::sys::foreground_is_ours();
+        if leaves(
+            away,
+            s.sheet.as_ref(),
+            glass_sys::desktop::game_holds_screen,
+        ) {
             break 'window;
         }
-        if crate::sys::close_asked() {
+        if crate::sys::close_asked() || closing.is_some_and(|t| Instant::now() >= t) {
             break 'window;
         }
         // Rows follow the scroll: cards (and their covers) exist only for what is on screen.
@@ -1635,10 +2512,34 @@ pub fn run(fixture: bool) -> Result<()> {
         let shifted = rows != covers.rows;
         covers.rows = rows;
         let open = s.sheet.is_some();
+        if w.landed() {
+            w.end_flight(&mut s, false)?;
+            dirty = true;
+        }
+        s.drop_moments();
+        if let Some(key) = s.look.take() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mine = looks.fetch_add(1, Relaxed) + 1;
+            if fixture {
+                let list = pictures::moments(s.now, covers.scale);
+                s.found_moments(&key, list);
+            } else if let Some(name) = s.title(&key).map(|t| t.name.clone()) {
+                let (tx, looks, scale) = (tx.clone(), looks.clone(), covers.scale);
+                let sessions = s.prefs.sessions_of(&key);
+                std::thread::spawn(move || {
+                    let still = || looks.load(Relaxed) == mine;
+                    let list = crate::sys::moments(&key, &name, &sessions, scale, still);
+                    let _ = tx.send(Msg::Moments(key, list));
+                });
+            }
+        }
         if dirty || shifted || refreshed {
             // Covers that arrived or changed are fetched before the frame that shows them.
             want(&mut covers, &s);
+            w.plan_flight(&mut s, &covers, sheet_open)?;
             redraw(&mut w, &s, &covers, dirty)?;
+            w.step_back(open)?;
+            w.steer_flight(&mut s)?;
             if open && !sheet_open {
                 let m = w.anim.get(Preset::Default, "windows");
                 w.host.transition(ui::PANEL, SHEET_IN, false, m)?;
@@ -1647,11 +2548,25 @@ pub fn run(fixture: bool) -> Result<()> {
                     w.calm = Instant::now() + Duration::from_millis(450);
                 }
             }
+            w.wash_under(&s, &covers)?;
+            if sheet_open && !open {
+                sheet_left = Some(Instant::now());
+            }
             sheet_open = open;
         }
         let mut wait = Duration::from_secs(60);
         if covers.queued() > 0 {
             wait = wait.min(Duration::from_millis(16));
+        }
+        // Kept open over another app: look for a game taking the screen.
+        if away {
+            wait = wait.min(Duration::from_millis(500));
+        }
+        if let Some(left) = w.landing() {
+            wait = wait.min(left);
+        }
+        if let Some(t) = closing {
+            wait = wait.min(t.saturating_duration_since(Instant::now()));
         }
         if let Some((_, done)) = &leaving {
             if done.finished() {
@@ -1662,7 +2577,11 @@ pub fn run(fixture: bool) -> Result<()> {
         }
         Input::wait(&w.host, wait)?;
     }
+    // A game in front makes the exit instant.
+    w.anim.refresh();
     let m = w.anim.get(Preset::Default, "windows");
+    // On its way out: what opens over it reads what lies behind both.
+    w.host.out_of_reads(true);
     let done = w.host.batched(|h| h.transition(ui::ROOT, CLOSE, true, m))?;
     dismiss(&mut prompt, &mut leaving, &w.anim)?;
     // The compositor's batch end decides when both exits are over (the pump is woken then).
@@ -1712,8 +2631,7 @@ pub fn memory(report: &std::path::Path) -> Result<String> {
     // Warm: glass-ui's device, fonts and one material host, as any V2 surface has.
     let warm = {
         let tree = glass_ui::Node::leaf(320, 200, glass_ui::Paint::Empty)?
-            .material(glass_ui::Material::default())
-            .readable_tint();
+            .material(glass_ui::Material::default());
         ui.host(Kind::Popup, &tree, 200, false)?
     };
     settle(&warm)?;
@@ -1879,6 +2797,7 @@ pub fn proof(report: &std::path::Path) -> Result<String> {
         w.keys = keys;
         w.band(s.sheet.as_ref(), folders, 24)?;
         w.edges();
+        w.step_back(s.sheet.is_some())?;
         w.bind(s, &c.rows)
     };
     redraw(&mut w, &s, &covers, false)?;
@@ -1907,17 +2826,18 @@ pub fn proof(report: &std::path::Path) -> Result<String> {
     let before = glass_sys::sample()?;
     let (m0, d0) = dx::presentation_counts()?;
     let t0 = Instant::now();
-    for i in 0..6 {
-        w.hover(Some(ui::card(i)))?;
+    let cards = s.cards(&(0..1));
+    for &card in &cards {
+        w.hover(Some(card))?;
         pause(&mut w, 160, &mut guard)?;
     }
-    w.hover(Some(ui::card(2)))?;
-    w.press(ui::card(2), true)?;
+    w.hover(Some(cards[2]))?;
+    w.press(cards[2], true)?;
     pause(&mut w, 90, &mut guard)?;
-    w.press(ui::card(2), false)?;
-    if let Effect::Launch(key) = s.act(ui::card(2), false) {
+    w.press(cards[2], false)?;
+    if let Effect::Launch(key) = s.act(cards[2], false) {
         launch(&mut s, &key);
-        w.launch_bounce(ui::card(2));
+        w.launch_bounce(cards[2]);
     }
     pause(&mut w, 900, &mut guard)?;
     w.hover(None)?;
@@ -1971,11 +2891,36 @@ pub fn proof(report: &std::path::Path) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
+    fn a_saved_games_level_reaches_an_open_window() {
+        use glass_sys::tint;
+        let dir = std::env::temp_dir().join(format!("glass-games-level-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("glass-v2-settings.txt");
+        let read = file.clone();
+        let _watch = level_watch(Some(dir.clone()), move || {
+            tint::load_levels(&std::fs::read_to_string(&read).unwrap_or_default())
+        });
+        let before = tint::generation();
+        std::fs::write(dir.join("new"), "glass_liquid=40").expect("write");
+        std::fs::rename(dir.join("new"), &file).expect("rename");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tint::liquid() != 40 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let seen = (tint::generation() != before, tint::liquid());
+        tint::load_levels("");
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(seen, (true, 40));
+        // An open window takes the new inner fills too, not only the new plate.
+        let source = include_str!("app.rs");
+        assert!(source.contains(concat!("theme.replace(", "Theme::new(tone, 0, false))")));
+    }
+    #[test]
     fn continue_playing_and_found_covers() {
         let mut s = State::new(Prefs::memory(&[]), pictures::titles(), true, pictures::NOW);
         let first = model::recent(&s.titles)[0].key.clone();
-        assert_eq!(s.act(ui::RECENT, false), Effect::Launch(first));
-        assert_eq!(s.act(ui::RECENT + 5, false), Effect::None);
+        assert_eq!(s.act(ui::pill(&first), false), Effect::Launch(first));
+        assert_eq!(s.act(ui::pill("no such game"), false), Effect::None);
         let key = ui::hero(&s.visible()).expect("played game").key.clone();
         assert_eq!(s.act(ui::HERO_PLAY, false), Effect::Launch(key.clone()));
         assert!(
@@ -2065,9 +3010,14 @@ mod tests {
         let ui = Ui::new_proof().expect("ui");
         let theme = Theme::new(0x30343c, 0, false);
         let (_, keys) = build(&ui, &theme, &s, &c).expect("tree");
-        let cards: Vec<usize> = keys.into_iter().filter(|k| *k >= ui::CARD).collect();
+        let newest = model::recent(&s.titles)[0].key.clone();
+        assert!(keys.contains(&ui::pill(&newest)), "a pill is its game's");
+        let cards: Vec<usize> = (keys.into_iter())
+            .filter(|k| (ui::CARD..ui::PILL).contains(k))
+            .collect();
         assert_eq!(cards.len(), 4 * ui::COLS);
-        assert_eq!(cards[0], ui::card(9 * ui::COLS));
+        assert_eq!(cards, s.cards(&(9..13)));
+        assert_eq!(cards[0], s.card_at(9 * ui::COLS));
         // Settings with five folders: every one listed and removable, the sheet fits the window.
         let _ = s
             .prefs
@@ -2098,6 +3048,23 @@ mod tests {
         w.press(first, true).expect("press poster");
         w.hover(None).expect("left poster");
         w.let_go().expect("release poster");
+        // "Game covers": the cover turns toward the pointer; off = it stays flat.
+        w.locate(&s, &tree, &c.rows);
+        let [x, y, ..] = w.covers_at[&first];
+        let [cw, ch] = ui::COVER.map(|v| v as f32);
+        let right = [x as f32 + cw, y as f32 + ch / 2.];
+        let top = [x as f32 + cw / 2., y as f32];
+        w.anim.windows = true;
+        assert_eq!(w.lean_to(first, right).expect("lean"), Some([0., LEAN]));
+        assert_eq!(w.lean_to(first, top).expect("lean"), Some([LEAN, 0.]));
+        for (key, value) in [("anim_cover_tilt", "0"), ("reduce_motion", "1")] {
+            w.anim.keys = [(key.to_owned(), value.to_owned())].into();
+            assert_eq!(w.lean_to(first, right).expect("flat"), None, "{key}");
+        }
+        w.anim.keys.clear();
+        w.anim.battery = true;
+        assert_eq!(w.lean_to(first, right).expect("battery"), None);
+        assert_eq!(w.lean_to(ui::GEAR, right).expect("no cover"), None);
         w.press(ui::GEAR, true).expect("press");
         assert!(w.held == Some(ui::GEAR) && w.presses.contains_key(&ui::GEAR));
         w.hover(None).expect("left");
@@ -2110,12 +3077,309 @@ mod tests {
         );
         assert_eq!((press_depth(ui::ADD), press_depth(ui::CHIP)), (0.96, 0.96));
     }
+    /// The steps of `run` up to the frame that has every cover, hidden, on pictures from disk.
+    #[test]
+    fn a_window_opens_with_its_covers() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("gw-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let library = dir.join("library.txt");
+        model::save_library(&library, &library_of(&dir, 12)?)?;
+        let start = Instant::now();
+        let ms = || start.elapsed().as_millis();
+        let mut s = State::new(Prefs::memory(&[]), vec![], false, pictures::NOW);
+        remember(&mut s, &library, None);
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let mut covers = first_covers(&s, &tx, 2.);
+        assert_eq!(covers.waiting(), 13, "asked for before there is a window");
+        let theme = Theme::new(0x30343c, 0, false);
+        let ui = Ui::new()?;
+        let mut host = ui.host(Kind::Popup, &build(&ui, &theme, &s, &covers)?.0, 200, false)?;
+        let made = ms();
+        assert!(ready(&mut covers, &rx).is_empty());
+        let read = ms();
+        assert_eq!(covers.queued(), 0, "nothing read is held back");
+        host.set_tree(build(&ui, &theme, &s, &covers)?.0)?;
+        let (first, had) = (ms(), covers.len());
+        assert!(had >= 6, "the banner and the first row, {had}");
+        eprintln!("window made {made} ms, pictures in {read} ms");
+        fill(&mut covers, &s, &rx);
+        let decoded = ms();
+        while covers.reveal(REVEAL) {
+            host.set_tree(build(&ui, &theme, &s, &covers)?.0)?;
+        }
+        eprintln!(
+            "first frame {first} ms with {had} of 13 pictures, all decoded {decoded} ms, all in {} ms",
+            ms()
+        );
+        assert_eq!(covers.len(), 13);
+        Ok(std::fs::remove_dir_all(&dir)?)
+    }
+    /// The shell's glass is the window's first frame: the same words at the same places, no
+    /// picture read for it, and the window over it neither opens again nor waits for pictures.
+    #[test]
+    fn the_plate_is_the_windows_first_frame() -> Result<()> {
+        fn circle(n: &glass_ui::Node) -> bool {
+            n.key()
+                .is_some_and(|k| k >= ui::CARD && k & 0xf == ui::PLAY)
+                && n.size() == (48, 48)
+        }
+        fn circles(n: &glass_ui::Node) -> usize {
+            usize::from(circle(n)) + n.children().iter().map(circles).sum::<usize>()
+        }
+        fn same(a: &glass_ui::Node, b: &glass_ui::Node) -> bool {
+            (a.key(), a.size()) == (b.key(), b.size())
+                && a.children().len() == b.children().len()
+                && a.children()
+                    .iter()
+                    .zip(b.children())
+                    .all(|(a, b)| same(a, b))
+        }
+        let ui = Ui::new_proof()?;
+        let theme = Theme::new(0x30343c, 0, false);
+        let s = state();
+        let (tx, _rx) = mpsc::channel::<Msg>();
+        let plate = places(&s);
+        assert!(plate.waiting() > 0);
+        let window = first_covers(&s, &tx, 1.);
+        let first = plate_tree(&ui, &theme, &s, &plate)?;
+        assert!(same(
+            &first,
+            &build_with(&ui, &theme, &s, &window, false)?.0
+        ));
+        // White play circles stood on every empty cover until the window came.
+        assert!(circles(&build(&ui, &theme, &s, &window)?.0) > 0);
+        assert_eq!(circles(&first), 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!((plate.len(), plate.queued()), (0, 0), "nothing is read");
+        let source = include_str!("app.rs");
+        let run = source.split_once("pub fn run(fixture").ok_or("run")?.1;
+        let at = |what: &str| run.find(what).ok_or(what.to_owned());
+        assert!(at("PLATE.take()")? < at("tone_at(")?);
+        assert!(at("if plate.is_none() {")? < at("OPEN,")?);
+        let shown = at("w.host.show_menu()?")?;
+        assert!(shown < at("plate::ask_aside(plate, false)")? && shown < at("plate::end(")?);
+        Ok(())
+    }
+    #[test]
+    fn the_first_frame_has_the_grids_shape() -> Result<()> {
+        // The plates where a picture of this size is still to come.
+        fn places(n: &glass_ui::Node, faint: u32, size: (u32, u32)) -> usize {
+            let me = n.size() == size
+                && matches!(n.paint(), glass_ui::Paint::Rect { argb, .. } if *argb == faint);
+            let below = n.children().iter().map(|c| places(c, faint, size));
+            usize::from(me) + below.sum::<usize>()
+        }
+        let ui = Ui::new_proof()?;
+        let theme = Theme::new(0x30343c, 0, false);
+        let mut s = state();
+        s.titles.retain(|t| t.cover.is_some());
+        let covers = first_covers(&s, &mpsc::channel().0, 1.);
+        let list = build(&ui, &theme, &s, &covers)?.0;
+        // No list yet: the same shape under "Looking for your games".
+        s.looking = true;
+        let cards = s.cards(&(0..1));
+        s.refresh();
+        assert!(s.visible().is_empty());
+        let none = build(&ui, &theme, &s, &covers)?.0;
+        let cover = (ui::COVER[0], ui::COVER[1]);
+        for tree in [&list, &none] {
+            assert!(places(tree, theme.faint, cover) >= ui::COLS);
+        }
+        let at = |tree: &glass_ui::Node, id| tree.rect_of(id).map(|r| [r[0], r[1]]);
+        assert!(at(&list, ui::BANNER).is_some());
+        assert_eq!(at(&none, ui::SOON), at(&list, ui::BANNER));
+        for (i, card) in cards.iter().enumerate() {
+            assert_eq!(at(&none, ui::SOON + 1 + i), at(&list, *card), "{i}");
+        }
+        Ok(())
+    }
+    /// A made-up library of `n` games with Steam-sized pictures on disk.
+    fn library_of(dir: &std::path::Path, n: usize) -> Result<Vec<Title>> {
+        let _com = glass_sys::status::Worker::new();
+        (0..n)
+            .map(|i| {
+                let file = dir.join(format!("{i}.png"));
+                let b = art::cover(i, 600, 900, 0.);
+                glass_ui::diagnostics::png(&file, 600, 900, b.bgra.to_vec())?;
+                Ok(Title {
+                    key: format!("steam:{i}"),
+                    name: format!("Game {i}"),
+                    cover: Some(file.to_string_lossy().into_owned()),
+                    last: pictures::NOW - 1000 * (i as u64 + 1),
+                    ..Title::default()
+                })
+            })
+            .collect()
+    }
+    #[test]
+    fn the_first_frame_has_the_last_scans_library_and_banner() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("gw-library-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (file, covers) = (dir.join("library.txt"), dir.join("covers"));
+        std::fs::create_dir_all(&covers)?;
+        // A game added by hand and played a while ago took the banner until the scan was in.
+        let prefs = || {
+            let mut p = Prefs::memory(&[]);
+            let key = p.save_manual(None, r"D:\By hand\a.exe", "By hand", "")?;
+            p.mark_started(&key, 1_000_000_000)?;
+            std::io::Result::Ok(p)
+        };
+        let shown = |s: &State| {
+            let hero = ui::hero_for(&s.visible(), s.pin()).map(|t| t.key.clone());
+            let all: Vec<Title> = s.visible().into_iter().cloned().collect();
+            (hero, all)
+        };
+        // The first open on a PC says that it looks, and offers no banner it would take back.
+        let mut first = State::new(prefs()?, vec![], false, pictures::NOW);
+        remember(&mut first, &file, Some(covers.clone()));
+        assert!(first.looking && first.visible().is_empty());
+        let scan: Vec<Title> = (pictures::titles().into_iter())
+            .filter(|t| !t.is_manual())
+            // What a scan never knows.
+            .map(|t| Title {
+                week: 0,
+                fav: false,
+                hidden: false,
+                ..t
+            })
+            .collect();
+        first.rescanned(scan.clone());
+        assert!(!first.looking);
+        model::save_library(&file, &scan)?;
+        let mut next = State::new(prefs()?, vec![], false, pictures::NOW);
+        remember(&mut next, &file, Some(covers.clone()));
+        assert_eq!(shown(&next), shown(&first));
+        assert!(shown(&next).0.is_some_and(|k| k.starts_with("steam:")));
+        // A cover fetched before is there too.
+        let bare = (next.titles.iter().find(|t| t.cover.is_none())).ok_or("no bare game")?;
+        let key = bare.key.clone();
+        let name = format!("{:016x}-0.img", crate::covers::fingerprint(&key));
+        std::fs::write(covers.join(&name), b"x")?;
+        remember(&mut next, &file, Some(covers));
+        let cover = next.title(&key).and_then(|t| t.cover.clone());
+        assert!(cover.is_some_and(|c| c.ends_with(&name)));
+        Ok(std::fs::remove_dir_all(&dir)?)
+    }
+    #[test]
+    fn the_header_counts_what_shows_and_a_loading_cover_is_no_grey_block() -> Result<()> {
+        fn all<'a>(n: &'a glass_ui::Node, out: &mut Vec<&'a glass_ui::Node>) {
+            out.push(n);
+            n.children().iter().for_each(|c| all(c, out));
+        }
+        let ui = Ui::new_proof()?;
+        let theme = Theme::new(0x30343c, 0, false);
+        // Nobody listens: every picture stays on its way.
+        let mut covers = cache(&mpsc::channel().0);
+        let mut s = state();
+        want(&mut covers, &s);
+        let bare = s.titles.iter().position(|t| t.cover.is_none());
+        let bare = s.titles[bare.ok_or("bare")?].key.clone();
+        let look = |s: &State, covers: &Covers| -> Result<((u32, u32), Vec<bool>)> {
+            let tree = build(&ui, &theme, s, covers)?.0;
+            let mut nodes = vec![];
+            all(&tree, &mut nodes);
+            let count = nodes.iter().find(|n| n.key() == Some(14)).ok_or("count")?;
+            // The grey placeholder of each card that shows, in the grid's order.
+            let grey = (s.cards(&(0..1)).iter())
+                .map(|c| nodes.iter().any(|n| n.key() == Some(c + 2)))
+                .collect();
+            Ok((count.size(), grey))
+        };
+        // The words are only in the layout: compare their size.
+        let words = |s: &str| ui.label(s, 13., 400, 160, false, 0).map(|n| n.size());
+        let (count, grey) = look(&s, &covers)?;
+        assert_eq!(count, words(&format!("{} games", s.visible().len()))?);
+        assert!(grey.iter().all(|g| !g), "{grey:?}");
+        s.query = s.title(&bare).ok_or("bare")?.name.clone();
+        assert_eq!(s.visible().len(), 1);
+        assert_eq!(look(&s, &covers)?, (words("1 game")?, vec![true]));
+        s.query = "zzqx".into();
+        assert_eq!(look(&s, &covers)?.0, words("0 games")?);
+        Ok(())
+    }
+    fn typed(s: &mut State, text: &str) {
+        for c in text.encode_utf16() {
+            s.type_char(c);
+        }
+    }
+    #[test]
+    fn typing_finds_a_game_and_enter_plays_it_once() {
+        let mut s = state();
+        let all: Vec<String> = s.visible().iter().map(|t| t.name.clone()).collect();
+        assert_eq!(s.type_char(13), Effect::None, "nothing typed");
+        assert_eq!(s.type_char(32), Effect::None, "no leading space");
+        let name = all.last().expect("games").clone();
+        let first = name.chars().next().expect("letter").to_string();
+        typed(&mut s, &first.to_lowercase());
+        let one = s.visible().len();
+        assert!(one > 0 && one < all.len() && s.visible().iter().any(|t| t.name == name));
+        typed(&mut s, &name[first.len()..]);
+        assert_eq!(s.visible()[0].name, name);
+        let key = s.visible()[0].key.clone();
+        assert_eq!(s.type_char(13), Effect::Launch(key.clone()));
+        s.enter_released(true);
+        assert_eq!(s.type_char(13), Effect::None, "a held Enter repeats");
+        // Let go (the start failed, or a sheet took that Enter): the next one plays.
+        s.enter_released(false);
+        assert_eq!(s.type_char(13), Effect::Launch(key.clone()));
+        // Another search: Enter works again.
+        assert_eq!(s.type_char(8), Effect::Redraw);
+        assert!(matches!(s.type_char(13), Effect::Launch(_)));
+        for _ in 0..name.chars().count() {
+            s.type_char(8);
+        }
+        assert_eq!((s.query.as_str(), s.visible().len()), ("", all.len()));
+        assert_eq!(s.type_char(8), Effect::None);
+        // Nothing found: Enter plays nothing, Clear brings everything back.
+        typed(&mut s, "zzqx");
+        assert!(s.visible().is_empty());
+        assert_eq!(s.type_char(13), Effect::None);
+        assert_eq!(s.act(ui::CLEAR, false), Effect::Redraw);
+        assert_eq!(s.visible().len(), all.len());
+        typed(&mut s, &"w".repeat(80));
+        assert_eq!(s.query.len(), 64);
+    }
+    #[test]
+    fn a_sheet_keeps_the_typing_and_its_enter() {
+        let mut s = state();
+        s.act(ui::ADD, false);
+        typed(&mut s, "ab");
+        assert_eq!(s.query, "");
+        assert!(matches!(&s.sheet, Some(Sheet::Add { fields, .. }) if fields[0] == "ab"));
+        // Enter saves the typed options; held on, it must not start the game found before.
+        s.sheet = None;
+        let name = s.visible()[0].name.clone();
+        typed(&mut s, &name);
+        s.act(s.card_at(0), true);
+        s.act(ui::ARGS, false);
+        assert_eq!(s.edited("-w", crate::edit::End::Enter), Effect::Redraw);
+        assert!(s.sheet.is_none());
+        assert_eq!(s.type_char(13), Effect::None);
+    }
+    #[test]
+    fn a_search_shows_no_banner_and_keeps_its_picture() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let theme = Theme::new(0x30343c, 0, false);
+        let covers = cache(&mpsc::channel().0);
+        let mut s = state();
+        let hero = wanted(&s, &(0..4))[0].clone();
+        assert!(hero.0.starts_with("hero:"));
+        for query in ["zzqx".to_string(), "W".repeat(64), "a".into()] {
+            s.query = query;
+            let (tree, keys) = build(&ui, &theme, &s, &covers)?;
+            assert_eq!(pictures::check(&tree, ""), None);
+            assert!(tree.rect_of(ui::BANNER).is_none());
+            assert_eq!(keys.contains(&ui::CLEAR), s.visible().is_empty());
+            assert_eq!(wanted(&s, &(0..4))[0], hero);
+        }
+        Ok(())
+    }
     #[test]
     fn close_add_and_inert_launch() {
         let mut s = state();
         assert_eq!(s.act(ui::CLOSE, false), Effect::Close);
         let key = s.visible()[0].key.clone();
-        assert_eq!(s.act(ui::card(0), false), Effect::Launch(key.clone()));
+        assert_eq!(s.act(s.card_at(0), false), Effect::Launch(key.clone()));
         assert!(!launch(&mut s, &key));
         assert!(!crate::session::busy() && s.prefs.get("games_last").is_empty());
         assert_eq!(s.act(ui::ADD, false), Effect::Redraw);
@@ -2123,7 +3387,7 @@ mod tests {
         assert_eq!(s.editing().map(|e| e.0), Some(ui::FIELD));
         s.edited("C:\\X.exe", End::Tab); // name, then Tab to the location
         assert_eq!(s.editing().map(|e| e.0), Some(ui::FIELD + 1));
-        s.edited("discarded", End::Escape);
+        s.edited("", End::Left);
         assert!(s.editing().is_none());
         s.act(ui::FIELD + 1, false);
         for c in "C:\\X.ex".encode_utf16() {
@@ -2140,7 +3404,7 @@ mod tests {
     #[test]
     fn game_sheet_and_settings() {
         let mut s = state();
-        assert_eq!(s.act(ui::card(1), true), Effect::Redraw);
+        assert_eq!(s.act(s.card_at(1), true), Effect::Redraw);
         let key = match &s.sheet {
             Some(Sheet::Game { key, .. }) => key.clone(),
             _ => panic!("game sheet"),
@@ -2157,7 +3421,7 @@ mod tests {
             ("-dx12", None)
         );
         s.plans = vec![(2, "Silent".into()), (0, "Gaming".into())];
-        s.act(ui::card(1), true);
+        s.act(s.card_at(1), true);
         s.act(ui::PLAN + 2, false);
         assert_eq!(s.prefs.plan(&key), Some(0));
         s.act(ui::OK, false);
@@ -2179,6 +3443,444 @@ mod tests {
         s.act(ui::FOLDER + 4, false);
         assert_eq!(s.prefs.set_of("games_folders").len(), 4);
         assert!(!s.prefs.set_of("games_folders").contains("D:\\E"));
+    }
+    #[test]
+    fn a_click_outside_keeps_a_sheet_but_a_game_always_closes() {
+        let mut s = state();
+        let no = || false;
+        assert!(leaves(true, None, no), "plain grid");
+        assert!(!leaves(false, None, || true), "still in front");
+        for (open, then) in [
+            (ui::ADD, None),
+            (s.card_at(0), None),
+            (ui::GEAR, Some(ui::KEY_SAVE)),
+        ] {
+            s.sheet = None;
+            s.act(open, open >= ui::CARD);
+            if let Some(id) = then {
+                s.act(id, false);
+            }
+            assert!(!leaves(true, s.sheet.as_ref(), no), "kept: {open}");
+            assert!(leaves(true, s.sheet.as_ref(), || true), "game: {open}");
+        }
+        s.sheet = None;
+        s.act(ui::GEAR, false);
+        assert!(leaves(true, s.sheet.as_ref(), no), "settings holds nothing");
+    }
+    #[test]
+    fn escape_closes_add_and_leaves_the_key_field() {
+        use crate::edit::End;
+        let mut s = state();
+        s.act(ui::ADD, false);
+        assert_eq!(s.edited("x", End::Escape), Effect::Redraw);
+        assert!(s.sheet.is_none());
+        s.act(ui::GEAR, false);
+        s.act(ui::KEY_SAVE, false);
+        s.edited("abc", End::Escape);
+        assert!(matches!(
+            s.sheet,
+            Some(Sheet::Settings {
+                key: KeyEntry::Missing
+            })
+        ));
+        assert_eq!(
+            still_dismissed(Some(ui::KEY_FIELD), s.sheet.as_ref()),
+            Some(ui::KEY_FIELD)
+        );
+        assert_eq!(still_dismissed(Some(ui::FIELD), None), None);
+    }
+    #[test]
+    fn blank_sheet_space_and_the_banner_are_targets_that_do_not_sink() {
+        let mut s = state();
+        s.act(s.card_at(1), true);
+        assert_eq!(s.act(ui::PANEL, false), Effect::None);
+        assert!(matches!(s.sheet, Some(Sheet::Game { .. })));
+        assert!(
+            ![ui::PAGE, ui::PANEL, ui::SCRIM, ui::BANNER]
+                .into_iter()
+                .any(sinks)
+        );
+        assert!(sinks(ui::OK));
+        s.sheet = None;
+        assert_eq!(s.act(ui::BANNER, false), Effect::None);
+        assert!(s.sheet.is_none());
+        assert_eq!(s.act(ui::BANNER, true), Effect::Redraw);
+        assert!(matches!(s.sheet, Some(Sheet::Game { .. })));
+    }
+    #[test]
+    fn a_click_on_blank_sheet_space_or_the_banner_finds_it() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let theme = Theme::new(0x30343c, 0, false);
+        let mut s = state();
+        let covers = cache(&mpsc::channel().0);
+        let (tree, keys) = build(&ui, &theme, &s, &covers)?;
+        let [x, y, w, _] = tree.rect_of(ui::BANNER).expect("banner");
+        assert_eq!(
+            tree.hit((x + w - 20) as i32, (y + 20) as i32, &keys),
+            Some(ui::BANNER)
+        );
+        s.act(s.card_at(1), true);
+        let (tree, keys) = build(&ui, &theme, &s, &covers)?;
+        let [x, y, ..] = tree.rect_of(ui::PANEL).expect("panel");
+        assert_eq!(
+            tree.hit((x + 6) as i32, (y + 140) as i32, &keys),
+            Some(ui::PANEL)
+        );
+        Ok(())
+    }
+    #[test]
+    fn a_click_on_empty_space_closes_and_on_anything_else_does_not() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let theme = Theme::new(0x30343c, 0, false);
+        let mut s = state();
+        s.status = "Couldn't start the game".into();
+        let covers = cache(&mpsc::channel().0);
+        let (tree, keys) = build(&ui, &theme, &s, &covers)?;
+        let solid: Vec<_> = (ui::SOLID.iter())
+            .filter_map(|&k| tree.rect_of(k))
+            .collect();
+        assert_eq!(solid.len(), 3, "search, the problem and the sort switch");
+        let closes = |x: u32, y: u32| {
+            let id = tree.hit(x as i32, y as i32, &keys);
+            id.is_some_and(|id| blank(id, [x as f32, y as f32], &solid))
+        };
+        for (x, y) in [(6, 6), (6, ui::H - 6), (ui::W / 2, 8), (ui::W - 6, 300)] {
+            assert!(closes(x, y), "{x},{y} is empty");
+        }
+        // Between two covers.
+        let [x, y, w, _] = tree.rect_of(s.card_at(0)).expect("a cover");
+        assert!(closes(x + w + 8, y + 40));
+        // Every corner and the middle of all that is there: covers, buttons, fields.
+        let there = keys.iter().filter(|&&k| k != ui::PAGE);
+        let there = there.filter_map(|&k| tree.rect_of(k));
+        for [x, y, w, h] in there.chain(solid.iter().copied()) {
+            for (x, y) in [
+                (x, y),
+                (x + w - 1, y),
+                (x, y + h - 1),
+                (x + w - 1, y + h - 1),
+                (x + w / 2, y + h / 2),
+            ] {
+                assert!(!closes(x, y), "{x},{y} holds something");
+            }
+        }
+        assert_eq!(s.act(ui::PAGE, true), Effect::None, "a right-click");
+        assert_eq!(s.act(ui::PAGE, false), Effect::Close);
+        // Behind a sheet the page answers nothing.
+        s.act(ui::GEAR, false);
+        let (_, keys) = build(&ui, &theme, &s, &covers)?;
+        assert!(!keys.contains(&ui::PAGE));
+        Ok(())
+    }
+    #[test]
+    fn play_closes_after_the_hop_and_only_once_started() {
+        let t = Instant::now();
+        assert_eq!(close_at(false, true, t), None);
+        assert_eq!(close_at(true, false, t), Some(t));
+        assert_eq!(close_at(true, true, t), Some(t + HOP));
+    }
+    #[test]
+    fn choosing_artwork_keeps_the_typed_launch_options() {
+        let mut s = state();
+        s.act(s.card_at(1), true);
+        let Some(Sheet::Game { key, .. }) = &s.sheet else {
+            panic!("game sheet")
+        };
+        let key = key.clone();
+        s.act(ui::ARGS, false);
+        s.edited("-dx12", crate::edit::End::Away);
+        s.act(ui::CHOOSE_BANNER, false);
+        assert_eq!(s.prefs.args(&key), "-dx12");
+    }
+    #[test]
+    fn a_problem_shows_until_the_next_action() {
+        let mut s = state();
+        s.status = "Library is up to date".into();
+        assert_eq!(s.problem(), "");
+        s.status = "Couldn't start the game".into();
+        assert_eq!(s.problem(), "Couldn't start the game");
+        s.act(ui::LAYOUT, false);
+        assert_eq!(s.problem(), "");
+    }
+    #[test]
+    fn an_added_game_is_edited_and_keeps_its_choices() {
+        let mut s = state();
+        let key = s
+            .prefs
+            .save_manual(None, r"C:\A\old.exe", "Old", "-w")
+            .expect("saved");
+        let _ = s.prefs.set_cover(&key, Some("fixture:1"));
+        let _ = s.prefs.set_hero(&key, Some("fixture:2"));
+        let _ = s.prefs.set_plan(&key, Some(2));
+        s.refresh();
+        let i = s
+            .visible()
+            .iter()
+            .position(|t| t.key == key)
+            .expect("shown");
+        s.act(s.card_at(i), true);
+        assert_eq!(
+            s.act(ui::OPEN_FOLDER, false),
+            Effect::OpenFolder(r"C:\A".into())
+        );
+        s.act(s.card_at(i), true);
+        assert_eq!(s.act(ui::EDIT, false), Effect::Redraw);
+        let Some(Sheet::Add { fields, .. }) = &mut s.sheet else {
+            panic!("edit sheet")
+        };
+        assert_eq!(fields.clone(), ["Old", r"C:\A\old.exe", "-w"]);
+        fields[1] = r"C:\B\new.exe".into();
+        assert_eq!(s.act(ui::OK, false), Effect::Redraw);
+        let new = games::manual([r"C:\B\new.exe", "x", ""]).expect("game").key;
+        assert!(s.title(&key).is_none() && s.title(&new).is_some());
+        assert_eq!(s.prefs.cover(&new).as_deref(), Some("fixture:1"));
+        assert_eq!(s.prefs.hero(&new).as_deref(), Some("fixture:2"));
+        assert_eq!(s.prefs.plan(&new), Some(2));
+        assert_eq!(s.prefs.args(&new), "-w");
+        // A change of letter case only is the same game: nothing is dropped.
+        let _ = s
+            .prefs
+            .save_manual(Some(r"C:\B\new.exe"), r"C:\B\NEW.exe", "Old", "-w");
+        assert_eq!(s.prefs.cover(&new).as_deref(), Some("fixture:1"));
+    }
+    #[test]
+    fn a_wash_needs_motion_and_glass() {
+        assert_eq!(wash_target(Some(7), true, false), Some(7));
+        assert_eq!(wash_target(Some(7), false, false), None);
+        assert_eq!(wash_target(Some(7), true, true), None);
+        assert_eq!(wash_target(None, true, false), None);
+        let mut s = state();
+        let key = s.visible()[2].key.clone();
+        assert_eq!(s.under(s.card_at(2)), Some(key.as_str()));
+        assert_eq!(s.under(ui::GEAR), None);
+        assert_eq!(s.under(ui::pill(&key)), None);
+        s.act(s.card_at(2), true);
+        assert_eq!(s.under(s.card_at(2)), None, "a page is open");
+    }
+    #[test]
+    fn a_games_page_looks_for_its_captures_once() {
+        let mut s = state();
+        let key = s.visible()[0].key.clone();
+        let steam = key.starts_with("steam:");
+        let _ = s.prefs.set("games_moments", "0");
+        s.act(s.card_at(0), true);
+        assert!(s.moments.is_none() && s.look.is_none(), "switched off");
+        s.sheet = None;
+        let _ = s.prefs.set("games_moments", "1");
+        if !steam {
+            s.act(s.card_at(0), true);
+            assert!(s.moments.is_none(), "never played from here");
+            s.sheet = None;
+        }
+        s.prefs.add_session(&key, 100, 5).expect("session");
+        s.act(s.card_at(0), true);
+        assert_eq!(s.look.take().as_deref(), Some(key.as_str()));
+        assert!(matches!(&s.moments, Some((k, None)) if *k == key));
+        s.act(ui::FAV, false);
+        s.drop_moments();
+        assert!(s.look.is_none() && s.moments.is_some(), "one look per page");
+        s.found_moments("another", pictures::moments(s.now, 1.));
+        assert!(s.moment(0).is_none(), "late, for another game");
+        s.found_moments(&key, pictures::moments(s.now, 1.));
+        assert!(s.moment(5).is_some() && s.moment(6).is_none());
+        assert_eq!(s.act(ui::MOMENT + 5, false), Effect::OpenMoment(5));
+        assert!(s.sheet.is_some());
+        s.act(ui::OK, false);
+        s.drop_moments();
+        assert!(s.moments.is_none(), "freed with its page");
+        s.found_moments(&key, pictures::moments(s.now, 1.));
+        assert!(s.moments.is_none());
+    }
+    #[test]
+    fn a_chosen_picture_is_named_not_counted() {
+        assert_eq!(
+            ui::cover_note(Some(r"C:\Pictures\box.png")),
+            ("Cover picture chosen", "box.png")
+        );
+        assert_eq!(ui::cover_note(None).0, "No cover yet");
+    }
+    #[test]
+    fn a_second_start_closes_the_open_window() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let tree = build(
+            &ui,
+            &Theme::new(0x30343c, 0, false),
+            &state(),
+            &cache(&mpsc::channel().0),
+        )?
+        .0;
+        let host = ui.host(Kind::Popup, &tree, 100, false)?;
+        // Never "Games": the owner's own window may be open while tests run.
+        let title = format!("GamesCloseTest{}", std::process::id());
+        crate::sys::ask_on_close(host.hwnd());
+        assert!(!crate::sys::close_window(&title), "not named yet");
+        crate::sys::name_window(host.hwnd(), &title);
+        assert!(
+            !crate::sys::is_front(&title),
+            "a hidden window is never in front"
+        );
+        assert!(crate::sys::close_window(&title));
+        let mut input = Input::default();
+        let mut host = host;
+        while input.poll(&mut host, &[])?.is_some() {}
+        assert!(crate::sys::close_asked());
+        Ok(())
+    }
+    #[test]
+    fn banner_pick_applies_and_resets() {
+        let mut s = state();
+        let key = ui::hero_for(&s.visible(), "")
+            .expect("banner game")
+            .key
+            .clone();
+        let at = s.visible().iter().position(|t| t.key == key).unwrap_or(0);
+        let cover = s.title(&key).and_then(|t| t.cover.clone());
+        let hero = |s: &State| {
+            wanted(s, &(0..4))
+                .into_iter()
+                .find(|(k, _)| k.starts_with("hero:"))
+                .and_then(|w| w.1)
+        };
+        let sheet = |key: &str| Sheet::Covers {
+            key: key.into(),
+            wide: true,
+            loading: false,
+            loaded: true,
+            files: vec!["fixture:3".into(), "fixture:4".into()],
+            options: vec![art::cover(3, 8, 2, 0.), art::cover(4, 8, 2, 0.)],
+            pick: 0,
+        };
+        assert_eq!(s.act(s.card_at(at), true), Effect::Redraw);
+        assert_eq!(
+            s.act(ui::CHOOSE_BANNER, false),
+            Effect::FindCovers(key.clone(), true)
+        );
+        s.sheet = Some(sheet(&key));
+        s.act(ui::OPTION + 1, false);
+        s.act(ui::OK, false);
+        assert_eq!(s.prefs.hero(&key).as_deref(), Some("fixture:4"));
+        assert_eq!(s.prefs.cover(&key), None);
+        assert_eq!(hero(&s).as_deref(), Some("wide:fixture:4"));
+        // A chosen file that is gone falls back to the automatic art.
+        s.prefs
+            .set_hero(&key, Some("no-such-file.img"))
+            .expect("set");
+        assert_eq!(hero(&s), cover);
+        s.prefs.set_hero(&key, Some("fixture:4")).expect("set");
+        s.sheet = Some(sheet(&key));
+        s.act(ui::RESET, false);
+        assert_eq!(s.prefs.hero(&key), None);
+        assert_eq!(hero(&s), cover);
+    }
+    #[test]
+    fn late_art_never_reopens_a_sheet() {
+        let mut s = state();
+        let key = s.visible()[0].key.clone();
+        let tile = || art::cover(1, 8, 2, 0.);
+        let found = || (vec!["a".to_string(), "b".to_string()], vec![tile(), tile()]);
+        let (files, options) = found();
+        s.found_art(key.clone(), true, files, options, true);
+        assert!(s.sheet.is_none());
+        let loading = |key: &str| Sheet::Covers {
+            key: key.into(),
+            wide: true,
+            loading: true,
+            loaded: true,
+            files: vec!["own".into()],
+            options: vec![tile()],
+            pick: 0,
+        };
+        s.sheet = Some(loading(&key));
+        // A cover search never fills a banner chooser.
+        let (files, options) = found();
+        s.found_art(key.clone(), false, files, options, true);
+        assert!(matches!(s.sheet, Some(Sheet::Covers { loading: true, .. })));
+        let (files, options) = found();
+        s.found_art(key.clone(), true, files, options, true);
+        // The file picked meanwhile survives, last and still picked.
+        assert!(
+            matches!(&s.sheet, Some(Sheet::Covers { loading: false, files, options, pick: 2, .. })
+            if files.as_slice() == ["a", "b", "own"] && options.len() == 3)
+        );
+        // Nothing picked from the PC: the stored banner is the one ringed.
+        s.prefs.set_hero(&key, Some("b")).expect("set");
+        let mut empty = loading(&key);
+        if let Sheet::Covers { files, options, .. } = &mut empty {
+            files.clear();
+            options.clear();
+        }
+        s.sheet = Some(empty);
+        let (files, options) = found();
+        s.found_art(key, true, files, options, true);
+        assert!(matches!(s.sheet, Some(Sheet::Covers { pick: 1, .. })));
+    }
+    #[test]
+    fn empty_chooser_says_why() {
+        assert!(art_note(true, false, true).0.starts_with("Looking"));
+        let no_key = art_note(false, false, false);
+        assert!(no_key.0.contains("key") && no_key.1.contains("Games settings"));
+        let offline = art_note(false, true, false);
+        assert!(offline.0.starts_with("Couldn't") && offline.1.contains("connection"));
+        assert!(art_note(false, true, true).0.starts_with("No artwork"));
+        assert_eq!(option_size(1., true), (328, 66, 12.));
+        assert_eq!(option_size(2., false), (192, 288, 24.));
+    }
+    #[test]
+    fn chosen_banners_survive_tidy() {
+        let mut s = state();
+        let key = s.visible()[0].key.clone();
+        s.prefs.set_hero(&key, Some("banner.img")).expect("set");
+        assert!(s.keep_files().iter().any(|f| f == "banner.img"));
+    }
+    #[test]
+    fn a_chosen_cover_survives_a_scan_without_its_game() {
+        let dir = std::env::temp_dir().join(format!("gw-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("0123456789abcdef-own1.img");
+        std::fs::write(&file, b"mine").expect("file");
+        let mut s = state();
+        s.prefs
+            .set_cover("steam:not-installed", Some(&file.to_string_lossy()))
+            .expect("set");
+        crate::covers::tidy(&dir, &[], &s.keep_files());
+        assert!(file.is_file(), "the chosen cover was deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_picked_download_is_stored_as_its_own_copy() {
+        let dir = std::env::temp_dir().join(format!("gw-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut s = state();
+        let key = s.visible()[0].key.clone();
+        let stem = format!("{:016x}", crate::covers::fingerprint(&key));
+        let download = dir.join(format!("{stem}-1.img"));
+        let path = download.to_string_lossy().into_owned();
+        std::fs::write(&download, b"picked").expect("file");
+        s.sheet = Some(Sheet::Covers {
+            key: key.clone(),
+            wide: false,
+            loading: false,
+            loaded: true,
+            files: vec![path.clone()],
+            options: vec![],
+            pick: 0,
+        });
+        s.act(ui::OK, false);
+        let kept = s.prefs.cover(&key).expect("stored");
+        // A later download lands in the same place.
+        std::fs::write(&download, b"another").expect("file");
+        assert_eq!(std::fs::read(&kept).expect("kept"), b"picked");
+        // A choice saved by an older build is copied before the next download.
+        s.prefs.set_hero(&key, Some(&path)).expect("set");
+        s.own_choice(&key, true);
+        let hero = s.prefs.hero(&key).expect("stored");
+        assert!(
+            hero != path && std::path::Path::new(&hero).is_file(),
+            "{hero}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn animation_switches() {
@@ -2220,4 +3922,26 @@ mod tests {
         a.keys.insert("anim_windows".into(), "0".into());
         assert!(m(&a).instant);
     }
+}
+
+/// The corner prompt is a pop-up, not the Games window: live glass, no still of the screen.
+fn as_popup<T>(show: impl FnOnce() -> Result<T>) -> Result<T> {
+    use glass_sys::tint;
+    let was = tint::draw_as(Some(tint::Surface::Menus));
+    let shown = show();
+    tint::draw_as(was);
+    shown
+}
+#[test]
+fn the_corner_prompt_draws_as_a_live_pop_up() {
+    use glass_sys::tint::{self, Surface};
+    tint::draw_as(Some(Surface::Games));
+    let inside = as_popup(|| Ok(tint::drawing()));
+    assert_eq!(inside.ok().flatten(), Some(Surface::Menus));
+    assert!(as_popup(|| Err::<(), _>("failed".into())).is_err());
+    assert_eq!(tint::drawing(), Some(Surface::Games));
+    tint::draw_as(None);
+    let source = include_str!("app.rs");
+    let prompt = source.split("ui::learn_prompt(").nth(1).unwrap_or("");
+    assert!(prompt[..300].contains("as_popup(||"));
 }

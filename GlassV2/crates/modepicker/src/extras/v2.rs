@@ -17,6 +17,8 @@ pub struct Shown {
     pub awake: Option<AwakeRun>,
     pub awake_auto: Option<&'static str>,
     pub cleanup: BTreeMap<Clean, u64>,
+    /// "Where it went": folder names, on the page only. Never logged, never sent.
+    pub space: glass_sys::space::Map,
     /// (when ms, bytes freed), oldest first.
     pub freed: Vec<(u64, u64)>,
     pub notes: Vec<Note>,
@@ -33,6 +35,10 @@ pub struct Shown {
     /// The Wi-Fi check: each step's result (None: not checked yet), and whether it runs.
     pub net: Option<[Option<bool>; 5]>,
     pub net_running: bool,
+    /// About how many bytes the running look at the disk will find (0: not known).
+    pub space_of: u64,
+    /// The Cleanup page's folder walk is under way.
+    pub sizes_running: bool,
     pub net_note: Option<String>,
     /// Wi-Fi signal, 0-100, oldest first.
     pub signal: Vec<u8>,
@@ -164,8 +170,8 @@ impl AwakeRun {
 /// Auto stay awake: a call or screen share (mic or camera in use), video (sound playing with a
 /// fullscreen window), a download (over 1 MB/s). Not under 20 % on battery.
 pub fn auto_reason(
-    call: bool,
-    video: bool,
+    call: impl FnOnce() -> bool,
+    video: impl FnOnce() -> bool,
     download_mbps: f64,
     ac: bool,
     pct: Option<i32>,
@@ -173,9 +179,9 @@ pub fn auto_reason(
     if !ac && pct.is_some_and(|p| p < 20) {
         return None;
     }
-    if call {
+    if call() {
         Some("A call or screen share")
-    } else if video {
+    } else if video() {
         Some("Video playing")
     } else if download_mbps > 1. {
         Some("Downloading")
@@ -213,16 +219,12 @@ impl Clean {
     }
     pub fn desc(self) -> &'static str {
         match self {
-            Self::Temp => "Over 3 days old · DNS cache too",
+            Self::Temp => "Old temp files and game clips · DNS cache too",
             Self::Shaders => "Rebuilt by games · only when no game runs",
             Self::Browsers => "Chrome, Edge, Brave, Firefox · files in use stay",
-            Self::RecycleBin => "Deleted over 30 days ago · asks first",
-            Self::Installers => "Setup files in Downloads over 30 days · asks first",
+            Self::RecycleBin => "Deleted over 30 days ago",
+            Self::Installers => "Setup files in Downloads over 30 days",
         }
-    }
-    /// Asks before it deletes (things you put there yourself).
-    pub fn asks(self) -> bool {
-        matches!(self, Self::RecycleBin | Self::Installers)
     }
 }
 pub const OLD_DAYS: u64 = 30;
@@ -321,7 +323,7 @@ fn stamped(line: &str) -> Option<(&str, &str)> {
             13 => *c == b':',
             _ => c.is_ascii_digit(),
         })
-        && &line[16..18] == "  ";
+        && b[16..18] == *b"  ";
     ok.then(|| (&line[..16], &line[18..]))
 }
 /// The notes in the file; lines that aren't ours join the note above them.
@@ -389,6 +391,19 @@ pub fn note_flip(file: &str, line: usize, pin: bool) -> Option<String> {
     let pinned = pinned != pin;
     *l = format!("{stamp}  {}{rest}", if pinned { PIN } else { "" });
     Some(lines.join("\r\n") + "\r\n")
+}
+/// The file without the note that starts at `line` with `stamp` (None: it moved or changed).
+pub fn note_delete(file: &str, line: usize, stamp: &str) -> Option<String> {
+    let mut lines: Vec<&str> = file.lines().collect();
+    if stamped(lines.get(line)?)?.0 != stamp {
+        return None;
+    }
+    // The note runs to the next stamped line.
+    let end = (line + 1..lines.len())
+        .find(|&i| stamped(lines[i]).is_some())
+        .unwrap_or(lines.len());
+    lines.drain(line..end);
+    Some(lines.iter().map(|l| format!("{l}\r\n")).collect())
 }
 /// "2026-12-19 14:05" as minutes since 1970 (local, no zone).
 pub fn civil_minutes(s: &str) -> Option<i64> {
@@ -719,13 +734,20 @@ pub fn sort_apps(v: &mut [AppUse], battery: bool) {
     v.sort_by(|a, b| key(b).total_cmp(&key(a)));
 }
 /// A process and everything it started, children before parents. `procs`: (pid, parent).
-pub fn tree(procs: &[(u32, u32)], root: u32) -> Vec<u32> {
+/// Windows reuses numbers, so a child counts only if it `started` after its parent.
+pub fn tree(procs: &[(u32, u32)], root: u32, started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
     let mut out = vec![root];
     let mut i = 0;
     while i < out.len() {
         let p = out[i];
         for (c, par) in procs {
-            if *par == p && *c != p && !out.contains(c) {
+            if *par == p
+                && *c != p
+                && !out.contains(c)
+                && started(p)
+                    .zip(started(*c))
+                    .is_some_and(|(parent, child)| child >= parent)
+            {
                 out.push(*c);
             }
         }
@@ -908,12 +930,22 @@ pub fn ago_text(now: u64, at: u64) -> String {
     if d < DAY {
         crate::ui::ago(now, at)
     } else {
-        format!("{} days ago", d / DAY)
+        match d / DAY {
+            1 => "1 day ago".into(),
+            n => format!("{n} days ago"),
+        }
     }
 }
 /// Hours as ms (snooze).
 pub fn hours(h: u64) -> u64 {
     h * HOUR
+}
+
+#[test]
+fn a_hand_edited_note_line_never_panics() {
+    let notes = parse_notes("2026-12-19 14:05  ok\n2026-12-19 14:05 \u{e9}t\u{e9}\n");
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].text.ends_with("\u{e9}t\u{e9}"));
 }
 
 #[cfg(test)]
@@ -965,22 +997,34 @@ mod tests {
         };
         assert_eq!(f.end(9 * DAY, false, Some(40)), None);
         assert_eq!(
-            auto_reason(true, false, 0., true, None),
+            auto_reason(|| true, || false, 0., true, None),
             Some("A call or screen share")
         );
         assert_eq!(
-            auto_reason(false, true, 0., false, Some(50)),
+            auto_reason(|| false, || true, 0., false, Some(50)),
             Some("Video playing")
         );
         assert_eq!(
-            auto_reason(false, false, 2., true, None),
+            auto_reason(|| false, || false, 2., true, None),
             Some("Downloading")
         );
         assert_eq!(
-            auto_reason(true, true, 9., false, Some(15)),
+            auto_reason(|| true, || true, 9., false, Some(15)),
             None,
             "under 20 %"
         );
+        // Every 30 s: a probe whose answer can't change the result is not run.
+        let calls = std::cell::Cell::new(0);
+        let probe = |on| {
+            calls.set(calls.get() + 1);
+            on
+        };
+        auto_reason(|| probe(true), || probe(true), 9., false, Some(15));
+        assert_eq!(calls.get(), 0, "low battery: nothing to look at");
+        auto_reason(|| probe(true), || probe(true), 9., true, None);
+        assert_eq!(calls.get(), 1, "a call is enough");
+        auto_reason(|| probe(false), || probe(false), 0., true, None);
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]
@@ -1012,7 +1056,6 @@ mod tests {
         }
         let v = freed_parse(&log);
         assert_eq!((v.len(), v[0], v[11]), (12, (3, 30), (14, 140)));
-        assert!(Clean::RecycleBin.asks() && !Clean::Temp.asks());
         Ok(())
     }
 
@@ -1169,7 +1212,18 @@ mod tests {
         assert_eq!(v[0].name, "chrome");
         sort_apps(&mut v, true);
         assert_eq!(v[0].name, "code", "the RTX costs the most");
-        assert_eq!(tree(&[(2, 1), (3, 2), (4, 9), (5, 1)], 1), vec![3, 5, 2, 1]);
+        let procs = [(2, 1), (3, 2), (4, 9), (5, 1)];
+        assert_eq!(tree(&procs, 1, |p| Some(u64::from(p))), vec![3, 5, 2, 1]);
+        // Windows reuses numbers: 2 is older than the 1 running now, so 1 never started it.
+        let started = |p| {
+            Some(match p {
+                2 | 3 => 5,
+                _ => 10,
+            })
+        };
+        assert_eq!(tree(&procs, 1, started), vec![5, 1]);
+        // A start time that can't be read proves nothing.
+        assert_eq!(tree(&procs, 1, |_| None), vec![1]);
     }
 
     #[test]
@@ -1219,4 +1273,25 @@ mod tests {
         assert_eq!(place([0, 0, 1920, 1040], LAYOUTS[1].1), [960, 0, 960, 1040]);
         assert_eq!(place([100, 0, 1100, 900], LAYOUTS[3].1), [767, 0, 333, 900]);
     }
+}
+
+#[test]
+fn one_day_is_not_days() {
+    assert_eq!(ago_text(DAY * 3 / 2, 0), "1 day ago");
+    assert_eq!(ago_text(DAY * 2, 0), "2 days ago");
+}
+#[test]
+fn a_note_is_deleted_whole_and_only_the_one_asked_about() {
+    let file = "2026-12-20 10:00  one\r\n  more of one\r\n2026-12-21 11:00  [ ] two\r\n";
+    assert_eq!(
+        note_delete(file, 0, "2026-12-20 10:00").as_deref(),
+        Some("2026-12-21 11:00  [ ] two\r\n")
+    );
+    assert_eq!(
+        note_delete(file, 2, "2026-12-21 11:00").as_deref(),
+        Some("2026-12-20 10:00  one\r\n  more of one\r\n")
+    );
+    // The file changed since the question: nothing is deleted.
+    assert_eq!(note_delete(file, 0, "2026-12-21 11:00"), None);
+    assert_eq!(note_delete(file, 1, "2026-12-20 10:00"), None);
 }

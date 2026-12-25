@@ -12,7 +12,9 @@ pub const W: u32 = 373;
 pub const PLAN_W: u32 = 448;
 const PAD: u32 = 12;
 const RADIUS: f32 = 15.;
-/// The countdown line (`fill_track` shortens it without a relayout).
+/// The header's texts are centred in this band (top, height).
+const HEAD: [u32; 2] = [7, 20];
+/// The countdown line (`Popup::countdown` shortens it on the compositor).
 pub const LINE: usize = 20;
 pub const TIME: usize = 21;
 pub fn countdown_label(ui: &Ui, t: Theme, held: bool, secs: u64) -> Result<glass_ui::Node> {
@@ -21,7 +23,8 @@ pub fn countdown_label(ui: &Ui, t: Theme, held: bool, secs: u64) -> Result<glass
     } else {
         format!("{secs}s")
     };
-    Ok(ui.label(&label, 11., 500, 42, true, t.muted)?)
+    // The size of the reading beside it, so both stand on one baseline.
+    Ok(ui.label(&label, KEY.0, 500, 42, true, t.muted)?)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -618,7 +621,7 @@ pub fn render(
     let mut c = Canvas::new(ui, t, hover, 100);
     let w = if card.tiles.is_some() { PLAN_W } else { W };
     let width = w - 2 * PAD;
-    let accent = kind(&card.overline, card.warn);
+    let accent = t.hue(kind(&card.overline, card.warn));
     let ink = t.ink(accent);
     let (cat, mut reading) = split(&card.overline, card.tiles.is_some());
 
@@ -626,27 +629,29 @@ pub fn render(
     c.rect(PAD, 14, 6, 6, accent, 3.)?;
     let start = PAD + 12;
     let right = w - 82;
+    let time = countdown_label(ui, t, hover.is_some(), secs)?;
+    let [hy, hh] = HEAD;
     c.put(
         TIME,
         w - 78,
-        10,
-        countdown_label(ui, t, hover.is_some(), secs)?,
+        hy + hh.saturating_sub(time.size().1) / 2,
+        time,
     );
     let mut y = 32;
     let metric = (cat == "Battery low").then(|| std::mem::take(&mut reading));
-    let cw = c.text_mid(start, 7, right - start, 20, &cat, KEY, t.text)?;
+    let cw = c.text_mid(start, hy, right - start, hh, &cat, KEY, t.text)?;
     c.text_right(
         right,
-        7,
+        hy,
         right.saturating_sub(start + cw + 9),
-        20,
+        hh,
         &reading,
         KEY,
         ink,
     )?;
     let id = c.key();
     c.hover_rect(id, [w - 32, 4, 26, 26], 0, t.card_hover, 13.)?;
-    c.glyph([w - 32, 4, 26, 26], '\u{e711}', 10., t.muted)?;
+    c.glyph([w - 32, 4, 26, 26], '\u{e711}', 10., t.text)?;
     c.hit(
         id,
         [w - 32, 4, 26, 26],
@@ -750,6 +755,8 @@ pub fn render(
     } else {
         for ch in &card.choices {
             let r = Row {
+                remove: None,
+                tries: None,
                 glyph: ch.glyph,
                 title: ch.title.clone(),
                 desc: ch.desc.clone(),
@@ -848,6 +855,7 @@ fn plan_tiles(
         let x = PAD + i as u32 * (tw + 8);
         let ty = y + 22;
         let (tint, g) = plan_look(*p);
+        let tint = t.hue(tint);
         let on = current == Some(*p);
         let (off, over) = if on {
             let f = alpha(tint, if t.light { 0x30 } else { 0x40 });
@@ -863,7 +871,9 @@ fn plan_tiles(
         if on {
             c.rect_keyed(rim, [x, ty, tw, 136], 0, 18., Some(alpha(tint, 0x60)))?;
         }
-        c.disc(x + 12, ty + 14, 36, tint, Some(g), 15., 0xff1a1a20)?;
+        // Plain, the disc is the ink: its glyph takes the ink's own contrast.
+        let glyph = glass_sys::tint::hue(0xff1a1a20, t.on_ink);
+        c.disc(x + 12, ty + 14, 36, tint, Some(g), 15., glyph)?;
         c.text(x + 12, ty + 58, tw - 20, tile_title(*p), MENU_BOLD, t.text)?;
         let est = m.estimate(*mode).unwrap_or_else(|| "—".into());
         c.text(x + 12, ty + 78, tw - 20, &est, ROW_TITLE, t.text)?;
@@ -1141,6 +1151,23 @@ pub fn restart_reminder(days: u64, update: bool) -> Card {
     )
     .timed(30_000, "restart")
 }
+/// The same line every other "restart?" question carries: what it would cut off (`running`,
+/// `glass_sys::cut_off::shared`; empty: no line).
+pub fn with_running(mut c: Card, running: &str) -> Card {
+    if !running.is_empty() {
+        c.body = Some(format!("Also running: {running}"));
+    }
+    c
+}
+#[test]
+fn a_restart_card_says_what_it_would_cut_off() {
+    let card = with_running(restarting(), "2 downloads · call");
+    assert_eq!(
+        card.body.as_deref(),
+        Some("Also running: 2 downloads · call")
+    );
+    assert_eq!(with_running(restart_reminder(5, true), "").body, None);
+}
 /// When its line runs out, the laptop restarts (ui::app runs it).
 pub fn restarting() -> Card {
     let cancel = choice(
@@ -1257,6 +1284,13 @@ pub fn shaders_done(freed: u64) -> Card {
     )
     .timed(30_000, "shaders")
 }
+pub fn note_spared() -> Card {
+    Card::info(
+        "QUICK NOTE",
+        "Saved to a second file",
+        vec![ok("Quick Notes (unsaved).txt, beside your notes")],
+    )
+}
 pub fn no_clips() -> Card {
     Card::info(
         "GAME CLIPS",
@@ -1360,7 +1394,9 @@ pub fn search_copy() -> Card {
     Card::info(
         "SEARCH",
         "Copy it first",
-        vec![ok("In a terminal: copy the text, then press Ctrl+Alt+S")],
+        vec![ok(
+            "In a terminal, or with a picture or files copied: copy the text, then press Ctrl+Alt+S",
+        )],
     )
 }
 pub fn search_none() -> Card {
@@ -1515,14 +1551,20 @@ pub fn fans_max_ask() -> Card {
     ];
     Card::info("FANS", "Run the fans at full speed?", ch).timed(30_000, "fans")
 }
-pub fn fans_done(ok_: bool) -> Card {
-    let (t, l) = if ok_ {
-        (
+#[test]
+fn restoring_the_fan_curves_says_so() {
+    assert_eq!(fans_done(true, false).title, "Fan curves restored");
+    assert_eq!(fans_done(true, true).title, "Fans at full speed");
+    assert_eq!(fans_done(false, false).title, "Fans unchanged");
+}
+pub fn fans_done(ok_: bool, max: bool) -> Card {
+    let (t, l) = match (ok_, max) {
+        (true, true) => (
             "Fans at full speed",
             "Change mode or pick G-Helper's curves to stop",
-        )
-    } else {
-        ("Fans unchanged", "This model refused the fan curve")
+        ),
+        (true, false) => ("Fan curves restored", "This mode's own curves are back"),
+        _ => ("Fans unchanged", "This model refused the fan curve"),
     };
     Card::info("FANS", t, vec![ok(l)]).timed(20_000, "fans")
 }

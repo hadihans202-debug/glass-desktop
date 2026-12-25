@@ -1,4 +1,5 @@
 mod cards;
+mod flip;
 mod player;
 mod pop;
 mod scene;
@@ -55,6 +56,8 @@ pub struct Data {
     pub(super) all_piles: Vec<(&'static str, usize)>,
     pub(super) scrub: Option<(usize, usize)>,
     pub sample: bool,
+    /// The paused cover may shrink and dim (motion is on).
+    pub(super) breathe: bool,
     pub(super) demo_time: i64,
     pub(super) history: VecDeque<[Option<u32>; 2]>,
     /// The day picked in the Calendar week (0 = Monday); None: today.
@@ -147,12 +150,14 @@ impl Data {
         self.picked
             .map_or(0, |p| p as i32 - self.today_column() as i32)
     }
-    /// Today: what is still to come. Another day: what is on it.
+    /// Today: what is still to come. Another day: what is on it. Whole days (birthdays, holidays)
+    /// come after that day's meetings.
     fn day_events<'a>(&self, a: &'a cue::Agenda) -> Vec<&'a glass_sys::agenda::Event> {
         let now = feed::now();
         let k = self.offset();
         let today = reminders::days(&reminders::Local::now());
-        a.items
+        let mut events: Vec<_> = a
+            .items
             .iter()
             .filter(|e| !e.reminder)
             .filter(|e| match k {
@@ -164,7 +169,14 @@ impl Data {
                         })
                 }
             })
-            .collect()
+            .collect();
+        events.sort_by_cached_key(|e| {
+            (
+                widget_data::local_date(e.start.max(now)),
+                glass_sys::gcal_api::all_day(e),
+            )
+        });
+        events
     }
     pub(super) fn event<'a>(&self, a: &'a cue::Agenda) -> Option<&'a glass_sys::agenda::Event> {
         let events = self.day_events(a);
@@ -193,11 +205,6 @@ impl Data {
         let s = &self.snapshot;
         let t = preview::time();
         let at = feed::now();
-        let events = |reminder| {
-            a.items
-                .iter()
-                .filter(move |v| v.reminder == reminder && (v.reminder || v.end > at))
-        };
         match k {
             0 => {
                 let day = if self.sample {
@@ -242,7 +249,14 @@ impl Data {
                 .files()
                 .map(|r| format!("{}\t{}", r.name, since(r.at)))
                 .collect(),
-            8 => events(true).take(8).map(|e| e.title.clone()).collect(),
+            8 => (a.items.iter())
+                .filter(|v| v.reminder)
+                .take(8)
+                .map(|e| {
+                    let late = e.start > 0 && e.start <= at;
+                    format!("{}{}", if late { "!" } else { "" }, e.title)
+                })
+                .collect(),
             10 => vec![
                 if self.sample {
                     "10:24".into()
@@ -257,7 +271,7 @@ impl Data {
                 },
             ],
             11 => s.music.clone(),
-            _ => events(false).next().map_or(vec![], |e| {
+            _ => a.meeting(at).map_or(vec![], |e| {
                 let min = (e.start - at).max(0) as u64;
                 vec![
                     if min == 0 {
@@ -275,6 +289,46 @@ impl Data {
             }),
         }
     }
+}
+/// What a click on a whole tile opens.
+#[derive(Debug, PartialEq)]
+enum TileClick {
+    TaskManager,
+    Calendar,
+}
+fn tile_click(kind: usize, events_today: usize) -> Option<TileClick> {
+    match kind {
+        4 => Some(TileClick::TaskManager),
+        0 if events_today < 2 => Some(TileClick::Calendar),
+        _ => None,
+    }
+}
+#[test]
+fn system_and_calendar_tiles_open_something() {
+    assert_eq!(tile_click(4, 0), Some(TileClick::TaskManager));
+    assert_eq!(tile_click(0, 0), Some(TileClick::Calendar));
+    assert_eq!(tile_click(0, 1), Some(TileClick::Calendar));
+    assert_eq!(tile_click(0, 2), None, "the click steps through the day");
+    assert_eq!(tile_click(2, 0), None);
+}
+#[test]
+fn a_board_behind_a_dark_screen_rests() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut b = Board::new(false, &Options::default())?;
+    b.tick(&ui, &Options::default(), &cue::Agenda::default(), false)?;
+    b.protection.dim = true;
+    b.protection.check = Instant::now();
+    b.visibility_check = Instant::now();
+    assert!(b.wait() < Duration::from_secs(1));
+    b.rest(true);
+    assert_eq!(b.wait(), Duration::from_secs(60));
+    assert!(b.dirty, "redrawn with the loops off");
+    b.dirty = false;
+    b.rest(true);
+    assert!(!b.dirty);
+    b.rest(false);
+    assert!(b.dirty && b.wait() < Duration::from_secs(1));
+    Ok(())
 }
 /// "Just now", "5 min ago", "3 h ago", "Yesterday", "4 d ago" for Unix seconds.
 fn since(at: i64) -> String {
@@ -357,7 +411,10 @@ pub(super) fn album(d: &Data, ui: &Ui, side: u32) -> Result<Node> {
             },
         )?);
     }
-    let tint = d.snapshot.tint.unwrap_or(COLORS[11]);
+    let tint = d
+        .snapshot
+        .tint
+        .unwrap_or_else(|| glass_sys::tint::hue(COLORS[11], 0xff6c7079));
     Ok(
         rect(side, side, 0xff000000 | tint, 10.)?.with_children(vec![(
             side / 2 - 12,
@@ -365,6 +422,13 @@ pub(super) fn album(d: &Data, ui: &Ui, side: u32) -> Result<Node> {
             ui.symbol(ICONS[11], 24., 0xffffffff)?.keyed(860),
         )])?,
     )
+}
+/// A widget's own colour over its glass: it tells the widgets apart, so it thins to 35% on
+/// clear glass, not away.
+pub(super) fn backdrop(k: usize) -> u32 {
+    let own = cards::backdrop(k);
+    let a = (thin(own) >> 24).max((own >> 24).min(0x59));
+    (own & 0xffffff) | a << 24
 }
 fn opacity(c: u32, v: f32) -> u32 {
     let a = (v.clamp(0., 1.) * 255.) as u32;
@@ -445,7 +509,79 @@ fn center(
     p.push((x + (w - n.size().0) / 2, y, n.keyed(id)));
     Ok(())
 }
+/// The button of a widget with nothing to show.
+const FIX: usize = 44;
+/// This widget has nothing to show.
+fn blank(k: usize, rows: &[String], d: &Data) -> bool {
+    rows.is_empty() && k != 8 && !(k == 6 && (d.sample || d.snapshot.photo.is_some()))
+}
+/// An empty Files widget opens the folder it shows.
+fn empty_pile(d: &Data) -> widget_data::WidgetLink {
+    if d.desktop_only || d.stack.is_some_and(|s| s != "Downloads") {
+        widget_data::WidgetLink::Desktop
+    } else {
+        widget_data::WidgetLink::Downloads
+    }
+}
+/// What helps when a widget is empty, if anything does.
+fn fix(k: usize, d: &Data) -> Option<&'static str> {
+    Some(match k {
+        1 => "Choose a city",
+        3 => "Battery settings",
+        6 => "Choose a photo",
+        7 if matches!(empty_pile(d), widget_data::WidgetLink::Desktop) => "Open Desktop",
+        7 => "Open Downloads",
+        9 => "Open Calendar",
+        _ => return None,
+    })
+}
+/// A tile's click targets, besides the player's (those change with the song).
+fn targets(k: usize, edit: bool, piled: bool, blank: bool) -> Vec<usize> {
+    let mut keys = vec![1, 4, 40];
+    if edit {
+        return keys;
+    }
+    match k {
+        0 => keys.extend(300..307),
+        1 => keys.extend(240..244),
+        5 => keys.extend(410..412),
+        7 => keys.extend(430..450 + usize::from(piled)),
+        8 => keys.extend((400..408).chain([420])),
+        _ => {}
+    }
+    if blank {
+        keys.push(FIX);
+    }
+    keys
+}
+/// Nothing to show: a picture over one kind line, `drop` below the top of the smallest tile's.
+fn nothing(ui: &Ui, p: &mut Parts, k: usize, line: &str, w: u32, drop: u32) -> Result<()> {
+    let glyph = if k == 8 { '\u{e73e}' } else { ICONS[k] };
+    let icon = ui.symbol(glyph, 28., glass_sys::tint::hue(COLORS[k], MUTED))?;
+    p.push((
+        w.saturating_sub(icon.size().0) / 2,
+        42 + drop,
+        icon.keyed(45),
+    ));
+    center(ui, p, 14, 84 + drop, w - 28, line, 13., MUTED, 5)
+}
 pub fn tile(
+    ui: &Ui,
+    t: Tile,
+    d: &Data,
+    a: &cue::Agenda,
+    edit: bool,
+    interactive: bool,
+) -> Result<Node> {
+    // A widget brings its own colour and ink: the glass under it goes with those (the pale
+    // Calendar light, all others dark), or white words would lie on light glass.
+    let was = worn();
+    wear(if t.kind == 0 { Tone::Light } else { Tone::Dark });
+    let made = tile_parts(ui, t, d, a, edit, interactive);
+    wear(was);
+    made
+}
+fn tile_parts(
     ui: &Ui,
     t: Tile,
     d: &Data,
@@ -455,8 +591,10 @@ pub fn tile(
 ) -> Result<Node> {
     let [w, h] = t.extent().map(|i| i as u32);
     let k = t.kind;
-    let mut parts = vec![(0, 0, rect(w, h, cards::backdrop(k), 22.)?.keyed(2))];
-    if !matches!(k, 1 | 6) {
+    let mut parts = vec![(0, 0, rect(w, h, backdrop(k), 22.)?.keyed(2))];
+    // Plain cards: only an album keeps its own tint with "Colourful icons" off.
+    let tinted = glass_sys::tint::colourful() || k == 11 && d.snapshot.tint.is_some();
+    if !matches!(k, 1 | 6) && tinted {
         let tint = if k == 11 {
             d.snapshot.tint.unwrap_or(0xff807ac9)
         } else {
@@ -479,17 +617,28 @@ pub fn tile(
     } else {
         d.rows(k, a)
     };
-    if rows.is_empty() && k != 8 && !(k == 6 && (d.sample || d.snapshot.photo.is_some())) {
+    if blank(k, &rows, d) {
         let hint = match k {
-            1 => "Choose a city",
-            6 => "Choose a local photo",
+            1 => "No city yet",
+            3 => "No devices yet",
+            6 => "No photo yet",
             7 => "No recent files",
             9 => "No upcoming meetings",
             11 => "Nothing playing",
             _ => "No data available",
         };
         label(ui, &mut parts, 16, 16, NAMES[k], 15., w - 52, WHITE, 3)?;
-        label(ui, &mut parts, 16, h / 2 - 10, hint, 14., w - 28, MUTED, 5)?;
+        let button = fix(k, d).filter(|_| interactive && !edit);
+        // Without its button the picture and its line sit in the middle.
+        let drop = (h - 156) / 2 + if button.is_some() { 0 } else { 10 };
+        // The weather's status plate takes their place.
+        if k != 1 || d.weather_status.is_none() {
+            nothing(ui, &mut parts, k, hint, w, drop)?;
+        }
+        if let Some(name) = button {
+            let pill = chip(ui, name, 132, FIX, false)?.accessible(name, glass_ui::Role::Button);
+            parts.push(((w - 132) / 2, 112 + drop, pill));
+        }
     } else {
         cards::draw(ui, &mut parts, t, d, &rows, a)?;
     }
@@ -584,13 +733,16 @@ fn saved_grid() {
 }
 /// A tile being dragged: the window follows the screen pointer, the layout is decided on release.
 /// The agenda's meetings with these reminders (the store's rows), soonest first.
-fn merge(a: &mut cue::Agenda, reminders: Vec<glass_sys::agenda::Event>) {
+/// True when the list changed.
+fn merge(a: &mut cue::Agenda, reminders: Vec<glass_sys::agenda::Event>) -> bool {
     let mut all: Vec<_> = a.items.iter().filter(|e| !e.reminder).cloned().collect();
     all.extend(reminders);
     all.sort_by_key(|e| e.start);
-    if all != a.items {
+    let changed = all != a.items;
+    if changed {
         a.update(all);
     }
+    changed
 }
 // V1 drifted every ten minutes. Move the whole board one physical pixel at
 // a time so the gutters, saved DIP coordinates and drag grid stay identical.
@@ -629,6 +781,11 @@ impl Protection {
         }
     }
 
+    /// Whether the input time is read on this pass.
+    fn due(&self, now: Instant) -> bool {
+        // Dimmed, every wake looks: the mouse wakes it at once (battery 10).
+        self.dim || now >= self.check
+    }
     fn update(&mut self, now: Instant, input: Option<u32>) {
         if input.is_none() || self.input != input {
             self.input = input;
@@ -636,8 +793,9 @@ impl Protection {
         }
         self.dim = now.duration_since(self.last_active) >= Duration::from_secs(180);
         self.check = now
+            // shortcut: raw input tells the mouse only; typing shows within a second.
             + if self.dim {
-                Duration::from_millis(250)
+                Duration::from_secs(1)
             } else {
                 Duration::from_secs(3)
             };
@@ -651,6 +809,12 @@ fn oled_drift_preserves_owner_grid_and_idle_restores_on_input() {
     state.update(start, Some(10));
     state.update(start + Duration::from_secs(180), Some(10));
     assert!(state.dim);
+    // Dimmed: the mouse wakes it (raw input), so only typing needs the slow look.
+    assert!(
+        state.due(start + Duration::from_millis(180_001)),
+        "any wake looks"
+    );
+    assert_eq!(state.check, start + Duration::from_secs(181));
     state.update(start + Duration::from_secs(181), Some(11));
     assert!(!state.dim);
     state.update(start + Duration::from_secs(500), None);
@@ -709,14 +873,20 @@ pub struct Board<'a> {
     media: Option<widget_data::Feed>,
     playing: Option<bool>,
     suspended: bool,
+    resting: bool,
+    /// A press outside closes a widget's menu: the Dock and other widgets take no focus.
+    clicks: glass_sys::click_away::Watcher,
     covered: bool,
     gallery: bool,
     pub pending: Option<Snapshot>,
     cached: Vec<Vec<String>>,
     dimmed: bool,
     protection: Protection,
+    /// Armed only while dimmed and on screen.
+    pointer: glass_sys::raw_input::PointerWake,
     redraw: [bool; NAMES.len()],
     last_minute: i64,
+    day: i64,
     picker: Option<std::sync::mpsc::Receiver<Option<String>>>,
     drag: Option<Drag>,
     // Created only during a drag. Kept in the desktop band and excluded from capture.
@@ -728,6 +898,8 @@ pub struct Board<'a> {
     pop: Option<pop::Popup<'a>>,
     /// A popup asked for by an event; opened by the next `tick`, which has the `Ui`.
     want: Option<(pop::Pop, [i32; 2])>,
+    /// Widgets that lie on their back or are turning (`flip`).
+    flips: Vec<flip::Flip>,
     city_lookup: Option<(usize, std::sync::mpsc::Receiver<Option<widget_data::City>>)>,
     draft: String,
     adds: Vec<(String, i64)>,
@@ -742,6 +914,161 @@ pub struct Board<'a> {
     settle_stack: bool,
     /// The last render's motion, for hover fades between renders.
     motion: Option<Motion>,
+    /// Each weather tile's last burst of moving clouds and rain, by window.
+    bursts: std::collections::HashMap<isize, Option<scene::Burst>>,
+    /// The widgets have been on screen once: they never stagger in again.
+    appeared: bool,
+    /// The wallpaper lies in their rims: for which look (`preferences_epoch`), and the rest
+    /// after a drop before the moved one takes its new part.
+    rimmed: Option<u64>,
+    rim_at: Option<Instant>,
+    /// Plugged in: only then does the clock's second hand go round.
+    mains: bool,
+    /// The power just changed: the hand glides to its rest or back to the time.
+    hand_moves: bool,
+    glide: Option<glass_ui::Done>,
+}
+/// Whether the second hand goes round: on mains, or with the rest-on-battery switch off.
+fn goes_round(mains: bool, o: &Options) -> bool {
+    mains || o.get("clock_rests_on_battery") == "0"
+}
+#[test]
+fn the_rest_on_battery_is_on_until_switched_off() {
+    let mut o = Options::default();
+    assert!(goes_round(true, &o) && !goes_round(false, &o));
+    o.values.insert("clock_rests_on_battery".into(), "0".into());
+    assert!(goes_round(false, &o));
+}
+/// The clock's second hand. On battery it rests at 12 (the owner's pick) and the minute hand
+/// still moves on the minute. `glide`: the power changed just now, so it goes there clockwise.
+fn second_hand(
+    host: &mut Host,
+    mains: bool,
+    glide: bool,
+    motion: Motion,
+) -> Result<Option<glass_ui::Done>> {
+    const GLIDE: f32 = 600.;
+    let moving = motion.live && !motion.fade && !motion.instant;
+    let t = preview::time();
+    let at = |later: f32| {
+        std::f32::consts::TAU * (f32::from(t.wSecond) + f32::from(t.wMilliseconds) / 1000. + later)
+            / 60.
+    };
+    if glide && !motion.fade && !motion.instant {
+        // Set where it is drawn first: a running loop has no such value of its own.
+        host.widget_turn(21, if mains { 0. } else { at(0.) }, 0.)?;
+        let to = if mains {
+            at(GLIDE / 1000. / motion.speed.max(0.1))
+        } else {
+            std::f32::consts::TAU
+        };
+        let done =
+            host.batched(|h| h.ease(21, "RotationAngle", to, GLIDE, glass_ui::Curve::Out, motion))?;
+        return Ok(Some(done));
+    }
+    let angle = if mains { at(0.) } else { 0. };
+    host.widget_turn(21, angle, if moving && mains { 60. } else { 0. })?;
+    Ok(None)
+}
+#[test]
+fn the_second_hand_rests_on_battery() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let (n, _) = controls(&ui, 10, &cue::Agenda::default(), &Data::fixture())?;
+    let mut host = ui.host(Kind::Bar, &n, 100, false)?;
+    let motion = Motion {
+        live: true,
+        fade: false,
+        instant: false,
+        ..Options::default().motion("widgets")
+    };
+    let runs = |h: &Host| {
+        h.layer(21)
+            .is_ok_and(|v| v.TryGetAnimationController(&"RotationAngle".into()).is_ok())
+    };
+    assert!(second_hand(&mut host, true, false, motion)?.is_none() && runs(&host));
+    assert!(second_hand(&mut host, false, false, motion)?.is_none());
+    assert!(!runs(&host), "nothing turns on battery");
+    assert_eq!(host.layer(21)?.RotationAngle()?, 0.);
+    // The power changes while it is seen: it glides, once, both ways.
+    for mains in [true, false] {
+        let done = second_hand(&mut host, mains, true, motion)?.expect("a glide");
+        assert!(runs(&host));
+        let end = Instant::now() + Duration::from_secs(3);
+        while !done.finished() && Instant::now() < end {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(5))?;
+        }
+        assert!(done.finished());
+        second_hand(&mut host, mains, false, motion)?;
+        assert_eq!(runs(&host), mains);
+    }
+    // Reduce motion: no glide.
+    let calm = Motion {
+        fade: true,
+        ..motion
+    };
+    assert!(second_hand(&mut host, false, true, calm)?.is_none() && !runs(&host));
+    Ok(())
+}
+#[test]
+fn a_power_change_redraws_only_the_clock() -> Result<()> {
+    let mut board = Board::new(false, &Options::default())?;
+    assert!(board.mains);
+    board.redraw.fill(false);
+    board.powered(None);
+    board.powered(Some(true));
+    assert!(!board.hand_moves && !board.redraw.contains(&true));
+    board.powered(Some(false));
+    assert!(!board.mains && board.hand_moves && board.redraw[10]);
+    assert_eq!(board.redraw.iter().filter(|r| **r).count(), 1);
+    Ok(())
+}
+/// ms before a new widget window rises in, or None to just put it there. V1: at first
+/// creation one after another, 80 ms apart; one added later rises alone; a rebuild of the
+/// whole board (display change, Explorer restart) does not replay it.
+fn entrance(appeared: bool, rebuild: bool, index: usize) -> Option<f32> {
+    match (appeared, rebuild) {
+        (false, _) => Some(index as f32 * 80.),
+        (true, false) => Some(0.),
+        (true, true) => None,
+    }
+}
+/// A new widget window's entrance; on a dimmed board it ends up dimmed like the others.
+fn first_show(host: &mut Host, dim: bool, delay: Option<f32>, motion: Motion) -> Result<()> {
+    if dim {
+        if delay.is_some() {
+            host.arrive(1, [0., 18.], motion)?;
+        }
+        // Last: `arrive` leaves the layer fully opaque.
+        host.widget_fade(1, 0.62, 0)?;
+    } else if let Some(delay) = delay {
+        let rise = glass_ui::Appear {
+            ms: 260.,
+            delay,
+            offset: [0., 18.],
+            scale: 1.,
+            curve: glass_ui::Curve::Enter,
+        };
+        host.transition(1, rise, false, motion)?;
+    }
+    Ok(())
+}
+#[test]
+fn a_new_widget_on_a_dimmed_board_stays_dimmed() -> Result<()> {
+    let ui = Ui::new()?;
+    let (n, _) = controls(&ui, 0, &cue::Agenda::default(), &Data::fixture())?;
+    let mut host = ui.host(Kind::Bar, &n, 0, false)?;
+    let motion = Options::default().motion("widgets_in");
+    first_show(&mut host, true, Some(0.), motion)?;
+    assert_eq!(host.layer(1)?.Opacity()?, 0.62);
+    Ok(())
+}
+#[test]
+fn widgets_stagger_only_when_first_created() {
+    assert_eq!(entrance(false, false, 0), Some(0.));
+    assert_eq!(entrance(false, false, 3), Some(240.));
+    assert_eq!(entrance(true, false, 3), Some(0.));
+    assert_eq!(entrance(true, true, 3), None);
 }
 impl<'a> Board<'a> {
     pub fn new(live: bool, o: &Options) -> Result<Self> {
@@ -807,6 +1134,13 @@ impl<'a> Board<'a> {
             hovered: None,
             file_lift: None,
             motion: None,
+            bursts: Default::default(),
+            rimmed: None,
+            rim_at: None,
+            mains: true,
+            hand_moves: false,
+            glide: None,
+            appeared: false,
             saved: tiles,
             tiles: vec![],
             indices: vec![],
@@ -824,14 +1158,18 @@ impl<'a> Board<'a> {
             media: None,
             playing: None,
             suspended: false,
+            resting: false,
+            clicks: glass_sys::click_away::Watcher::new(preview::wake()),
             covered: false,
             gallery: false,
             pending: None,
             cached: Default::default(),
             dimmed: false,
             protection: Protection::new(Instant::now()),
+            pointer: glass_sys::raw_input::PointerWake::new(preview::wake()),
             redraw: [false; NAMES.len()],
             last_minute: 0,
+            day: 0,
             picker: None,
             drag: None,
             placement: None,
@@ -840,6 +1178,7 @@ impl<'a> Board<'a> {
             store: live.then(glass_core::settings_dir).flatten(),
             pop: None,
             want: None,
+            flips: vec![],
             city_lookup: None,
             draft: String::new(),
             adds: vec![],
@@ -883,6 +1222,14 @@ impl<'a> Board<'a> {
             self.tiles = arranged;
             self.dirty = true;
             self.subscribe()
+        }
+    }
+    /// The screen is off or the session locked (battery 1): no wakes and no loops until it
+    /// is back. Data and art stay; the redraw on return starts the loops again.
+    pub fn rest(&mut self, off: bool) {
+        if self.resting != off {
+            self.resting = off;
+            self.dirty = true;
         }
     }
     pub fn gallery(&mut self, open: bool) {
@@ -943,11 +1290,23 @@ impl<'a> Board<'a> {
             self.feed = Some(widget_data::start_selected(preview::wake(), &keys));
         }
     }
+    /// Windows' word on the power line (None: it does not know, taken as plugged in).
+    fn powered(&mut self, ac: Option<bool>) {
+        let mains = ac != Some(false);
+        if self.mains != mains {
+            self.mains = mains;
+            self.hand_moves = true;
+            self.redraw[10] = true;
+        }
+    }
     pub fn wait(&self) -> Duration {
         // Losing the last fullscreen/capture event must not leave the board
         // asleep until the next minute. Hidden hosts receive no input events.
         if self.suspended {
             return Duration::from_secs(1);
+        }
+        if self.resting && self.saving.is_none() && self.ticking.is_empty() {
+            return Duration::from_secs(60);
         }
         let base = if self.saving.is_some() {
             Duration::from_millis(50)
@@ -965,6 +1324,9 @@ impl<'a> Board<'a> {
             .filter(|_| self.saving.is_none())
             .map(|t| t.1)
             .chain(self.restack)
+            .chain(self.flip_left())
+            .chain(self.glide.as_ref().map(|g| Instant::now() + g.left()))
+            .chain(self.rim_at.filter(|_| self.drag.is_none()))
             .chain((self.protection.dim && self.drag.is_none()).then_some(self.protection.check))
             .chain((!self.hosts.is_empty() && self.drag.is_none()).then_some(self.visibility_check))
             .min()
@@ -1012,6 +1374,7 @@ impl<'a> Board<'a> {
     }
     fn resume(&mut self) {
         if std::mem::take(&mut self.suspended) {
+            self.rimmed = None;
             // tick checks the display before re-anchoring hidden HWNDs. Keep
             // cached trees for unaffected tiles; only the player lost its feed.
             self.restack = None;
@@ -1019,6 +1382,8 @@ impl<'a> Board<'a> {
             if self.tiles.iter().any(|t| t.kind == 11) {
                 self.redraw[11] = true;
             }
+            // The clouds move again.
+            self.redraw[1] |= self.tiles.iter().any(|t| t.kind == 1);
         }
     }
     fn drag_cell(&self, drag: &Drag) -> Tile {
@@ -1028,7 +1393,39 @@ impl<'a> Board<'a> {
         t.y += drag.delta[1] * 100 / self.area.percent;
         self.area.snapped(t)
     }
+    /// A widget lies on the desktop itself: its rim bends the wallpaper there. The one in the
+    /// hand has none, a picture of where it was would travel along.
+    fn rims(&mut self) -> Result<()> {
+        if self.data.sample || cfg!(test) {
+            return Ok(());
+        }
+        if let Some(drag) = &self.drag {
+            self.rim_at = Some(Instant::now() + Duration::from_millis(300));
+            if self.rimmed.take().is_some()
+                && let Some(s) = self.hosts.get(drag.index)
+            {
+                s.host.backing(false)?;
+            }
+            return Ok(());
+        }
+        if self.rim_at.is_some_and(|at| Instant::now() < at) {
+            return Ok(());
+        }
+        self.rim_at = None;
+        let look = Some(glass_ui::preferences_epoch());
+        if self.rimmed != look {
+            let mut ready = true;
+            for s in &self.hosts {
+                ready &= s.host.backing(true)?;
+            }
+            // Still being read: the next wake asks again (one comes).
+            self.rimmed = look.filter(|_| ready);
+        }
+        Ok(())
+    }
     pub(super) fn drag_preview(&mut self, ui: &'a Ui) {
+        // Only looks: a failure keeps the plain rim.
+        let _ = self.rims();
         if let Some(motion) = self.motion
             && self.preview_drop(ui, motion).is_err()
         {
@@ -1081,6 +1478,12 @@ impl<'a> Board<'a> {
         self.placement = Some((host, next));
         Ok(())
     }
+    /// A day picked in the Calendar lasts until the date changes.
+    fn new_day(&mut self, today: i64) {
+        if std::mem::replace(&mut self.day, today) != today {
+            self.data.picked = None;
+        }
+    }
     pub fn tick(&mut self, ui: &'a Ui, o: &Options, a: &cue::Agenda, hidden: bool) -> Result<()> {
         if let Some(result) = self.picker.as_ref().map(|r| r.try_recv())
             && !matches!(result, Err(std::sync::mpsc::TryRecvError::Empty))
@@ -1097,16 +1500,20 @@ impl<'a> Board<'a> {
             self.drag = None;
             self.placement = None;
             self.hovered = None;
+            self.front_now();
             self.hosts.clear();
             self.dirty = true;
         }
         if hidden {
+            // Never waiting for input while a game or full screen holds the display.
+            self.pointer.disarm();
             self.settle_stack = false;
             self.restack = None;
             if self.suspended {
                 return Ok(());
             }
             self.suspended = true;
+            self.front_now();
             if let Some(hovered) = self.hovered.take().and_then(|i| self.tiles.get(i)) {
                 self.redraw[hovered.kind] = true;
             }
@@ -1123,12 +1530,18 @@ impl<'a> Board<'a> {
             self.data.player.suspend();
             self.playing = None;
             self.data.prior_cover = None;
+            self.bursts.clear();
             self.keep_draft();
             self.want = None;
+            self.clicks.watch(None);
             return Ok(());
         }
         self.resume();
+        if self.edit {
+            self.front_now();
+        }
         if self.drag.is_some() {
+            self.rims()?;
             // The outline is optional. A failed allocation must not tear down the board.
             if self.preview_drop(ui, o.motion("widgets")).is_err() {
                 self.placement = None;
@@ -1145,11 +1558,16 @@ impl<'a> Board<'a> {
             && !self.tiles.is_empty()
             && !matches!(o.get("oled_protection"), "0" | "false" | "off");
         let old_dim = self.protection.dim;
-        if !enabled || self.edit || self.pop.is_some() {
+        if !enabled || self.edit || self.pop.is_some() && !self.keys_held() {
             self.protection.update(now, None);
-        } else if now >= self.protection.check {
+        } else if self.protection.due(now) {
             self.protection
                 .update(now, glass_ui::diagnostics::last_input().ok());
+        }
+        if self.protection.dim && self.drag.is_none() {
+            self.pointer.arm();
+        } else {
+            self.pointer.disarm();
         }
         let shift = if enabled && motion.live && !motion.instant && !motion.fade {
             drift(now.duration_since(self.protection.started))
@@ -1163,6 +1581,7 @@ impl<'a> Board<'a> {
         }
         self.protection.shift = shift;
         if area != self.area {
+            self.front_now();
             self.reflow(area);
             self.keep_draft();
             self.want = None;
@@ -1170,6 +1589,7 @@ impl<'a> Board<'a> {
             self.hosts.clear();
             self.dirty = true
         } else if moved {
+            self.rimmed = None;
             self.snap();
         }
         if old_dim != self.protection.dim {
@@ -1217,6 +1637,7 @@ impl<'a> Board<'a> {
             let (w, h) = match kind {
                 pop::Pop::City { .. } | pop::Pop::Reminder { .. } => (pop::FIELD_W, pop::FIELD_H),
                 pop::Pop::File { .. } => (pop::MENU_W, pop::height(pop::MENU_ROWS.len())),
+                pop::Pop::Keys => (1, 1),
                 pop::Pop::Widget { kind, extra, .. } => (
                     pop::MENU_W,
                     pop::height(pop::EDIT.len() + pop::links(kind).len() + extra.len()),
@@ -1235,8 +1656,15 @@ impl<'a> Board<'a> {
             );
             self.pop = pop::Popup::open(ui, kind, [x, y], motion).ok();
         }
+        let sample = self.data.sample;
+        self.clicks.watch(
+            (self.pop.as_ref())
+                .filter(|p| !sample && !matches!(p.kind, pop::Pop::Keys))
+                .map(|p| p.surface.host.hwnd().0 as isize),
+        );
+        let outside = self.clicks.pressed();
         if let Some(p) = &mut self.pop {
-            if p.focus.lost() {
+            if p.focus.lost() || outside {
                 self.keep_draft();
             } else if p.stale {
                 p.refresh(ui, motion)?;
@@ -1291,9 +1719,21 @@ impl<'a> Board<'a> {
         let mut refresh = self.last_minute != minute;
         let mut photo_changed = false;
         let mut sky_changed = refresh;
+        // (Windows wakes this thread when the plug goes in or out.)
+        if !self.data.sample && self.tiles.iter().any(|t| t.kind == 10) {
+            self.powered(glass_sys::status::power().ok().and_then(|p| p.ac));
+        }
+        if self.glide.as_ref().is_some_and(glass_ui::Done::finished) {
+            self.glide = None;
+            self.redraw[10] = true;
+        }
         refresh |= self.redraw.contains(&true);
+        refresh |= self.flips_due();
         let mut history_changed = false;
         self.last_minute = minute;
+        if refresh {
+            self.new_day(feed::today());
+        }
         if let Some(data) = self
             .pending
             .take()
@@ -1403,14 +1843,19 @@ impl<'a> Board<'a> {
             }
         }
         let player_only = !refresh && !self.dirty && self.hosts.len() == self.tiles.len();
-        if music.is_some() && !covered {
+        if music.is_some() && !covered && !self.resting {
             refresh |= self.data.player.tick();
         }
         self.hosts.truncate(self.tiles.len());
         if !refresh && !self.dirty && self.hosts.len() == self.tiles.len() {
-            return Ok(());
+            return self.rims();
         }
+        if self.dirty || self.hosts.len() != self.tiles.len() {
+            self.rimmed = None;
+        }
+        self.data.breathe = motion.live && !motion.fade && !motion.instant;
         self.motion = Some(motion);
+        let rebuild = self.hosts.is_empty();
         for (i, t) in self.tiles.iter().copied().enumerate() {
             if player_only && t.kind != 11 {
                 continue;
@@ -1421,6 +1866,7 @@ impl<'a> Board<'a> {
             }
             if !self.dirty
                 && !self.redraw[t.kind]
+                && !self.flip_due(i)
                 && self.hosts.len() == self.tiles.len()
                 && (t.kind != 6 || !photo_changed)
                 && (t.kind != 1 || !sky_changed)
@@ -1433,12 +1879,19 @@ impl<'a> Board<'a> {
             self.cached[i] = rows;
             let reset_eq = t.kind == 11
                 && (self.dirty || self.hosts.get(i).is_none_or(|s| s.host.layer(90).is_err()));
-            let n = tile(ui, t, &self.data, a, self.edit, true)?;
+            // The front and the back: both only while it turns (`flip`).
+            let sides = self.sides(i);
+            let n = if sides[1] {
+                flip::sides(ui, t, &self.data, a, self.second(t.kind), sides)?
+            } else {
+                tile(ui, t, &self.data, a, self.edit, true)?
+            };
             if let Some(s) = self.hosts.get_mut(i) {
                 s.host.animate_tree(n, motion)?;
-                if !self.dirty {
+                if !self.dirty && sides[0] {
                     if t.kind != 11 && !self.redraw[t.kind] {
-                        s.host.refresh_icon(4, motion, self.hovered == Some(i))?;
+                        let refresh = o.motion("widget_refresh");
+                        s.host.refresh_icon(4, refresh, self.hovered == Some(i))?;
                     } else {
                         s.host
                             .seed(4, 1., if self.hovered == Some(i) { 1. } else { 0. })?;
@@ -1447,51 +1900,48 @@ impl<'a> Board<'a> {
             } else {
                 let mut host = ui.host(Kind::Bar, &n, 0, false)?;
                 host.place(self.area.pixel(t), 22., 0)?;
-                host.arrive(1, [0., 18.], motion)?;
-                if self.protection.dim {
-                    host.widget_fade(1, 0.62, 0)?;
-                } else {
-                    host.stagger(1, i, false, motion)?;
-                }
+                let delay = entrance(self.appeared, rebuild, i);
+                first_show(&mut host, self.protection.dim, delay, o.fresh("widgets_in"))?;
                 self.hosts.push(Surface {
                     host,
                     input: Input::default(),
                     keys: vec![1, 4, 40],
                 });
             }
+            let over = self.flipped(i);
+            let second = over && self.second(t.kind);
             let s = &mut self.hosts[i];
             s.input
                 .report_moves(t.kind == 7 && !self.edit && self.data.stack.is_none());
-            s.keys = vec![1, 4, 40];
-            if !self.edit {
-                if t.kind == 11 {
-                    s.keys
-                        .extend((500..=591).filter(|&id| s.host.layer(id).is_ok()))
-                }
-                if t.kind == 1 {
-                    s.keys.extend(240..244);
-                }
-                if t.kind == 5 {
-                    s.keys.extend(410..412);
-                }
-                if t.kind == 8 {
-                    s.keys.extend((400..408).chain([420]))
-                }
-                if t.kind == 0 {
-                    s.keys.extend(300..307)
-                }
-                if t.kind == 7 {
-                    s.keys.extend(430..450);
-                    if self.data.stack.is_some() {
-                        s.keys.push(450)
-                    }
-                }
+            let empty = blank(t.kind, &self.cached[i], &self.data);
+            s.keys = targets(t.kind, self.edit, self.data.stack.is_some(), empty);
+            if over {
+                s.keys = flip::targets(t.kind, &self.data, second);
+            } else if t.kind == 11 && !self.edit {
+                s.keys
+                    .extend((500..=591).filter(|&id| s.host.layer(id).is_ok()))
+            }
+            if t.kind == 10 && sides[0] && (self.glide.is_none() || self.hand_moves || self.dirty) {
+                let glide = self.hand_moves && !self.dirty && s.host.visible();
+                let goes = goes_round(self.mains, o);
+                self.glide = second_hand(&mut s.host, goes, glide, motion)?;
             }
             let host = &s.host;
-            let active = motion.live && !motion.fade && !motion.instant;
+            let moving = motion.live && !motion.fade && !motion.instant;
+            let active = moving && !self.resting;
+            if !scene::kept(t.kind, sides[0]) {
+                self.bursts.remove(&(host.hwnd().0 as isize));
+            }
             match t.kind {
-                1 if host.layer(200).is_ok() => {
-                    scene::animate(host, &self.data, motion, self.data.prior_cover)?
+                _ if !sides[0] => {}
+                1 => {
+                    let own = o.fresh("weather");
+                    let motion = Motion {
+                        live: own.live && active,
+                        ..own
+                    };
+                    let seen = self.bursts.entry(host.hwnd().0 as isize).or_default();
+                    scene::animate(host, &self.data, motion, self.data.prior_cover, seen)?
                 }
                 6 if host.layer(8).is_ok() && photo_changed => host.stagger(8, 0, false, motion)?,
                 7 if self.data.stack.is_none() && !self.cached[i].is_empty() => {
@@ -1514,13 +1964,6 @@ impl<'a> Board<'a> {
                             host.repeat(id, glass_ui::Loop::Pulse, 0., 15, active)?
                         }
                     }
-                }
-                10 => {
-                    let t = preview::time();
-                    let angle = std::f32::consts::TAU
-                        * (t.wSecond as f32 + t.wMilliseconds as f32 / 1000.)
-                        / 60.;
-                    host.widget_turn(21, angle, if active { 60. } else { 0. })?;
                 }
                 11 if host.layer(90).is_ok() => {
                     let playing = self.data.player.info.playing && active;
@@ -1558,7 +2001,9 @@ impl<'a> Board<'a> {
                 _ => {}
             }
             if self.dirty || !host.visible() {
-                host.seed(4, 1., if self.hovered == Some(i) { 1. } else { 0. })?;
+                if sides[0] {
+                    host.seed(4, 1., if self.hovered == Some(i) { 1. } else { 0. })?;
+                }
                 grid::show(host, t, self.area, self.dimmed)?;
 
                 host.repeat(
@@ -1566,19 +2011,29 @@ impl<'a> Board<'a> {
                     glass_ui::Loop::Wobble,
                     i as f32 * 0.17,
                     30,
-                    self.edit && motion.live && !motion.fade && !motion.instant,
+                    self.edit && active,
                 )?;
             }
         }
+        if !self.flips.is_empty() {
+            self.flips_drawn(o.fresh("widget_flip"))?;
+        }
+        self.appeared |= !self.hosts.is_empty();
+        self.hand_moves = false;
         self.redraw.fill(false);
         self.popped.clear();
         if !player_only && self.tiles.iter().any(|t| t.kind == 1) {
             self.data.prior_cover = Some(scene::cover(&self.data));
         }
-        self.playing =
-            Some(self.data.player.info.playing && motion.live && !motion.instant && !motion.fade);
+        self.playing = Some(
+            self.data.player.info.playing
+                && motion.live
+                && !motion.instant
+                && !motion.fade
+                && !self.resting,
+        );
         self.dirty = false;
-        Ok(())
+        self.rims()
     }
     fn city_field(&mut self, tile: Tile, slot: usize) {
         self.city_lookup = None;
@@ -1659,6 +2114,12 @@ impl<'a> Board<'a> {
             Find(usize, String),
             File(usize, String),
             Widget(usize, usize, Option<u64>, usize),
+        }
+        if self.keys_held() {
+            if e == Event::Close {
+                self.turn_back();
+            }
+            return;
         }
         let Some(p) = &mut self.pop else { return };
         if self.saving.as_ref().is_some_and(|w| w.id.is_none())
@@ -1753,116 +2214,7 @@ impl<'a> Board<'a> {
                 }
             }
             Next::Widget(index, row, reminder, extra) => {
-                // Windows requires the requesting UI to still be in front.
-                if self.tiles.get(index).is_some_and(|t| t.kind == 1) && row == pop::links(1).len()
-                {
-                    self.lookup(0, None);
-                    self.pop = None;
-                    return;
-                }
-                self.pop = None;
-                if index >= self.tiles.len() {
-                    return;
-                }
-                let links = pop::links(self.tiles[index].kind);
-                if let Some((_, link)) = links.get(row) {
-                    if !self.data.sample {
-                        link.open();
-                    }
-                    return;
-                }
-                let tile = self.tiles[index];
-                let row = row - links.len();
-
-                if row < extra {
-                    if tile.kind == 1 {
-                        match row {
-                            1 | 2 => self.city_field(tile, row - 1),
-                            3 => {
-                                self.data.hourly = !self.data.hourly;
-                                self.data.selected_day = None;
-                                self.redraw[1] = true;
-                            }
-                            4 => self.save_city(1, None),
-                            _ => {}
-                        }
-                    } else if tile.kind == 7 {
-                        if row == 0 && !self.data.sample {
-                            self.open_pile();
-                        } else if (2..=4).contains(&row) {
-                            if !self.data.sample {
-                                Options::save(
-                                    "files_source",
-                                    match row {
-                                        2 => "desktop",
-                                        3 => "downloads",
-                                        _ => "all",
-                                    },
-                                );
-                            }
-                            self.data.desktop_only = row == 2;
-                            self.data.stack = match row {
-                                2 => None,
-                                3 => Some("Downloads"),
-                                _ => None,
-                            };
-                            self.data.snapshot.stacks = self.data.all_piles.clone();
-                            if self.data.desktop_only {
-                                self.data.snapshot.stacks.retain(|p| p.0 != "Downloads");
-                            }
-                            self.data.scrub = None;
-                            self.data.file_offset = 0;
-                            self.redraw[7] = true;
-                        } else if row == 1
-                            && let Some(dir) = &self.store
-                            && let Ok(mut s) = glass_core::Settings::open(dir, None)
-                        {
-                            let on = matches!(s.get("stacks_shortcuts"), Some("1" | "on" | "true"));
-                            if s.set_if_current("stacks_shortcuts", if on { "0" } else { "1" })
-                                .is_ok()
-                            {
-                                self.pending = None;
-                                self.feed = None;
-                                self.redraw[7] = true;
-                            }
-                        }
-                    } else if row == 0 {
-                        self.new_reminder(tile);
-                    } else if let Some(id) = reminder {
-                        self.ticking.retain(|t| t.0 != id);
-                        self.ticking.push((id, Instant::now()));
-                    }
-                    return;
-                }
-                let row = row - extra;
-                match row {
-                    0..=2 => {
-                        self.area.resize(&mut self.tiles, index, row);
-                        if tile.kind == 7 {
-                            let room = (self.tiles[index].extent()[1] as usize - 44)
-                                / cards::ROW_H as usize;
-                            let n = self
-                                .data
-                                .snapshot
-                                .recent
-                                .iter()
-                                .filter(|f| Some(f.group) == self.data.stack)
-                                .count();
-                            self.data.file_offset =
-                                self.data.file_offset.min(n.saturating_sub(room));
-                        }
-                        for (t, i) in self.tiles.iter().zip(&self.indices) {
-                            self.saved[*i] = *t;
-                        }
-                        self.dirty = true;
-                    }
-                    3 => self.open_gallery = true,
-                    4 if !self.data.sample => {
-                        let _ = preview::launch_surface("settings");
-                    }
-                    5 => self.remove(index),
-                    _ => {}
-                }
+                self.widget_row(index, row, reminder, extra);
             }
             Next::File(row, path) => {
                 if !self.data.sample {
@@ -1882,6 +2234,141 @@ impl<'a> Board<'a> {
                 }
                 self.pop = None;
             }
+        }
+    }
+    /// A row of a widget's menu, counted over its links, its own `extra` rows and `pop::EDIT`.
+    /// A widget's back (`flip`) picks from the same rows.
+    fn widget_row(&mut self, index: usize, row: usize, reminder: Option<u64>, extra: usize) {
+        // Windows requires the requesting UI to still be in front.
+        if self.tiles.get(index).is_some_and(|t| t.kind == 1) && row == pop::links(1).len() {
+            self.lookup(0, None);
+            self.close_menu();
+            // Only the front tells how it went.
+            if self.flipped(index) {
+                self.turn(index);
+            }
+            return;
+        }
+        self.close_menu();
+        if index >= self.tiles.len() {
+            return;
+        }
+        let links = pop::links(self.tiles[index].kind);
+        if let Some((_, link)) = links.get(row) {
+            if !self.data.sample {
+                link.open();
+            }
+            return;
+        }
+        let tile = self.tiles[index];
+        let row = row - links.len();
+
+        if row < extra {
+            if tile.kind == 1 {
+                match row {
+                    1 | 2 => self.city_field(tile, row - 1),
+                    3 => {
+                        self.data.hourly = !self.data.hourly;
+                        self.data.selected_day = None;
+                        self.redraw[1] = true;
+                    }
+                    4 => self.save_city(1, None),
+                    _ => {}
+                }
+            } else if tile.kind == 7 {
+                if row == 0 && !self.data.sample {
+                    self.open_pile();
+                } else if (2..=4).contains(&row) {
+                    if !self.data.sample {
+                        Options::save(
+                            "files_source",
+                            match row {
+                                2 => "desktop",
+                                3 => "downloads",
+                                _ => "all",
+                            },
+                        );
+                    }
+                    self.data.desktop_only = row == 2;
+                    self.data.stack = match row {
+                        2 => None,
+                        3 => Some("Downloads"),
+                        _ => None,
+                    };
+                    self.data.snapshot.stacks = self.data.all_piles.clone();
+                    if self.data.desktop_only {
+                        self.data.snapshot.stacks.retain(|p| p.0 != "Downloads");
+                    }
+                    self.data.scrub = None;
+                    self.data.file_offset = 0;
+                    self.redraw[7] = true;
+                } else if row == 1
+                    && let Some(dir) = &self.store
+                    && let Ok(mut s) = glass_core::Settings::open(dir, None)
+                {
+                    let on = matches!(s.get("stacks_shortcuts"), Some("1" | "on" | "true"));
+                    if s.set_if_current("stacks_shortcuts", if on { "0" } else { "1" })
+                        .is_ok()
+                    {
+                        self.pending = None;
+                        self.feed = None;
+                        self.redraw[7] = true;
+                    }
+                }
+            } else if row == 0 {
+                self.new_reminder(tile);
+            } else if let Some(id) = reminder {
+                self.ticking.retain(|t| t.0 != id);
+                self.ticking.push((id, Instant::now()));
+            }
+            return;
+        }
+        let row = row - extra;
+        match row {
+            0..=2 => {
+                self.area.resize(&mut self.tiles, index, row);
+                if tile.kind == 7 {
+                    let room =
+                        (self.tiles[index].extent()[1] as usize - 44) / cards::ROW_H as usize;
+                    let n = self
+                        .data
+                        .snapshot
+                        .recent
+                        .iter()
+                        .filter(|f| Some(f.group) == self.data.stack)
+                        .count();
+                    self.data.file_offset = self.data.file_offset.min(n.saturating_sub(room));
+                }
+                for (t, i) in self.tiles.iter().zip(&self.indices) {
+                    self.saved[*i] = *t;
+                }
+                self.dirty = true;
+            }
+            3 => self.turn(index),
+            4 => self.open_gallery = true,
+            5 if !self.data.sample => {
+                let _ = preview::launch_surface("settings");
+            }
+            6 => self.remove(index),
+            _ => {}
+        }
+    }
+    /// The menu goes; the keyboard a turned widget holds for Escape stays.
+    fn close_menu(&mut self) {
+        if !self.keys_held() {
+            self.pop = None;
+        }
+    }
+    /// This widget's own rows in its menu.
+    fn extra(&self, kind: usize, reminder: Option<u64>) -> &'static [&'static str] {
+        pop::extra_rows(kind, reminder, self.second(kind))
+    }
+    fn choose_photo(&mut self, index: usize) {
+        if !self.data.sample
+            && self.picker.is_none()
+            && let Some(surface) = self.hosts.get(index)
+        {
+            self.picker = Some(widget_data::choose_photo(surface.host.hwnd().0 as isize));
         }
     }
     /// Reminders the widget changed since the last pass: ticked ones that are due to leave and
@@ -1975,16 +2462,25 @@ impl<'a> Board<'a> {
         for kind in [0, 8, 9] {
             self.redraw[kind] = true;
         }
+        self.sync_reminders(a);
+    }
+    /// The settings file changed: take in its reminders. Repaints only when they differ.
+    pub fn sync_reminders(&mut self, a: &mut cue::Agenda) {
         if let Some(dir) = &self.store
             && let Ok(items) = reminders::list(dir)
         {
             self.data
                 .retry
                 .retain(|id| items.iter().any(|item| item.id == *id));
-            merge(a, items);
+            if merge(a, items) {
+                for kind in [0, 8, 9] {
+                    self.redraw[kind] = true;
+                }
+            }
         }
     }
     fn remove(&mut self, index: usize) {
+        self.front_now();
         let removed = self.indices.remove(index);
         self.saved.remove(removed);
         for id in &mut self.indices {
@@ -2024,6 +2520,9 @@ impl<'a> Board<'a> {
             return self.pop_event(e);
         }
         if index >= self.tiles.len() {
+            return;
+        }
+        if self.flipped(index) && self.back_event(index, &e) {
             return;
         }
         let tile = self.tiles[index];
@@ -2187,23 +2686,7 @@ impl<'a> Board<'a> {
                     pop::Pop::Widget {
                         kind: tile.kind,
                         reminder,
-                        extra: pop::extra_rows(
-                            tile.kind,
-                            reminder,
-                            if tile.kind == 7 {
-                                self.store
-                                    .as_ref()
-                                    .and_then(|dir| glass_core::Settings::open(dir, None).ok())
-                                    .is_some_and(|s| {
-                                        matches!(
-                                            s.get("stacks_shortcuts"),
-                                            Some("1" | "on" | "true")
-                                        )
-                                    })
-                            } else {
-                                !self.data.snapshot.weather[1].is_empty()
-                            },
-                        ),
+                        extra: self.extra(tile.kind, reminder),
                         index,
                         size: tile.size,
                         hover: None,
@@ -2240,7 +2723,15 @@ impl<'a> Board<'a> {
                 }
             }
             Event::Activate(420 | 1) if tile.kind == 8 && !self.edit => self.new_reminder(tile),
-            Event::Activate(1)
+            Event::Activate(FIX) if matches!(tile.kind, 7 | 9) && !self.edit => {
+                if !self.data.sample {
+                    match tile.kind {
+                        7 => empty_pile(&self.data).open(),
+                        _ => widget_data::WidgetLink::Calendar.open(),
+                    };
+                }
+            }
+            Event::Activate(1 | FIX)
                 if matches!(tile.kind, 3 | 10) && !self.edit && !self.data.sample =>
             {
                 pop::links(tile.kind)[0].1.open();
@@ -2305,6 +2796,19 @@ impl<'a> Board<'a> {
                 self.data.usage.week = id == 411;
                 self.redraw[tile.kind] = true;
             }
+            Event::Activate(1)
+                if !self.edit
+                    && !self.data.sample
+                    && tile_click(tile.kind, self.data.day_events(a).len()).is_some() =>
+            {
+                match tile_click(tile.kind, self.data.day_events(a).len()) {
+                    Some(TileClick::Calendar) => pop::links(0)[0].1.open(),
+                    _ => widget_data::open_path(&format!(
+                        "{}\\System32\\Taskmgr.exe",
+                        std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())
+                    )),
+                };
+            }
             Event::Activate(1) if !self.edit && matches!(tile.kind, 0 | 2) => {
                 match tile.kind {
                     0 => self.data.event_index = self.data.event_index.wrapping_add(1),
@@ -2320,12 +2824,8 @@ impl<'a> Board<'a> {
                 self.subscribe();
                 self.last_minute = 0;
             }
-            Event::Activate(1) if tile.kind == 6 && !self.data.sample => {
-                if self.picker.is_none()
-                    && let Some(surface) = self.hosts.get(index)
-                {
-                    self.picker = Some(widget_data::choose_photo(surface.host.hwnd().0 as isize));
-                }
+            Event::Activate(1 | FIX) if tile.kind == 6 && !self.edit && !self.data.sample => {
+                self.choose_photo(index);
             }
             Event::Activate(id @ 240..=243) if tile.kind == 1 && !self.edit => {
                 if let Some(&(date, ..)) = self.data.snapshot.forecast[self.data.city]
@@ -2336,7 +2836,7 @@ impl<'a> Board<'a> {
                     self.redraw[1] = true;
                 }
             }
-            Event::Activate(1) if tile.kind == 1 && !self.edit => {
+            Event::Activate(1 | FIX) if tile.kind == 1 && !self.edit => {
                 let on_city = self.hosts.get(index).is_none_or(|s| {
                     let [x, y] = s.input.position();
                     y <= 30. && x <= tile.extent()[0] as f32 - 90.
@@ -2356,7 +2856,7 @@ impl<'a> Board<'a> {
                 }
             }
             Event::Activate(1) if tile.kind == 9 && !self.edit => {
-                if let Some(meeting) = a.items.iter().find(|e| !e.reminder && e.end > feed::now()) {
+                if let Some(meeting) = a.meeting(feed::now()) {
                     if meeting.join.is_none()
                         || a.upcoming(feed::now()).is_none_or(|v| v.id != meeting.id)
                     {
@@ -2530,11 +3030,8 @@ fn controls(ui: &Ui, kind: usize, a: &cue::Agenda, d: &Data) -> Result<(Node, Ve
         x: 0,
         y: 0,
     };
-    let keys = match kind {
-        0 => (300..307).chain([1, 4]).collect(),
-        7 => (430..=450).chain([1, 4]).collect(),
-        _ => (400..408).chain([420, 1, 4]).collect(),
-    };
+    let empty = blank(kind, &d.rows(kind, a), d);
+    let keys = targets(kind, false, d.stack.is_some(), empty);
     Ok((tile(ui, t, d, a, false, true)?, keys))
 }
 #[cfg(test)]
@@ -2555,6 +3052,55 @@ fn reminder_agenda(titles: &[&str]) -> cue::Agenda {
             .collect(),
     );
     a
+}
+#[test]
+fn an_empty_widget_shows_a_picture_and_a_button_that_works() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let blank_day = cue::Agenda::default();
+    let mut d = Data::default();
+    let find = |n: &Node, key| n.children().iter().any(|c| c.key() == Some(key));
+    for kind in [1, 3, 4, 6, 7, 9, 11] {
+        let helps = fix(kind, &d).is_some();
+        for size in 0..3 {
+            let t = Tile {
+                kind,
+                size,
+                x: 0,
+                y: 0,
+            };
+            let [w, h] = t.extent().map(|v| v as u32);
+            let live = tile(&ui, t, &d, &blank_day, false, true)?;
+            assert!(find(&live, 45), "{kind}: a picture");
+            assert_eq!(find(&live, FIX), helps, "{kind}");
+            // The click lands on the button itself, not on the card.
+            if let Some([x, y, bw, bh]) = live.rect_of(FIX) {
+                let keys = targets(kind, false, false, true);
+                assert_eq!(
+                    live.hit((x + bw / 2) as i32, (y + bh / 2) as i32, &keys),
+                    Some(FIX)
+                );
+                assert!(y + bh + 12 <= h && x + bw < w, "{kind} {size}");
+                assert!(!targets(kind, true, false, true).contains(&FIX));
+            }
+            for (edit, interactive) in [(true, true), (false, false)] {
+                let still = tile(&ui, t, &d, &blank_day, edit, interactive)?;
+                assert!(!find(&still, FIX), "{kind}: only where a click works");
+            }
+        }
+    }
+    // "Looking up location…" takes the picture's place.
+    d.weather_status = Some("Looking up location…");
+    let (looking, _) = controls(&ui, 1, &blank_day, &d)?;
+    assert!(!find(&looking, 45) && find(&looking, 251));
+    // The button names the folder the widget shows.
+    assert_eq!(fix(7, &d), Some("Open Downloads"));
+    d.desktop_only = true;
+    assert_eq!(fix(7, &d), Some("Open Desktop"));
+    (d.desktop_only, d.stack) = (false, Some("Images"));
+    assert_eq!(fix(7, &d), Some("Open Desktop"));
+    d.stack = Some("Downloads");
+    assert_eq!(fix(7, &d), Some("Open Downloads"));
+    Ok(())
 }
 #[test]
 fn clicks_report_the_control_not_the_background() -> Result<()> {
@@ -2585,6 +3131,17 @@ fn clicks_report_the_control_not_the_background() -> Result<()> {
     assert_eq!(files.hit(114, 54, &keys), Some(430));
     assert_eq!(files.hit(114, 88, &keys), Some(431));
     assert_eq!(files.hit(223, 151, &keys), Some(1));
+    Ok(())
+}
+#[test]
+fn a_picked_calendar_day_is_forgotten_at_midnight() -> Result<()> {
+    let mut board = Board::new(false, &Options::default())?;
+    board.new_day(100);
+    board.data.picked = Some(2);
+    board.new_day(100);
+    assert_eq!(board.data.picked, Some(2));
+    board.new_day(101);
+    assert_eq!(board.data.picked, None);
     Ok(())
 }
 #[test]
@@ -2680,12 +3237,19 @@ fn weather_days_and_city_settings_in_isolation() -> Result<()> {
     };
     let menu_tree = pop::tree(&ui, &menu)?;
     let keys = pop::keys(&menu);
+    fn roles(n: &Node, out: &mut Vec<glass_ui::Role>) {
+        out.extend(n.accessibility().map(|a| a.1));
+        n.children().iter().for_each(|c| roles(c, out));
+    }
+    let mut found = vec![];
+    roles(&menu_tree, &mut found);
+    assert_eq!(found, vec![glass_ui::Role::MenuItem; keys.len()]);
     for (i, id) in keys.iter().enumerate() {
         assert_eq!(menu_tree.hit(22, 22 + 32 * i as i32, &keys), Some(*id));
     }
     b.city_field(tile_info, 1);
     let editor = pop::tree(&ui, &b.want.take().expect("city editor").0)?;
-    let scene = rect(880, 430, 0xff283342, 0.)?.with_children(vec![
+    let scene = rect(880, 460, 0xff283342, 0.)?.with_children(vec![
         (16, 16, tree),
         (310, 16, menu_tree),
         (526, 16, editor),
@@ -2695,7 +3259,7 @@ fn weather_days_and_city_settings_in_isolation() -> Result<()> {
         glass_ui::diagnostics::png(
             &Path::new(&folder).join("weather-200.png"),
             1760,
-            860,
+            920,
             pixels,
         )?;
     }
@@ -2777,6 +3341,25 @@ fn reminders_add_and_tick_through_the_store() -> Result<()> {
     a.update(vec![]);
     board.reload(&mut a);
     assert_eq!(titles(&a), ["Call mom"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+#[test]
+fn a_saved_reminder_arrives_without_repainting_on_other_saves() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-nc-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut board = Board::new(false, &Options::default())?;
+    board.store = Some(dir.clone());
+    let mut a = cue::Agenda::default();
+    board.redraw.fill(false);
+    reminders::add(&dir, "Call mom", 0)?;
+    board.sync_reminders(&mut a);
+    assert_eq!(a.items.len(), 1);
+    assert!(board.redraw[0] && board.redraw[8] && board.redraw[9]);
+    // Any other setting saved: the same reminders, so no widget is redrawn.
+    board.redraw.fill(false);
+    board.sync_reminders(&mut a);
+    assert!(!board.redraw.iter().any(|r| *r));
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -2952,7 +3535,7 @@ pub fn pictures(ui: &Ui) -> Result<()> {
                         false,
                         false,
                     );
-                    scene::animate(&host, &d, m, Some(0))?;
+                    scene::animate(&host, &d, m, Some(0), &mut None)?;
                 }
             }
             if kind == 11 {
@@ -3003,10 +3586,10 @@ pub fn pictures(ui: &Ui) -> Result<()> {
         d.prior_cover = Some(scene::cover(&d));
         d.city = city;
         host.set_tree(tile(ui, t, &d, &agenda, false, false)?)?;
-        scene::animate(&host, &d, motion, d.prior_cover)?;
+        scene::animate(&host, &d, motion, d.prior_cover, &mut None)?;
     }
     d.prior_cover = None;
-    scene::animate(&host, &d, motion, None)?;
+    scene::animate(&host, &d, motion, None, &mut None)?;
     let mut observer = glass_ui::diagnostics::Observer::proof(&host)?;
     for frame in 0..40 {
         Input::wait(&host, Duration::from_millis(76))?;
@@ -3094,7 +3677,7 @@ fn rain_five_minutes() -> Result<()> {
     let mut first = None;
     for minute in 1..=5 {
         host.set_tree(tile_node(&d)?)?;
-        scene::animate(&host, &d, motion, None)?;
+        scene::animate(&host, &d, motion, None, &mut None)?;
         while start.elapsed() < Duration::from_secs(minute * 60) {
             Input::pump(&mut [])?;
             Input::wait(&host, Duration::from_millis(250))?;
@@ -3107,6 +3690,7 @@ fn rain_five_minutes() -> Result<()> {
                 ..motion
             },
             None,
+            &mut None,
         )?;
         let mut origins = Vec::new();
         for i in 206..=212 {
@@ -3120,5 +3704,44 @@ fn rain_five_minutes() -> Result<()> {
         assert_eq!(first.get_or_insert_with(|| origins.clone()), &origins);
         d.demo_time += 60;
     }
+    Ok(())
+}
+#[test]
+fn a_widget_keeps_its_own_ink_whatever_was_drawn_before() -> Result<()> {
+    fn colours(n: &Node, all: &mut Vec<u32>) {
+        match n.paint() {
+            Paint::Text { argb, .. } | Paint::Rect { argb, .. } => all.push(*argb),
+            _ => {}
+        }
+        n.children().iter().for_each(|c| colours(c, all));
+    }
+    let ui = Ui::new_proof()?;
+    let was = worn();
+    for kind in 0..COLORS.len() {
+        let t = Tile {
+            kind,
+            size: 1,
+            x: 0,
+            y: 0,
+        };
+        let mut seen = vec![];
+        for tone in [Tone::Dark, Tone::Light] {
+            wear(tone);
+            let n = tile(
+                &ui,
+                t,
+                &Data::fixture(),
+                &cue::Agenda::default(),
+                false,
+                false,
+            )?;
+            assert_eq!(worn(), tone, "it puts back what it found");
+            let mut all = vec![];
+            colours(&n, &mut all);
+            seen.push(all);
+        }
+        assert_eq!(seen[0], seen[1], "widget {}", t.kind);
+    }
+    wear(was);
     Ok(())
 }

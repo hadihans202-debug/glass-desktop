@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 pub struct Game {
     pub key: String,
     pub name: String,
@@ -52,6 +55,67 @@ pub fn steam(acf: &str) -> Option<Game> {
         cover: None,
     })
 }
+/// What a Steam manifest says about its download.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SteamDownload {
+    pub id: u32,
+    pub name: String,
+    pub flags: u32,
+    pub done: u64,
+    pub total: u64,
+}
+pub fn steam_download(acf: &str) -> Option<SteamDownload> {
+    let id = field(acf, "appid")?.parse().ok()?;
+    if matches!(id, 0 | 228980) {
+        return None;
+    }
+    let bytes = |key| field(acf, key).and_then(|v| v.parse().ok()).unwrap_or(0);
+    Some(SteamDownload {
+        id,
+        name: title(&field(acf, "name")?)?,
+        flags: field(acf, "StateFlags")?.parse().ok()?,
+        done: bytes("BytesDownloaded"),
+        total: bytes("BytesToDownload"),
+    })
+}
+/// Every `"key" "value"` pair's value for `key` in a Valve KeyValues text.
+pub fn vdf_values(text: &str, key: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let (label, rest) = line.trim_start().strip_prefix('"')?.split_once('"')?;
+            if !label.eq_ignore_ascii_case(key) {
+                return None;
+            }
+            let rest = rest.trim_start().strip_prefix('"')?;
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => return Some(out),
+                    '\\' => out.push(chars.next()?),
+                    _ => out.push(c),
+                }
+            }
+            None
+        })
+        .collect()
+}
+/// Steam's own folder and every other library it lists.
+pub fn libraries(root: &Path) -> Vec<PathBuf> {
+    let mut libs = vec![root.to_path_buf()];
+    if let Ok(text) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
+        for p in vdf_values(&text, "path") {
+            let p = PathBuf::from(p);
+            if !libs
+                .iter()
+                .any(|l| l.as_os_str().eq_ignore_ascii_case(p.as_os_str()))
+            {
+                libs.push(p);
+            }
+        }
+    }
+    libs
+}
 pub struct Epic<'a> {
     pub app: &'a str,
     pub namespace: Option<&'a str>,
@@ -94,6 +158,90 @@ pub fn epic(m: Epic<'_>) -> Option<Game> {
         },
         cover: None,
     })
+}
+/// What shows that an Epic install is moving. The launcher's own files say only "not complete",
+/// which a paused one keeps saying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EpicSign {
+    /// Old launcher: the folder its bytes are staged in. `exe` is there already in an update.
+    Staging { folder: PathBuf, exe: PathBuf },
+    /// New launcher: the name its log gives to the download that holds the one active slot.
+    Slot(String),
+}
+/// What an Epic launcher's files say about one install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpicDownload {
+    pub id: String,
+    pub name: String,
+    pub complete: bool,
+    /// The version it has (complete) or is going to (not complete), when that is said.
+    pub version: Option<String>,
+    /// Bytes of the whole install; 0: not said.
+    pub total: u64,
+    pub sign: EpicSign,
+}
+/// On a drive letter: a path out of a file must not make Glass open a network share.
+fn on_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+}
+/// One `.item` file of the old launcher.
+pub fn epic_download(json: &str) -> Option<EpicDownload> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let s = |k: &str| v.get(k)?.as_str().filter(|x| !x.trim().is_empty());
+    let install = s("InstallLocation").filter(|p| on_drive(p))?;
+    let folder = match s("StagingLocation") {
+        Some(p) => on_drive(p).then(|| PathBuf::from(p))?,
+        None => Path::new(install).join(r".egstore\bps"),
+    };
+    let exe = s("LaunchExecutable")?;
+    if exe.contains(':') || exe.starts_with(['\\', '/']) {
+        return None;
+    }
+    Some(EpicDownload {
+        id: s("AppName").filter(|a| valid_app(a))?.to_owned(),
+        name: title(s("DisplayName")?)?,
+        complete: !v.get("bIsIncompleteInstall")?.as_bool()?,
+        version: None,
+        total: v.get("InstallSize").and_then(|n| n.as_u64()).unwrap_or(0),
+        sign: EpicSign::Staging {
+            folder,
+            exe: Path::new(install).join(exe),
+        },
+    })
+}
+/// The new launcher's `installations.jsonl`: one JSON object a line, the last line of an install
+/// wins. Add-ons (they name a parent) come with their game.
+pub fn epic_downloads(text: &str) -> Vec<EpicDownload> {
+    let mut last = BTreeMap::new();
+    for v in text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+    {
+        if let Some(id) = v.get("installationId").and_then(|x| x.as_str()) {
+            last.insert(id.to_owned(), v);
+        }
+    }
+    last.values()
+        .filter(|v| v.get("parentInstallationId").is_none())
+        .filter_map(|v| {
+            let s = |k: &str| v.get(k)?.as_str();
+            let id = s("artifactId").filter(|a| valid_app(a))?;
+            let complete = v.get("complete")?.as_bool()?;
+            Some(EpicDownload {
+                id: id.to_owned(),
+                name: title(&Path::new(s("dir")?).file_name()?.to_string_lossy())?,
+                complete,
+                version: s(if complete {
+                    "version"
+                } else {
+                    "pendingVersion"
+                })
+                .map(str::to_owned),
+                total: 0,
+                sign: EpicSign::Slot(format!("game:{}:{}:{id}", s("namespace")?, s("itemId")?)),
+            })
+        })
+        .collect()
 }
 /// One attribute of the first `<tag ...>` in an XML text, entities decoded.
 fn attr(xml: &str, tag: &str, name: &str) -> Option<String> {
@@ -210,6 +358,9 @@ pub enum CoverLookup {
 }
 const GRID: &str =
     "dimensions=600x900&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg";
+/// Banners ("heroes"), as V1 asked for them.
+const HERO: &str =
+    "dimensions=1920x620&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg";
 fn normalized_title(title: &str) -> String {
     title
         .chars()
@@ -269,14 +420,20 @@ impl CoverLookup {
             Self::Catalog(_) | Self::Local(_) => None,
         }
     }
-    pub fn request(&self) -> Option<String> {
+    /// `wide`: banner artwork instead of covers. The name search is the same for both.
+    pub fn request(&self, wide: bool) -> Option<String> {
+        let (art, query) = if wide {
+            ("heroes", HERO)
+        } else {
+            ("grids", GRID)
+        };
         let path = match self {
             Self::Local(_) => return None,
-            Self::Steam(id) if *id != 0 => format!("grids/steam/{id}?{GRID}"),
+            Self::Steam(id) if *id != 0 => format!("{art}/steam/{id}?{query}"),
             Self::Search(name) if !name.trim().is_empty() => {
                 format!("search/autocomplete/{}", escape(catalog_title(name)))
             }
-            Self::Catalog(id) if *id != 0 => format!("grids/game/{id}?{GRID}"),
+            Self::Catalog(id) if *id != 0 => format!("{art}/game/{id}?{query}"),
             _ => return None,
         };
         Some(format!("https://www.steamgriddb.com/api/v2/{path}"))
@@ -303,13 +460,15 @@ impl Game {
         CoverLookup::Search(self.name.clone())
     }
 }
-pub fn candidates<'a>(options: impl IntoIterator<Item = (u32, u32, &'a str)>) -> Vec<&'a str> {
+pub fn candidates<'a>(
+    options: impl IntoIterator<Item = (u32, u32, &'a str)>,
+    size: (u32, u32),
+) -> Vec<&'a str> {
     let mut seen = std::collections::HashSet::new();
     options
         .into_iter()
         .filter_map(|(w, h, url)| {
-            (w == 600
-                && h == 900
+            ((w, h) == size
                 && url.starts_with("https://cdn2.steamgriddb.com/")
                 && !url.contains(['\r', '\n'])
                 && seen.insert(url))
@@ -327,7 +486,7 @@ fn cover_sources() {
     };
     assert!(
         g.cover_lookup(|_, _| None)
-            .request()
+            .request(false)
             .is_some_and(|s| s.contains("/grids/steam/12?"))
     );
     assert!(
@@ -335,18 +494,21 @@ fn cover_sources() {
     );
     assert!(
         CoverLookup::Search("A B".into())
-            .request()
+            .request(false)
             .is_some_and(|s| s.ends_with("/search/autocomplete/A%20B"))
     );
     assert!(
         CoverLookup::Catalog(12)
-            .request()
+            .request(false)
             .is_some_and(|s| s.contains("/grids/game/12?"))
     );
     let a = "https://cdn2.steamgriddb.com/a";
     let b = "https://cdn2.steamgriddb.com/b";
     assert_eq!(
-        candidates([(600, 900, a), (600, 900, b), (600, 900, a), (1, 1, b)]),
+        candidates(
+            [(600, 900, a), (600, 900, b), (600, 900, a), (1, 1, b)],
+            (600, 900)
+        ),
         [a, b]
     );
 }
@@ -375,7 +537,7 @@ fn library() {
         .is_none()
     );
     assert!(manual(["item", "Demo", ""]).is_some());
-    assert!(candidates([(600, 900, "http://example.invalid")]).is_empty());
+    assert!(candidates([(600, 900, "http://example.invalid")], (600, 900)).is_empty());
 }
 
 #[test]
@@ -425,7 +587,7 @@ fn lookup_fallback() {
     for lookup in [steam, catalog] {
         assert!(
             lookup
-                .request()
+                .request(false)
                 .expect("grid")
                 .ends_with("&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg")
         );
@@ -504,7 +666,7 @@ fn cover_match_rejects_mod_and_prefers_exact_catalog_name() {
         );
         assert!(
             CoverLookup::Search(query.into())
-                .request()
+                .request(false)
                 .is_some_and(|r| r.ends_with("Grand%20Theft%20Auto%20VI"))
         );
     }
@@ -515,4 +677,91 @@ fn cover_match_rejects_mod_and_prefers_exact_catalog_name() {
         ),
         Some(4)
     );
+}
+
+#[test]
+fn hero_requests_and_sizes() {
+    let steam = CoverLookup::Steam(12).request(true).unwrap_or_default();
+    assert!(
+        steam.contains("/heroes/steam/12?dimensions=1920x620&"),
+        "{steam}"
+    );
+    let catalog = CoverLookup::Catalog(12).request(true).unwrap_or_default();
+    assert!(
+        catalog.contains("/heroes/game/12?dimensions=1920x620&"),
+        "{catalog}"
+    );
+    let a = "https://cdn2.steamgriddb.com/a";
+    let b = "https://cdn2.steamgriddb.com/b";
+    let rows = [
+        (600, 900, a),
+        (1920, 620, b),
+        (1920, 620, "https://example.invalid/c"),
+    ];
+    assert_eq!(candidates(rows, (1920, 620)), [b]);
+}
+#[test]
+fn a_manifest_reports_its_download_even_before_the_game_is_installed() {
+    // A first download: not installed yet (flag 4 clear), an escaped quote in the name.
+    let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"1091500\"\n\t\"name\"\t\t\"The \\\"X\\\" Game\"\n\t\"StateFlags\"\t\t\"1026\"\n\t\"BytesToDownload\"\t\t\"2000\"\n\t\"BytesDownloaded\"\t\t\"500\"\n}";
+    let d = steam_download(acf).expect("download");
+    assert_eq!((d.id, d.flags, d.done, d.total), (1091500, 1026, 500, 2000));
+    assert_eq!(d.name, "The \"X\" Game");
+    // Byte counts are absent until Steam knows them.
+    let d = steam_download("\"appid\" \"7\"\n\"StateFlags\" \"4\"\n\"name\" \"Seven\"")
+        .expect("installed");
+    assert_eq!((d.done, d.total), (0, 0));
+    // Steam's own runtimes and a torn file are not downloads to show.
+    assert!(
+        steam_download("\"appid\" \"228980\"\n\"StateFlags\" \"1024\"\n\"name\" \"Redist\"")
+            .is_none()
+    );
+    assert!(steam_download("\"appid\" \"7\"").is_none());
+}
+#[test]
+fn an_epic_item_reports_its_download() {
+    let item = r#"{"AppName":"Seven","DisplayName":"Seven™","InstallLocation":"C:\\G\\Seven","StagingLocation":"D:/Stage","LaunchExecutable":"Bin/s.exe","InstallSize":1000,"bIsIncompleteInstall":true}"#;
+    let d = epic_download(item).expect("download");
+    assert_eq!((d.id.as_str(), d.name.as_str()), ("Seven", "Seven"));
+    assert_eq!((d.complete, d.total), (false, 1000));
+    let staging = |folder: &str| EpicSign::Staging {
+        folder: folder.into(),
+        exe: r"C:\G\Seven\Bin\s.exe".into(),
+    };
+    assert_eq!(d.sign, staging("D:/Stage"));
+    let d = epic_download(&item.replace("D:/Stage", "")).expect("no staging named");
+    assert_eq!(d.sign, staging(r"C:\G\Seven\.egstore\bps"));
+    assert!(epic_download(&item.replace("true", "false")).is_some_and(|d| d.complete));
+    // A network folder, a program outside the install, a torn file and other JSON are refused.
+    for bad in [
+        item.replace("D:/Stage", r"\\\\host\\share"),
+        item.replace(r"C:\\G", r"\\\\host\\G"),
+        item.replace("Bin/s.exe", r"\\\\host\\s.exe"),
+        item[..60].into(),
+        "[1]".into(),
+    ] {
+        assert!(epic_download(&bad).is_none(), "{bad}");
+    }
+}
+#[test]
+fn the_new_epic_launchers_last_line_wins() {
+    let line = |complete: bool, pending: &str| {
+        format!(
+            r#"{{"installationId":"A","complete":{complete},"dir":"C:\\G\\Seven","namespace":"n","itemId":"i","artifactId":"Seven","version":"1"{pending}}}"#
+        )
+    };
+    let busy = line(false, r#","pendingVersion":"2""#);
+    let log = format!(
+        "{{\"version\":1,\"entries\":2}}\njunk\n{}\n{busy}\n{}",
+        line(true, ""),
+        r#"{"installationId":"B","complete":false,"dir":"C:\\G\\Seven","namespace":"n","itemId":"j","artifactId":"Add","parentInstallationId":"A"}"#
+    );
+    let all = epic_downloads(&log);
+    assert_eq!(all.len(), 1, "the add-on comes with its game");
+    let d = &all[0];
+    assert!(!d.complete && d.name == "Seven" && d.id == "Seven");
+    assert_eq!((d.version.as_deref(), d.total), (Some("2"), 0));
+    assert_eq!(d.sign, EpicSign::Slot("game:n:i:Seven".into()));
+    let done = epic_downloads(&line(true, ""));
+    assert!(done[0].complete && done[0].version.as_deref() == Some("1"));
 }

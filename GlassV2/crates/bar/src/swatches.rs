@@ -64,12 +64,17 @@ fn strip(bg: u32, frosted: bool, text: Option<&Ui>) -> Result<(Node, Vec<(u32, u
             },
         )?
         .keyed(9100 + i)
-        .readable_tint()
         .material(glass_ui::Material {
             wash,
             frosted,
             ..Default::default()
         });
+        // As the bar's own plate: a colour picked by name keeps its strength.
+        let node = if wash != 0 && *name != "wallpaper" {
+            node.colour_fill()
+        } else {
+            node
+        };
         nodes.push((i as u32 * CELL + 4, 5, node));
         colors.push((wash, ink));
     }

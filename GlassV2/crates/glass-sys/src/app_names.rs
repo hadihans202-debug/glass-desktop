@@ -49,13 +49,21 @@ pub fn of_process(pid: u32) -> Option<String> {
         .and_then(|id| of_app(&id))
         .or_else(|| of_exe(&crate::desktop::process_file(pid).ok()?))
 }
+/// Every name a process's app goes by (exe stem, then `of_process`); none when unreadable.
+pub fn known(pid: u32) -> Vec<String> {
+    let exe = crate::desktop::process_file(pid).ok();
+    let stem = exe.and_then(|p| Some(std::path::Path::new(&p).file_stem()?.to_str()?.to_owned()));
+    stem.into_iter().chain(of_process(pid)).collect()
+}
 /// A packaged app's Start name by AUMID (needs COM; a failure is not cached, so it retries).
 pub fn of_app(aumid: &str) -> Option<String> {
     let key = format!("app:{}", aumid.to_lowercase());
     if let Some(hit) = NAMES.lock().ok()?.get(&key, Instant::now()) {
         return hit;
     }
-    let name = shell_name(&format!("shell:AppsFolder\\{aumid}"))?;
+    let name = shell_name(&format!("shell:AppsFolder\\{aumid}"))
+        .filter(|n| !n.eq_ignore_ascii_case(aumid) && !bare_family(n))
+        .or_else(|| package_name(aumid))?;
     remember(key, Some(name.clone()));
     Some(name)
 }
@@ -64,17 +72,85 @@ pub fn of_exe(exe: &str) -> Option<String> {
     if exe.is_empty() {
         return None;
     }
+    if own_exe(exe) {
+        return Some("Glass".into());
+    }
+    // Its file description says "Windows Explorer"; Start, the Dock and Apps say "File Explorer".
+    if exe.to_lowercase().ends_with("\\explorer.exe") {
+        return Some("File Explorer".into());
+    }
     let key = exe.to_lowercase();
     if let Some(hit) = NAMES.lock().ok()?.get(&key, Instant::now()) {
         return hit;
     }
-    let name = description(exe);
+    // Some packaged exes carry no description (Phone Link's).
+    let name = description(exe).or_else(|| {
+        exe.to_lowercase()
+            .contains("\\windowsapps\\")
+            .then(|| package_name(exe))?
+    });
     remember(key, name.clone());
     name
 }
 fn remember(key: String, name: Option<String>) {
     if let Ok(mut names) = NAMES.lock() {
         names.remember(key, name, Instant::now());
+    }
+}
+/// This build's own exe (the bar, Dock and Settings all run as it).
+pub fn own_exe(exe: &str) -> bool {
+    static ME: LazyLock<String> = LazyLock::new(|| {
+        std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    !ME.is_empty() && exe.to_lowercase() == *ME
+}
+/// The Start name of the package behind an id the Shell does not list. Needs COM.
+fn package_name(id: &str) -> Option<String> {
+    type Entries = Option<(Instant, Vec<(String, String)>)>;
+    static ENTRIES: Mutex<Entries> = Mutex::new(None);
+    let mut cache = ENTRIES.lock().ok()?;
+    if cache
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > ENTRIES_TTL)
+    {
+        *cache = Some((Instant::now(), start_entries()?));
+    }
+    package_entry(id, &cache.as_ref()?.1).map(str::to_owned)
+}
+const ENTRIES_TTL: Duration = Duration::from_secs(60);
+/// Start's packaged apps as (AUMID, name).
+fn start_entries() -> Option<Vec<(String, String)>> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
+        SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    };
+    // SAFETY: interfaces stay on this thread; each returned string is copied, then freed once.
+    unsafe {
+        let text = |item: &IShellItem, form: SIGDN| {
+            let p = item.GetDisplayName(form).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        };
+        let folder: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None).ok()?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems).ok()?;
+        let mut out = Vec::new();
+        for _ in 0..4096 {
+            let mut slot = [None];
+            items.Next(&mut slot, None).ok()?;
+            let Some(item) = slot[0].take() else { break };
+            if let Some(id) = text(&item, SIGDN_PARENTRELATIVEPARSING)
+                && id.contains('!')
+                && let Some(name) = text(&item, SIGDN_NORMALDISPLAY)
+            {
+                out.push((id, name));
+            }
+        }
+        Some(out)
     }
 }
 /// The name and icon ModePicker's Sound page shows for a process (V1 `AppName`, plus packaged
@@ -190,4 +266,122 @@ fn failures_expire_and_versioned_paths_stay_bounded() {
     assert_eq!(cache.0.len(), NAME_LIMIT);
     assert!(!cache.0.contains_key("first"));
     assert!(cache.get("0", now + MISS_TTL * 2).is_some());
+}
+
+/// A package family name ("Publisher.App_1a2b3c4d5e6fg"): never a name to show.
+pub fn bare_family(name: &str) -> bool {
+    name.rsplit_once('_').is_some_and(|(app, publisher)| {
+        !app.is_empty()
+            && !app.contains(' ')
+            && publisher.len() == 13
+            // A publisher id is Crockford base32: never i, l, o or u.
+            && publisher
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() && !b"ilou".contains(&b.to_ascii_lowercase()))
+    })
+}
+/// The installed app a packaged AUMID, family name or WindowsApps exe belongs to, out of
+/// `entries` (AUMID, Start name).
+fn package_entry<'a>(id: &str, entries: &'a [(String, String)]) -> Option<&'a str> {
+    let id = id.to_lowercase();
+    let hint = if id.contains('\\') {
+        match id.split_once("\\windowsapps\\") {
+            // Name_version_arch_resource_publisher is the folder; the family drops the middle.
+            Some((_, rest)) => {
+                let folder = rest.split('\\').next()?;
+                let (name, rest) = folder.split_once('_')?;
+                format!("{name}_{}", rest.rsplit('_').next()?)
+            }
+            None => std::path::Path::new(&id).file_stem()?.to_str()?.to_owned(),
+        }
+    } else {
+        id.split('!').next()?.to_owned()
+    };
+    let found: Vec<_> = entries
+        .iter()
+        .filter(|(aumid, _)| {
+            let family = aumid.split('!').next().unwrap_or_default().to_lowercase();
+            family.split_once('_').is_some_and(|(name, _)| {
+                hint == family
+                    || hint == name
+                    || (name.contains('.') && hint.starts_with(&format!("{name}.")))
+            })
+        })
+        .collect();
+    // A package with several apps: its main one, else no guess.
+    match found.as_slice() {
+        [only] => Some(&only.1),
+        many => many
+            .iter()
+            .find(|(aumid, _)| aumid.ends_with("!App"))
+            .map(|(_, name)| name.as_str()),
+    }
+}
+#[test]
+fn a_package_is_named_as_start_names_it() {
+    let entries = [
+        ("Microsoft.YourPhone_8wekyb3d8bbwe!App", "Phone Link"),
+        ("Microsoft.Xbox_8wekyb3d8bbwe!Bar", "Game Bar"),
+        ("Microsoft.Xbox_8wekyb3d8bbwe!App", "Xbox"),
+        ("Two.Apps_8wekyb3d8bbwe!one", "One"),
+        ("Two.Apps_8wekyb3d8bbwe!two", "Two"),
+        ("Chrome", "Google Chrome"),
+    ]
+    .map(|(a, b)| (a.to_owned(), b.to_owned()));
+    for id in [
+        "microsoft.yourphone",
+        "microsoft.yourphone.start",
+        "Microsoft.YourPhone_8wekyb3d8bbwe",
+        "microsoft.yourphone_8wekyb3d8bbwe!other",
+        r"c:\program files\windowsapps\microsoft.yourphone_1.2.3.0_x64__8wekyb3d8bbwe\phoneexperiencehost.exe",
+        r"C:\Apps\Microsoft.YourPhone.exe",
+    ] {
+        assert_eq!(package_entry(id, &entries), Some("Phone Link"), "{id}");
+    }
+    assert_eq!(package_entry("microsoft.xbox", &entries), Some("Xbox"));
+    for id in [
+        "two.apps",
+        "microsoft.your",
+        "chrome",
+        "other.app",
+        r"C:\Tools\editor.exe",
+    ] {
+        assert_eq!(package_entry(id, &entries), None, "{id}");
+    }
+}
+#[test]
+fn a_family_name_is_not_a_name() {
+    assert!(bare_family("NotepadPlusPlus_2247w0b46hfww"));
+    assert!(bare_family("Microsoft.YourPhone_8wekyb3d8bbwe"));
+    for name in [
+        "Notepad++",
+        "Phone Link",
+        "snake_case",
+        "a_2247w0b46hfw!",
+        "_2247w0b46hfww",
+        "Python_Documentation",
+        "Nvidia_Configuration",
+    ] {
+        assert!(!bare_family(name), "{name}");
+    }
+}
+#[test]
+fn our_own_exe_is_glass() {
+    let me = std::env::current_exe().expect("exe");
+    let me = me.to_str().expect("path");
+    assert_eq!(of_exe(me).as_deref(), Some("Glass"));
+    assert_eq!(of_exe(&me.to_uppercase()).as_deref(), Some("Glass"));
+    assert_eq!(
+        crate::desktop::dock::shell::display_name(&crate::desktop::dock::Identity::Exe(
+            me.to_lowercase()
+        ))
+        .as_deref(),
+        Some("Glass")
+    );
+}
+
+#[test]
+fn explorer_is_called_what_the_dock_calls_it() {
+    let name = of_exe(r"C:\Windows\Explorer.EXE");
+    assert_eq!(name.as_deref(), Some("File Explorer"));
 }

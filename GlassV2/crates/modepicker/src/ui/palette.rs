@@ -25,7 +25,7 @@ pub fn showing() -> bool {
 pub fn open(
     list: Vec<Snippet>,
     recent: Vec<String>,
-    light: bool,
+    t: Theme,
     gate: Gate,
     used: impl FnOnce(String) + Send + 'static,
 ) {
@@ -37,7 +37,7 @@ pub fn open(
         .spawn(move || {
             // SAFETY: the window you were typing in, to give the keys back to.
             let back = unsafe { GetForegroundWindow() };
-            let pick = run(&list, &recent, light).ok().flatten();
+            let pick = run(&list, &recent, t).ok().flatten();
             OPEN.store(false, Ordering::SeqCst);
             if let Some(s) = pick {
                 // SAFETY: handing focus back to the window that had it a moment ago.
@@ -117,30 +117,30 @@ fn render(
     c.finish(W, H, 15., 0)
 }
 
-fn run(list: &[Snippet], recent: &[String], light: bool) -> Result<Option<Snippet>> {
+fn run(list: &[Snippet], recent: &[String], mut t: Theme) -> Result<Option<Snippet>> {
+    let _live = LiveGlass::on();
     let ui = Ui::new()?;
-    let t = Theme::new(light);
     let mut query = String::new();
     let mut sel = 0;
     let mut hover = None;
     let mut shown = v2::palette(list, &query, recent);
-    let f = render(&ui, t, list, &shown, &query, sel, hover)?;
+    let mut f = render(&ui, t, list, &shown, &query, sel, hover)?;
     let mut host = ui.host(Kind::Popup, &f.tree, 0, false)?;
     let s = host.scale();
     let px = |v: u32| (v as f32 * s).round() as i32;
     let wa = glass_sys::desktop::work_area()?;
-    host.place(
-        [
-            (wa.left + wa.right) / 2 - px(W) / 2,
-            wa.top + (wa.bottom - wa.top) / 5,
-        ],
-        0.,
-        0,
-    )?;
+    let at = [
+        (wa.left + wa.right) / 2 - px(W) / 2,
+        wa.top + (wa.bottom - wa.top) / 5,
+    ];
+    host.place(at, 0., 0)?;
+    t = t.toned(tone_behind(t, &f, s, at));
+    f = render(&ui, t, list, &shown, &query, sel, hover)?;
+    host.set_tree(f.tree.clone())?;
     f.install(&host)?;
     let mut keys = f.keys();
     let focus = host.show_menu()?;
-    let mut input = Input::default();
+    let mut input = super::app::click_input();
     input.search_keys();
     loop {
         Input::wait(&host, Duration::from_millis(250))?;

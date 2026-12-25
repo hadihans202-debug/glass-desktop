@@ -252,7 +252,7 @@ fn globe(w: u32, moon: bool) -> Result<Node> {
         }
     })
 }
-fn cloud(w: u32) -> Result<Node> {
+fn cloud(w: u32, alpha: f32) -> Result<Node> {
     raster(w, w * 2 / 3, |x, y| {
         let a = ((x - 0.39) * 1.5).hypot(y - 0.44);
         let b = ((x - 0.69) * 1.5).hypot(y - 0.54);
@@ -262,7 +262,29 @@ fn cloud(w: u32) -> Result<Node> {
             || c < 0.23
             || ((0.2..0.69).contains(&x) && (0.5..0.81).contains(&y))
         {
-            mix(0xfafdff, 0x85a7d3, ease(y))
+            opacity(mix(0xfafdff, 0x85a7d3, ease(y)), alpha)
+        } else {
+            0
+        }
+    })
+}
+/// Fine rain (or snow) far away, for behind the ridge. It repeats every `h / 4`, so one sprite
+/// that travels that far wraps unseen.
+fn far_rain(w: u32, h: u32, snow: bool) -> Result<Node> {
+    let period = h / 4;
+    let tall = h * 3 / 5 + period;
+    raster(w, tall, |x, y| {
+        let a = x * w as f32;
+        let salt = hash((a / 11.) as u32 + 977);
+        let fall = (y * tall as f32 + (salt % 127) as f32).rem_euclid(period as f32);
+        let from = a.rem_euclid(11.) - 4. - (salt % 5) as f32;
+        if snow {
+            opacity(0xffc2d5e4, (1.5 - from.hypot(fall - 3.)).clamp(0., 0.5))
+        } else if fall < 7. {
+            opacity(
+                0xffd3e6f5,
+                (1. - (from + fall * 0.26).abs()).max(0.) * fall / 16.,
+            )
         } else {
             0
         }
@@ -350,105 +372,133 @@ pub(super) fn draw(
     }
     let wet = precip(code);
     let cover = coverage(&f, code) as f32 / 100.;
-    let sky = texture(w, h, 58, 72, |u, v| {
-        let noon = mix(0x166fcc, 0xbbe8fc, v * 1.8);
-        let twilight = mix(0x685892, 0xffaf72, v * 2.1);
-        let base = mix(mix(0x081335, 0x515790, v * 1.6), noon, s.light);
-        let color = mix(base, twilight, s.warmth);
-        mix(color, 0x132944, 0.43 * ease((0.52 - u) * 2.))
-    })?;
-    p.push((0, 0, sky.keyed(200)));
-    let stars = raster(w, h, |x, y| {
-        let n = hash((y * h as f32) as u32 * w + (x * w as f32) as u32);
-        if n % 650 < 2 {
-            opacity(0xffffffff, (1. - s.light) * 0.96)
-        } else {
-            0
-        }
-    })?;
-    p.push((0, 0, stars.keyed(201)));
-    let side = (h * 28 / 100).min(w / 3);
-    for (i, pos) in [s.sun, s.moon].into_iter().enumerate() {
-        let a = if i == 0 { !s.night } else { s.night };
-        if a {
-            p.push((
-                (w as f32 * pos[0]) as u32 - side / 2,
-                ((h as f32 * pos[1]) as u32).saturating_sub(side / 2),
-                globe(side, i == 1)?.keyed(202 + i),
-            ))
-        }
-    }
-    // One cloud bank gathers over the sun as cover rises. Keep a separate,
-    // smaller foreground icon so the weather stays legible after sunset.
-    let cloud_bank = |amount: f32| {
-        texture(w, h, 100, 78, |x, y| {
-            let edge = 0.30 + 0.05 * (x * 14.).sin() + 0.03 * (x * 33.).cos();
-            opacity(
-                mix(0x374e70, 0xbad0df, ease(y * 2.)),
-                amount * ease((edge - y) * 5. + 0.5),
-            )
-        })
-    };
-    p.push((0, 0, cloud_bank(cover)?.keyed(204)));
-    if let Some(old) = d.prior_cover
-        && old > coverage(&f, code)
-    {
-        p.push((
-            0,
-            0,
-            cloud_bank((old as f32 / 100. - cover) / (1. - cover))?.keyed(215),
-        ));
-    }
-    p.push((0, 0, landscape(w, h, s, wet == 2)?.keyed(205)));
-    if wet > 0 {
-        // A wrapped texture plus a second copy crossing the seam. No UI tick per drop.
-        let sheet = raster(w, h, |x, y| {
-            let a = x * w as f32;
-            let b = y * h as f32;
-            let x = if wet == 1 { a + b * 0.26 } else { a };
-            let cell = (x / 15.) as u32;
-            let salt = hash(cell);
-            let yy = (b + (salt % 127) as f32).rem_euclid(h as f32 / 4.);
-            let xx = (x + (salt % 7) as f32).rem_euclid(15.);
-            if wet == 1 && xx < 0.85 && yy < 10. {
-                opacity(0xffe8faff, yy / 19.)
-            } else if wet == 2 && (xx - 4.).hypot(yy - 3.) < 1.45 {
-                0xbfc2d5e4
+    // "Colourful icons" off: a plain card, no painted sky.
+    if glass_sys::tint::colourful() {
+        let sky = texture(w, h, 58, 72, |u, v| {
+            let noon = mix(0x166fcc, 0xbbe8fc, v * 1.8);
+            let twilight = mix(0x685892, 0xffaf72, v * 2.1);
+            let base = mix(mix(0x081335, 0x515790, v * 1.6), noon, s.light);
+            let color = mix(base, twilight, s.warmth);
+            mix(color, 0x132944, 0.43 * ease((0.52 - u) * 2.))
+        })?;
+        p.push((0, 0, sky.keyed(200)));
+        let stars = raster(w, h, |x, y| {
+            let n = hash((y * h as f32) as u32 * w + (x * w as f32) as u32);
+            if n % 650 < 2 {
+                opacity(0xffffffff, (1. - s.light) * 0.96)
             } else {
                 0
             }
         })?;
-        p.push((0, 0, sheet.clone().keyed(206)));
-        p.push((0, 0, sheet.keyed(207)));
-    }
-    if code >= 2 || wet > 0 {
-        let cw = (w / 4).min(86);
-        p.push((w - cw - 19, 13, cloud(cw)?.keyed(208)));
-        if wet > 0 {
-            for i in 0..4 {
-                let x = w - cw - 9 + i * cw / 5;
-                let y = 14 + cw / 2 + (i % 2) * 5;
+        p.push((0, 0, stars.keyed(201)));
+        let side = (h * 28 / 100).min(w / 3);
+        // Two clouds give the sky depth: a small dim one behind the sun or moon, a bigger one in
+        // front. They step 8 DIP at a time, so a minute's sunlight rarely moves them mid-drift,
+        // and stay right of the text.
+        let clouded = code >= 2 || wet > 0;
+        let near = |cw: u32, right: f32, down: f32| {
+            let pos = if s.night { s.moon } else { s.sun };
+            let step = |v: f32| (v.max(0.) / 8.) as u32 * 8;
+            let x = step(w as f32 * pos[0] - cw as f32 * right);
+            let y = step(h as f32 * pos[1] - cw as f32 * down);
+            (x.max(96).min(w - cw), y)
+        };
+        if clouded {
+            let cw = w / 6;
+            let (x, y) = near(cw, 0.9, 0.5);
+            p.push((x, y, cloud(cw, 0.5)?.keyed(FAR_CLOUD)));
+        }
+        for (i, pos) in [s.sun, s.moon].into_iter().enumerate() {
+            let a = if i == 0 { !s.night } else { s.night };
+            if a {
                 p.push((
-                    x,
-                    y,
-                    rect(
-                        3,
-                        if wet == 2 { 3 } else { 8 },
-                        if wet == 2 { 0xffffffff } else { 0xff8ddfff },
-                        1.5,
-                    )?
-                    .keyed(209 + i as usize),
-                ));
+                    (w as f32 * pos[0]) as u32 - side / 2,
+                    ((h as f32 * pos[1]) as u32).saturating_sub(side / 2),
+                    globe(side, i == 1)?.keyed(202 + i),
+                ))
             }
         }
+        if clouded {
+            let cw = w / 4;
+            let (x, y) = near(cw, 0.6, 0.05);
+            p.push((x, y, cloud(cw, 1.)?.keyed(NEAR_CLOUD)));
+        }
+        // One cloud bank gathers over the sun as cover rises. Keep a separate,
+        // smaller foreground icon so the weather stays legible after sunset.
+        let cloud_bank = |amount: f32| {
+            texture(w, h, 100, 78, |x, y| {
+                let edge = 0.30 + 0.05 * (x * 14.).sin() + 0.03 * (x * 33.).cos();
+                opacity(
+                    mix(0x374e70, 0xbad0df, ease(y * 2.)),
+                    amount * ease((edge - y) * 5. + 0.5),
+                )
+            })
+        };
+        p.push((0, 0, cloud_bank(cover)?.keyed(204)));
+        if let Some(old) = d.prior_cover
+            && old > coverage(&f, code)
+        {
+            p.push((
+                0,
+                0,
+                cloud_bank((old as f32 / 100. - cover) / (1. - cover))?.keyed(215),
+            ));
+        }
+        // shortcut: far rain on the large tile only (about 1.1 MB at 200%), until memory allows more.
+        if wet > 0 && h > 180 {
+            p.push((0, 0, far_rain(w, h, wet == 2)?.keyed(FAR_RAIN)));
+        }
+        p.push((0, 0, landscape(w, h, s, wet == 2)?.keyed(205)));
+        if wet > 0 {
+            // A wrapped texture plus a second copy crossing the seam. No UI tick per drop.
+            let sheet = raster(w, h, |x, y| {
+                let a = x * w as f32;
+                let b = y * h as f32;
+                let x = if wet == 1 { a + b * 0.26 } else { a };
+                let cell = (x / 15.) as u32;
+                let salt = hash(cell);
+                let yy = (b + (salt % 127) as f32).rem_euclid(h as f32 / 4.);
+                let xx = (x + (salt % 7) as f32).rem_euclid(15.);
+                if wet == 1 && xx < 0.85 && yy < 10. {
+                    opacity(0xffe8faff, yy / 19.)
+                } else if wet == 2 && (xx - 4.).hypot(yy - 3.) < 1.45 {
+                    0xbfc2d5e4
+                } else {
+                    0
+                }
+            })?;
+            p.push((0, 0, sheet.clone().keyed(206)));
+            p.push((0, 0, sheet.keyed(207)));
+        }
+        if code >= 2 || wet > 0 {
+            let cw = (w / 4).min(86);
+            p.push((w - cw - 19, 13, cloud(cw, 1.)?.keyed(208)));
+            if wet > 0 {
+                for i in 0..4 {
+                    let x = w - cw - 9 + i * cw / 5;
+                    let y = 14 + cw / 2 + (i % 2) * 5;
+                    p.push((
+                        x,
+                        y,
+                        rect(
+                            3,
+                            if wet == 2 { 3 } else { 8 },
+                            if wet == 2 { 0xffffffff } else { 0xff8ddfff },
+                            1.5,
+                        )?
+                        .keyed(209 + i as usize),
+                    ));
+                }
+            }
+        }
+        let shade = texture(w, h, 60, 60, |x, y| {
+            opacity(
+                0xff071328,
+                (0.64 * ease((0.6 - x) * 2.)).max(0.89 * ease((y - 0.54) * 3.3)),
+            )
+        })?;
+        p.push((0, 0, shade.keyed(214)));
     }
-    let shade = texture(w, h, 60, 60, |x, y| {
-        opacity(
-            0xff071328,
-            (0.64 * ease((0.6 - x) * 2.)).max(0.89 * ease((y - 0.54) * 3.3)),
-        )
-    })?;
-    p.push((0, 0, shade.keyed(214)));
     let left = 14;
     let city = if !d.snapshot.weather[1].is_empty() {
         format!("{}  {}", rows[0], if d.city == 0 { "● ○" } else { "○ ●" })
@@ -567,7 +617,11 @@ pub(super) fn draw(
         };
         let night = Sky::at(&f, ts.max(now)).night;
         let mark = glyph(if i == 0 { code } else { kind }, night);
-        let col = if mark == '☀' { 0xffffd872 } else { WHITE };
+        let col = if mark == '☀' {
+            glass_sys::tint::hue(0xffffd872, WHITE)
+        } else {
+            WHITE
+        };
         for (j, (val, size, color, dy)) in [
             (name, 10., MUTED, 0),
             (mark.to_string(), 14., col, 12),
@@ -606,11 +660,106 @@ pub(super) fn draw(
     }
     Ok(())
 }
-pub(super) fn animate(host: &Host, d: &Data, m: Motion, prior: Option<u8>) -> Result<()> {
+const FAR_CLOUD: usize = 216;
+const NEAR_CLOUD: usize = 217;
+const FAR_RAIN: usize = 218;
+/// Seconds the clouds and the rain move before they rest.
+const BURST: f32 = 6.2;
+/// One tile's last burst: the weather it was for, and when it is over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Burst {
+    key: BurstKey,
+    until: Instant,
+}
+/// City, kind of rain, clouds, and the tile's size in pixels.
+type BurstKey = (usize, u8, bool, [u32; 2]);
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// New weather: move from the start.
+    Start,
+    /// Still moving: a repaint must not touch it.
+    Run,
+    Rest,
+}
+fn step(seen: Option<Burst>, key: BurstKey, live: bool, now: Instant) -> Step {
+    match seen {
+        _ if !live => Step::Rest,
+        Some(b) if b.key == key && now < b.until => Step::Run,
+        Some(b) if b.key == key => Step::Rest,
+        _ => Step::Start,
+    }
+}
+type Keys = Vec<(f32, [f32; 2], glass_ui::Curve)>;
+/// `n` laps of `lap` seconds from `from` to `to`. The last takes three times as long, which is
+/// the speed `Curve::Out` starts at, so it slows down from full speed instead of stopping dead.
+fn laps(from: [f32; 2], to: [f32; 2], lap: f32, n: usize) -> Keys {
+    use glass_ui::Curve::{Linear, Out};
+    let mut keys = vec![(0., from, Linear)];
+    for i in 1..n {
+        let at = i as f32 * lap;
+        keys.extend([(at, to, Linear), (at + 1e-5, from, Linear)]);
+    }
+    keys.push(((n + 2) as f32 * lap, to, Out));
+    keys
+}
+/// How each cloud and rain layer moves in one burst. Clouds, drops and far rain end where layout
+/// put them; the two near sheets end on the picture that one of them shows there. (Rain slants,
+/// so it repeats after a whole tile; snow after a quarter.)
+fn paths(wet: u8, h: f32) -> Vec<(usize, Keys)> {
+    use glass_ui::Curve::{Linear, Standard};
+    let rest = [0., 0.];
+    let mut all = vec![
+        (FAR_CLOUD, laps([-4., 0.], rest, 5. / 3., 1)),
+        (NEAR_CLOUD, laps([-14., 0.], rest, 5. / 3., 1)),
+        (
+            208,
+            vec![
+                (0., rest, Linear),
+                (2.9, [-3., 2.], Standard),
+                (5.8, rest, Standard),
+            ],
+        ),
+    ];
+    if wet > 0 {
+        let quarter = (h / 4.).floor();
+        let (fall, near, n, far, m) = if wet == 1 {
+            (h, 1.1, 3, 0.45, 10)
+        } else {
+            (quarter, 1.5, 2, 2., 1)
+        };
+        all.push((206, laps(rest, [0., fall], near, n)));
+        all.push((207, laps([0., -h], [0., fall - h], near, n)));
+        all.push((FAR_RAIN, laps([0., -quarter], rest, far, m)));
+        for i in 0..4 {
+            let lap = 0.6 + i as f32 * 0.12;
+            let n = (5.5 / lap) as usize - 2;
+            all.push((209 + i, laps([4., -13.], rest, lap, n)));
+        }
+    }
+    all
+}
+/// Whether a widget still has the layers its burst moves: a weather widget whose front is up.
+/// One that lay on its back gets a new front, with nothing moving on it yet.
+pub(super) fn kept(kind: usize, front: bool) -> bool {
+    kind == 1 && front
+}
+/// `seen` is this tile's own last burst. Clearing it lets the sky move again.
+pub(super) fn animate(
+    host: &Host,
+    d: &Data,
+    m: Motion,
+    prior: Option<u8>,
+    seen: &mut Option<Burst>,
+) -> Result<()> {
     let (f, now, code) = conditions(d);
     let curr = Sky::at(&f, now);
     let next = Sky::at(&f, now + 60);
     let live = m.live && !m.fade && !m.instant;
+    // A plain card (or no forecast) has no sky to move.
+    if host.layer(204).is_err() {
+        *seen = None;
+        return Ok(());
+    }
     let size = host.layer(1)?.Size()?;
     let (w, h) = (size.X / host.scale(), size.Y / host.scale());
     for (i, (a, b)) in [(curr.sun, next.sun), (curr.moon, next.moon)]
@@ -654,39 +803,45 @@ pub(super) fn animate(host: &Host, d: &Data, m: Motion, prior: Option<u8>) -> Re
             host.widget_fade(215, 0., 3400)?;
         }
     }
-    if host.layer(208).is_ok() {
-        host.widget_bob(208, live)?;
-    }
     let wet = precip(code);
-    if wet > 0 && host.layer(206).is_ok() {
-        for j in 0..2 {
-            let phase = j as f32;
-            if live && prior.is_some_and(|old| old < 75) {
-                host.widget_fade(206 + j, 0., 0)?;
-                host.widget_fade(206 + j, 1., 3200)?;
-            } else {
-                host.widget_fade(206 + j, if j == 0 || live { 1. } else { 0. }, 0)?;
+    let key = (
+        d.city,
+        wet,
+        code >= 2 || wet > 0,
+        [size.X as u32, size.Y as u32],
+    );
+    let time = Instant::now();
+    let step = step(*seen, key, live, time);
+    if !live {
+        *seen = None;
+    }
+    if step == Step::Run {
+        return Ok(());
+    }
+    let start = step == Step::Start;
+    if start {
+        *seen = Some(Burst {
+            key,
+            until: time + Duration::from_secs_f32(BURST),
+        });
+    }
+    if wet > 0 {
+        for id in [206, 207, FAR_RAIN] {
+            if host.layer(id).is_err() {
+                continue;
             }
-            host.widget_travel(
-                206 + j,
-                [0., -h * phase],
-                [0., h * (1. - phase)],
-                if live {
-                    if wet == 1 { 1.1 } else { 6. }
-                } else {
-                    0.
-                },
-                true,
-            )?;
+            if start && prior.is_some_and(|old| old < 75) {
+                host.widget_fade(id, 0., 0)?;
+                host.widget_fade(id, 1., 3200)?;
+            } else {
+                // At rest one sheet is the whole picture; its copy would double it.
+                host.widget_fade(id, if id != 207 || start { 1. } else { 0. }, 0)?;
+            }
         }
-        for i in 0..4 {
-            host.widget_travel(
-                209 + i,
-                [0., 0.],
-                [-4., 13.],
-                if live { 0.6 + i as f32 * 0.12 } else { 0. },
-                true,
-            )?;
+    }
+    for (id, keys) in paths(wet, h) {
+        if host.layer(id).is_ok() {
+            host.widget_path(id, if start { &keys } else { &[] })?;
         }
     }
     Ok(())
@@ -724,5 +879,123 @@ mod tests {
             widget_data::weather_condition(weather_code(&stale, 3650)),
             "Rain"
         );
+    }
+    #[test]
+    fn a_burst_ends_at_rest_within_six_seconds() {
+        for wet in 0..3 {
+            for (id, keys) in paths(wet, 228.) {
+                let (end, to, curve) = *keys.last().expect("keys");
+                assert!((4. ..BURST).contains(&end), "{id}: {end} s");
+                assert_ne!(curve, glass_ui::Curve::Linear, "{id} stops dead");
+                assert!(keys.is_sorted_by(|a, b| a.0 < b.0), "{id}");
+                if !matches!(id, 206 | 207) {
+                    assert_eq!(to, [0., 0.], "{id} rests where layout put it");
+                }
+            }
+        }
+        // The last lap starts at the speed of the ones before it.
+        let v = glass_ui::Curve::Out.at(0.01) / 0.01 / 3.;
+        assert!((v - 1.).abs() < 0.05, "{v}");
+    }
+    #[test]
+    fn the_sky_moves_once_for_each_new_weather() {
+        let now = Instant::now();
+        let key = (0, 1, true, [348, 228]);
+        let seen = Some(Burst {
+            key,
+            until: now + Duration::from_secs(6),
+        });
+        let later = now + Duration::from_secs(7);
+        assert_eq!(step(None, key, true, now), Step::Start);
+        // The minute's repaint: hands off while it moves, still after.
+        assert_eq!(step(seen, key, true, now), Step::Run);
+        assert_eq!(step(seen, key, true, later), Step::Rest);
+        // Another city, rain, clouds or tile size.
+        for other in [
+            (1, 1, true, key.3),
+            (0, 2, true, key.3),
+            (0, 0, false, key.3),
+            (0, 1, true, [228, 156]),
+        ] {
+            assert_eq!(step(seen, other, true, now), Step::Start);
+        }
+        // Reduce motion, the row off, simple battery motion, the screen off.
+        assert_eq!(step(None, key, false, now), Step::Rest);
+        assert_eq!(step(seen, key, false, now), Step::Rest);
+        // Turned over, the front and its layers are gone: the burst goes with them.
+        assert!(kept(1, true) && !kept(1, false) && !kept(2, true));
+    }
+    /// Hidden window: it moves, a minute's repaint does not disturb it, and it comes to rest on
+    /// the very picture that Reduce motion shows.
+    #[test]
+    fn weather_moves_a_few_seconds_then_rests() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let motion = Motion::resolve(Preset::Default, "weather", |_| None, true, false, false);
+        let mut d = Data::fixture();
+        for snow in [false, true] {
+            d.snow = snow;
+            let draw = |d: &Data| {
+                let t = Tile {
+                    kind: 1,
+                    size: 2,
+                    x: 0,
+                    y: 0,
+                };
+                tile(&ui, t, d, &cue::Agenda::default(), false, false)
+            };
+            let mut host = ui.host(Kind::Bar, &draw(&d)?, 100, false)?;
+            let mut observer = glass_ui::diagnostics::Observer::proof(&host)?;
+            let mut shot = |host: &Host, ms: u64| -> Result<Vec<u8>> {
+                let end = Instant::now() + Duration::from_millis(ms);
+                let mut last = vec![];
+                while Instant::now() < end || last.is_empty() {
+                    Input::pump(&mut [])?;
+                    Input::wait(host, Duration::from_millis(12))?;
+                    observer.inspect_fixture(None, |_, _, px| last = px.to_vec())?;
+                    assert!(Instant::now() < end + Duration::from_secs(5), "no frame");
+                }
+                Ok(last)
+            };
+            let differ = |a: &[u8], b: &[u8]| {
+                assert_eq!(a.len(), b.len());
+                a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 6).count()
+            };
+            let mut seen = None;
+            let begun = Instant::now();
+            animate(&host, &d, motion, None, &mut seen)?;
+            let first = seen;
+            let a = shot(&host, 500)?;
+            // The minute's repaint.
+            host.set_tree(draw(&d)?)?;
+            animate(&host, &d, motion, None, &mut seen)?;
+            assert_eq!(seen, first, "the same burst");
+            let b = shot(&host, 700)?;
+            assert!(differ(&a, &b) > 300, "moving: {}", differ(&a, &b));
+            let left = Duration::from_millis(6400).saturating_sub(begun.elapsed());
+            let rest = shot(&host, left.as_millis() as u64)?;
+            // Half a second on it is still that picture (the sun creeps a third of a pixel).
+            let on = shot(&host, 500)?;
+            assert!(differ(&rest, &on) < 60, "at rest: {}", differ(&rest, &on));
+            // The next minute, then Reduce motion: the same still picture, rain never doubled.
+            let still = Motion {
+                fade: true,
+                live: false,
+                ..motion
+            };
+            for (m, name) in [(motion, "minute"), (still, "reduce motion")] {
+                animate(&host, &d, m, None, &mut seen)?;
+                let end = Instant::now() + Duration::from_millis(300);
+                let mut now = rest.clone();
+                while Instant::now() < end {
+                    Input::pump(&mut [])?;
+                    Input::wait(&host, Duration::from_millis(12))?;
+                    observer.inspect_fixture(None, |_, _, px| now = px.to_vec())?;
+                }
+                let n = differ(&rest, &now);
+                assert!(n < 60, "{name}: {n} bytes moved");
+            }
+            assert!(seen.is_none(), "it moves again when motion is back");
+        }
+        Ok(())
     }
 }

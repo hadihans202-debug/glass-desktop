@@ -5,13 +5,15 @@ use crate::{
     system_toasts::{self, Facts, Toast},
 };
 use std::{
+    collections::HashMap,
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicIsize, AtomicU32, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 use windows::{
     Devices::Radios::Radio,
@@ -31,10 +33,10 @@ use windows::{
         System::{Com::*, Registry::*, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, Interface, PCWSTR, PWSTR, Result, implement, w},
+    core::{HSTRING, PCWSTR, PWSTR, Result, implement, w},
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
@@ -45,6 +47,10 @@ pub struct Sample {
     pub timeline_only: bool,
     pub status: pilot::Snapshot,
     pub bluetooth_connected: bool,
+    /// How many Bluetooth devices are connected: a second one changes the names on show.
+    pub bluetooth_clients: u32,
+    /// The default output is headphones or a headset (alive 18).
+    pub headphones: bool,
     pub app: String,
     pub logo: Option<Image>,
     pub media_id: String,
@@ -55,6 +61,11 @@ pub struct Sample {
     pub accent: Option<u32>,
     pub position_ms: u64,
     pub age_ms: u64,
+    /// The player's `LastUpdatedTime` for this position: the same stamp is the same report.
+    pub stamp: i64,
+    /// The player offers shuffle / repeat at all; hide the button when it does not.
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
     pub shuffle: bool,
     pub repeat: crate::controls::RepeatMode,
     pub duration: u64,
@@ -80,11 +91,15 @@ const FOREGROUND: u32 = 128;
 const TRACK: u32 = 2;
 /// Another session started or paused, or one came or went: see whether the followed one changes.
 const PICK: u32 = 512;
+/// The session list changed: the new one needs its own play/pause watch.
+const SESSIONS: u32 = PICK | TRACK;
 const DEVICES: u32 = 4;
 const STOP: u32 = 8;
 struct Signal {
     event: OwnedHandle,
     dirty: AtomicU32,
+    /// The window the published name was read from (0: the desktop).
+    named: AtomicIsize,
 }
 impl Signal {
     fn new() -> Result<Arc<Self>> {
@@ -94,6 +109,7 @@ impl Signal {
         Ok(Arc::new(Self {
             event,
             dirty: AtomicU32::new(0),
+            named: AtomicIsize::new(-1),
         }))
     }
     fn handle(&self) -> HANDLE {
@@ -164,10 +180,14 @@ impl Feed {
                         data.track.artwork = Some(image);
                     }
                     let mut sample = data.read(&mut sources, flags);
+                    trigger.named.store(data.named, Ordering::Release);
                     if trigger.dirty.load(Ordering::Acquire) & STOP != 0 {
                         break;
                     }
                     let Ok(mut slot) = out.lock() else { break };
+                    if let Some(unread) = slot.as_ref() {
+                        sample.age_ms = unread_age(unread, &sample);
+                    }
                     if sample.toast.is_none() {
                         sample.toast = slot.as_ref().and_then(|s: &Sample| s.toast);
                     }
@@ -212,6 +232,14 @@ impl Feed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         Ok(self.signal.mark(FOREGROUND))
+    }
+    /// Reads the name in the bar again while it is another window's than the one in front; true
+    /// when it is asked for. Call it whenever a window changed.
+    pub fn follow_front(&mut self) -> io::Result<bool> {
+        if !misnamed(self.signal.named.load(Ordering::Acquire), front_window()) {
+            return Ok(false);
+        }
+        self.request()
     }
     pub fn try_take(&mut self) -> io::Result<Option<Sample>> {
         let data = self
@@ -272,6 +300,7 @@ impl IAudioEndpointVolumeCallback_Impl for AudioEvents_Impl {
 }
 impl IMMNotificationClient_Impl for AudioEvents_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        crate::meter::devices_changed();
         self.0.mark(DEVICES);
         Ok(())
     }
@@ -287,6 +316,7 @@ impl IMMNotificationClient_Impl for AudioEvents_Impl {
         } else if flow == eCapture && role == eCommunications {
             crate::meter::communications_changed();
         }
+        crate::meter::devices_changed();
         self.0.mark(DEVICES);
         Ok(())
     }
@@ -298,9 +328,11 @@ impl IMMNotificationClient_Impl for AudioEvents_Impl {
 // Camera activity metadata only. Never enumerate camera formats, request
 // Studio defaults or create a frame source just to show a privacy dot.
 mod camera {
-    use super::{Arc, Ordering, PRIVACY, Result, Signal, implement};
-    use std::sync::atomic::AtomicU8;
+    use super::{Arc, Mutex, Ordering, PRIVACY, Result, Revokers, Signal, implement};
+    use std::{collections::BTreeMap, sync::atomic::AtomicU8};
     use windows::{
+        Devices::Enumeration::{DeviceClass, DeviceInformation, DeviceInformationUpdate},
+        Foundation::TypedEventHandler,
         Win32::Media::MediaFoundation::*,
         core::{Interface, Ref},
     };
@@ -308,39 +340,176 @@ mod camera {
     const IDLE: u8 = 1;
     const ACTIVE: u8 = 2;
 
-    #[implement(IMFSensorActivitiesReportCallback)]
-    struct Reports(Arc<AtomicU8>, Option<Arc<Signal>>);
-    impl IMFSensorActivitiesReportCallback_Impl for Reports_Impl {
-        fn OnActivitiesReport(&self, reports: Ref<IMFSensorActivitiesReport>) -> Result<()> {
-            let state = (|| -> Result<u8> {
-                let Some(reports) = reports.as_ref() else {
-                    return Ok(UNKNOWN);
-                };
-                // SAFETY: borrowed activity metadata is valid throughout the callback.
-                // Device names, process IDs and frames are never requested.
-                unsafe {
-                    let count = reports.GetCount()?;
-                    if count == 0 {
-                        return Ok(UNKNOWN);
-                    }
-                    for i in 0..count {
-                        let device = reports.GetActivityReport(i)?;
-                        for j in 0..device.GetProcessCount()? {
-                            if device.GetProcessActivity(j)?.GetStreamingState()?.as_bool() {
-                                return Ok(ACTIVE);
-                            }
-                        }
-                    }
-                }
-                Ok(IDLE)
-            })()
-            .unwrap_or(UNKNOWN);
-            if self.0.swap(state, Ordering::AcqRel) != state
-                && let Some(signal) = &self.1
+    /// Held in memory only, to tell cameras apart. Never logged or sent.
+    #[derive(Default)]
+    struct Seen {
+        /// The empty key: the streaming state of a camera whose link could not be read.
+        // shortcut: unnamed cameras share that one entry and no unplug clears it, split them
+        // if a link is ever seen to fail.
+        cameras: BTreeMap<String, bool>,
+        failed: bool,
+        /// A report arrived. Windows sends an empty one when no camera is in use, and
+        /// that must read as idle, or the lens is refused until a camera is first used.
+        reported: bool,
+    }
+    #[derive(Default)]
+    struct State {
+        active: AtomicU8,
+        signal: Option<Arc<Signal>>,
+        seen: Mutex<Seen>,
+    }
+    impl State {
+        fn publish(&self, state: u8) {
+            if self.active.swap(state, Ordering::AcqRel) != state
+                && let Some(signal) = &self.signal
             {
                 signal.mark(PRIVACY);
             }
+        }
+        // A report may name only the camera that changed, so each one updates
+        // only the cameras it names. The lock is held across `publish` so an
+        // older callback cannot publish last.
+        fn report(&self, entries: Vec<(Option<String>, bool)>, failed: bool) {
+            let Ok(mut seen) = self.seen.lock() else {
+                return self.publish(UNKNOWN);
+            };
+            if failed || !entries.is_empty() {
+                seen.failed = failed;
+            }
+            seen.reported = true;
+            let mut unnamed = None;
+            for (link, on) in entries {
+                match link {
+                    Some(link) => {
+                        seen.cameras.insert(device(&link), on);
+                    }
+                    None => *unnamed.get_or_insert(false) |= on,
+                }
+            }
+            if let Some(on) = unnamed {
+                seen.cameras.insert(String::new(), on);
+            }
+            self.publish(seen.state());
+        }
+        // A camera unplugged mid-stream may never send a final report.
+        fn removed(&self, link: &str) {
+            let Ok(mut seen) = self.seen.lock() else {
+                return self.publish(UNKNOWN);
+            };
+            if seen.cameras.remove(&device(link)).is_some() {
+                self.publish(seen.state());
+            }
+        }
+    }
+    impl Seen {
+        fn state(&self) -> u8 {
+            if self.cameras.values().any(|&on| on) {
+                ACTIVE
+            } else if self.failed || !self.reported {
+                UNKNOWN
+            } else {
+                IDLE
+            }
+        }
+    }
+    /// The device part of an interface link: the report and the device watcher
+    /// may name different interface classes of one camera.
+    fn device(link: &str) -> String {
+        let mut link = link.to_ascii_lowercase();
+        if let Some(end) = link.rfind("#{") {
+            link.truncate(end);
+        }
+        link
+    }
+
+    /// Device notifications only; no camera is opened.
+    // shortcut: if this watcher cannot start, a camera unplugged mid-stream
+    // stays "on" until Glass restarts; retry it if that is ever seen.
+    fn watch_removals(state: &Arc<State>) -> Result<Revokers> {
+        let watcher = DeviceInformation::CreateWatcherDeviceClass(DeviceClass::VideoCapture)?;
+        let mut events = Revokers::default();
+        // Windows reports removals only to a watcher that handles all three.
+        let added = watcher.Added(&TypedEventHandler::new(|_, _| Ok(())))?;
+        let updated = watcher.Updated(&TypedEventHandler::new(|_, _| Ok(())))?;
+        let state = state.clone();
+        let removed = watcher.Removed(&TypedEventHandler::new(
+            move |_, gone: windows::core::Ref<DeviceInformationUpdate>| {
+                if let Some(gone) = gone.as_ref() {
+                    state.removed(&gone.Id()?.to_string_lossy());
+                }
+                Ok(())
+            },
+        ))?;
+        watcher.Start()?;
+        events.0.push(Box::new(move || {
+            let _ = watcher.Stop();
+            let _ = watcher.RemoveAdded(added);
+            let _ = watcher.RemoveUpdated(updated);
+            let _ = watcher.RemoveRemoved(removed);
+        }));
+        Ok(events)
+    }
+
+    #[implement(IMFSensorActivitiesReportCallback)]
+    struct Reports(Arc<State>);
+    impl IMFSensorActivitiesReportCallback_Impl for Reports_Impl {
+        fn OnActivitiesReport(&self, reports: Ref<IMFSensorActivitiesReport>) -> Result<()> {
+            let (entries, failed) = read(reports.as_ref());
+            self.0.report(entries, failed);
             Ok(())
+        }
+    }
+
+    /// One `(symbolic link, streaming)` entry per camera. A camera that cannot be
+    /// read sets `failed` and never hides the others.
+    fn read(reports: Option<&IMFSensorActivitiesReport>) -> (Vec<(Option<String>, bool)>, bool) {
+        let mut entries = Vec::new();
+        let Some(reports) = reports else {
+            return (entries, true);
+        };
+        // SAFETY: borrowed activity metadata is valid throughout the callback.
+        // Process IDs, friendly names and frames are never requested.
+        unsafe {
+            let Ok(count) = reports.GetCount() else {
+                return (entries, true);
+            };
+            let mut failed = false;
+            for i in 0..count {
+                let Ok(device) = reports.GetActivityReport(i) else {
+                    failed = true;
+                    continue;
+                };
+                let streaming = (|| -> Result<bool> {
+                    for j in 0..device.GetProcessCount()? {
+                        if device.GetProcessActivity(j)?.GetStreamingState()?.as_bool() {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })();
+                #[cfg(test)]
+                eprintln!(
+                    "camera report: {i} of {count}, processes={:?} streaming={:?}",
+                    device.GetProcessCount().ok(),
+                    streaming.as_ref().ok()
+                );
+                let Ok(streaming) = streaming else {
+                    failed = true;
+                    continue;
+                };
+                let mut link = [0u16; 1024];
+                let mut length = 0;
+                let link = device
+                    .GetSymbolicLink(&mut link, &mut length)
+                    .is_ok()
+                    .then(|| {
+                        let end = link.iter().position(|&c| c == 0).unwrap_or(link.len());
+                        String::from_utf16_lossy(&link[..end])
+                    });
+                failed |= link.is_none();
+                entries.push((link, streaming));
+            }
+            (entries, failed)
         }
     }
 
@@ -353,30 +522,43 @@ mod camera {
             }
         }
     }
-    pub struct Watch(IMFSensorActivityMonitor, Arc<AtomicU8>, Foundation);
+    pub struct Watch(
+        IMFSensorActivityMonitor,
+        Arc<State>,
+        Foundation,
+        #[expect(dead_code, reason = "held so its drop stops the device watcher")] Revokers,
+    );
     impl Watch {
         pub(super) fn start(signal: Option<Arc<Signal>>) -> Result<Self> {
-            let active = Arc::new(AtomicU8::new(UNKNOWN));
-            let callback: IMFSensorActivitiesReportCallback =
-                Reports(active.clone(), signal).into();
+            let state = Arc::new(State {
+                signal,
+                ..Default::default()
+            });
+            let callback: IMFSensorActivitiesReportCallback = Reports(state.clone()).into();
             // SAFETY: invoked from a COM worker. Start subscribes to reports only.
             unsafe {
                 MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
                 let foundation = Foundation;
+                let removals = watch_removals(&state).unwrap_or_default();
                 let monitor = Self(
                     MFCreateSensorActivityMonitor(&callback)?,
-                    active,
+                    state,
                     foundation,
+                    removals,
                 );
                 monitor.0.Start()?;
                 Ok(monitor)
             }
         }
         pub fn active(&self) -> bool {
-            self.1.load(Ordering::Acquire) == ACTIVE
+            self.1.active.load(Ordering::Acquire) == ACTIVE
+        }
+        /// Windows has sent its first report (it follows the subscription in moments).
+        pub fn reported(&self) -> bool {
+            self.1.seen.lock().map_or(true, |seen| seen.reported)
         }
         pub fn idle(&self) -> bool {
-            self.1.load(Ordering::Acquire) == IDLE
+            self.1.active.load(Ordering::Acquire) == IDLE
         }
     }
     impl Drop for Watch {
@@ -390,20 +572,90 @@ mod camera {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn entry(link: &str, on: bool) -> (Option<String>, bool) {
+            (Some(link.into()), on)
+        }
+        fn state(s: &State) -> u8 {
+            s.active.load(Ordering::Acquire)
+        }
+        #[test]
+        fn second_camera_idle_keeps_first_active() {
+            let s = State::default();
+            s.report(vec![entry("a", true)], false);
+            s.report(vec![entry("b", false)], false);
+            assert_eq!(state(&s), ACTIVE);
+        }
+        #[test]
+        fn camera_stop_clears_only_itself() {
+            let s = State::default();
+            s.report(vec![entry("a", true)], false);
+            s.report(vec![entry("b", true)], false);
+            s.report(vec![entry("a", false)], false);
+            assert_eq!(state(&s), ACTIVE);
+            s.report(vec![entry("b", false)], false);
+            assert_eq!(state(&s), IDLE);
+        }
+        #[test]
+        fn an_empty_report_is_idle_and_keeps_an_active_camera() {
+            let s = State::default();
+            assert_eq!(state(&s), UNKNOWN);
+            s.report(vec![], false);
+            assert_eq!(state(&s), IDLE);
+            s.report(vec![entry("a", true)], false);
+            s.report(vec![], false);
+            assert_eq!(state(&s), ACTIVE);
+        }
+        #[test]
+        fn a_failing_camera_never_hides_an_active_one() {
+            let s = State::default();
+            s.report(vec![entry("a", true)], true);
+            assert_eq!(state(&s), ACTIVE);
+            // Nothing streaming but something unread: the lens stays blocked.
+            s.report(vec![entry("a", false)], true);
+            assert_eq!(state(&s), UNKNOWN);
+            s.report(vec![], false);
+            assert_eq!(state(&s), UNKNOWN);
+            // A streaming camera without a readable link still lights the dot.
+            s.report(vec![(None, true)], true);
+            assert_eq!(state(&s), ACTIVE);
+        }
+        #[test]
+        fn an_unnamed_stream_survives_another_cameras_report() {
+            let s = State::default();
+            s.report(vec![(None, true)], true);
+            s.report(vec![entry("b", false)], false);
+            assert_eq!(state(&s), ACTIVE);
+            s.report(vec![(None, false)], false);
+            assert_eq!(state(&s), IDLE);
+        }
+        #[test]
+        fn a_removed_camera_clears_only_itself() {
+            let s = State {
+                signal: Some(Signal::new().expect("signal")),
+                ..Default::default()
+            };
+            let link = |dev: &str, class: &str| format!(r"\\?\{dev}#{{{class}}}\global");
+            s.report(vec![entry(&link("USB#Cam#1", "aaaa"), true)], false);
+            s.report(vec![entry(&link("usb#builtin#1", "aaaa"), false)], false);
+            let signal = s.signal.as_ref().expect("signal");
+            signal.dirty.store(0, Ordering::Release);
+            s.removed(&link("usb#other#1", "bbbb"));
+            assert_eq!(state(&s), ACTIVE);
+            // Another interface class and letter case of the same device.
+            s.removed(&link("usb#cam#1", "bbbb"));
+            assert_eq!(state(&s), IDLE);
+            assert_eq!(signal.dirty.load(Ordering::Acquire), PRIVACY);
+            // No camera left to stream: idle, as with an empty report.
+            s.removed(&link("usb#builtin#1", "bbbb"));
+            assert_eq!(state(&s), IDLE);
+        }
+    }
 }
 pub use camera::Watch as CameraWatch;
-
-#[test]
-#[ignore = "Requires a currently active Windows microphone session and camera off"]
-fn live_mic_blocks_sampling_without_camera_or_audio_streams() -> Result<()> {
-    let _com = status::Worker::new()?;
-    let watch = CameraWatch::subscribe()?;
-    std::thread::sleep(std::time::Duration::from_millis(750));
-    assert!(watch.idle());
-    assert!(active_input()?);
-    assert!(capture_in_use());
-    Ok(())
-}
 
 impl CameraWatch {
     pub fn subscribe() -> Result<Self> {
@@ -427,16 +679,17 @@ fn watch_clients(events: &mut Revokers, signal: &Arc<Signal>) -> Arc<AtomicU32> 
         };
         let (a, notify) = (count.clone(), signal.clone());
         let Ok(add) = w.Added(&TypedEventHandler::new(move |_, _| {
-            if a.fetch_add(1, Ordering::AcqRel) == 0 {
-                notify.mark(CLIENTS);
-            }
+            a.fetch_add(1, Ordering::AcqRel);
+            notify.mark(CLIENTS);
             Ok(())
         })) else {
             continue;
         };
         let (b, notify) = (count.clone(), signal.clone());
         let Ok(remove) = w.Removed(&TypedEventHandler::new(move |_, _| {
-            if b.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1) {
+            if b.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
                 notify.mark(CLIENTS);
             }
             Ok(())
@@ -503,15 +756,63 @@ fn live_bar_radios() -> Result<()> {
     Ok(())
 }
 
+/// Retries a monitor that failed to start, at most once per `CAMERA_RETRY`.
+/// Returns whether it started now, and how long the wait may sleep (ms).
+fn retry_camera<T>(
+    camera: &mut Option<T>,
+    due: &mut Instant,
+    now: Instant,
+    start: impl FnOnce() -> Option<T>,
+) -> (bool, u32) {
+    if camera.is_some() {
+        return (false, INFINITE);
+    }
+    if now >= *due {
+        *camera = start();
+        *due = now + CAMERA_RETRY;
+        if camera.is_some() {
+            return (true, INFINITE);
+        }
+    }
+    let left = due.saturating_duration_since(now);
+    (false, left.as_micros().div_ceil(1000) as u32)
+}
+const CAMERA_RETRY: Duration = Duration::from_secs(30);
+#[test]
+fn failed_camera_monitor_is_retried_with_a_bounded_wait() {
+    let now = Instant::now();
+    let (mut camera, mut due) = (None, now + CAMERA_RETRY);
+    // Too early: no attempt, and the wait ends when the attempt is due.
+    let early = now + Duration::from_secs(10);
+    let got = retry_camera(&mut camera, &mut due, early, || panic!("too early"));
+    assert_eq!(got, (false, 20_000));
+    // Due and failing again: the next attempt is a full interval away.
+    let late = now + CAMERA_RETRY;
+    assert_eq!(
+        retry_camera(&mut camera, &mut due, late, || None),
+        (false, 30_000)
+    );
+    let later = late + CAMERA_RETRY;
+    assert_eq!(
+        retry_camera(&mut camera, &mut due, later, || Some(1)),
+        (true, INFINITE)
+    );
+    assert_eq!(camera, Some(1));
+    let got = retry_camera(&mut camera, &mut due, later, || panic!("already running"));
+    assert_eq!(got, (false, INFINITE));
+}
+
 struct Sources {
     clients: Arc<AtomicU32>,
     camera: Option<CameraWatch>,
+    camera_due: Instant,
     signal: Arc<Signal>,
     manager: Option<Manager>,
     session: Option<Session>,
     media_events: Revokers,
     audio_events: Revokers,
     capture: Option<IAudioEndpointVolume>,
+    headphones: bool,
     devices: Option<IMMDeviceEnumerator>,
     keys: Vec<Key>,
     folder: Option<HANDLE>,
@@ -533,7 +834,7 @@ impl Sources {
             watch!(
                 events,
                 signal,
-                PICK,
+                SESSIONS,
                 m,
                 SessionsChanged,
                 RemoveSessionsChanged
@@ -618,13 +919,16 @@ impl Sources {
         .collect();
         Self {
             clients: watch_clients(&mut events, &signal),
+            // Can fail at sign-in; `wait` retries it.
             camera: CameraWatch::start(Some(signal.clone())).ok(),
+            camera_due: Instant::now() + CAMERA_RETRY,
             signal,
             manager,
             session: None,
             media_events: Revokers::default(),
             audio_events: Revokers::default(),
             capture: None,
+            headphones: false,
             devices,
             keys,
             folder,
@@ -640,8 +944,21 @@ impl Sources {
                     .filter_map(|k| k.event.as_ref().map(|e| e.handle())),
             );
             handles.extend(self.folder);
+            let signal = &self.signal;
+            let (started, timeout) = retry_camera(
+                &mut self.camera,
+                &mut self.camera_due,
+                Instant::now(),
+                || CameraWatch::start(Some(signal.clone())).ok(),
+            );
+            if started {
+                return Some(PRIVACY);
+            }
             // SAFETY: every handle is owned by self for the whole wait.
-            let index = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0 as usize;
+            let index = unsafe { WaitForMultipleObjects(&handles, false, timeout) }.0 as usize;
+            if index == WAIT_TIMEOUT.0 as usize {
+                continue;
+            }
             if index >= handles.len() {
                 return None;
             }
@@ -673,7 +990,15 @@ impl Sources {
     fn bind_audio(&mut self) {
         self.audio_events = Revokers::default();
         self.capture = None;
+        self.headphones = false;
         let Some(devices) = &self.devices else { return };
+        // SAFETY: COM worker; properties of the default output only, nothing is stored.
+        self.headphones = unsafe { devices.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+            .is_ok_and(|d| {
+                // SAFETY: as above.
+                let (form, name) = unsafe { form_and_name(&d) };
+                headphones(form, &name)
+            });
         for (flow, role) in [(eRender, eMultimedia), (eCapture, eCommunications)] {
             // SAFETY: COM worker, endpoint and callback retained until explicit unregister.
             unsafe {
@@ -866,50 +1191,49 @@ fn privacy() -> (bool, bool) {
 }
 // The lens also runs in processes without the bar's event feed. Query
 // session metadata only, never activate a microphone stream or level meter.
-fn active_input() -> Result<bool> {
-    // SAFETY: the caller holds a COM worker. All interfaces are used locally.
-    unsafe {
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let endpoints = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
-        for i in 0..endpoints.GetCount()? {
-            let manager: IAudioSessionManager2 = endpoints.Item(i)?.Activate(CLSCTX_ALL, None)?;
-            let sessions = manager.GetSessionEnumerator()?;
-            for j in 0..sessions.GetCount()? {
-                let session = sessions.GetSession(j)?;
-                if session.GetState()? == AudioSessionStateActive
-                    && session
-                        .cast::<IAudioSessionControl2>()?
-                        .IsSystemSoundsSession()
-                        != S_OK
-                {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
+/// A camera or a screen capture stops local lens reads; a microphone alone does not.
+/// Owner 2026-12-24: every call turned the glass off; the rim only redraws what is already on screen.
+fn blocks_reads(camera: bool, screen_capture: bool) -> bool {
+    camera || screen_capture
 }
-/// Avoid local lens reads during calls or Windows-reported recording sessions.
 pub fn capture_in_use() -> bool {
-    let (mic, camera) = privacy();
-    mic || camera || active_input().unwrap_or(true) || [w!(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\graphicsCaptureProgrammatic"),
+    let (_, camera) = privacy();
+    blocks_reads(camera, [w!(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\graphicsCaptureProgrammatic"),
       w!(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\graphicsCaptureWithoutBorder")]
-      .into_iter().any(|name| [HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE].into_iter().any(|root|Key::open(root,name).is_ok_and(|key|key.in_use(4))))
+      .into_iter().any(|name| [HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE].into_iter().any(|root|Key::open(root,name).is_ok_and(|key|key.in_use(4)))))
+}
+#[test]
+fn a_microphone_alone_never_blocks_the_glass() {
+    assert!(!blocks_reads(false, false));
+    assert!(blocks_reads(true, false));
+    assert!(blocks_reads(false, true));
 }
 #[test]
 #[ignore = "read-only privacy metadata, no pixels or device streams"]
 fn lens_privacy_reasons() -> Result<()> {
     let _com = status::Worker::new()?;
     let watch = CameraWatch::subscribe();
+    eprintln!("camera monitor subscribed={}", watch.is_ok());
     for _ in 0..3 {
         std::thread::sleep(std::time::Duration::from_millis(750));
         let (mic, cam) = privacy();
         let idle = watch.as_ref().ok().map(|w| (w.idle(), w.active()));
-        let input = active_input().ok();
         eprintln!(
-            "privacy: registered_mic={mic} registered_camera={cam} idle_active={idle:?} active_input={input:?} capture={}",
+            "privacy: registered_mic={mic} registered_camera={cam} idle_active={idle:?} capture={}",
             capture_in_use()
         );
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "Live probe: the owner turns cameras on, off and unplugs them for a minute"]
+fn camera_report_shapes() -> Result<()> {
+    let _com = status::Worker::new()?;
+    // Each callback prints entry, process count and streaming; no names or links.
+    let watch = CameraWatch::subscribe()?;
+    for second in 0..60 {
+        std::thread::sleep(Duration::from_secs(1));
+        eprintln!("{second}s active={} idle={}", watch.active(), watch.idle());
     }
     Ok(())
 }
@@ -931,13 +1255,28 @@ fn touchpad() -> Option<bool> {
     }
     Some(enabled != 0)
 }
+/// Whether this wake re-reads the session and its watches.
+fn rebinds(first: bool, moved: bool, flags: u32) -> bool {
+    first || moved || flags & TRACK != 0
+}
+#[test]
+fn a_session_added_later_gets_watched() {
+    // Not the followed one (not `moved`): a new paused tab must still be subscribed.
+    assert!(rebinds(false, false, SESSIONS));
+    // It may also change which one is followed.
+    const { assert!(SESSIONS & PICK != 0) };
+    assert!(!rebinds(false, false, PICK));
+}
 #[derive(Default)]
 struct Cache {
     last_stamp: i64,
     facts: Option<Facts>,
     status: pilot::Snapshot,
     running: bool,
-    pid: u32,
+    /// The program in front, and the app it shows when it only holds other apps' windows.
+    front: (u32, Option<String>),
+    /// The window `app` was read from (0: the desktop).
+    named: isize,
     app: String,
     logo: Option<Image>,
     track: Track,
@@ -946,6 +1285,62 @@ struct Cache {
     privacy: (bool, bool),
 }
 impl Cache {
+    /// The name and icon of the app in front.
+    fn follow_front(&mut self) {
+        let Some(front) = front_window() else {
+            return;
+        };
+        let before = std::mem::replace(&mut self.named, front);
+        if front == 0 {
+            (self.front, self.logo) = (Default::default(), None);
+            self.app = "Desktop".into();
+            return;
+        }
+        let (fg, mut pid) = (HWND(front as _), 0);
+        // SAFETY: a borrowed handle, caller owns the process id output.
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        let file = desktop::process_file(pid).unwrap_or_default();
+        let front = (pid, hosted_app(&file, || desktop::dock::app_id(fg)));
+        // A Store app's window may not say yet which app it is: keep the old name and ask
+        // again at the next window event.
+        if front.1.is_none() && is_frame_host(&file) {
+            self.named = before;
+            return;
+        }
+        if front == self.front {
+            return;
+        }
+        self.front = front;
+        let hosted = self.front.1.as_deref();
+        let stem = || {
+            std::path::Path::new(&file)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        self.app = if crate::app_names::own_exe(&file) {
+            // Only our own window's title is read ("Glass Settings").
+            let mut title = [0u16; 64];
+            // SAFETY: writes at most the buffer's length.
+            let n = unsafe { GetWindowTextW(fg, &mut title) }.max(0) as usize;
+            Some(String::from_utf16_lossy(&title[..n]))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Glass".into())
+        } else {
+            hosted
+                .and_then(crate::app_names::of_app)
+                .or_else(|| crate::app_names::of_process(pid))
+                .unwrap_or_else(stem)
+        };
+        self.logo = if file.is_empty() {
+            None
+        } else {
+            hosted
+                .and_then(|id| app_icon(id).ok())
+                .or_else(|| icon(&file).ok())
+        };
+    }
     fn read(&mut self, sources: &mut Sources, flags: u32) -> Sample {
         let first = self.facts.is_none();
         if first || flags & DEVICES != 0 {
@@ -956,7 +1351,7 @@ impl Cache {
         // MediaPropertiesChanged can fire before the app has published the new song (Spotify
         // skip), so the TRACK read returns the old one and no later event comes: any other
         // wake (play state, timeline) compares the cheap text fields and re-reads when stale.
-        let rebind = first || moved || flags & TRACK != 0;
+        let rebind = rebinds(first, moved, flags);
         if rebind {
             sources.bind_session();
         }
@@ -994,9 +1389,12 @@ impl Cache {
         if first || flags & (UPDATE | DEVICES | NETWORK) != 0 {
             pilot::refresh_bar(&mut self.status, first || flags & NETWORK != 0);
         }
+        let clients = sources.clients.load(Ordering::Acquire);
         let mut sample = Sample {
             status: self.status.clone(),
-            bluetooth_connected: sources.clients.load(Ordering::Acquire) > 0,
+            bluetooth_connected: clients > 0,
+            bluetooth_clients: clients,
+            headphones: sources.headphones,
             ..Default::default()
         };
         if let Some(session) = &sources.session {
@@ -1004,6 +1402,9 @@ impl Cache {
                 if let Ok(state) = info.PlaybackStatus() {
                     sample.status.media = pilot::playback(state);
                 }
+                let controls = info.Controls();
+                sample.can_shuffle = offers(controls.as_ref().ok().map(|c| c.IsShuffleEnabled()));
+                sample.can_repeat = offers(controls.as_ref().ok().map(|c| c.IsRepeatEnabled()));
                 sample.shuffle = info
                     .IsShuffleActive()
                     .and_then(|v| v.Value())
@@ -1021,6 +1422,7 @@ impl Cache {
                 let start = ticks(time.StartTime());
                 (sample.position_ms, sample.duration) =
                     timeline(start, ticks(time.Position()), ticks(time.EndTime()));
+                sample.stamp = time.LastUpdatedTime().map_or(0, |t| t.UniversalTime);
                 if let Ok(stamp) = time.LastUpdatedTime()
                     && let Ok(now) =
                         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -1054,27 +1456,7 @@ impl Cache {
             sample.status.media = pilot::State::Offline;
         }
         if first || flags & FOREGROUND != 0 {
-            let mut pid = 0;
-            // SAFETY: a foreground snapshot, caller owns the process id output.
-            unsafe {
-                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-            }
-            if pid != self.pid {
-                self.pid = pid;
-                let file = desktop::process_file(pid).unwrap_or_default();
-                self.app = crate::app_names::of_process(pid).unwrap_or_else(|| {
-                    std::path::Path::new(&file)
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                });
-                self.logo = if file.is_empty() {
-                    None
-                } else {
-                    icon(&file).ok()
-                };
-            }
+            self.follow_front();
         }
         sample.app = self.app.clone();
         sample.logo = self.logo.clone();
@@ -1129,6 +1511,109 @@ impl Cache {
 }
 const PRIVACY: u32 = 16;
 
+/// An output's kind and name, as Windows has them.
+///
+/// # Safety
+/// COM is initialized on this thread.
+unsafe fn form_and_name(device: &IMMDevice) -> (Option<u32>, String) {
+    use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        System::Com::{STGM_READ, StructuredStorage::*},
+    };
+    // SAFETY: the caller's apartment; each value is cleared after its conversion.
+    unsafe {
+        let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
+            return (None, String::new());
+        };
+        let form = store
+            .GetValue(&PKEY_AudioEndpoint_FormFactor)
+            .ok()
+            .and_then(|mut v| {
+                let form = PropVariantToUInt32(&v).ok();
+                let _ = PropVariantClear(&mut v);
+                form
+            });
+        let name = store
+            .GetValue(&PKEY_Device_FriendlyName)
+            .ok()
+            .map(|mut v| {
+                let mut text = [0u16; 256];
+                let read = PropVariantToString(&v, &mut text);
+                let _ = PropVariantClear(&mut v);
+                let len = text.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&text[..if read.is_ok() { len } else { 0 }])
+            })
+            .unwrap_or_default();
+        (form, name)
+    }
+}
+/// Windows' form factor says headphones or headset; a Bluetooth or USB pair that calls itself a
+/// speaker is told by its name.
+fn headphones(form: Option<u32>, name: &str) -> bool {
+    let kind = |k: EndpointFormFactor| form == Some(k.0 as u32);
+    let name = name.to_lowercase();
+    kind(Headphones)
+        || kind(Headset)
+        || ["headphone", "headset", "buds", "airpods", "earphone"]
+            .iter()
+            .any(|w| name.contains(w))
+}
+#[test]
+fn headphones_by_kind_or_name() {
+    let (speakers, phones, headset) = (Some(1), Some(3), Some(5));
+    assert!(headphones(phones, "") && headphones(headset, "Speakers"));
+    assert!(headphones(speakers, "Speakers (Buds2 Pro)") && headphones(None, "AirPods"));
+    assert!(!headphones(speakers, "Speakers (Realtek)") && !headphones(None, ""));
+}
+
+/// A control the player says it offers. No answer keeps the button, as before.
+fn offers(flag: Option<Result<bool>>) -> bool {
+    !matches!(flag, Some(Ok(false)))
+}
+/// A replaced sample nobody read still holds its report's age: the next one, read with the
+/// same stamp, must not call that report brand new.
+fn unread_age(unread: &Sample, next: &Sample) -> u64 {
+    let playing = matches!(
+        next.status.media,
+        pilot::State::Available(pilot::Playback::Playing)
+    );
+    if playing && unread.stamp == next.stamp {
+        next.age_ms.max(unread.age_ms)
+    } else {
+        next.age_ms
+    }
+}
+#[test]
+fn a_control_is_hidden_only_when_the_player_says_no() {
+    assert!(!offers(Some(Ok(false))));
+    assert!(offers(Some(Ok(true))));
+    assert!(offers(None));
+    assert!(offers(Some(Err(windows::core::Error::empty()))));
+}
+#[test]
+fn an_unread_report_keeps_its_age() {
+    let sample = |stamp, age_ms, playing| Sample {
+        stamp,
+        age_ms,
+        status: pilot::Snapshot {
+            media: pilot::State::Available(if playing {
+                pilot::Playback::Playing
+            } else {
+                pilot::Playback::Paused
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let unread = sample(7, 900, true);
+    assert_eq!(unread_age(&unread, &sample(7, 0, true)), 900);
+    assert_eq!(
+        unread_age(&unread, &sample(8, 40, true)),
+        40,
+        "a new report"
+    );
+    assert_eq!(unread_age(&unread, &sample(7, 0, false)), 0, "paused");
+}
 fn fresh_age(last: &mut i64, stamp: i64, now: u64, playing: bool, remaining: u64) -> u64 {
     let previous = std::mem::replace(last, stamp);
     if !playing || stamp == previous {
@@ -1543,11 +2028,25 @@ fn copy_icon(bitmap: IWICBitmap) -> Result<Image> {
         let mut pixels = vec![0; (width * height * 4) as usize];
         source.CopyPixels(std::ptr::null(), 4 * width, &mut pixels)?;
         opaque_if_no_alpha(&mut pixels);
+        premultiply_straight(&mut pixels);
         Ok(Image {
             width,
             height,
             pixels: pixels.into(),
         })
+    }
+}
+/// Some icons come over with straight alpha; drawn as premultiplied their soft edges shine as a
+/// ragged light line. A colour above its alpha says which they are.
+fn premultiply_straight(bgra: &mut [u8]) {
+    let px = bgra.as_chunks_mut::<4>().0;
+    if px.iter().any(|p| p[..3].iter().any(|c| *c > p[3])) {
+        for p in px {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            }
+        }
     }
 }
 /// Old 24-bit icons come back from the shell with every alpha byte 0: drawn as is they
@@ -1583,33 +2082,122 @@ pub fn watch_badges(refresh: impl Fn() + Send + Sync + 'static) -> Result<Option
     }))?;
     Ok(Some(BadgeWatch(listener, token)))
 }
-/// Only count notification owners if Windows has already granted access.
-pub fn badge_counts() -> Result<std::collections::HashMap<String, u32>> {
-    let mut counts = std::collections::HashMap::new();
-    if let Some(listener) = status::listener()? {
-        let items = crate::controls::within(
-            listener.GetNotificationsAsync(windows::UI::Notifications::NotificationKinds::Toast)?,
-            std::time::Duration::from_secs(1),
-        )?;
-        for i in 0..items.Size()?.min(4096) {
-            if let Ok(id) = items
-                .GetAt(i)
-                .and_then(|v| v.AppInfo())
-                .and_then(|app| app.AppUserModelId())
-            {
-                *counts
-                    .entry(id.to_string_lossy().to_lowercase())
-                    .or_default() += 1;
+/// The Dock's badge numbers. Naming a toast's app takes Windows milliseconds each (88 toasts:
+/// over a second), so toasts are listed only when Windows' notification file moved, and only a
+/// new toast is asked for its app.
+#[derive(Default)]
+pub struct Badges {
+    probe: Option<Option<crate::notifications::probe::Probe>>,
+    /// The file's state at the last listing, and when to list again though it has not moved.
+    read: Option<(Option<i64>, Instant)>,
+    apps: HashMap<u32, String>,
+    counts: HashMap<String, u32>,
+}
+impl Badges {
+    /// Only counts if Windows has already granted access. `changed`: Windows said so itself.
+    pub fn counts(&mut self, changed: bool) -> HashMap<String, u32> {
+        let probe = self
+            .probe
+            .get_or_insert_with(crate::notifications::probe::Probe::open);
+        let key = probe.as_mut().and_then(|p| p.latest());
+        let now = Instant::now();
+        if changed || list_due(self.read, key, now) {
+            let listed = self.list();
+            let wait = list_wait(self.read, key, listed.is_ok());
+            self.read = Some((key, now + Duration::from_secs(wait)));
+            if let Ok(counts) = listed {
+                self.counts = counts;
             }
         }
+        self.counts.clone()
     }
-    Ok(counts)
+    fn list(&mut self) -> Result<HashMap<String, u32>> {
+        let Some(listener) = status::listener()? else {
+            return Ok(HashMap::new());
+        };
+        let items = crate::controls::within(
+            listener.GetNotificationsAsync(windows::UI::Notifications::NotificationKinds::Toast)?,
+            Duration::from_secs(1),
+        )?;
+        let mut toasts = Vec::new();
+        for i in 0..items.Size()?.min(4096) {
+            let item = items.GetAt(i)?;
+            toasts.push((item.Id()?, item));
+        }
+        Ok(tally(&toasts, &mut self.apps, |item| {
+            let id = item.AppInfo().and_then(|app| app.AppUserModelId()).ok()?;
+            Some(id.to_string_lossy().to_lowercase())
+        }))
+    }
+}
+fn list_due(read: Option<(Option<i64>, Instant)>, key: Option<i64>, now: Instant) -> bool {
+    read.is_none_or(|(seen, again)| seen != key || now >= again)
+}
+/// Seconds until the next listing with the file unmoved. The file can move before Windows lists
+/// the toast, so the first listing after a move is repeated; without the file, or after a
+/// failure, look again soon.
+fn list_wait(read: Option<(Option<i64>, Instant)>, key: Option<i64>, listed: bool) -> u64 {
+    match (listed, key) {
+        (true, Some(_)) if read.is_some_and(|(seen, _)| seen == key) => 60,
+        (true, Some(_)) => 1,
+        _ => 5,
+    }
+}
+/// Toasts per app; a toast that told its app is not asked again, and a gone toast is forgotten.
+fn tally<T>(
+    toasts: &[(u32, T)],
+    apps: &mut HashMap<u32, String>,
+    mut app: impl FnMut(&T) -> Option<String>,
+) -> HashMap<String, u32> {
+    let mut kept = HashMap::new();
+    let mut counts = HashMap::new();
+    for (id, toast) in toasts {
+        if let Some(name) = apps.remove(id).or_else(|| app(toast)) {
+            *counts.entry(name.clone()).or_default() += 1;
+            kept.insert(*id, name);
+        }
+    }
+    *apps = kept;
+    counts
+}
+#[test]
+fn badges_are_listed_only_when_toasts_moved() {
+    let now = Instant::now();
+    let read = Some((Some(7), now + Duration::from_secs(60)));
+    assert!(list_due(None, Some(7), now));
+    assert!(!list_due(read, Some(7), now), "a window event alone");
+    assert!(list_due(read, Some(8), now));
+    assert!(list_due(read, Some(7), now + Duration::from_secs(60)));
+    assert_eq!(list_wait(None, Some(7), true), 1);
+    assert_eq!(list_wait(read, Some(8), true), 1, "just moved");
+    assert_eq!(list_wait(read, Some(7), true), 60, "settled");
+    assert_eq!(list_wait(read, Some(7), false), 5);
+    assert_eq!(list_wait(read, None, true), 5);
+}
+#[test]
+fn a_toast_that_told_its_app_is_not_asked_again() {
+    let (mut apps, mut asked) = (HashMap::new(), 0);
+    let mut app = |name: &&str| {
+        asked += 1;
+        (!name.is_empty()).then(|| (*name).to_owned())
+    };
+    let first = tally(&[(1, "a"), (2, "a"), (3, "")], &mut apps, &mut app);
+    assert_eq!(first.get("a"), Some(&2));
+    let next = tally(&[(2, "a"), (3, ""), (4, "b")], &mut apps, &mut app);
+    assert_eq!((next.get("a"), next.get("b")), (Some(&1), Some(&1)));
+    assert_eq!((asked, apps.len()), (5, 2), "a failed ask is repeated");
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn icons_without_alpha_stay_visible() {
+        let mut straight = [255, 100, 0, 128, 9, 9, 9, 255];
+        premultiply_straight(&mut straight);
+        assert_eq!(straight, [128, 50, 0, 128, 9, 9, 9, 255]);
+        let mut ready = [9, 9, 9, 20];
+        premultiply_straight(&mut ready);
+        assert_eq!(ready, [9, 9, 9, 20], "premultiplied already");
         let mut old = vec![10, 20, 30, 0, 0, 0, 0, 0];
         opaque_if_no_alpha(&mut old);
         assert_eq!(old, [10, 20, 30, 255, 0, 0, 0, 255]);
@@ -1660,5 +2248,164 @@ mod tests {
         );
         assert_eq!(accent(&[0, 0, 128, 128]), Some(0xffff0000));
         assert_eq!(accent(&[0, 10, 250, 255]), Some(0xfffa0a00));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Front {
+    App,
+    Desktop,
+    /// Nothing the owner can see: the name in the bar stays.
+    Helper,
+}
+/// V1 MenuBar.OnForeground: only a window the owner can see is "the app in front".
+fn front_kind(
+    class: &str,
+    visible: bool,
+    minimized: bool,
+    cloaked: bool,
+    tool: bool,
+    (w, h): (i32, i32),
+) -> Front {
+    if matches!(class, "Progman" | "WorkerW") {
+        Front::Desktop
+    } else if visible && !minimized && !cloaked && !tool && w > 100 && h > 60 {
+        Front::App
+    } else {
+        Front::Helper
+    }
+}
+/// [`front_kind`] of a live window.
+fn front_of(hwnd: HWND) -> Front {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let (mut class, mut r, mut cloaked) = ([0u16; 32], RECT::default(), 0u32);
+    // SAFETY: borrowed foreground handle, read-only queries into sized locals.
+    unsafe {
+        let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let _ = GetWindowRect(hwnd, &mut r);
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        );
+        front_kind(
+            &String::from_utf16_lossy(&class[..n]),
+            IsWindowVisible(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+            cloaked != 0,
+            GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0,
+            (r.right - r.left, r.bottom - r.top),
+        )
+    }
+}
+/// The window the bar is named after: the app in front, 0 for the desktop. None: a helper has the
+/// front and an app window is still open, so the name stays.
+fn front_window() -> Option<isize> {
+    // SAFETY: reads a borrowed handle.
+    let fg = unsafe { GetForegroundWindow() };
+    named_after(front_of(fg), fg.0 as isize, desktop::dock::any_open_window)
+}
+/// The front window as far as its name and a full screen depend on it: the window, its
+/// rectangle, style and extended style.
+pub type FrontLook = (isize, [i32; 4], u32, u32);
+/// None unless a plain app window on the main screen has the front: behind a helper, a floating
+/// window, the desktop or one on another screen any other window's change may count too.
+pub fn front_look() -> Option<FrontLook> {
+    use windows::Win32::Graphics::Gdi::*;
+    let mut r = RECT::default();
+    // SAFETY: borrowed foreground handle, read-only queries into sized locals.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        if front_of(fg) != Front::App
+            || ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 != 0
+            || MonitorFromWindow(fg, MONITOR_DEFAULTTONULL)
+                != MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+        {
+            return None;
+        }
+        GetWindowRect(fg, &mut r).ok()?;
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        Some((fg.0 as isize, [r.left, r.top, r.right, r.bottom], style, ex))
+    }
+}
+fn named_after(kind: Front, window: isize, open: impl FnOnce() -> bool) -> Option<isize> {
+    match kind {
+        Front::App => Some(window),
+        Front::Desktop => Some(0),
+        Front::Helper => (!open()).then_some(0),
+    }
+}
+/// The app behind a window of `file`: every Store app's window belongs to one host program, and
+/// only the window (`id`, its app id) says which app it is.
+fn hosted_app(file: &str, id: impl FnOnce() -> Option<String>) -> Option<String> {
+    is_frame_host(file).then(id).flatten()
+}
+/// The one program that holds every Store app's window.
+fn is_frame_host(file: &str) -> bool {
+    let name = file.rsplit('\\').next().unwrap_or(file);
+    name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+}
+#[test]
+fn a_store_app_is_named_by_its_window_not_its_host() {
+    let host = r"C:\Windows\System32\ApplicationFrameHost.exe";
+    let of = |id: &str| (7, hosted_app(host, || Some(id.to_owned())));
+    assert_eq!(of("Calc!App").1.as_deref(), Some("Calc!App"));
+    // One host program holds them all: from one Store app to the next is another app.
+    assert_ne!(of("Calc!App"), of("Clock!App"));
+    assert_eq!(hosted_app(host, || None), None);
+    // Any other program is itself, whatever id its window carries.
+    let other = hosted_app(r"C:\Apps\chrome.exe", || panic!("not asked"));
+    assert_eq!(other, None);
+}
+/// The bar carries another window's name than the one that has the front now.
+fn misnamed(named: isize, front: Option<isize>) -> bool {
+    front.is_some_and(|w| w != named)
+}
+#[test]
+fn a_restored_window_gets_its_name_back() {
+    // An open window (1) is named after the front one (2) was minimised.
+    let front = |visible: (bool, (i32, i32))| {
+        let kind = front_kind("Window", true, visible.0, false, false, visible.1);
+        named_after(kind, 2, || true)
+    };
+    let mut named = 1;
+    // Its restore: in front but still minimised, then shown at the size of a minimised window,
+    // then whole. A read may fall into any of these and there may be no later switch.
+    for early in [(true, (320, 62)), (false, (320, 58))] {
+        assert!(!misnamed(named, front(early)), "nothing to name yet");
+        // (what a read at this moment leaves)
+        named = front(early).unwrap_or(named);
+    }
+    let whole = front((false, (1600, 1200)));
+    assert!(misnamed(named, whole), "the early read did not settle it");
+    named = whole.unwrap_or(named);
+    assert!(!misnamed(named, whole), "once");
+    // The last app window went away: the desktop, once.
+    let none = named_after(Front::Helper, 9, || false);
+    assert!(misnamed(named, none) && !misnamed(0, none));
+}
+#[test]
+fn a_helper_window_is_never_the_app_in_front() {
+    let kind = |visible, minimized, cloaked, tool, size| {
+        front_kind("Window", visible, minimized, cloaked, tool, size)
+    };
+    assert_eq!(kind(true, false, false, false, (800, 600)), Front::App);
+    for helper in [
+        kind(false, false, false, false, (800, 600)),
+        kind(true, true, false, false, (800, 600)),
+        kind(true, false, true, false, (800, 600)),
+        kind(true, false, false, true, (800, 600)),
+        kind(true, false, false, false, (1, 1)),
+        kind(true, false, false, false, (800, 0)),
+    ] {
+        assert_eq!(helper, Front::Helper);
+    }
+    for desk in ["Progman", "WorkerW"] {
+        assert_eq!(
+            front_kind(desk, true, false, false, true, (800, 600)),
+            Front::Desktop
+        );
     }
 }

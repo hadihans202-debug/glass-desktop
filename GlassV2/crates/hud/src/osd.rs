@@ -410,7 +410,12 @@ impl GameOsd {
         Ok(())
     }
     pub fn dismiss_mic(&mut self, at: Instant) {
-        if self.shown == Some(at) && self.picture.as_ref().is_some_and(|(k, _)| k.0 == Kind::Mic) {
+        if self.shown == Some(at)
+            && self
+                .picture
+                .as_ref()
+                .is_some_and(|(k, _)| k.0.ghelper_key())
+        {
             self.hide();
         }
     }

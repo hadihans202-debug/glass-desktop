@@ -1,7 +1,7 @@
 //! The advisor with a fake cloud: what each feature sends (no window titles, secrets masked),
 //! what answers are kept, learning, risky actions, undo, timing; and hidden pictures of its pages
 //! and cards. No real AI calls, no window, nothing changed on this PC.
-use super::fake::{Fake, cloud};
+use super::fake::{Fake, cloud, title};
 use super::*;
 use ai::Fail;
 
@@ -155,8 +155,8 @@ fn prompts_carry_only_allowed_facts_with_secrets_and_titles_masked() {
     for feature in FEATURES.into_iter().filter(|f| *f != Feature::Plan) {
         let mut c = cloud(vec![Ok(answer(json!([])))]);
         c.net.titles = vec![
-            "Quarterly plan.docx - Word".into(),
-            "Chat with Sam - Discord".into(),
+            title("Quarterly plan.docx - Word", "Word"),
+            title("Chat with Sam - Discord", "Discord"),
         ];
         let (a, ok) = run(Some(&mut c), feature, &f, None, "why is it loud");
         assert!(ok && a.is_some(), "{feature:?}");
@@ -786,7 +786,7 @@ fn suggestions_show_window_names_restored_never_placeholders() {
         {"title": "Tidy <window 1>", "why": "<window 4> holds a large video", "do": "none"}
     ]});
     let mut c = cloud(vec![Ok(reply.to_string())]);
-    c.net.titles = vec!["Quarterly plan.docx - Word".into()];
+    c.net.titles = vec![title("Quarterly plan.docx - Word", "Word")];
     let (a, ok) = run(Some(&mut c), Feature::Drive, &f, None, "");
     let a = a.expect("advice");
     assert!(ok && c.net.sent[0].contains("<window 1>"));

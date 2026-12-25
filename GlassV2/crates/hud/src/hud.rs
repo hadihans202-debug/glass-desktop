@@ -2,6 +2,7 @@
 //! volume, brightness, the microphone, the keyboard light and the charger. Volume: the
 //! speaker's waves and ripples at the fill's edge (owner's pick "waves"). Brightness: the bar
 //! fills while the sun's rays spin and grow.
+use crate::keys;
 use crate::logic::{Kind, Level, waves};
 use crate::look::{Look, rect};
 use glass_ui::{Accent, Host, Kind as Window, Motion, Node, Paint, Transform, Ui};
@@ -30,21 +31,81 @@ const RIPPLE: usize = 8;
 const RAY_WRAP: usize = 10;
 const RAY: usize = 20;
 
-const SEG: usize = 40;
+/// "Mute" and "Mic muted".
+const WORD: usize = 32;
+/// The numbers and other words: each new one takes the other key, so the old one leaves on its
+/// own layer and the new one waits for it (glass-ui's hand-over).
+const VALUES: [usize; 2] = [9, 33];
+/// The old number is below 5 % when the new one starts (75 % of this), and gone before the
+/// shortest gap between two rolls.
+const VALUE_OUT: glass_ui::Appear = glass_ui::Appear {
+    ms: 80.,
+    delay: 0.,
+    offset: [0., -4.],
+    scale: 1.,
+    curve: glass_ui::Curve::Standard,
+};
+const VALUE_IN: glass_ui::Appear = glass_ui::Appear {
+    ms: 150.,
+    offset: [0., 4.],
+    curve: glass_ui::Curve::Out,
+    ..VALUE_OUT
+};
 const FRAME: usize = 50;
 /// The pill's rise (DIP). Its window has this much margin and no root clip, so the
 /// rise is drawn instead of cut, with no clear strip in the tree (H-B1-1).
-const RISE: u32 = 6;
+pub const RISE: u32 = 6;
 /// Toast/HUD entrance (spec): rise 6 DIP and fade in, 200 ms ease-out.
-const ENTER: glass_ui::Appear = glass_ui::Appear {
+pub const ENTER: glass_ui::Appear = glass_ui::Appear {
     ms: 200.,
     delay: 0.,
     offset: [0., RISE as f32],
     scale: 1.,
     curve: glass_ui::Curve::Out,
 };
+/// Owner's pick (D7): another control's row rolls in from below while the old one rolls
+/// away over the top, squashed like the edge of a drum.
+const ROLL_IN: glass_ui::Appear = glass_ui::Appear {
+    ms: 220.,
+    delay: 0.,
+    offset: [0., 12.],
+    scale: 1.,
+    curve: glass_ui::Curve::Out,
+};
+const ROLL_OUT: glass_ui::Appear = glass_ui::Appear {
+    ms: 150.,
+    offset: [0., -12.],
+    curve: glass_ui::Curve::Leave,
+    ..ROLL_IN
+};
+const SQUASH: f32 = 0.6;
+/// Keys of two rows in a roll lie this far apart: a shared key would move out of the old row.
+const TURN: usize = 1000;
+/// Scale.Y between two ends beside a roll's slide. Keyframes only: a set scale would make
+/// the engine's own exit start a Scale animation over this one.
+fn squash(
+    row: &windows::UI::Composition::ContainerVisual,
+    [from, to]: [f32; 2],
+    slide: glass_ui::Appear,
+    motion: Motion,
+) -> Result<()> {
+    let (c, size) = (row.Compositor()?, row.Size()?);
+    row.SetCenterPoint(Vector3::new(size.X / 2., size.Y / 2., 0.))?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    let total = slide.delay + slide.ms;
+    a.InsertKeyFrame(0., from)?;
+    a.InsertKeyFrame(slide.delay / total, from)?;
+    let [x1, y1, x2, y2] = slide.curve.bezier().unwrap_or([0., 0., 1., 1.]);
+    let ease = c.CreateCubicBezierEasingFunction(Vector2::new(x1, y1), Vector2::new(x2, y2))?;
+    a.InsertKeyFrameWithEasingFunction(1., to, &ease)?;
+    a.SetDuration(TimeSpan {
+        Duration: (total / motion.speed * 1e4) as i64,
+    })?;
+    row.StartAnimation(windows::core::h!("Scale.Y"), &a)
+}
+
 /// The window's tree: the pill (key 1) in a transparent root, so it moves on its own layer.
-fn framed(face: Node) -> Result<Node> {
+pub(crate) fn framed(face: Node) -> Result<Node> {
     Node::leaf(W, H, Paint::Empty)?
         .keyed(FRAME)
         .transparent()
@@ -93,21 +154,25 @@ pub(crate) fn value_text(level: Level) -> String {
         _ => n.to_string(),
     }
 }
+/// The layer of the value: a word and a number are two things, so one leaves before the other
+/// comes in its place.
+fn value_key(level: Level, number: usize) -> usize {
+    let word = level.flag && matches!(level.kind, Kind::Volume | Kind::Mic);
+    if word { WORD } else { VALUES[number % 2] }
+}
 fn fill_x(value: f32, scale: f32) -> f32 {
     ((value - 1.) * TRACK as f32 * scale).round()
 }
 /// The glint rides inside the fill, so the same clip and spring determine its
 /// position even during a reversal. No new clock, hit target or panel transform.
-fn level_tip(width: u32, base: u32, key: usize, lit: bool) -> Result<Node> {
+fn level_tip(width: u32, base: u32, key: usize) -> Result<Node> {
     let bar = rect(width, 6, base, 3.)?.keyed(key);
-    if !lit {
-        return Ok(bar);
-    }
     let shine = if glass_core::luminance(base) > 0.32 {
         0xb02e76bd
     } else {
         0xc592d9ff
     };
+    let shine = glass_sys::tint::hue(shine, glass_sys::tint::grey(shine));
     let bead = rect(8, 4, shine, 2.)?.keyed(60 + key).with_children(vec![(
         3,
         1,
@@ -116,7 +181,22 @@ fn level_tip(width: u32, base: u32, key: usize, lit: bool) -> Result<Node> {
     bar.with_children(vec![(width - 9, 1, bead)])
 }
 /// The pill. `device`: the output's short name for the caption (volume only).
+fn rolling(value: Node) -> Node {
+    value.entering(VALUE_IN).leaving(VALUE_OUT)
+}
 pub fn face(ui: &Ui, look: &Look, level: Level, device: Option<&str>) -> Result<Node> {
+    face_at(ui, look, level, device, [0, 0])
+}
+/// `base` is added to every key of the row, so a roll can hold two rows at once; `number` counts
+/// the numbers rolled so far.
+fn face_at(
+    ui: &Ui,
+    look: &Look,
+    level: Level,
+    device: Option<&str>,
+    [base, number]: [usize; 2],
+) -> Result<Node> {
+    let value_key = value_key(level, number) + base;
     let (ink, soft) = (look.ink(), look.muted_ink());
     let red = level.flag && matches!(level.kind, Kind::Volume | Kind::Mic);
     let plugged = level.flag && level.kind == Kind::Charger;
@@ -130,29 +210,32 @@ pub fn face(ui: &Ui, look: &Look, level: Level, device: Option<&str>) -> Result<
         let tint = if red {
             look.red()
         } else if level.kind == Kind::Mode {
-            if look.light() { light } else { dark }
+            look.legible(glass_sys::tint::hue(
+                if look.light() { light } else { dark },
+                ink,
+            ))
         } else if plugged {
             look.green()
         } else {
             ink
         };
-        let glyph = ui.symbol(c, 20., tint)?.keyed(SPEAKER);
+        let glyph = ui.symbol(c, 20., tint)?.keyed(SPEAKER + base);
         let (x, y) = center(&glyph, 16, 0, ICON, H);
         row.push((x, y, glyph));
     } else {
-        let mut sun = vec![(7, 7, rect(8, 8, ink, 4.)?.keyed(5))];
+        let mut sun = vec![(7, 7, rect(8, 8, ink, 4.)?.keyed(5 + base))];
         for i in 0..8 {
-            let ray = rect(2, 5, ink, 1.)?.keyed(RAY + i);
+            let ray = rect(2, 5, ink, 1.)?.keyed(RAY + i + base);
             sun.push((
                 0,
                 0,
                 Node::leaf(ICON, ICON, Paint::Empty)?
-                    .keyed(RAY_WRAP + i)
+                    .keyed(RAY_WRAP + i + base)
                     .with_children(vec![(10, 0, ray)])?,
             ));
         }
         let sun = Node::leaf(ICON, ICON, Paint::Empty)?
-            .keyed(SUN)
+            .keyed(SUN + base)
             .with_children(sun)?;
         row.push((16, (H - ICON) / 2, sun));
     }
@@ -160,25 +243,19 @@ pub fn face(ui: &Ui, look: &Look, level: Level, device: Option<&str>) -> Result<
     let top = 9;
     match level.kind {
         k if has_track(k) => {
-            let fill = level_tip(TRACK, if plugged { look.green() } else { ink }, FILL, true)?;
+            let fill = level_tip(TRACK, if plugged { look.green() } else { ink }, FILL + base)?;
             let track = rect(TRACK, 6, look.track(), 3.)?
-                .keyed(TRACK_KEY)
+                .keyed(TRACK_KEY + base)
                 .with_children(vec![(0, 0, fill)])?;
             row.push((MID, top + 5, track));
-            row.push((MID, top, Node::leaf(TRACK, 16, Paint::Empty)?.keyed(RIPPLE)));
+            row.push((
+                MID,
+                top,
+                Node::leaf(TRACK, 16, Paint::Empty)?.keyed(RIPPLE + base),
+            ));
         }
-        // V1: the keyboard light as three segments (Off, Low, Med, High).
-        Kind::Keyboard => {
-            let lit = (level.value * 3.).round() as u32;
-            for i in 0..3u32 {
-                let argb = if i < lit { ink } else { look.track() };
-                row.push((
-                    MID + i * 40,
-                    top + 5,
-                    level_tip(38, argb, SEG + i as usize, i + 1 == lit)?,
-                ));
-            }
-        }
+        // Owner's pick: a little keyboard whose keys light up (Off, Low, Med, High).
+        Kind::Keyboard => row.extend(keys::nodes(base)?.map(|n| (MID, 6, n))),
         _ => {
             let word = match level.kind {
                 Kind::Mode => crate::logic::mode_of(level.value).0,
@@ -194,7 +271,7 @@ pub fn face(ui: &Ui, look: &Look, level: Level, device: Option<&str>) -> Result<
                 if red { look.red() } else { ink },
             )?;
             let (_, ly) = center(&label, 0, top, 0, 16);
-            row.push((MID, ly, label.keyed(9)));
+            row.push((MID, ly, rolling(label.keyed(value_key))));
         }
     }
     let mut x = MID;
@@ -211,7 +288,7 @@ pub fn face(ui: &Ui, look: &Look, level: Level, device: Option<&str>) -> Result<
             )?;
             let (_, gy) = center(&g, 0, top + 18, 0, 15);
             let gw = g.size().0;
-            row.push((x, gy, g.keyed(31)));
+            row.push((x, gy, g.keyed(31 + base)));
             x += gw + 5;
             crate::logic::short_name(name).unwrap_or_else(|| "Volume".into())
         }
@@ -225,7 +302,7 @@ pub fn face(ui: &Ui, look: &Look, level: Level, device: Option<&str>) -> Result<
     };
     let caption = ui.label(&caption, 11., 450, MID + TRACK - x, false, soft)?;
     let (_, cy) = center(&caption, 0, top + 18, 0, 15);
-    row.push((x, cy, caption.keyed(30)));
+    row.push((x, cy, caption.keyed(30 + base)));
     let text = value_text(level);
     if !text.is_empty() {
         let value = ui.label(
@@ -248,11 +325,13 @@ pub fn face(ui: &Ui, look: &Look, level: Level, device: Option<&str>) -> Result<
         row.push((
             W - 16 - vw,
             (top + 8).saturating_sub(vh / 2),
-            value.keyed(9),
+            rolling(value.keyed(value_key)),
         ));
     }
     let row = Node::leaf(W, H, Paint::Empty)?
-        .keyed(ROW)
+        .keyed(ROW + base)
+        .entering(ROLL_IN)
+        .leaving(ROLL_OUT)
         .with_children(row)?;
     look.glass(W, H, (H / 2) as f32, ROOT)?
         .with_children(vec![(0, 0, row)])
@@ -290,34 +369,47 @@ pub fn spring(
 pub struct Parts {
     fill: Option<Transform>,
     rays: Vec<(Transform, [f32; 2])>,
+    base: usize,
 }
 impl Parts {
     pub fn new(host: &Host, level: Level) -> Result<Self> {
+        Self::new_at(host, level, 0)
+    }
+    fn new_at(host: &Host, level: Level, base: usize) -> Result<Self> {
         let s = host.scale();
         let mut rays = vec![];
-        if !has_track(level.kind) {
-            return Ok(Self { fill: None, rays });
+        if level.kind == Kind::Keyboard {
+            keys::still(host, base, level.value)?;
         }
-        let track = host.layer(TRACK_KEY)?;
+        if !has_track(level.kind) {
+            return Ok(Self {
+                fill: None,
+                rays,
+                base,
+            });
+        }
+        let track = host.layer(TRACK_KEY + base)?;
         let c = track.Compositor()?;
         let geo = c.CreateRoundedRectangleGeometry()?;
         geo.SetSize(Vector2::new(TRACK as f32 * s, 6. * s))?;
         geo.SetCornerRadius(Vector2::new(3. * s, 3. * s))?;
         track.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
         if level.kind == Kind::Brightness {
-            let sun = host.layer(SUN)?;
+            let sun = host.layer(SUN + base)?;
             sun.SetCenterPoint(Vector3::new(11. * s, 11. * s, 0.))?;
             for i in 0..8 {
-                let wrap = host.layer(RAY_WRAP + i)?;
+                let wrap = host.layer(RAY_WRAP + i + base)?;
                 wrap.SetCenterPoint(Vector3::new(11. * s, 11. * s, 0.))?;
                 wrap.SetRotationAngleInDegrees(45. * i as f32)?;
-                let base = host.layer(RAY + i)?.Offset()?;
-                rays.push((host.anchored(RAY + i, [0.5, 1.])?, [base.X, base.Y]));
+                let ray = RAY + i + base;
+                let rest = host.layer(ray)?.Offset()?;
+                rays.push((host.anchored(ray, [0.5, 1.])?, [rest.X, rest.Y]));
             }
         }
         Ok(Self {
-            fill: Some(host.anchored(FILL, [0., 0.])?),
+            fill: Some(host.anchored(FILL + base, [0., 0.])?),
             rays,
+            base,
         })
     }
     pub fn apply(&mut self, host: &Host, level: Level, motion: Motion) -> Result<()> {
@@ -338,7 +430,7 @@ impl Parts {
             } else {
                 1.
             };
-            spring(host.layer(TRACK_KEY)?, "Opacity", dim, motion)?;
+            spring(host.layer(TRACK_KEY + self.base)?, "Opacity", dim, motion)?;
         }
         if level.kind == Kind::Brightness {
             let grow = 0.4 + 0.6 * level.value;
@@ -346,7 +438,7 @@ impl Parts {
                 t.target(*base, [1., grow], motion)?;
             }
             spring(
-                host.layer(SUN)?,
+                host.layer(SUN + self.base)?,
                 "RotationAngleInDegrees",
                 30. * level.value,
                 motion,
@@ -365,6 +457,17 @@ pub struct Hud<'a> {
     device: Option<String>,
     ripple: Option<Accent>,
     rippled: Option<Instant>,
+    /// When the shown text last changed.
+    changed: Option<Instant>,
+    /// The keyboard light last shown: the next glow starts from it.
+    // shortcut: stale when the light changed with no pill (in a game), fix when a glow looks wrong.
+    keys_lit: f32,
+    /// "Pill rolls between controls" (anim_hud_roll).
+    pub roll: bool,
+    /// How many rolls so far. It only grows: a key that is still leaving is never used again.
+    turns: usize,
+    /// How many numbers have rolled so far.
+    number: usize,
     /// The exit's springs: the window is hidden when the compositor reports them landed.
     pub closing: Option<glass_ui::Done>,
 }
@@ -389,7 +492,6 @@ impl<'a> Hud<'a> {
             0,
             false,
         )?;
-        host.exclude_capture()?;
         host.clip_root(false)?;
         let at = origin(&host);
         host.place(at, (H / 2) as f32, RISE as u16)?;
@@ -401,6 +503,11 @@ impl<'a> Hud<'a> {
             device: None,
             ripple: None,
             rippled: None,
+            changed: None,
+            keys_lit: 0.,
+            roll: false,
+            turns: 0,
+            number: 0,
             closing: None,
         })
     }
@@ -412,27 +519,60 @@ impl<'a> Hud<'a> {
         if first {
             // Not pumped while hidden: catch up on a scale change before drawing.
             self.host.sync_dpi()?;
+            // One look at its place before the first frame: the tone, and the rim's picture.
+            if self.closing.is_none() {
+                let ([x, y], s) = (origin(&self.host), self.host.scale());
+                let [w, h] = [W, H].map(|v| (v as f32 * s).round() as i32);
+                self.look = self.look.worn(glass_ui::tone_at([x, y, w, h], s));
+            }
         }
         let before = self.shown;
         let kind_changed = before.is_none_or(|b| b.kind != level.kind);
-        let tree = framed(face(ui, &self.look, level, self.device.as_deref())?)?;
+        let rolls = self.roll && before.is_some() && kind_changed && !first && !motion.instant;
+        // Cloned: the departing row's key is gone from the host after `animate_tree`.
+        let leaving = rolls
+            .then(|| self.host.layer(ROW + self.turns * TURN).cloned())
+            .transpose()?;
+        self.turns += usize::from(rolls);
+        let base = self.turns * TURN;
         let same = before.filter(|b| b.kind == level.kind && !first);
         let glyph_changed = same.is_some_and(|b| icon(b) != icon(level));
-        // The value text rolls to its new number (spec: digits roll).
+        // The text rolls to its new number (spec: digits roll). What is drawn, not the raw float.
+        let word = |l: Level| match l.kind {
+            Kind::Mode => crate::logic::mode_of(l.value).0.to_string(),
+            _ => value_text(l),
+        };
         let value_changed = same.is_some_and(|b| b.value != level.value || b.flag != level.flag);
-        if glyph_changed || value_changed {
+        let text_changed = same.is_some_and(|b| word(b) != word(level) || b.flag != level.flag);
+        if text_changed && !motion.instant {
+            // A held key (30 a second) swaps the number in place: it stays readable, and the
+            // roll that brought it goes on.
+            let burst = Duration::from_secs_f32(0.12 / motion.speed);
+            let changed = self.changed.replace(Instant::now());
+            self.number += usize::from(changed.is_none_or(|t| t.elapsed() >= burst));
+        }
+        let device = self.device.as_deref();
+        let keys = [base, self.number];
+        let tree = framed(face_at(ui, &self.look, level, device, keys)?)?;
+        if let Some(old) = leaving {
+            self.ripple = None;
+            self.host.animate_tree(tree, motion)?;
+            if !motion.fade {
+                let delay = self.host.held(ROW + base);
+                squash(&old, [1., SQUASH], ROLL_OUT, motion)?;
+                let slide = glass_ui::Appear { delay, ..ROLL_IN };
+                squash(self.host.layer(ROW + base)?, [SQUASH, 1.], slide, motion)?;
+            }
+        } else if glyph_changed || value_changed {
             self.host.animate_tree(tree, motion)?;
             if glyph_changed {
-                self.host.reveal(SPEAKER, false, motion)?;
-            }
-            if value_changed && self.host.layer(9).is_ok() {
-                self.host.reveal(9, true, motion)?;
+                self.host.reveal(SPEAKER + base, false, motion)?;
             }
         } else {
             self.host.set_tree(tree)?;
         }
         if kind_changed || first {
-            self.parts = Parts::new(&self.host, level)?;
+            self.parts = Parts::new_at(&self.host, level, base)?;
         }
         // The fill and rays glide from where they were, unless the HUD is just appearing.
         let quiet = Motion {
@@ -444,9 +584,21 @@ impl<'a> Hud<'a> {
             level,
             if first || kind_changed { quiet } else { motion },
         )?;
-        if kind_changed && !first {
-            self.host.seed(ROW, 1., 0.)?;
-            self.host.anchored(ROW, [0.5, 0.5])?.opacity(1., motion)?;
+        if level.kind == Kind::Keyboard {
+            let fresh = kind_changed || first;
+            if fresh {
+                keys::still(&self.host, base, self.keys_lit)?;
+            }
+            if fresh || value_changed {
+                keys::glow(&self.host, base, level.value, motion)?;
+            }
+            self.keys_lit = level.value;
+        }
+        if kind_changed && !first && !rolls {
+            self.host.seed(ROW + base, 1., 0.)?;
+            self.host
+                .anchored(ROW + base, [0.5, 0.5])?
+                .opacity(1., motion)?;
         }
         if first {
             self.closing = None;
@@ -468,7 +620,7 @@ impl<'a> Hud<'a> {
                 .rippled
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(120))
         {
-            self.ripple = self.host.waves(RIPPLE, level.value, motion)?;
+            self.ripple = self.host.waves(RIPPLE + base, level.value, motion)?;
             self.rippled = Some(Instant::now());
         }
         self.shown = Some(level);
@@ -517,7 +669,7 @@ fn pill_rises_in_its_window_margin() -> Result<()> {
 }
 
 #[test]
-fn highlight_follows_the_clipped_fill_and_last_lit_segment() -> Result<()> {
+fn highlight_follows_the_clipped_fill_and_the_keyboard_has_its_layers() -> Result<()> {
     let ui = Ui::new_proof()?;
     for tone in [0x182233, 0xfcfcfc] {
         let look = Look::new(&crate::look::Settings::default(), tone);
@@ -552,16 +704,214 @@ fn highlight_follows_the_clipped_fill_and_last_lit_segment() -> Result<()> {
                 },
                 None,
             )?;
-            let segments: Vec<_> = tree.children()[0]
-                .children()
-                .iter()
-                .filter(|n| n.size() == (38, 6))
-                .collect();
-            assert_eq!(segments.len(), 3);
-            for (i, segment) in segments.iter().enumerate() {
-                assert_eq!(!segment.children().is_empty(), lit == i + 1);
-            }
+            let layers = tree.children()[0].children().iter();
+            let layers = layers.filter(|n| n.size() == (keys::W, keys::H));
+            assert_eq!(layers.count(), 1 + keys::RINGS);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mono_hud_has_no_hue_but_mute_stays_red() -> Result<()> {
+    use glass_sys::tint;
+    fn inks(n: &Node, out: &mut Vec<u32>) {
+        if let glass_ui::Paint::Text { argb, .. } = n.paint() {
+            out.push(*argb);
+        }
+        n.children().iter().for_each(|c| inks(c, out));
+    }
+    let ui = Ui::new_proof()?;
+    let look = Look::new(&crate::look::Settings::default(), 0x182233);
+    let shown = |kind, flag| -> Result<Vec<u32>> {
+        let level = Level {
+            kind,
+            value: 0.5,
+            flag,
+        };
+        let mut all = vec![];
+        inks(&face(&ui, &look, level, None)?, &mut all);
+        Ok(all)
+    };
+    let (green, red) = (look.green(), look.red());
+    assert!(shown(Kind::Charger, true)?.contains(&green));
+    tint::force_switches(Some(tint::MONO));
+    let charger = shown(Kind::Charger, true)?;
+    let muted = shown(Kind::Volume, true)?;
+    tint::force_switches(None);
+    assert!(!charger.contains(&green));
+    assert!(muted.contains(&red));
+    Ok(())
+}
+
+#[test]
+fn a_held_key_swaps_the_number_and_one_press_still_rolls() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let look = Look::new(&crate::look::Settings::default(), 0x182233);
+    let mut hud = Hud::new(&ui, look)?;
+    let live = Motion {
+        preset: glass_ui::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    // first == false throughout: nothing is ever shown.
+    let mut set = |value: f32| -> Result<(usize, f32)> {
+        let level = Level {
+            kind: Kind::Volume,
+            value,
+            flag: false,
+        };
+        hud.set(&ui, level, false, live)?;
+        // The one number that stays, and how long it waits for the old one to go.
+        let mut on = VALUES.into_iter().filter(|k| hud.host.layer(*k).is_ok());
+        let (Some(key), None) = (on.next(), on.next()) else {
+            panic!("two numbers in one place")
+        };
+        assert_eq!(hud.host.layer(key)?.Children()?.Count()?, 1, "one text");
+        Ok((key, hud.host.held(key)))
+    };
+    let (first, _) = set(0.50)?;
+    assert_eq!(set(0.501)?.0, first, "the same shown number never rolls");
+    let (second, wait) = set(0.52)?;
+    assert_ne!(second, first, "one press rolls");
+    let left = 1. - VALUE_OUT.curve.at(wait / VALUE_OUT.ms);
+    assert!(left < 0.05, "{left} of the old number is under the new one");
+    for step in 27..32 {
+        let key = set(step as f32 * 0.02)?.0;
+        assert_eq!(key, second, "a held key swaps the number");
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(set(0.70)?.0, first, "the next single press rolls again");
+    Ok(())
+}
+
+/// Volume up on a muted speaker: the word goes before the number comes, never one on the other.
+#[test]
+fn the_word_mute_never_lies_under_the_number() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let look = Look::new(&crate::look::Settings::default(), 0x182233);
+    let mut hud = Hud::new(&ui, look)?;
+    let live = Motion {
+        preset: glass_ui::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let muted = Level {
+        kind: Kind::Volume,
+        value: 0.04,
+        flag: true,
+    };
+    let on = Level {
+        flag: false,
+        ..muted
+    };
+    for (from, to) in [(muted, on), (on, muted)] {
+        hud.set(&ui, from, false, live)?;
+        std::thread::sleep(Duration::from_millis(150));
+        let was = value_key(from, hud.number);
+        hud.set(&ui, to, false, live)?;
+        let new = value_key(to, hud.number);
+        assert_ne!(was, new);
+        assert!(
+            hud.host.layer(was).is_err(),
+            "the old one is on its way out"
+        );
+        let now = hud.host.layer(new)?;
+        assert_eq!(now.Children()?.Count()?, 1, "and nothing rolls over it");
+    }
+    Ok(())
+}
+
+/// Every key of the row changes in a roll, or the old row would hand its parts to the new one.
+#[test]
+fn another_control_rolls_in_under_keys_of_its_own() -> Result<()> {
+    fn keys(n: &Node, out: &mut Vec<usize>) {
+        out.extend(n.key());
+        n.children().iter().for_each(|c| keys(c, out));
+    }
+    let ui = Ui::new_proof()?;
+    let look = Look::new(&crate::look::Settings::default(), 0x182233);
+    let at = |kind, value| Level {
+        kind,
+        value,
+        flag: false,
+    };
+    let kinds = [
+        Kind::Volume,
+        Kind::Brightness,
+        Kind::Mic,
+        Kind::Keyboard,
+        Kind::Charger,
+        Kind::Mode,
+    ];
+    for kind in kinds {
+        let (mut old, mut new) = (vec![], vec![]);
+        for (base, out) in [(0, &mut old), (TURN, &mut new)] {
+            let level = at(kind, 0.5);
+            keys(
+                &face_at(&ui, &look, level, Some("Speakers"), [base, 0])?,
+                out,
+            );
+        }
+        old.retain(|k| new.contains(k));
+        assert_eq!(old, [ROOT], "{kind:?} shares keys");
+    }
+    let live = Motion {
+        preset: glass_ui::Preset::Snappy,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    // Through `Hud::set`: volume, brightness, volume, one right after the other.
+    let mut hud = Hud::new(&ui, look)?;
+    hud.roll = true;
+    hud.set(&ui, at(Kind::Volume, 0.5), false, live)?;
+    assert_eq!(hud.turns, 0, "the first one has nothing to roll away");
+    let steps = [Kind::Brightness, Kind::Volume, Kind::Mic, Kind::Volume];
+    for (i, kind) in steps.into_iter().enumerate() {
+        let old = hud.host.layer(ROW + i * TURN)?.clone();
+        hud.set(&ui, at(kind, 0.5), false, live)?;
+        assert_eq!(hud.turns, i + 1);
+        assert!(hud.host.layer(ROW + i * TURN).is_err());
+        let row = hud.host.layer(ROW + (i + 1) * TURN)?;
+        for v in [&old, row] {
+            assert_eq!(v.Scale()?, Vector3::new(1., 1., 1.), "keyframes only");
+            assert!(
+                v.TryGetAnimationController(windows::core::h!("Scale.Y"))
+                    .is_ok(),
+                "roll {i}: a row does not squash"
+            );
+            assert!(
+                v.TryGetAnimationController(windows::core::h!("Scale"))
+                    .is_err(),
+                "roll {i}: the engine's exit took the squash"
+            );
+        }
+    }
+    // The same control never rolls, nor with its switch off; "instant" swaps as before.
+    hud.set(&ui, at(Kind::Volume, 0.7), false, live)?;
+    let off = Motion {
+        instant: true,
+        ..live
+    };
+    hud.set(&ui, at(Kind::Mic, 0.7), false, off)?;
+    hud.roll = false;
+    hud.set(&ui, at(Kind::Brightness, 0.7), false, live)?;
+    assert_eq!(hud.turns, steps.len());
+    assert!(hud.host.layer(TRACK_KEY + steps.len() * TURN).is_ok());
+    // Reduce motion: a crossfade, nothing squashes.
+    hud.roll = true;
+    let still = Motion { fade: true, ..live };
+    hud.set(&ui, at(Kind::Volume, 0.7), false, still)?;
+    let row = hud.host.layer(ROW + hud.turns * TURN)?;
+    assert!(
+        row.TryGetAnimationController(windows::core::h!("Scale.Y"))
+            .is_err()
+    );
     Ok(())
 }

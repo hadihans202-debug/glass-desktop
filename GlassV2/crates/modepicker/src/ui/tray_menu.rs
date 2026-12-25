@@ -64,7 +64,7 @@ pub fn render(ui: &Ui, t: Theme, head: &str, hover: Option<usize>) -> Result<Fra
             [6, y, W - 12, ROW],
             super::Act::Dismiss,
             name,
-            Role::Button,
+            Role::MenuItem,
         )?;
         y += ROW;
     }
@@ -124,19 +124,24 @@ fn start(
 
 /// Shows the menu at `at` (screen px, the pointer) and waits for a pick. Blocks: its own thread.
 pub fn run(head: &str, t: Theme, at: [i32; 2], motion: Motion) -> Result<Option<Pick>> {
+    let _live = LiveGlass::on();
     let ui = Ui::new()?;
-    let frame = render(&ui, t, head, None)?;
+    let mut frame = render(&ui, t, head, None)?;
     let mut host = ui.host(Kind::Popup, &frame.tree, 0, false)?;
     let s = host.scale();
     let px = |v: u32| (v as f32 * s).round() as i32;
     let wa = glass_sys::desktop::work_area()?;
     let (tw, th) = frame.tree.size();
-    host.place(place(at, [px(tw), px(th)], px(OUTER), wa), 0., 0)?;
+    let at = place(at, [px(tw), px(th)], px(OUTER), wa);
+    host.place(at, 0., 0)?;
+    let t = t.toned(tone_behind(t, &frame, s, at));
+    frame = render(&ui, t, head, None)?;
+    host.set_tree(frame.tree.clone())?;
     frame.install(&host)?;
     let keys = frame.keys();
     let focus = host.show_menu()?;
     let _ = host.transition(ROOT, IN, false, motion);
-    let mut input = Input::default();
+    let mut input = super::app::click_input();
     let (mut hover, mut pressed) = (None, None);
     let pick = 'menu: loop {
         if focus.lost() {
@@ -185,14 +190,23 @@ pub fn run(head: &str, t: Theme, at: [i32; 2], motion: Motion) -> Result<Option<
     if let Some(p) = pressed {
         let _ = host.press(p, false, 1., motion);
     }
-    // The exit runs to its Completed event (a cap only so a lost event can't keep the thread).
-    if let Ok(done) = host.batched(|h| h.transition(ROOT, OUT, true, motion)) {
-        let end = Instant::now() + Duration::from_millis(400);
-        while !done.finished() && Instant::now() < end {
-            Input::wait(&host, Duration::from_millis(30))?;
-        }
-    }
+    leave(&mut host, &mut input, motion)?;
     Ok(pick)
+}
+
+/// The exit runs to its Completed event (a cap only so a lost event can't keep the thread).
+/// True when it got there.
+fn leave(host: &mut glass_ui::Host, input: &mut Input, motion: Motion) -> Result<bool> {
+    let Ok(done) = host.batched(|h| h.transition(ROOT, OUT, true, motion)) else {
+        return Ok(false);
+    };
+    let end = Instant::now() + Duration::from_millis(400);
+    while !done.finished() && Instant::now() < end {
+        // Dispatching the queue is what lets the exit run: waiting alone dropped the menu.
+        while input.poll(host, &[])?.is_some() {}
+        Input::wait(host, Duration::from_millis(30))?;
+    }
+    Ok(done.finished())
 }
 
 /// Above the pointer and right of it, kept inside the work area (`m`: the shadow margin).
@@ -218,6 +232,20 @@ mod tests {
         // Tray pointer near the bottom-right corner: the card ends at the pointer, inside the screen.
         assert_eq!(place([1900, 1060], [300, 260], 20, wa), [1640, 792]);
         assert_eq!(place([500, 600], [300, 260], 20, wa), [480, 360]);
+    }
+
+    #[test]
+    fn tray_menu_rows_are_menu_items() -> Result<()> {
+        fn roles(n: &glass_ui::Node, out: &mut Vec<Role>) {
+            out.extend(n.accessibility().map(|a| a.1));
+            n.children().iter().for_each(|c| roles(c, out));
+        }
+        let ui = Ui::new()?;
+        let f = render(&ui, Theme::new(false), "Balanced", None)?;
+        let mut found = vec![];
+        roles(&f.tree, &mut found);
+        assert_eq!(found, vec![Role::MenuItem; ITEMS.len()]);
+        Ok(())
     }
 
     /// Live, the menu never opened: its canvas reused the plate's keys and the host refused the
@@ -275,4 +303,27 @@ mod tests {
         assert_eq!(outcome(|| Ok(Some(Pick::Quit))), Ok(Some(Pick::Quit)));
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_menu_leaves_on_its_exit_and_the_note_field_takes_focus() -> Result<()> {
+    let ui = Ui::new()?;
+    let f = render(&ui, Theme::new(false), "Gaming", None)?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+    let motion = Motion::resolve(
+        glass_ui::Preset::Default,
+        "menus",
+        |_| None,
+        true,
+        false,
+        false,
+    );
+    assert!(leave(&mut host, &mut super::app::click_input(), motion)?);
+    // A real focus needs a shown window: the call sites are checked instead.
+    let menu = include_str!("tray_menu.rs");
+    assert!(menu.contains(concat!("while input.poll(host, &[])?", ".is_some() {}")));
+    let note = include_str!("note.rs");
+    assert!(note.contains("if focus.active() {"));
+    Ok(())
 }

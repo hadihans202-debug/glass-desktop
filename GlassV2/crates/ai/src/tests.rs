@@ -9,7 +9,7 @@ struct Fake {
     replies: HashMap<&'static str, Vec<Result<String, Fail>>>,
     ok: bool,
     sent: Vec<(&'static str, String, Duration)>,
-    titles: Vec<String>,
+    titles: Vec<Title>,
 }
 impl Fake {
     fn new(keys: &[&'static str]) -> Self {
@@ -44,8 +44,15 @@ impl Net for Fake {
         };
         r.map(String::into_bytes)
     }
-    fn window_titles(&self) -> Vec<String> {
+    fn window_titles(&self) -> Vec<Title> {
         self.titles.clone()
+    }
+}
+
+fn title(text: &str, app: &str) -> Title {
+    Title {
+        text: text.into(),
+        app: vec![app.into()],
     }
 }
 
@@ -195,6 +202,32 @@ fn each_try_leaves_time_for_a_fallback() {
 }
 
 #[test]
+fn a_password_glued_to_a_prefix_is_still_a_password() {
+    let mut a = ai(Fake::new(&["gemini"]));
+    let r = Request {
+        user: "PGPASSWORD=hunter2 DBPASSWD: hunter3",
+        ..req(Task::Chat)
+    };
+    a.ask(&r).expect("answer");
+    let body = &a.net.sent[0].1;
+    assert!(
+        !body.contains("hunter2") && !body.contains("hunter3"),
+        "{body}"
+    );
+}
+
+#[test]
+fn only_a_request_that_never_left_is_off_the_daily_count() {
+    for (fail, counted) in [(Fail::Offline, 0), (Fail::Late, 1)] {
+        let mut f = Fake::new(&["gemini"]);
+        f.replies.insert("gemini", vec![Err(fail)]);
+        let mut a = ai(f);
+        assert!(a.ask(&req(Task::Chat)).is_err());
+        assert_eq!(a.used_today(), counted, "{fail:?}");
+    }
+}
+
+#[test]
 fn the_gate_runs_on_every_request() {
     let mut f = Fake::new(&[
         "gemini",
@@ -204,7 +237,7 @@ fn the_gate_runs_on_every_request() {
         "axforge",
         "cohere",
     ]);
-    f.titles = vec!["Secret plans.docx - Word".into()];
+    f.titles = vec![title("Secret plans.docx - Word", "Word")];
     let mut a = ai(f);
     for _ in 0..12 {
         let r = Request {
@@ -359,7 +392,7 @@ fn keys_use_fridays_names() {
 #[test]
 fn window_names_go_out_masked_and_come_back_restored_locally() {
     let mut f = Fake::new(&["gemini"]);
-    f.titles = vec!["Holiday \"clips\" - File Explorer".into()];
+    f.titles = vec![title("Holiday \"clips\" - File Explorer", "File Explorer")];
     let answer = r#"{"say":"Holiday \"clips\" is big; <window 1> has a video, <window 7> too. <secret>","items":[{"title":"Clean <Window 1>"}]}"#;
     f.replies
         .insert("gemini", vec![Ok(reply(by_id("gemini"), answer))]);
@@ -379,4 +412,15 @@ fn window_names_go_out_masked_and_come_back_restored_locally() {
         "Holiday \"clips\" is big; Holiday \"clips\" has a video, an open window too. (hidden)"
     );
     assert_eq!(v["items"][0]["title"], "Clean Holiday \"clips\"");
+}
+
+/// A try that never left the PC is not part of the day's budget.
+#[test]
+fn an_offline_try_does_not_use_up_the_day() {
+    let mut f = Fake::new(&["groq"]);
+    f.ok = false;
+    let mut a = ai(f);
+    assert!(a.ask(&req(Task::Chat)).is_err());
+    assert_eq!(a.used_today(), 0);
+    assert!(a.usage().used.iter().all(|&n| n == 0));
 }

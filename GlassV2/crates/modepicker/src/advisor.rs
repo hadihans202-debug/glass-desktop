@@ -4,7 +4,11 @@
 //! An answer is checked against what was sent (`check`): an action the feature may not take, or a
 //! target that wasn't offered, is dropped. Nothing changes until the UI runs an `Action`: Suggest
 //! asks every time; Fully auto learns first (`Learn`) and never runs a risky one by itself.
-use crate::planner::{Machine, ai::clean_text, plan as planner};
+use crate::planner::{
+    Machine,
+    ai::{clean_text, plain_text},
+    plan as planner,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -683,7 +687,7 @@ pub fn check(feature: Feature, text: &str, f: &Facts) -> Option<Advice> {
     let root = root.as_object()?;
     let say = root
         .get("say")
-        .and_then(|v| clean_text(v, feature.say_max()));
+        .and_then(|v| plain_text(v, feature.say_max()));
     let mut items: Vec<Item> = Vec::new();
     for d in root
         .get("items")
@@ -714,7 +718,7 @@ pub fn check(feature: Feature, text: &str, f: &Facts) -> Option<Advice> {
             title,
             why: d
                 .get("why")
-                .and_then(|v| clean_text(v, 160))
+                .and_then(|v| plain_text(v, 160))
                 .unwrap_or_default(),
             action,
         });

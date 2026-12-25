@@ -93,12 +93,8 @@ fn cycle(
     scroll.scroll_by(64., motion)?;
     window.animate_tree(list(10)?, motion)?;
     if index.is_multiple_of(20) {
-        let mut edit = TextBox::new(&mut window, "Field", [0, 0, 92, 20])?;
-        edit.begin_motion(2000)?;
-        if index.is_multiple_of(40) {
-            edit.end_motion()?;
-        }
-        // The alternate path drops the edit while its snapshot is still attached.
+        // Dropped at once: native controls must not pile up across cycles.
+        TextBox::new(&mut window, "Field", [0, 0, 92, 20])?;
     }
     if index.is_multiple_of(1000) {
         ui.simulate_replacement()?;
@@ -439,9 +435,7 @@ pub fn split(part: &str) -> Result<()> {
                     .scroll_by(if even { 64. } else { -64. }, motion)?;
             }
             "edit" => {
-                let mut edit = TextBox::new(&mut host, "Field", [16, 48, 368, 32])?;
-                edit.begin_motion(1005)?;
-                edit.end_motion()?;
+                TextBox::new(&mut host, "Field", [16, 48, 368, 32])?;
             }
             "device" => {
                 ui.simulate_replacement()?;

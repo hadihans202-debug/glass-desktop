@@ -3,8 +3,8 @@
 use super::look::*;
 use super::{
     Act, DOT, Model, Status, View, all_chips, battery_line, day_time, mode_look, mode_title,
-    plan_desc, plan_facts, plan_look, plan_title, reason_text, run_end_text, run_time, size,
-    source_text, stat_cells,
+    pictures, plan_desc, plan_facts, plan_look, plan_title, reason_text, run_end_text, run_time,
+    size, source_text, stat_cells,
 };
 use crate::core::{self, CHARGES, Plan};
 use crate::extras::{Kind, Switch, Tab, switches};
@@ -12,6 +12,15 @@ use crate::planner::{check, plan as planner};
 use crate::stats::RunEnd;
 use glass_ui::{Role, Ui};
 use std::time::Duration;
+
+mod battery_graph;
+mod blocks;
+mod health_card;
+mod lid;
+mod mode_preview;
+pub(super) mod space;
+use battery_graph::session_graph;
+pub use mode_preview::{Preview, line_label, time_label};
 
 pub const W: u32 = 420;
 const PAD: u32 = 14;
@@ -28,12 +37,17 @@ const MARGIN: u32 = 12;
 const HERO: usize = 10;
 /// The hero's rim, one key per plan (900 + cell + 1; 900 = no plan).
 const RIM: usize = 900;
+/// The plan card's second line: only a hovered plan has words for it.
+const SETS: usize = 12;
+/// The header and tab strip of pages that are tabs of one another: the same keys on each, so
+/// they stand still while what is under them turns, and the selected pill slides.
+const CHROME: usize = 90_000;
 const BLOB: usize = 11;
 
-/// The whole panel for `m.view`; `top` keeps empty room above it while it shrinks.
-pub fn render(ui: &Ui, t: Theme, m: &Model, hover: Option<usize>, top: u32) -> Result<Frame> {
+/// The whole panel for `m.view`, at the bottom of a window `room` DIP high (0: its own height).
+pub fn render(ui: &Ui, t: Theme, m: &Model, hover: Option<usize>, room: u32) -> Result<Frame> {
     let mut c = Canvas::new(ui, t, hover, 1000 * (m.view as usize + 1));
-    (c.page_in, c.page_out) = (m.motion.page_in, m.motion.page_out);
+    c.page_out = m.motion.page_out;
     c.limit = m.max_h.saturating_sub(2 * MARGIN);
     let h = match m.view {
         View::Home => home(&mut c, m)?,
@@ -41,9 +55,10 @@ pub fn render(ui: &Ui, t: Theme, m: &Model, hover: Option<usize>, top: u32) -> R
         View::Sound => sound_page(&mut c, m)?,
         View::Tools => super::pages2::tools(&mut c, m)?,
         View::Wifi => super::pages2::wifi(&mut c, m)?,
+        View::LidPick => lid::pick_page(&mut c, m)?,
         v => draw_page(&mut c, m, &page(m, v))?,
     };
-    c.finish(W, h, RADIUS, top)
+    c.finish(W, h, RADIUS, room)
 }
 
 fn header_button(c: &mut Canvas, slot: u32, g: char, act: Act, name: &str) -> Result<()> {
@@ -76,14 +91,15 @@ fn home(c: &mut Canvas, m: &Model) -> Result<u32> {
     let t = c.t;
     let plans = m.plans();
     let cur = m.current(&plans);
-    let (accent, _) = look_of(m, &plans, cur);
-    c.rect(18, 18, 8, 8, accent, 4.)?;
+    let (accent, _) = look_of(m, &plans, pending(m, &plans).or(cur));
+    // Centred in the name's band.
+    c.rect(18, 14 + (24 - 8) / 2, 8, 8, t.hue(accent), 4.)?;
     c.text_mid(
         34,
         14,
         W - 34 - PAD - 5 * 32,
         24,
-        &m.friendly(),
+        &shown_title(m, &plans, cur),
         ROW_TITLE,
         t.text,
     )?;
@@ -102,19 +118,14 @@ fn home(c: &mut Canvas, m: &Model) -> Result<u32> {
     sound(c, m, y)?;
     y += 84 + GAP;
     y += battery(c, m, y)? + GAP;
+    c.section(700);
     small_tiles(c, m, y)?;
     y += 82 + GAP;
     // The AI features' suggestions (advisor::view).
-    option_row(
-        c,
-        PAD,
-        y,
-        INNER,
-        ROW_H,
-        &crate::advisor::view::home_row(m),
-        false,
-    )?;
-    y += ROW_H + 7;
+    c.section(800);
+    let advice = crate::advisor::view::home_row(m);
+    y += option_row(c, PAD, y, INNER, ROW_H, &advice, false)? + 7;
+    c.section(900);
     let id = c.key();
     let cx = W - PAD - 72;
     c.hover_rect(id, [cx, y, 72, 26], t.card, t.card_hover, 13.)?;
@@ -126,7 +137,7 @@ fn home(c: &mut Canvas, m: &Model) -> Result<u32> {
         "Recent mode changes (H)",
         Role::Button,
     )?;
-    let (line, ok) = footer(m);
+    let (line, ink) = footer(m);
     c.text_mid(
         18,
         y,
@@ -134,7 +145,7 @@ fn home(c: &mut Canvas, m: &Model) -> Result<u32> {
         26,
         &line,
         FOOTER,
-        if ok { t.ink(GREEN) } else { t.muted },
+        ink.map_or(t.muted, |c| t.ink(c)),
     )?;
     Ok(y + 26 + 14)
 }
@@ -151,16 +162,97 @@ fn look_of(m: &Model, plans: &[(Plan, i32)], cur: Option<usize>) -> (u32, char) 
     }
 }
 
-/// V1 footer: the switch in progress, else the last stretch on battery (the keys are in the
-/// buttons' names).
-fn footer(m: &Model) -> (String, bool) {
+/// The plan being switched to.
+fn pending(m: &Model, plans: &[(Plan, i32)]) -> Option<usize> {
+    let s = m.switching.as_ref().filter(|s| !s.done)?;
+    plans.iter().position(|p| p.0 == s.plan)
+}
+/// The name the header and the plan card show: the destination from the click on, else the
+/// plan or mode in force.
+fn shown_title(m: &Model, plans: &[(Plan, i32)], cur: Option<usize>) -> String {
+    pending(m, plans)
+        .or(cur)
+        .map_or_else(|| m.friendly(), |i| plan_title(plans[i].0).to_owned())
+}
+
+/// The switch in progress, else unreadable settings, else why it is slow, else V1's last stretch
+/// on battery (the keys are in the buttons' names). The line and its accent; None = muted.
+fn footer(m: &Model) -> (String, Option<u32>) {
     if let Some(s) = &m.switching {
-        return (s.line.clone(), s.done && s.ok);
+        return (s.line.clone(), (s.done && s.ok).then_some(GREEN));
+    }
+    if let Some(line) = m.status.settings_problem.or(m.settings_problem) {
+        return (line.into(), None);
+    }
+    if let Some(line) = crate::ui::slow_line(m) {
+        return (line, Some(AMBER));
     }
     match &m.status.last_session {
-        Some(l) => (format!("Last on battery: {l}"), false),
-        None => (String::new(), false),
+        Some(l) => (format!("Last on battery: {l}"), None),
+        None => (String::new(), None),
     }
+}
+
+#[test]
+fn home_footer_says_when_settings_could_not_be_read() {
+    let mut m = Model::new(Default::default(), Default::default(), 1, false);
+    m.status.last_session = Some("1h".into());
+    assert_eq!(footer(&m).0, "Last on battery: 1h");
+    m.status.settings_problem = Some("from state.txt");
+    assert_eq!(footer(&m).0, "from state.txt");
+    m.status.settings_problem = None;
+    m.settings_problem = Some("from extras or ai");
+    assert_eq!(footer(&m).0, "from extras or ai");
+}
+
+#[test]
+fn home_footer_names_one_cause_of_slowness_in_order() {
+    use crate::stats::{Battery, Memory, Timed};
+    fn at<T>(value: T) -> Option<Timed<T>> {
+        let at = std::time::Instant::now();
+        Some(Timed { value, at })
+    }
+    let mut m = Model::new(Default::default(), Default::default(), 1, false);
+    m.status.last_session = Some("1h".into());
+    m.stats.battery = at(Battery {
+        ac: Some(true),
+        rate_mw: Some(-5000),
+        ..Default::default()
+    });
+    m.stats.cpu_temp_c = at(96);
+    m.stats.memory = at(Memory {
+        load_pct: 93,
+        avail_bytes: 0,
+        total_bytes: 1,
+    });
+    assert_eq!(
+        footer(&m).0,
+        "Last on battery: 1h",
+        "readings alone say nothing"
+    );
+    (m.stats.weak_charger, m.stats.cpu_hot, m.stats.memory_full) = (true, true, true);
+    assert_eq!(footer(&m).0, "Charger too weak: battery still draining");
+    m.status.trip = true;
+    assert_eq!(footer(&m).0, "CPU very hot: 96 °C", "trip charge holds it");
+    m.stats.cpu_hot = false;
+    assert_eq!(footer(&m).0, "Memory almost full: 93%");
+    m.status.settings_problem = Some("from state.txt");
+    assert_eq!(footer(&m).0, "from state.txt", "settings beat slowness");
+    m.switching = Some(crate::ui::Switching {
+        plan: crate::core::Plan::Turbo,
+        id: None,
+        line: "Switching".into(),
+        done: false,
+        ok: false,
+    });
+    assert_eq!(footer(&m).0, "Switching");
+    m.switching = None;
+    m.status.settings_problem = None;
+    m.status.game = true;
+    assert_eq!(footer(&m).0, "Last on battery: 1h", "hidden in games");
+    m.status.game = false;
+    m.stats.memory = None;
+    assert_eq!(footer(&m).0, "Last on battery: 1h", "no stale cause");
 }
 
 /// V1 PlanHero: the plan in force, its facts, and every plan as an icon in a track.
@@ -173,20 +265,16 @@ fn hero(
 ) -> Result<()> {
     let t = c.t;
     let (x0, w, h) = (PAD, INNER, 160);
-    let pending = m
-        .switching
-        .as_ref()
-        .filter(|s| !s.done)
-        .and_then(|s| plans.iter().position(|p| p.0 == s.plan));
+    let pending = pending(m, plans);
     // Preview the destination immediately. Only the Active badge requires readback.
-    let (tint, _) = look_of(m, plans, pending.or(cur));
+    let tint = t.hue(look_of(m, plans, pending.or(cur)).0);
     let plan = cur.map(|i| plans[i].0);
     let destination = pending.map(|i| plans[i].0).or(plan);
     // The fill is retained (a plan change tints it); the plan's rim is its own node per plan,
     // so the old rim fades out as the new one fades in.
     let fill = alpha(tint, if t.light { 0x2a } else { 0x3c });
     c.rect_keyed(HERO, [x0, y0, w, h], fill, 20., None)?;
-    c.put(704, x0, y0, super::art::falloff(w, h, t.light)?);
+    c.put(704, x0, y0, super::art::falloff(w, h, t)?);
     super::art::draw(c, destination, tint, x0, y0)?;
     let rim = glass_ui::Node::leaf(
         w,
@@ -213,7 +301,7 @@ fn hero(
         if on {
             let ix = x0 + w - 36;
             c.rect_keyed(keys[0], [ix, iy, 24, 24], t.card_on, 12., None)?;
-            let icon = relief(c.ui, g, 11., t.text)?;
+            let icon = c.icon(g, 11., t.text)?;
             let (iw, ih) = icon.size();
             c.put(
                 keys[1],
@@ -247,17 +335,9 @@ fn hero(
             .and_then(|mode| m.time_left(mode))
             .map(|left| format!("{left} left"))
     };
-    c.text_right(
-        tx + copy,
-        y0 + 12,
-        76,
-        20,
-        detail.as_deref().unwrap_or(""),
-        FOOTER,
-        t.muted,
-    )?;
+    let time_key = c.key();
 
-    let title = destination.map_or_else(|| m.friendly(), |p| plan_title(p).to_owned());
+    let title = shown_title(m, plans, cur);
     let large = Font(24., 600);
     let font = if c.measure(&title, large)?.0 <= copy {
         large
@@ -277,8 +357,14 @@ fn hero(
         },
         |p| plan_facts(p).join(DOT),
     );
-    c.text_mid(tx, y0 + 70, copy, 22, &facts, Font(12., 400), t.muted)?;
-    c.marks.names.push(c.last_key());
+    let line_key = c.key();
+    c.marks.names.push(line_key);
+    let rest_texts = [facts, String::new(), detail.unwrap_or_default()];
+    let preview = Preview::new(m, plans, cur, [line_key, SETS, time_key], rest_texts);
+    let mut taken = 0;
+    for time in preview.times() {
+        taken = taken.max(c.measure(time, FOOTER)?.0.min(mode_preview::TIME_W));
+    }
     // The track: one cell per plan, the blob under the plan in force (or the one being asked for).
     let n = plans.len() as u32;
     let (kx, ky, width) = (x0 + 16, y0 + h - 52, (44 * n + 8).min(192));
@@ -289,10 +375,15 @@ fn hero(
     let edge = |i: usize| kx + 4 + (width - 8) * i as u32 / n.max(1);
     if n > 0 {
         let track = c.key();
+        let well = if t.light { 0x50ffffff } else { 0xaa0d0d17 };
         c.rect_keyed(
             track,
             [kx, ky, width, 40],
-            if t.light { 0x50ffffff } else { 0xaa0d0d17 },
+            if t.material.is_some() {
+                thin(well)
+            } else {
+                well
+            },
             14.,
             Some(alpha(t.text, 0x20)),
         )?;
@@ -334,29 +425,35 @@ fn hero(
             id,
             cell,
             Act::Plan(*p),
-            &format!("{} ({}) · {}", plan_title(*p), i + 1, plan_desc(*p)),
+            &preview.says(*p).map_or_else(
+                || format!("{} ({}) · {}", plan_title(*p), i + 1, plan_desc(*p)),
+                |sets| {
+                    let name = plan_title(*p);
+                    format!("{name} ({}) · {} · sets {sets}", i + 1, plan_desc(*p))
+                },
+            ),
             Role::Button,
         )?;
     }
-    // Hover borrows the status line, leaving the bottom strip icon-only.
-    let k = c.key();
-    let lw = 96;
-    let label = plan_label(c.ui, t, hovered.map_or(rest, plan_title), lw)?;
+    // What the hovered plan would set, in place of the facts and the time.
+    let [line, sets, time] = preview.texts(hovered);
+    let sets = line_label(c.ui, t, sets)?;
+    let (line, time) = (line_label(c.ui, t, line)?, time_label(c.ui, t, time)?);
+    let (lh, th) = (line.size().1, time.size().1);
+    let ly = y0 + 67 + 22u32.saturating_sub(lh) / 2;
+    c.put(line_key, tx, ly, line);
+    c.put(SETS, tx, ly + 15, sets);
     c.put(
-        k,
-        tx + 12,
-        y0 + 12 + 20u32.saturating_sub(label.size().1) / 2,
-        label,
+        time_key,
+        tx + copy - mode_preview::TIME_W,
+        y0 + 12 + 20u32.saturating_sub(th) / 2,
+        time,
     );
-    c.marks.plan_label = Some((k, lw, rest));
+    c.marks.preview = preview;
+    // The dot's words are always the plan in force's: a hover never touches them.
+    let lw = copy - 12 - taken - 6;
+    c.text_mid(tx + 12, y0 + 12, lw, 20, rest, FOOTER, t.muted)?;
     Ok(())
-}
-
-/// Fixed width so a hover swaps only this sprite.
-pub fn plan_label(ui: &Ui, t: Theme, s: &str, w: u32) -> Result<glass_ui::Node> {
-    Ok(ui
-        .label(s, FOOTER.0, FOOTER.1, w, true, t.muted)?
-        .fixed_width(w, glass_ui::Align::Start)?)
 }
 
 /// V1's big tiles: Stay awake, Full charge, Optimize, Wi-Fi fix.
@@ -503,9 +600,10 @@ fn small_tiles(c: &mut Canvas, m: &Model, y: u32) -> Result<()> {
 fn sound(c: &mut Canvas, m: &Model, y: u32) -> Result<()> {
     let t = c.t;
     c.rect(PAD, y, INNER, 84, t.card, 18.)?;
+    // Not read yet: no number and an empty track, never a made-up 0 %.
+    let level = m.more.sound.as_ref().map(|s| s.volume);
     let s = m.more.sound.clone().unwrap_or_default();
-    let level = if s.muted { 0 } else { s.volume };
-    let g = level_glyph(c.ui, t, level)?;
+    let g = level_glyph(c.ui, t, s.muted)?;
     let glyph = c.key();
     let (gw, gh) = g.size();
     let gy = y + 10 + 24u32.saturating_sub(gh) / 2;
@@ -515,12 +613,14 @@ fn sound(c: &mut Canvas, m: &Model, y: u32) -> Result<()> {
     let bx = PAD + INNER - 8 - 28;
     let ox = PAD + 40 + tw + 8;
     c.text_mid(ox, y + 10, bx - 48 - ox, 24, &s.output, TILE_SUB, t.muted)?;
-    let label = level_label(c.ui, t, level)?;
     let k = c.key();
-    let lh = label.size().1;
-    c.put(k, bx - 44, y + 10 + 24u32.saturating_sub(lh) / 2, label);
+    if let Some(level) = level {
+        let label = level_label(c.ui, t, level)?;
+        let lh = label.size().1;
+        c.put(k, bx - 44, y + 10 + 24u32.saturating_sub(lh) / 2, label);
+    }
     c.hover_rect(id, [bx, y + 8, 28, 28], 0, t.card_hover, 14.)?;
-    c.glyph([bx, y + 8, 28, 28], '\u{e76c}', 10., t.muted)?;
+    c.glyph([bx, y + 8, 28, 28], '\u{e76c}', 10., t.text)?;
     c.hit(
         id,
         [bx, y + 8, 28, 28],
@@ -533,15 +633,15 @@ fn sound(c: &mut Canvas, m: &Model, y: u32) -> Result<()> {
         [PAD + 16, y + 44, INNER - 32, 26],
         level,
         Act::Volume(None),
-        "Volume",
+        if s.muted { "Volume, muted," } else { "Volume" },
         (glyph, k),
     )
 }
 
-/// A stat number as the battery card draws it, at the cell's full width so a count-up that
+/// Stat number `i` as the battery card draws it, at its cell's full width so a count-up that
 /// gains a digit repaints only its sprite (no re-layout).
-pub fn count_label(ui: &Ui, t: Theme, s: &str) -> Result<glass_ui::Node> {
-    let w = 68;
+pub fn count_label(ui: &Ui, t: Theme, i: usize, s: &str) -> Result<glass_ui::Node> {
+    let w = [44, 40, 60, 68][i];
     Ok(ui
         .label(s, MENU_BOLD.0, MENU_BOLD.1, w, true, t.text)?
         .fixed_width(w, glass_ui::Align::Start)?)
@@ -559,19 +659,24 @@ pub fn level_label(ui: &Ui, t: Theme, level: u8) -> Result<glass_ui::Node> {
         )?
         .fixed_width(40, glass_ui::Align::End)?)
 }
-/// The speaker beside "Sound", muted at 0.
-pub fn level_glyph(ui: &Ui, t: Theme, level: u8) -> Result<glass_ui::Node> {
-    let g = if level == 0 { '\u{e74f}' } else { '\u{e767}' };
+/// The speaker that says whether the sound is muted; the level beside it stays the level (as in
+/// Control Center).
+pub fn speaker(muted: bool) -> char {
+    if muted { '\u{e74f}' } else { '\u{e767}' }
+}
+pub fn level_glyph(ui: &Ui, t: Theme, muted: bool) -> Result<glass_ui::Node> {
+    let g = speaker(muted);
     // Updated in place while dragging. Host::replace requires a single leaf.
     Ok(ui.symbol(g, SMALL_ICON, t.text)?)
 }
 
 /// V1 VolumeRow: a pill track filled to the level; the fill's end is where the pointer is, so a
-/// drag follows it 1:1 (the speaker and the level are on the line above).
+/// drag follows it 1:1 (the speaker and the level are on the line above). Without a level it is
+/// only the track.
 fn volume_pill(
     c: &mut Canvas,
     [x, y, w, h]: [u32; 4],
-    level: u8,
+    level: Option<u8>,
     act: Act,
     name: &str,
     (glyph, label): (usize, usize),
@@ -579,9 +684,14 @@ fn volume_pill(
     let t = c.t;
     let id = c.key();
     c.hover_rect(id, [x, y, w, h], t.card_on, t.card_hover, h as f32 / 2.)?;
-    let mut s = super::look::Slider {
+    let fill = c.key();
+    let Some(level) = level else {
+        // (Without its `Slider` a press does nothing.)
+        return c.hit(id, [x, y, w, h], act, name, Role::Slider);
+    };
+    let s = super::look::Slider {
         hit: id,
-        fill: 0,
+        fill,
         knob: None,
         label: Some(label),
         glyph: Some(glyph),
@@ -591,7 +701,6 @@ fn volume_pill(
         level,
     };
     // A full-width fill: a drag moves it with `fill_track`, no re-render.
-    s.fill = c.key();
     let fill = glass_ui::Node::leaf(
         w,
         h,
@@ -641,6 +750,7 @@ fn tile(
             '\u{e70b}' => 0xffffce64,
             _ => 0xffc7a7ff,
         };
+        let color = t.hue(color);
         let icon = [x + (w - 32) / 2, y + 6, 32, 32];
         c.hover_rect(id, [x + 2, y + 3, w - 4, 76], 0, t.card_hover, 13.)?;
         c.bevel(icon, if active { fill } else { alpha(color, 0x30) }, 10.)?;
@@ -725,7 +835,7 @@ fn temperature_chart(c: &mut Canvas, m: &Model, by: u32) -> Result<()> {
             .collect();
         let ink = alpha(t.muted, 0xc0);
         let (pw, ph, px) = line_image(sw, sh, &pts, ink, alpha(ink, 0x38), &[], 3);
-        c.image([PAD + 96, by + 10, sw, sh], pw, ph, px)?;
+        c.image([PAD + 104, by + 10, sw, sh], pw, ph, px)?;
     } else {
         c.key();
     }
@@ -749,54 +859,57 @@ fn battery(c: &mut Canvas, m: &Model, y: u32) -> Result<u32> {
     } else {
         0xff65dfba
     });
+    let cell = pictures::on(m, "anim_cell");
+    // The cell's own keys are taken either way, so what follows keeps its keys.
+    let parts = [c.key(), c.key(), c.key()];
     let gauge = c.key();
-    c.put(
-        gauge,
-        PAD + 12,
-        y + 10,
-        glass_ui::Node::leaf(
-            42,
-            42,
-            glass_ui::Paint::Image {
-                width: 84,
-                height: 84,
-                bgra: charge_arc(pct.unwrap_or(0), accent),
-            },
-        )?,
-    );
+    let (at, ink) = if cell {
+        pictures::cell(c, m, [PAD + 12, y + 10], parts, gauge)?
+    } else {
+        c.put(
+            gauge,
+            PAD + 12,
+            y + 10,
+            glass_ui::Node::leaf(
+                42,
+                42,
+                glass_ui::Paint::Image {
+                    width: 84,
+                    height: 84,
+                    bgra: charge_arc(pct.unwrap_or(0), accent),
+                },
+            )?,
+        );
+        ([PAD + 12, y + 10, 42, 42], accent)
+    };
     if m.stats
         .battery
         .is_some_and(|b| b.value.charging == Some(true))
         && pct.is_some_and(|v| v < 100)
     {
-        c.pulse = Some(c.last_key());
+        c.pulse = Some(gauge);
     }
     c.glyph(
-        [PAD + 12, y + 10, 42, 42],
+        at,
         if m.stats.battery.is_some_and(|b| b.value.ac == Some(true)) {
             '\u{e945}'
         } else {
             '\u{e83f}'
         },
-        18.,
-        accent,
+        if cell { 16. } else { 18. },
+        ink,
     )?;
-    let source = match m.stats.battery.map(|b| b.value.ac) {
-        Some(Some(true)) => "Plugged in",
-        Some(Some(false)) => "On battery",
-        Some(None) => "Battery",
-        None => "Unavailable",
-    };
+    let source = crate::ui::source_line(m.stats.battery.map(|b| b.value));
     c.text_mid(
         PAD + 62,
         y + 10,
-        96,
+        114,
         24,
         &pct.map_or("—".into(), |n| format!("{n}%")),
         TITLE,
         t.text,
     )?;
-    c.text_mid(PAD + 62, y + 34, 96, 16, source, TILE_SUB, t.muted)?;
+    c.text_mid(PAD + 62, y + 34, 114, 16, &source, TILE_SUB, t.muted)?;
     c.text_mid(PAD + 180, y + 11, 82, 16, "Health", TILE_SUB, t.muted)?;
     c.text_mid(
         PAD + 180,
@@ -827,25 +940,25 @@ fn battery(c: &mut Canvas, m: &Model, y: u32) -> Result<u32> {
             let cx = PAD + INNER - 110;
             let bounds = [cx, y + 7, 100, 48];
             c.hover_rect(id, bounds, t.card_on, t.card_hover, 12.)?;
-            c.glyph([cx + 78, y + 7, 18, 48], '\u{e76c}', 10., t.muted)?;
+            c.glyph([cx + 78, y + 7, 18, 48], '\u{e76c}', 10., t.text)?;
             c.text_mid(cx + 10, y + 31, 72, 18, l, TAG, t.muted)?;
             (bounds, cx + 10, y + 13)
         } else {
-            let cx = PAD + [6, 128, 268][i];
-            let bounds = [cx, by, [121, 139, 118][i], 36];
+            let cx = PAD + [6, 153, 270][i];
+            let bounds = [cx, by, [145, 117, 116][i], 36];
             c.hover_rect(id, bounds, 0, t.card_hover, 10.)?;
             c.glyph(
-                [cx + 4, by, 18, 36],
+                [cx + 5, by, 16, 36],
                 ['\u{e9ca}', '\u{e950}', '\u{e7f4}'][i],
                 SMALL_ICON,
-                t.muted,
+                t.text,
             )?;
             let name = ["CPU", "Memory", "GPU"][i];
-            let width = c.text_mid(cx + 21, by, 48, 36, name, TILE_SUB, t.muted)?;
-            (bounds, cx + 26 + width, by + 9)
+            let width = c.text_mid(cx + 25, by, 48, 36, name, TILE_SUB, t.muted)?;
+            (bounds, cx + 30 + width, by + 9)
         };
         let k = c.key();
-        c.put(k, x, top, count_label(c.ui, t, &shown)?);
+        c.put(k, x, top, count_label(c.ui, t, i, &shown)?);
         c.marks.counts.push(k);
         if i == 0 {
             temperature_chart(c, m, by)?;
@@ -859,11 +972,15 @@ fn battery(c: &mut Canvas, m: &Model, y: u32) -> Result<u32> {
         )?;
     }
     let first_device = chips.len() - m.more.bt.len();
+    c.section(500);
     for (i, chip) in chips.iter().enumerate() {
         let x = PAD + 10 + 188 * (i as u32 % 2);
         let top = y + 103 + 30 * (i as u32 / 2);
         if let Some((name, level)) = i.checked_sub(first_device).and_then(|j| m.more.bt.get(j)) {
-            c.glyph([x, top, 20, 24], '\u{e702}', SMALL_ICON, t.muted)?;
+            if i == first_device {
+                c.section(600);
+            }
+            c.glyph([x, top, 20, 24], '\u{e702}', SMALL_ICON, t.text)?;
             let mut text = fit(name, 18);
             while text.chars().count() > 1 && c.measure(&text, TILE_SUB)?.0 > 91 {
                 text = fit(name, text.chars().count() - 1);
@@ -877,7 +994,16 @@ fn battery(c: &mut Canvas, m: &Model, y: u32) -> Result<u32> {
                 f32::from(*level) / 100.,
             )?;
         } else {
-            c.text_center([x, top, 178, 24], chip, TILE_SUB, t.text)?;
+            let icon = match chip.as_str() {
+                "Staying awake" => '\u{e708}',
+                "Mic muted" => '\u{ec54}',
+                "Alerts snoozed" => '\u{e7ed}',
+                "Trip charge" => '\u{e7c1}',
+                s if s.ends_with("pinned") => '\u{e718}',
+                _ => '\u{e9d9}',
+            };
+            c.glyph([x, top, 20, 24], icon, SMALL_ICON, t.text)?;
+            c.text_mid(x + 23, top, 155, 24, chip, TILE_SUB, t.text)?;
         }
     }
     Ok(h)
@@ -898,6 +1024,10 @@ pub struct Row {
     pub estimate: Option<String>,
     /// The `current` pill's word; None = "Active".
     pub tag: Option<&'static str>,
+    /// A delete button at the end of the row.
+    pub remove: Option<Act>,
+    /// A "Try" button there instead.
+    pub tries: Option<Act>,
 }
 pub fn row(g: char, title: impl Into<String>, desc: impl Into<String>) -> Row {
     Row {
@@ -979,7 +1109,33 @@ fn fit(s: &str, n: usize) -> String {
     }
 }
 
-const SENT: &str = "Sent to Gemini: loads, settings, process names, window titles, event-log text, file paths, drivers, startup commands. Secrets, e-mail addresses, serial numbers, MAC and IP addresses, Wi-Fi and Bluetooth names, and your account and display name are masked first. Google's free Gemini tier may use this data to improve its products.";
+/// The Tune page's "Gemini key" row. `ready` = any AI provider has a key, not only Gemini.
+fn key_line(saved: bool, ready: bool) -> String {
+    if saved {
+        format!("Saved{DOT}planner and system check use it")
+    } else if ready {
+        format!("Optional{DOT}adds web search to System check")
+    } else {
+        "Add one so AI can help".into()
+    }
+}
+#[test]
+fn key_row_knows_about_other_providers() {
+    assert!(key_line(true, false).starts_with("Saved"));
+    assert!(key_line(true, true).starts_with("Saved"));
+    assert_eq!(
+        key_line(false, true),
+        "Optional · adds web search to System check"
+    );
+    assert_eq!(key_line(false, false), "Add one so AI can help");
+}
+
+const SENT: &str = "Sent to Gemini or another AI you have a key for: loads, settings, process names, event-log text, file paths, drivers, startup commands. Secrets, addresses, serials, network and account names are masked first. Free tiers may use this data.";
+
+/// Some AI provider has a key (not only Gemini), outside preview.
+pub(super) fn cloud(m: &Model) -> bool {
+    m.advice.ready && m.tune.ai_off != Some(crate::planner::ai::Problem::Preview)
+}
 
 pub fn page(m: &Model, v: View) -> Page {
     let s = &m.status;
@@ -991,7 +1147,9 @@ pub fn page(m: &Model, v: View) -> Page {
         | View::System
         | View::Animations
         | View::Hardware
-        | View::Sound => simple("", "", Vec::new(), ""),
+        | View::Sound
+        | View::LidPick => simple("", "", Vec::new(), ""),
+        View::Lid => lid::page(m),
         View::Fans => fans_page(m),
         View::Admin => admin_page(m),
         View::Services | View::Devices | View::Dns => {
@@ -1039,6 +1197,7 @@ pub fn page(m: &Model, v: View) -> Page {
         | View::Clips
         | View::Layouts
         | View::Outputs => super::pages2::page_of(m, v),
+        View::Space => space::page(m),
         View::Cpu | View::Mem => {
             let cpu = v == View::Cpu;
             let over = if cpu {
@@ -1115,17 +1274,7 @@ pub fn page(m: &Model, v: View) -> Page {
                 .current(g == core::ULTIMATE)
                 .act(Act::Gpu(core::ULTIMATE)),
             ];
-            if g != core::ECO
-                && let Some(list) = apps.as_ref().and_then(|a| a.gpu.as_ref())
-            {
-                for h in list.iter().take(4) {
-                    rows.push(row(
-                        '\u{e7c4}',
-                        h.label.clone(),
-                        format!("{} on the RTX 4070", size(h.bytes)),
-                    ));
-                }
-            }
+            rows.extend(keeps_awake(g, apps.as_deref()));
             simple(
                 "GPU MODE",
                 "Graphics",
@@ -1135,6 +1284,7 @@ pub fn page(m: &Model, v: View) -> Page {
         }
         View::Limit => {
             let mut rows = vec![
+                power_row(m),
                 row(
                     '\u{e9d2}',
                     "Battery log",
@@ -1174,9 +1324,11 @@ pub fn page(m: &Model, v: View) -> Page {
                 s.history
                     .iter()
                     .map(|ch| {
-                        let name = mode_title(&s.name(ch.mode)).to_owned();
+                        // The glyph goes by the slot's own name.
+                        let glyph = mode_look(mode_title(&s.name(ch.mode))).1;
+                        let name = m.title_on(ch.mode, ch.ac);
                         row(
-                            mode_look(&name).1,
+                            glyph,
                             format!("{name} enabled"),
                             format!(
                                 "{}{DOT}{}",
@@ -1195,13 +1347,13 @@ pub fn page(m: &Model, v: View) -> Page {
             )
         }
         View::Tune => {
-            let gem = m.tune.ai_off.is_none();
+            let gem = m.tune.ai_off.is_none() || cloud(m);
             let rows = vec![
                 row(
                     '\u{e9d9}',
                     "Suggest a plan",
                     if gem {
-                        format!("Gemini looks at what's running{DOT}you approve it first")
+                        format!("AI looks at what's running{DOT}you approve it first")
                     } else {
                         format!("Rules look at what's running{DOT}you approve it first")
                     },
@@ -1223,7 +1375,7 @@ pub fn page(m: &Model, v: View) -> Page {
                     '\u{e721}',
                     "System check",
                     if gem {
-                        format!("Gemini reads logs, drivers, disks{DOT}fixes ask first")
+                        format!("AI reads logs, drivers, disks{DOT}fixes ask first")
                     } else {
                         format!("Reads logs, drivers, disks{DOT}no AI")
                     },
@@ -1232,11 +1384,7 @@ pub fn page(m: &Model, v: View) -> Page {
                 row(
                     '\u{e72e}',
                     "Gemini key",
-                    if m.tune.key_saved {
-                        format!("Saved{DOT}planner and system check use it")
-                    } else {
-                        "Add one so Gemini can help".into()
-                    },
+                    key_line(m.tune.key_saved, m.advice.ready),
                 )
                 .go(View::Key),
             ];
@@ -1272,12 +1420,8 @@ pub fn page(m: &Model, v: View) -> Page {
                     row('\u{e895}', "Test the key", "Sends one word to Gemini").act(Act::TestKey),
                 );
                 rows.push(
-                    row(
-                        '\u{e74d}',
-                        "Remove the key",
-                        "The planner goes back to its rules",
-                    )
-                    .act(Act::RemoveKey),
+                    row('\u{e74d}', "Remove the key", "Gemini is no longer used")
+                        .act(Act::RemoveKey),
                 );
             }
             add_text(&mut rows, '\u{e946}', SENT, 4);
@@ -1312,10 +1456,61 @@ pub fn page(m: &Model, v: View) -> Page {
                 "SYSTEM CHECK",
                 "Raw snapshot",
                 rows,
-                &format!("App names, window titles, paths, event text, drivers{DOT}masked"),
+                &format!("App names, paths, event text, drivers{DOT}masked"),
             )
         }
     }
+}
+
+/// What keeps the RTX awake, or one line that says why there is nothing to list.
+fn keeps_awake(gpu: i32, apps: Option<&crate::stats::Apps>) -> Vec<Row> {
+    let line = |title: &str, desc: &str| vec![row('\u{e7c4}', title, desc)];
+    if gpu == core::ECO {
+        return line("Nothing keeps the RTX awake", "Eco has turned it off");
+    }
+    let Some(apps) = apps else {
+        return vec![looking("Checking what keeps the RTX awake")];
+    };
+    match apps.gpu.as_deref() {
+        None => line(
+            "Can't tell what keeps the RTX awake",
+            "Windows gives no reading right now",
+        ),
+        Some([]) if gpu == core::ULTIMATE => line(
+            "The screen keeps the RTX awake",
+            "In Ultimate it draws everything you see",
+        ),
+        Some([]) => line(
+            "Nothing keeps the RTX awake",
+            "It sleeps until an app needs it",
+        ),
+        Some(list) => list
+            .iter()
+            .take(4)
+            .map(|h| {
+                let desc = format!(
+                    "Keeps the RTX awake{DOT}uses {} of its memory",
+                    size(h.bytes)
+                );
+                row('\u{e7c4}', h.label.clone(), desc)
+            })
+            .collect(),
+    }
+}
+
+/// The power that flows right now, as measured: the battery's own rate, or the processor's
+/// while the charger runs everything (Windows has no number for the whole laptop then).
+fn power_row(m: &Model) -> Row {
+    let b = m.stats.battery.map(|b| b.value);
+    let title = super::source_line(b);
+    let desc = match b.map(|b| (b.ac, super::battery_flow(b))) {
+        Some((Some(true), Some(r))) if r > 0 => "Going into the battery now",
+        Some((Some(true), Some(_))) => "The charger can't keep up: the battery helps",
+        Some((_, Some(_))) => "The whole laptop, from the battery, now",
+        Some((Some(true), None)) => "On the charger: the battery rests",
+        _ => "No power reading right now",
+    };
+    row('\u{e945}', title, desc)
 }
 
 /// The battery log: the last stretches on battery in real time, newest first; tap one to graph it.
@@ -1350,7 +1545,9 @@ fn session_page(m: &Model) -> Page {
             }
         })
         .collect();
-    if rows.is_empty() {
+    let none = rows.is_empty();
+    rows.insert(0, power_row(m));
+    if none {
         rows.push(row(
             '\u{e9d2}',
             "Nothing logged yet",
@@ -1368,86 +1565,6 @@ fn session_page(m: &Model) -> Page {
         footer: format!("Elapsed time includes sleep{DOT}{BACK}"),
         graph: !runs.is_empty(),
     }
-}
-
-/// The graphed run: charge over real time, dots at mode changes, when it started and ended and
-/// the modes used under it. Returns its bottom.
-fn session_graph(c: &mut Canvas, m: &Model, y: u32) -> Result<u32> {
-    const H: u32 = 132;
-    let t = c.t;
-    let Some((_, r)) = m.run() else {
-        return Ok(y);
-    };
-    let (Some(first), Some(last)) = (r.points.first(), r.points.last()) else {
-        return Ok(y);
-    };
-    c.rect(PAD, y, INNER, H, t.card, 14.)?;
-    c.text_mid(
-        PAD + 14,
-        y + 8,
-        INNER - 28,
-        20,
-        &format!(
-            "{}% → {}%{DOT}{}{DOT}{}",
-            first.percent,
-            last.percent,
-            run_time(r),
-            run_end_text(r.end)
-        ),
-        MENU_BOLD,
-        t.text,
-    )?;
-    let (gw, gh) = (INNER - 28, H - 33 - 30);
-    let end = r.seen.max(last.when);
-    let range = end
-        .duration_since(first.when)
-        .map_or(1., |d| d.as_secs_f32().max(1.));
-    let at = |p: &crate::stats::BatteryPoint| {
-        let x = p
-            .when
-            .duration_since(first.when)
-            .map_or(0., |d| d.as_secs_f32())
-            / range;
-        (
-            1. + (gw as f32 - 2.) * x,
-            1. + (gh as f32 - 2.) * (100. - f32::from(p.percent)) / 100.,
-        )
-    };
-    let mut line: Vec<(f32, f32)> = r.points.iter().map(at).collect();
-    // Flat to the last time it was seen on battery.
-    if end > last.when || line.len() == 1 {
-        line.push((gw as f32 - 1., at(last).1));
-    }
-    let dots: Vec<(f32, f32)> = r
-        .points
-        .windows(2)
-        .filter(|w| w[1].mode != w[0].mode)
-        .map(|w| at(&w[1]))
-        .collect();
-    let charge = t.ink(GREEN);
-    let (pw, ph, px) = line_image(gw, gh, &line, charge, alpha(charge, 0x30), &dots, 3);
-    c.image([PAD + 14, y + 33, gw, gh], pw, ph, px)?;
-    let ly = y + 33 + gh + 6;
-    let mut modes: Vec<String> = Vec::new();
-    for p in &r.points {
-        let name = mode_title(&m.status.name(p.mode)).to_owned();
-        if !modes.contains(&name) {
-            modes.push(name);
-        }
-    }
-    c.text(PAD + 14, ly, gw / 3, &day_time(first.when), TAG, t.muted)?;
-    c.text_center(
-        [PAD + 14 + gw / 3, ly, gw / 3, 16],
-        &fit(&modes.join(", "), 26),
-        TAG,
-        t.muted,
-    )?;
-    let right = match r.end {
-        None => "Now".into(),
-        Some(_) => day_time(r.seen),
-    };
-    c.text_right(PAD + 14 + gw, ly, gw / 3, 16, &right, TAG, t.muted)?;
-    Ok(y + H)
 }
 
 fn tune_apps(m: &Model, perf: bool) -> Page {
@@ -1549,8 +1666,8 @@ fn plan_page(m: &Model) -> Page {
     let Some(Some(sg)) = &m.tune.suggestion else {
         let wait = if m.stats.apps.is_none() {
             "Measuring for a second".to_owned()
-        } else if m.tune.ai_off.is_none() {
-            format!("Asking Gemini{DOT}up to 8 seconds")
+        } else if m.tune.ai_off.is_none() || cloud(m) {
+            format!("Asking AI{DOT}up to 12 seconds")
         } else {
             "Reading what's running".to_owned()
         };
@@ -1686,7 +1803,7 @@ fn check_page(m: &Model) -> Page {
             row(
                 '\u{e721}',
                 "Run system check",
-                format!("Sends titles, paths, logs, drivers{DOT}about 20 s"),
+                format!("Sends app names, paths, logs, drivers{DOT}about 20 s"),
             )
             .act(Act::RunCheck),
         );
@@ -1709,7 +1826,7 @@ fn check_page(m: &Model) -> Page {
             });
             rows.push(row(
                 '\u{e9ce}',
-                fit(r.summary.as_deref().unwrap_or("Gemini's reading"), 44),
+                fit(r.summary.as_deref().unwrap_or("AI's reading"), 44),
                 note,
             ));
             if r.findings.is_empty() {
@@ -1789,7 +1906,7 @@ fn finding_page(m: &Model) -> Page {
         add_text(
             &mut rows,
             '\u{e82f}',
-            &format!("Gemini's suggestion, not checked: {a}"),
+            &format!("AI suggestion, not checked: {a}"),
             3,
         );
     }
@@ -1818,13 +1935,31 @@ fn finding_page(m: &Model) -> Page {
 
 /// A page: header, optional graph, rows, footer. Returns the height (a long page scrolls).
 fn draw_page(c: &mut Canvas, m: &Model, p: &Page) -> Result<u32> {
-    let mut y = page_head(c, &p.overline, &p.heading)?;
-    if matches!(m.view, View::Services | View::Devices | View::Dns) {
-        tab_strip(c, m, PAD, y, &super::admin::TABS)?;
-        y += 34 + GAP;
-    }
+    let head = |c: &mut Canvas| page_head(c, &p.overline, &p.heading);
+    let mut y = match m.view {
+        View::Services | View::Devices | View::Dns => {
+            tabbed(c, m, CHROME + 200, head, &super::admin::TABS)?
+        }
+        View::Cleanup | View::Space if m.more.settings.feature("spacemap") => {
+            tabbed(c, m, CHROME + 400, head, &space::TABS)?
+        }
+        _ => head(c)?,
+    };
     if p.graph {
         y = session_graph(c, m, y)? + GAP;
+    }
+    if m.view == View::Session {
+        y = health_card::health_card(c, m, y)?;
+    } else if m.view == View::Cleanup {
+        y = blocks::clean_blocks(c, m, y)?;
+    } else if m.view == View::Space {
+        y = space::picture(c, m, y)?;
+    }
+    if m.view == View::Fans && pictures::on(m, "anim_fans") {
+        y = pictures::fan_deck(c, m, PAD, y)? + GAP;
+    }
+    if m.view == View::Gpu && pictures::on(m, "anim_chip") {
+        y = pictures::chip_board(c, m, PAD, y)? + GAP;
     }
     for r in &p.rows {
         y += option_row(c, PAD, y, INNER, ROW_H, r, false)? + ROW_GAP;
@@ -1845,9 +1980,15 @@ pub fn option_row(
 ) -> Result<u32> {
     let t = c.t;
     // The room the text gets: right of the disc, left of the chevron and the estimate.
-    let mut right = x + w - 16;
+    // Room the delete button takes from the row's text and its own hit.
+    let cut = match (&r.remove, &r.tries) {
+        (Some(_), _) => 36,
+        (_, Some(_)) => 60,
+        _ => 0,
+    };
+    let mut right = x + w - 16 - cut;
     if r.go {
-        right -= c.ui.symbol('\u{e76c}', 10., t.muted)?.size().0 + 12;
+        right -= c.ui.symbol('\u{e76c}', 10., t.text)?.size().0 + 12;
     }
     let check = matches!(&r.act, Some(Act::ToggleStep(_)));
     let tagged = r.current && !check;
@@ -1899,10 +2040,10 @@ pub fn option_row(
             c.key();
         }
     }
-    let mut right = x + w - 16;
+    let mut right = x + w - 16 - cut;
     let gk = c.key();
     if r.go {
-        let n = c.ui.symbol('\u{e76c}', 10., t.muted)?;
+        let n = c.ui.symbol('\u{e76c}', 10., t.text)?;
         let (nw, nh) = n.size();
         c.put(
             gk,
@@ -1956,8 +2097,21 @@ pub fn option_row(
                 Role::CheckBox,
             )?;
         } else {
-            c.hit(id, [x, y, w, h], a.clone(), &r.title, Role::Button)?;
+            c.hit(id, [x, y, w - cut, h], a.clone(), &r.title, Role::Button)?;
         }
+    }
+    if let Some(a) = &r.remove {
+        let k = c.key();
+        let b = [x + w - 40, y + (h - 28) / 2, 28, 28];
+        c.hover_rect(k, b, 0, t.card_on, 14.)?;
+        c.glyph(b, '\u{e74d}', 12., t.text)?;
+        c.hit(k, b, a.clone(), "Delete note", Role::Button)?;
+    } else if let Some(a) = &r.tries {
+        let k = c.key();
+        let b = [x + w - 62, y + (h - 28) / 2, 48, 28];
+        c.hover_rect(k, b, t.card_on, t.card_hover, 14.)?;
+        c.text_center(b, "Try", TILE_SUB, t.text)?;
+        c.hit(k, b, a.clone(), &format!("Try: {}", r.title), Role::Button)?;
     }
     Ok(h)
 }
@@ -1971,6 +2125,10 @@ const TABS: [(View, &str, Tab); 4] = [
     (View::Hardware, "Hardware", Tab::Hardware),
 ];
 
+pub(super) fn is_settings_tab(v: View) -> bool {
+    TABS.iter().any(|t| t.0 == v)
+}
+
 /// A page's fixed header: a back chevron before the overline and title, Close at the right.
 /// What is below the header scrolls when the page is taller than the screen allows. A long
 /// overline wraps (the header grows). Returns where the page's content starts.
@@ -1982,9 +2140,13 @@ pub(super) fn page_head(c: &mut Canvas, overline: &str, heading: &str) -> Result
     c.glyph(b, '\u{e76b}', 13., t.text)?;
     c.hit(id, b, Act::Back, "Back (Esc)", Role::Button)?;
     let tx = PAD + 34;
+    // One layer for the words: alone, a title that changes stands in its new place at once
+    // while the header still slides there, over the old rows and the tabs.
+    let words = c.key();
     let over = c.paragraph(tx, 16, W - tx - 52, overline, OVERLINE, t.muted)?;
     let hy = 16 + over.max(14);
-    c.text(tx, hy, W - tx - 52, heading, TITLE, t.text)?;
+    let (_, tall) = c.text(tx, hy, W - tx - 52, heading, TITLE, t.text)?;
+    c.group(words, [tx, 16, W - tx - 52, hy + tall - 16])?;
     header_button(c, 0, '\u{e711}', Act::Close, "Close (Esc)")?;
     c.head = hy + HEAD - 30;
     Ok(c.head + FADE)
@@ -2001,6 +2163,30 @@ pub(super) fn page_foot(c: &mut Canvas, y: u32, text: &str) -> Result<u32> {
     Ok(y + if h == 0 { 16 } else { 12 + h + 14 })
 }
 
+/// A page's header and tab strip on keys the other tabs share; returns where its content starts.
+fn tabbed<T>(
+    c: &mut Canvas,
+    m: &Model,
+    keys: usize,
+    head: impl FnOnce(&mut Canvas) -> Result<u32>,
+    tabs: &[(View, &str, T)],
+) -> Result<u32> {
+    let own = c.keys_from(keys);
+    let y = head(c)?;
+    tab_strip(c, m, PAD, y, tabs)?;
+    // Part of the fixed header on short and long pages alike: in the scrolling band it was
+    // measured from another parent, and another tab flew it in from the top of the window.
+    // (A little under the strip, so the rows' soft edge does not lie on it.)
+    c.head = y + 34 + 2;
+    c.keys_from(own);
+    Ok(y + 34 + GAP)
+}
+
+/// Under the pointer beside a selected pill: clearly less than the pill itself.
+fn faint(t: Theme) -> u32 {
+    alpha(t.text, 0x12)
+}
+
 fn tab_strip<T>(
     c: &mut Canvas,
     m: &Model,
@@ -2011,16 +2197,15 @@ fn tab_strip<T>(
     let t = c.t;
     let tw = (INNER - 6) / tabs.len() as u32;
     c.rect(sx, sy, INNER, 34, t.card, 17.)?;
+    // One pill, always this key: another tab slides it across.
+    let sel = tabs.iter().position(|x| x.0 == m.view).unwrap_or(0) as u32;
+    c.rect(sx + 3 + sel * tw, sy + 3, tw, 28, t.segment, 14.)?;
     for (i, (v, label, _)) in tabs.iter().enumerate() {
         let id = c.key();
         let x = sx + 3 + i as u32 * tw;
         let on = *v == m.view;
-        let (off, over) = if on {
-            (t.segment, t.segment)
-        } else {
-            (0, t.card_hover)
-        };
-        c.hover_rect(id, [x, sy + 3, tw, 28], off, over, 14.)?;
+        let over = if on { 0 } else { faint(t) };
+        c.hover_rect(id, [x, sy + 3, tw, 28], 0, over, 14.)?;
         let ink = if on { t.text } else { t.muted };
         c.text_center([x, sy + 3, tw, 28], label, MENU_BOLD, ink)?;
         c.hit(id, [x, sy + 3, tw, 28], Act::Open(*v), label, Role::Button)?;
@@ -2036,18 +2221,21 @@ fn settings(c: &mut Canvas, m: &Model) -> Result<u32> {
         .copied()
         .find(|x| x.0 == m.view)
         .unwrap_or(TABS[0]);
-    let (sx, sy) = (PAD, page_head(c, "SETTINGS", name)?);
-    tab_strip(c, m, sx, sy, &TABS)?;
+    let head = |c: &mut Canvas| page_head(c, "SETTINGS", name);
+    let top = tabbed(c, m, CHROME, head, &TABS)?;
     let s = &m.more.settings;
     // A Windows setting this PC doesn't offer (the taskbar while Glass runs) is left out.
     let shown: Vec<(usize, &Switch)> = switches(tab)
         .iter()
         .enumerate()
         .filter(|(_, w)| {
-            w.kind != Kind::Tweak || s.tweaks.as_ref().is_none_or(|tw| tw.contains_key(w.key))
+            // (Nor the lid light on a laptop without one.)
+            (w.key != "lid" || m.more.lid.host.as_ref().is_some_and(|h| h.present))
+                && (w.kind != Kind::Tweak
+                    || s.tweaks.as_ref().is_none_or(|tw| tw.contains_key(w.key)))
         })
         .collect();
-    let mut y = sy + 34 + GAP + 4;
+    let mut y = top + 4;
     let mut i = 0;
     while i < shown.len() {
         let group = shown[i].1.group;
@@ -2112,12 +2300,15 @@ fn setting_mark(w: &Switch) -> (char, u32) {
         "btlow" => '\u{e702}',
         "sleep" | "hibernate" | "dark" => '\u{e708}',
         "break" => '\u{e823}',
-        "disk" => '\u{eda2}',
+        "disk" | "spacemap" => '\u{eda2}',
         "restart" => '\u{e777}',
         "cleanup" | "shaders" => '\u{e74d}',
         "headphones" => '\u{e7f6}',
         "quiet" => '\u{e74f}',
-        "slash" | "dim" | "screenoff" => '\u{e706}',
+        "healthlog" => '\u{e83f}',
+        "cleanblocks" => '\u{e74d}',
+        "modechips" => '\u{e8ab}',
+        "slash" | "lid" | "dim" | "screenoff" => '\u{e706}',
         "mouse" => '\u{e962}',
         "gamebar" | "windowed" | "anim_game_pause" => '\u{e7fc}',
         "helper" | "admin" => '\u{ea18}',
@@ -2134,7 +2325,7 @@ fn setting_mark(w: &Switch) -> (char, u32) {
     let color = match w.group {
         "Gaming" | "Fans and GPU" => 0xffbb91ff,
         "Reminders" | "OLED care" => 0xffffb858,
-        "Sound and lights" | "Keyboard light" => 0xff55d5c7,
+        "Sound and lights" | "Keyboard light" | "Lid light" => 0xff55d5c7,
         "Admin" => 0xffff8b7c,
         _ => 0xff79baff,
     };
@@ -2221,6 +2412,7 @@ fn toggle_row(
         y + (h - body) / 2
     };
     let (glyph, color) = setting_mark(w);
+    let color = t.hue(color);
     c.disc(
         x + CARD_PAD,
         ty + (body.saturating_sub(30)) / 2,
@@ -2284,13 +2476,8 @@ fn toggle_row(
             let k = c.key();
             let cx = sx + seg as u32 * fit.seg_w;
             let r = [cx, sy, fit.seg_w, SEG_H];
-            c.hover_rect(
-                k,
-                [cx + 2, sy + 2, fit.seg_w - 4, SEG_H - 4],
-                0,
-                t.card_hover,
-                7.,
-            )?;
+            let over = if seg == sel { 0 } else { faint(t) };
+            c.hover_rect(k, [cx + 2, sy + 2, fit.seg_w - 4, SEG_H - 4], 0, over, 7.)?;
             let ink = if seg == sel { t.text } else { t.muted };
             let visible = if w.kind == Kind::Speed {
                 ["0.75×", "1×", "1.35×"][seg]
@@ -2308,7 +2495,7 @@ fn toggle_row(
             [x + INNER - CARD_PAD - 16, y + (h - 28) / 2, 16, 28],
             '\u{e76c}',
             11.,
-            t.muted,
+            t.text,
         )?;
         return c.hit(id, [x, y, INNER, h], Act::Open(v), w.title, Role::Button);
     }
@@ -2356,12 +2543,10 @@ fn sound_page(c: &mut Canvas, m: &Model) -> Result<u32> {
         format!("SOUND{DOT}{}", s.output.to_uppercase())
     };
     let mut y = page_head(c, &over, "Volume")?;
-    let mut rows = vec![(
-        None,
-        "All sound".to_owned(),
-        if s.muted { 0 } else { s.volume },
-    )];
-    rows.extend(s.apps.iter().map(|(pid, n, v)| (Some(*pid), n.clone(), *v)));
+    let all = m.more.sound.as_ref().map(|s| s.volume);
+    let mut rows = vec![(None, "All sound".to_owned(), all)];
+    let app = |(pid, n, v): &(u32, String, u8)| (Some(*pid), n.clone(), Some(*v));
+    rows.extend(s.apps.iter().map(app));
     let n = rows.len() as u32;
     c.rect(PAD, y, INNER, n * 44 + 8, t.card, 14.)?;
     for (i, (target, name, level)) in rows.iter().enumerate() {
@@ -2376,7 +2561,7 @@ fn sound_page(c: &mut Canvas, m: &Model) -> Result<u32> {
                 if target.is_some() {
                     '\u{ed35}'
                 } else {
-                    '\u{e767}'
+                    speaker(s.muted)
                 },
             ),
             *level,
@@ -2412,7 +2597,7 @@ fn slider_row(
     c: &mut Canvas,
     y: u32,
     (name, icon, glyph): (&str, Option<&crate::ui::AppIcon>, char),
-    level: u8,
+    level: Option<u8>,
     act: Act,
     line: bool,
 ) -> Result<()> {
@@ -2420,6 +2605,7 @@ fn slider_row(
     let x = PAD;
     let id = c.key();
     // One key either way, so a late icon doesn't shift the keys after it.
+    let mut speaker_key = None;
     match icon {
         Some((_, w, h, px)) => {
             let k = c.key();
@@ -2434,23 +2620,47 @@ fn slider_row(
             )?;
             c.put(k, x + 14, y + 12, img);
         }
-        None => c.glyph([x + 14, y + 12, 20, 20], glyph, 14., t.muted)?,
+        // The master row's speaker is the one a drag swaps (`slide_paint`).
+        None if matches!(act, Act::Volume(None)) => {
+            let k = c.key();
+            let n = level_glyph(c.ui, t, glyph == speaker(true))?;
+            let (nw, nh) = n.size();
+            c.put(
+                k,
+                x + 14 + 20u32.saturating_sub(nw) / 2,
+                y + 12 + 20u32.saturating_sub(nh) / 2,
+                n,
+            );
+            speaker_key = Some(k);
+        }
+        None => c.glyph([x + 14, y + 12, 20, 20], glyph, 14., t.text)?,
     }
     c.text_mid(x + 42, y, 100, 44, name, MENU_BOLD, t.text)?;
     let (tx, tw) = (x + 150, INNER - 150 - 58);
+    c.rect(
+        x + 14,
+        y + 43,
+        INNER - 28,
+        1,
+        if line { t.line } else { 0 },
+        0.,
+    )?;
     c.hover_rect(id, [tx, y + 19, tw, 6], t.card_on, t.card_hover, 3.)?;
-    let mut s = super::look::Slider {
+    let [fill, knob, label] = [c.key(), c.key(), c.key()];
+    let Some(level) = level else {
+        return c.hit(id, [tx, y, tw, 44], act, name, Role::Slider);
+    };
+    let s = super::look::Slider {
         hit: id,
-        fill: 0,
-        knob: None,
-        label: None,
-        glyph: None,
+        fill,
+        knob: Some(knob),
+        label: Some(label),
+        glyph: speaker_key,
         x: tx,
         w: tw,
         min: 0,
         level,
     };
-    s.fill = c.key();
     let fill = glass_ui::Node::leaf(
         tw,
         6,
@@ -2462,25 +2672,17 @@ fn slider_row(
     )?
     .filled(s.share(level))?;
     c.put(s.fill, tx, y + 19, fill);
-    s.knob = Some(c.rect(tx + s.knob_x(level), y + 15, 14, 14, 0xffffffff, 7.)?);
-    let label = level_label(c.ui, t, level)?;
-    let k = c.key();
-    c.put(
-        k,
-        x + INNER - 54,
-        y + 44u32.saturating_sub(label.size().1) / 2,
-        label,
-    );
-    s.label = Some(k);
-    c.marks.sliders.push(s);
-    c.rect(
-        x + 14,
-        y + 43,
-        INNER - 28,
-        1,
-        if line { t.line } else { 0 },
-        0.,
+    c.rect_keyed(
+        knob,
+        [tx + s.knob_x(level), y + 15, 14, 14],
+        0xffffffff,
+        7.,
+        None,
     )?;
+    let words = level_label(c.ui, t, level)?;
+    let ly = y + 44u32.saturating_sub(words.size().1) / 2;
+    c.put(label, x + INNER - 54, ly, words);
+    c.marks.sliders.push(s);
     c.hit(
         id,
         [tx, y, tw, 44],
@@ -2492,16 +2694,14 @@ fn slider_row(
 
 /// Fans and the RTX clock: what the firmware and nvidia-smi report; writes ask first.
 fn fans_page(m: &Model) -> Page {
-    let Some(f) = &m.more.fans else {
-        return simple(
-            "FANS AND GPU",
-            "Fans",
-            vec![looking("Reading the fans")],
-            BACK,
-        );
-    };
+    // Every row stands in its place from the first frame; the readings land inside them.
+    let fans = m.more.fans.as_ref();
     let mut rows = Vec::new();
     for (i, name) in ["CPU fan", "GPU fan"].iter().enumerate() {
+        let Some(f) = fans else {
+            rows.push(row('\u{e9ca}', *name, "Reading the fan"));
+            continue;
+        };
         let speed = f.rpm[i].map_or("Not reported".into(), |r| {
             if r == 0 {
                 "Stopped".to_owned()
@@ -2534,11 +2734,11 @@ fn fans_page(m: &Model) -> Page {
         )
         .act(Act::FanRestore),
     );
-    let gpu = f
-        .clocks
-        .map_or("RTX asleep or not found".into(), |(now, cap)| {
-            format!("{now} MHz now{DOT}up to {cap} MHz")
-        });
+    let gpu = match fans.map(|f| f.clocks) {
+        None => "Reading the clock".into(),
+        Some(None) => "Not read: the RTX is idle or off".into(),
+        Some(Some((now, cap))) => format!("{now} MHz now{DOT}up to {cap} MHz"),
+    };
     rows.push(row('\u{e7f4}', "RTX clock", gpu));
     use crate::helper::Action as A;
     rows.push(
@@ -2643,4 +2843,93 @@ fn pulse_arc_tracks_charge_and_caps_out_of_range_samples() {
     assert!(lit(79) < lit(80));
     assert!(lit(99) < lit(100));
     assert_eq!(charge_arc(100, ink), charge_arc(255, ink));
+}
+
+#[cfg(test)]
+#[test]
+fn the_header_names_the_plan_the_card_shows() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut m = super::tests::model(true);
+    let t = Theme::new(false);
+    // The name's width in the header (an ellipsis never fits here).
+    let named = |m: &Model| -> Result<u32> {
+        let f = render(&ui, t, m, None, 0)?;
+        let rows = f.tree.children().last().ok_or("rows")?;
+        let name = (rows.children().iter()).find(|n| n.origin().0 == OUTER + 34);
+        Ok(name.ok_or("name")?.size().0)
+    };
+    let width = |s: &str| -> Result<u32> {
+        Ok(ui
+            .label(s, ROW_TITLE.0, ROW_TITLE.1, 400, true, t.text)?
+            .size()
+            .0)
+    };
+    let now = m.friendly();
+    assert_eq!(named(&m)?, width(&now)?);
+    let to = Plan::LowPowerCharging;
+    assert_ne!(now, plan_title(to));
+    m.switching = Some(crate::ui::Switching {
+        plan: to,
+        id: None,
+        line: String::new(),
+        done: false,
+        ok: false,
+    });
+    assert_eq!(named(&m)?, width(plan_title(to))?, "with the card, at once");
+    // Refused: both go back to the mode in force.
+    m.switching = m
+        .switching
+        .map(|s| crate::ui::Switching { done: true, ..s });
+    assert_eq!(named(&m)?, width(&now)?);
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn the_stats_row_has_even_gaps() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = super::tests::model(true);
+    let t = Theme::new(false);
+    let f = render(&ui, t, &m, None, 0)?;
+    let rows = f.tree.children().last().ok_or("rows")?;
+    let cells = stat_cells(&m);
+    let mut end = 0;
+    for (i, view) in [View::Cpu, View::Mem, View::Gpu].into_iter().enumerate() {
+        let id = f.find(&Act::Open(view)).ok_or("cell")?.id;
+        let cell = rows.children().iter().find(|n| n.key() == Some(id));
+        let cell = cell.ok_or("cell node")?;
+        // Hover fill, icon, name, number, and the CPU's small graph: one press group.
+        let kids = cell.children();
+        assert_eq!(kids.len(), if i == 0 { 5 } else { 4 }, "{view:?}");
+        let x = cell.origin().0;
+        let right = |k: usize| x + kids[k].origin().0 + kids[k].size().0;
+        let left = |k: usize| x + kids[k].origin().0;
+        assert!(left(1) >= end + 8, "{view:?}: icon after {end}");
+        assert!(left(2) >= right(1) + 4, "{view:?}: icon to name");
+        assert!(left(3) >= right(2) + 4, "{view:?}: name to number");
+        let number = |s: &str| ui.label(s, MENU_BOLD.0, MENU_BOLD.1, 400, true, t.text);
+        end = left(3) + number(&cells[i].0)?.size().0;
+        if i == 0 {
+            assert!(left(4) >= end + 6, "number to graph");
+            end = right(4);
+        }
+        assert!(end <= x + cell.size().0, "{view:?}: inside its cell");
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn every_plan_name_fits_on_the_card() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    for ac in [true, false] {
+        let m = super::tests::model(ac);
+        for (p, _) in m.plans() {
+            let f = render(&ui, Theme::new(false), &m, None, 0)?;
+            let [line, sets, _] = f.marks.preview.texts(Some(p));
+            for s in [line, sets] {
+                let need = ui.label(s, 12., 400, 400, true, 0xff000000)?.size().0;
+                assert!(need <= mode_preview::LINE_W, "{p:?}: {need}");
+            }
+        }
+    }
+    Ok(())
 }

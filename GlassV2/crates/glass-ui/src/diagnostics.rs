@@ -249,14 +249,14 @@ pub fn show(host: &Host) -> Result<IDXGIAdapter3> {
     }
 }
 
-/// Committed fill colors with each material layer’s alpha cap applied.
+/// Committed fill colors: the plate colour at the glass value’s fill strength.
 pub fn tint_samples(tree: &crate::Node, style: crate::Material) -> Vec<u32> {
     material_samples(tree, style)
         .into_iter()
         .map(|(_, shown)| shown)
         .collect()
 }
-/// Pairs of source and committed colors, so a surface cap cannot mask a bad fill.
+/// Pairs of source and committed colors, so the fill strength cannot mask a bad fill.
 pub fn material_samples(tree: &crate::Node, style: crate::Material) -> Vec<(u32, u32)> {
     let mut values = vec![];
     if let Some(m) = tree.material
@@ -264,10 +264,13 @@ pub fn material_samples(tree: &crate::Node, style: crate::Material) -> Vec<(u32,
         && m.frosted == style.frosted
         && let crate::Paint::Rect { argb, .. } = tree.paint
     {
-        values.push((
-            argb,
-            (argb & 0xffffff) | ((argb >> 24).min(tree.tint_cap as u32) << 24),
-        ));
+        let g = glass_sys::tint::liquid();
+        let shown = if argb >> 24 == 0 {
+            0
+        } else {
+            (crate::liquid::fill_opacity(g, tree.fill) * 255.).round() as u32
+        };
+        values.push((argb, (argb & 0xffffff) | shown << 24));
     }
     for child in tree.children() {
         values.extend(material_samples(child, style))
@@ -669,6 +672,14 @@ impl Observer {
     ) -> Result<bool> {
         self.inspect(Some(path), 256, inspect)
     }
+    /// Every frame of a window of any height, also one that is all but clear (a fade).
+    pub fn inspect_fading(
+        &mut self,
+        path: Option<&std::path::Path>,
+        inspect: impl FnOnce(u32, u32, &[u8]),
+    ) -> Result<bool> {
+        self.inspect(path, 4096, inspect)
+    }
     pub fn save_fixture(&mut self, path: &std::path::Path) -> Result<bool> {
         self.inspect_fixture(Some(path), |_, _, _| {})
     }
@@ -680,7 +691,7 @@ impl Observer {
     ) -> Result<bool> {
         self.inspect(path, 2048, inspect)
     }
-    fn inspect(
+    pub(crate) fn inspect(
         &mut self,
         path: Option<&std::path::Path>,
         max_height: u32,
@@ -793,4 +804,97 @@ pub fn press_gaps(ui: &Ui, tree: &Node, targets: &[usize], own: &[usize]) -> Res
         .copied()
         .filter(|&id| host.feedback(id) == crate::Feedback::None)
         .collect())
+}
+
+/// Bright or dark diagonal stripes (packed BGRA): refraction and blur show as bent or soft edges.
+pub fn stripes(bright: bool, width: u32, height: u32) -> Vec<u8> {
+    let colours: [[u8; 3]; 4] = if bright {
+        [
+            [255, 214, 92],
+            [92, 190, 255],
+            [255, 120, 160],
+            [250, 250, 250],
+        ]
+    } else {
+        [[40, 60, 150], [150, 40, 110], [20, 120, 120], [12, 14, 24]]
+    };
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let [r, g, b] = colours[((x + y) / 22 % 4) as usize];
+            bgra.extend([b, g, r, 255]);
+        }
+    }
+    bgra
+}
+/// One panel over made-up stripes at 200 %, light and dark: without and with the still
+/// sample (a live surface takes none). Real compositor glass from a hidden
+/// host's own visuals: nothing is shown and no screen is read. `ui` must be `new_proof`;
+/// `build(bright)` returns the panel and names its surface with `tint::draw_as`.
+pub fn lens_pictures<E: From<windows::core::Error>>(
+    ui: &Ui,
+    panel: &str,
+    mut build: impl FnMut(bool) -> std::result::Result<Node, E>,
+) -> std::result::Result<Vec<String>, E> {
+    use glass_sys::tint;
+    use std::time::{Duration, Instant};
+    let dir = std::env::var_os("GLASS_LENS_PICTURES")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            windows::core::Error::new(E_INVALIDARG, "set GLASS_LENS_PICTURES=<folder>")
+        })?;
+    std::fs::create_dir_all(&dir).map_err(windows::core::Error::from)?;
+    tint::force_liquid(Some(100));
+    let pump = |host: &Host| -> Result<()> {
+        Input::pump(&mut [])?;
+        Input::wait(host, Duration::from_millis(12))
+    };
+    let mut saved = Vec::new();
+    for (bright, tone) in [(true, "light"), (false, "dark")] {
+        for variant in ["off", "rim"] {
+            let strength = if variant == "off" { 0 } else { 75 };
+            tint::force_lens(Some((strength, strength > 0)));
+            let tree = build(bright)?;
+            let (w, h) = tree.size();
+            let (w, h) = (w + 48, h + 48);
+            let wall = stripes(bright, w * 2, h * 2);
+            let back = Node::leaf(
+                w,
+                h,
+                Paint::Image {
+                    width: w * 2,
+                    height: h * 2,
+                    bgra: wall.clone().into(),
+                },
+            )?;
+            let scene = Node::leaf(w, h, Paint::Empty)?
+                .transparent()
+                .with_children(vec![(0, 0, back), (24, 24, tree)])?;
+            let host = ui.host(Kind::Bar, &scene, 200, false)?;
+            if strength > 0 {
+                host.proof_lens(&wall, [w * 2, h * 2])?;
+            }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                pump(&host)?;
+            }
+            let name = format!("{panel}-{tone}-{variant}.png");
+            let path = dir.join(&name);
+            let mut observer = Observer::proof(&host)?;
+            // No flat fallback: a D2D render shows neither the blur nor the lens.
+            loop {
+                pump(&host)?;
+                if observer.save_fixture(&path)? {
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(windows::core::Error::new(E_FAIL, "no frame").into());
+                }
+            }
+            saved.push(name);
+        }
+    }
+    tint::force_lens(None);
+    tint::force_liquid(None);
+    Ok(saved)
 }

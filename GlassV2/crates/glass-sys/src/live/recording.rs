@@ -1,6 +1,7 @@
 //! A ShareX screen recording in progress (V1 ShareX.Recording): ShareX records with ffmpeg,
 //! so while ShareX's ffmpeg runs a recording is on. A ShareX window showing (the copies hook)
-//! arms a 2 s check of the process list, kept while ffmpeg runs, else stopped after 90 s.
+//! arms a 2 s check of the process list, kept while ffmpeg runs, else stopped after 90 s. The
+//! list costs over 10 ms to read, so it is read only when a program started or ended.
 use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::*,
@@ -21,8 +22,17 @@ pub(super) struct Recording {
     next: Option<Instant>,
     /// When ShareX's ffmpeg started (on this clock).
     since: Option<Instant>,
+    /// The process ids at the last look.
+    pids: Vec<u32>,
 }
 impl Recording {
+    /// One look at the start, for a recording that already runs. Only a ShareX window arms more.
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            next: Some(now),
+            ..Default::default()
+        }
+    }
     pub(super) fn due(&self) -> Option<Instant> {
         self.next
     }
@@ -31,6 +41,13 @@ impl Recording {
         self.next.get_or_insert(now);
     }
     pub(super) fn read(&mut self, now: Instant) -> Option<Instant> {
+        let pids = processes();
+        // The same programs as last time (an unread list counts as new): the same answer.
+        if !pids.is_empty() && pids == self.pids && self.keeps(now) {
+            self.next = Some(now + POLL);
+            return self.since;
+        }
+        self.pids = pids;
         let started = ffmpeg_started();
         let armed = self
             .armed
@@ -45,6 +62,28 @@ impl Recording {
         };
         self.since
     }
+    /// With nothing started or ended, the next look is still due.
+    fn keeps(&self, now: Instant) -> bool {
+        let armed = self
+            .armed
+            .map_or(ARMED, |a| now.saturating_duration_since(a));
+        next(self.since.is_some(), self.since.is_some(), armed).1
+    }
+}
+/// Every process id (empty: not read).
+fn processes() -> Vec<u32> {
+    let mut ids = vec![0u32; 4096];
+    let mut bytes = 0;
+    // SAFETY: a writable buffer with its size in bytes.
+    let read = unsafe {
+        windows::Win32::System::ProcessStatus::EnumProcesses(
+            ids.as_mut_ptr(),
+            (ids.len() * 4) as u32,
+            &mut bytes,
+        )
+    };
+    ids.truncate(if read.is_ok() { bytes as usize / 4 } else { 0 });
+    ids
 }
 
 /// How long ago the oldest ffmpeg from a ShareX folder started; None if none runs.
@@ -105,6 +144,19 @@ fn ffmpeg_started() -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_look_at_the_start_and_no_list_while_no_program_changed() {
+        let t = Instant::now();
+        let mut r = Recording::new(t);
+        assert_eq!(r.due(), Some(t));
+        // (ffmpeg of a ShareX recording cannot run under a test)
+        assert_eq!(r.read(t), None);
+        assert_eq!(r.due(), None, "no ShareX window came: no more looks");
+        r.arm(t);
+        assert_eq!(r.due(), Some(t));
+        assert!(!r.pids.is_empty() && r.keeps(t + POLL));
+        assert!(!r.keeps(t + ARMED), "the last look reads the list");
+    }
     #[test]
     fn polls_only_while_armed_or_recording() {
         let s = Duration::from_secs;

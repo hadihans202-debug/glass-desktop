@@ -6,6 +6,7 @@ pub mod core;
 pub mod extras;
 pub mod helper;
 pub mod hw;
+pub mod lid;
 pub mod planner;
 pub mod stats;
 pub mod ui;

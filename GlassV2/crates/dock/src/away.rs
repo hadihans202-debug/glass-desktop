@@ -37,11 +37,6 @@ impl Away {
             hide
         })
     }
-    /// Something modal (a right-click menu) just closed: stay up for the usual grace, so it
-    /// hides only if the pointer then really is gone.
-    pub fn keep(&mut self, now: Instant) {
-        self.keep_until = Some(now + KEEP);
-    }
     /// Kept up for now (the next step decides once that ends).
     pub fn waiting(&self, now: Instant) -> bool {
         self.keep_until.is_some_and(|t| now <= t)
@@ -55,8 +50,9 @@ fn touch(
     edge: Edge,
 ) -> (bool, bool) {
     if edge == Edge::Bottom {
-        let along = x >= sx && x <= sx + sw;
-        return (along && y >= oy + oh - 2, along && y >= sy);
+        // The whole bottom edge brings it back, as on macOS; only its own width keeps it up.
+        let at_edge = x >= ox && x < ox + ow && y >= oy + oh - 2;
+        return (at_edge, x >= sx && x <= sx + sw && y >= sy);
     }
     let along = y >= sy && y <= sy + sh;
     // (bounded on the far side too: a screen beside this one starts right past the edge)
@@ -80,6 +76,38 @@ pub(super) fn spot(tiles: impl Iterator<Item = [i32; 4]>, pad: i32) -> Option<[i
     (l <= r).then(|| [l - pad, t - pad, r - l + 2 * pad, b - t + 2 * pad])
 }
 
+/// When the plate's rim shows the wallpaper: 300 ms after windows came to rest, and never while
+/// one lies behind the plate.
+pub(super) struct Rim {
+    /// The last window change.
+    pub moved: Instant,
+}
+impl Rim {
+    /// `Ok`: whether the rim shows the wallpaper; `Err`: look again after this long.
+    pub fn look(&self, now: Instant, covered: bool) -> Result<bool, Duration> {
+        match glass_ui::backing_step(covered, now.saturating_duration_since(self.moved)) {
+            glass_ui::Backing::Hide => Ok(false),
+            glass_ui::Backing::Show => Ok(true),
+            glass_ui::Backing::Wait(rest) => Err(rest),
+        }
+    }
+}
+#[test]
+fn the_rim_waits_for_rest_and_asks_for_one_look() {
+    let moved = Instant::now();
+    let rim = Rim { moved };
+    let at = |n| moved + Duration::from_millis(n);
+    assert_eq!(rim.look(at(0), true), Ok(false), "a window behind: at once");
+    assert_eq!(rim.look(at(100), false), Err(Duration::from_millis(200)));
+    assert_eq!(rim.look(at(300), false), Ok(true));
+    // Only at rest: not between flight frames, and not while it slides away.
+    let source = include_str!("lib.rs");
+    let pass = &source[source.find("\nfn run_once()").expect("the loop")..];
+    assert!(pass.contains(
+        "if calm && !s.away && s.leaving.is_none() {\n                    match rim.look("
+    ));
+}
+
 #[test]
 fn slides_away_when_covered_and_back_at_the_edge() {
     let screen = [0, 0, 1920, 1080];
@@ -98,10 +126,16 @@ fn slides_away_when_covered_and_back_at_the_edge() {
         "a maximised window: away"
     );
     assert_eq!(
-        step(20, true, [100, 1079], false),
+        step(12, true, [1920, 1079], false),
         None,
-        "the edge, but not beside the Dock"
+        "the next screen's edge"
     );
+    assert_eq!(
+        step(20, true, [100, 1079], false),
+        Some(false),
+        "anywhere on the bottom edge"
+    );
+    assert_eq!(step(821, true, rest, false), Some(true), "and away");
     assert_eq!(
         step(30, true, [960, 1079], false),
         Some(false),

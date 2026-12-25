@@ -71,37 +71,6 @@ impl Alternate {
         }
         Some(Self(hwnd))
     }
-    /// Hide only the registering preview. While closed, sleep in GetMessage
-    /// and continue dispatching this STA's maintenance messages.
-    pub fn wait_closed(&self) -> bool {
-        let mut msg = MSG::default();
-        // SAFETY: the registration ties this token to the preview's own UI
-        // thread. No external HWND is queried, activated or hidden here.
-        unsafe {
-            if GetWindowThreadProcessId(self.0, None)
-                != windows::Win32::System::Threading::GetCurrentThreadId()
-            {
-                return false;
-            }
-            let _ = ShowWindow(self.0, SW_HIDE);
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                if msg.hwnd == self.0 {
-                    if msg.message == WM_HOTKEY && msg.wParam.0 == ALTERNATE as usize {
-                        return true;
-                    }
-                    if matches!(msg.message, WM_CLOSE | WM_DESTROY | WM_ENDSESSION) {
-                        return false;
-                    }
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-                if !IsWindow(Some(self.0)).as_bool() {
-                    return false;
-                }
-            }
-        }
-        false
-    }
     pub fn pressed(&self) -> bool {
         let mut msg = MSG::default();
         // SAFETY: filter on the registering window and the dedicated hotkey message.

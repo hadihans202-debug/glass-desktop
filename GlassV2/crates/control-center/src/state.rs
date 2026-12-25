@@ -1,6 +1,7 @@
 use crate::{
     calendar::{Calendar, Date},
     grid::{Grid, Tile},
+    links::Links,
     ui::{Action, FOCUS_MODES, Launch, Level, Page},
 };
 use glass_sys::{
@@ -14,6 +15,8 @@ use std::{
 };
 /// A switched radio keeps its new look until Windows answers (or this long passes).
 const SWITCHING: Duration = Duration::from_secs(12);
+/// The longest a page says "Searching…" when Windows never says it has finished.
+const SEARCH: Duration = Duration::from_secs(10);
 /// Renew IP and Winsock reset want a second click this soon (V1 "Click again to confirm").
 const CONFIRM: Duration = Duration::from_secs(4);
 
@@ -85,12 +88,14 @@ pub struct State {
     pub selected_file: Option<system::Recent>,
     pub preview_image: Option<glass_sys::pilot_data::Image>,
     preview_rx: Option<std::sync::mpsc::Receiver<Option<glass_sys::pilot_data::Image>>>,
-    pub local_index: usize,
     pub editing: bool,
     pub picked: Option<Tile>,
     pub plans: bool,
     pub calendar: Calendar,
     pub(crate) schedule: crate::calendar::Schedule,
+    /// Google Calendar: events can be added, and what is wrong with it ("" nothing).
+    pub(crate) google: (bool, &'static str),
+    pub(crate) adding: glass_sys::gcal_feed::Draft,
     pub today: Date,
     pub glass: u8,
     /// The switches' real states, the logo menu's card and recent items.
@@ -101,8 +106,12 @@ pub struct State {
     pub focus_mode: String,
     pub focus_until: i64,
     pub focus_apps: crate::focus::Apps,
-    /// The last Focus mode turned on: the Focus tile's disc turns it back on.
+    /// The last Focus mode used (saved, `focus::last`): the Focus tile's disc turns it back on.
     pub last_focus: String,
+    /// Presenter mode is on (glass-sys `presenter`; the bar keeps it true to that).
+    pub presenting: bool,
+    /// What [`Page::Confirm`] would cut off ("2 downloads · call"); empty: no line.
+    pub running: String,
     /// What [`Page::Confirm`] asks about.
     pub confirm: Power,
     pub tray: Vec<tray::Icon>,
@@ -113,6 +122,13 @@ pub struct State {
     pub data: Snapshot,
     pub menus: Vec<Menu>,
     pub path: Vec<usize>,
+    /// Menu levels the bar opened directly: no Back above them.
+    menu_base: usize,
+    /// Microphones: `connected` is the default.
+    pub inputs: Vec<glass_sys::panel_data::Item>,
+    pub artist: String,
+    /// The World Clock widget's cities (`world_cities`), for the date menu.
+    pub cities: String,
     pub charge: Option<u8>,
     pub charging: bool,
     /// G-Helper's charge limit, read when the Battery page opens (live).
@@ -136,12 +152,15 @@ pub struct State {
     pub switching: [Option<(bool, Instant)>; 2],
     // Master sound and brightness. Reads and writes run on different workers.
     level_targets: std::collections::HashMap<Slider, (u8, Instant)>,
+    /// A speaker just picked: the one left, the new one, and how long an older read is held off.
+    picked_output: Option<(Option<String>, String, Instant)>,
     /// The same for the system switches, by [`system::Toggle`].
     pub toggling: [Option<(bool, Instant)>; 8],
     pub(crate) last_switch: Option<(usize, bool)>,
     pub join: Option<Join>,
-    /// The network being connected or joined: its row says so at once.
-    pub pending: Option<String>,
+    /// The Wi-Fi and Bluetooth rows' clicks and places.
+    pub links: Links,
+    search_until: Option<Instant>,
     /// The Wi-Fi page's network tools are unfolded.
     pub tools: bool,
     /// Appearance as a [`glass_sys::quick::APPEARANCE`] index; keyboard light 0..=3 (None:
@@ -161,6 +180,8 @@ pub struct State {
     pub(crate) retry_light: Option<u8>,
     armed: Option<(Tool, Instant)>,
     home_scroll: u32,
+    /// Where the rows stood when the last action came: `Effects` starts from there.
+    pub(crate) scrolled: u32,
 }
 impl State {
     const BUSY: &'static str = "Busy — retry";
@@ -178,11 +199,12 @@ impl State {
             selected_file: None,
             preview_image: None,
             preview_rx: None,
-            local_index: 0,
             editing: false,
             picked: None,
             plans: false,
             schedule: Default::default(),
+            google: Default::default(),
+            adding: Default::default(),
             calendar: Calendar {
                 selected: today,
                 week: false,
@@ -196,6 +218,8 @@ impl State {
             focus_until: 0,
             focus_apps: Default::default(),
             last_focus: "dnd".into(),
+            presenting: false,
+            running: String::new(),
             confirm: Power::Restart,
             tray: vec![],
             hidden: vec![],
@@ -204,6 +228,10 @@ impl State {
             data: Snapshot::default(),
             menus: vec![],
             path: vec![],
+            menu_base: 0,
+            inputs: vec![],
+            artist: String::new(),
+            cities: String::new(),
             charge: None,
             charging: false,
             charge_limit: None,
@@ -223,10 +251,12 @@ impl State {
             pressed: None,
             switching: [None; 2],
             level_targets: Default::default(),
+            picked_output: None,
             toggling: [None; 8],
             last_switch: None,
             join: None,
-            pending: None,
+            links: Default::default(),
+            search_until: None,
             tools: false,
             appearance: 0,
             keyboard: None,
@@ -241,7 +271,14 @@ impl State {
             retry_light: None,
             armed: None,
             home_scroll: 0,
+            scrolled: 0,
         }
+    }
+    fn used_focus(&mut self, mode: String) {
+        if self.live && !cfg!(test) {
+            crate::focus::used(&mode);
+        }
+        self.last_focus = mode;
     }
     pub fn expire_focus(&mut self) -> bool {
         if self.focus_until > 0 && self.focus_until <= crate::focus::now_ticks() {
@@ -258,6 +295,14 @@ impl State {
     }
     pub fn set_calendar_events(&mut self, items: Vec<glass_sys::agenda::Event>, now: i64) {
         self.schedule.update(items, now, self.calendar.selected);
+        use glass_sys::gcal_feed as google;
+        self.google = (google::signed_in(), google::note());
+        self.adding.settle();
+    }
+    /// The day picked in the calendar, for an event typed without one.
+    pub(crate) fn picked_day(&self) -> (i32, u32, u32) {
+        let d = self.calendar.selected;
+        (d.year.into(), d.month.into(), d.day.into())
     }
     pub fn open(&mut self, page: Page) {
         self.schedule.day = None;
@@ -272,6 +317,7 @@ impl State {
         self.expire_focus();
         self.page = page;
         self.path.clear();
+        self.menu_base = 0;
         self.scroll = 0;
         self.home_scroll = 0;
         self.plans = false;
@@ -286,9 +332,85 @@ impl State {
         self.armed = None;
         // (Tests never read the owner's files.)
         if self.live && !cfg!(test) {
-            self.glass = glass_sys::tint::level();
+            self.last_focus = crate::focus::last(&glass_sys::settings_text()).into();
         }
+        if self.live && !cfg!(test) && page == Page::Calendar {
+            // The World Clock widget's own key and default.
+            self.cities = glass_sys::settings_text()
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("world_cities"))
+                .map(|(_, v)| v.trim().to_owned())
+                .next_back()
+                .unwrap_or_else(|| "Dubai".into());
+        }
+        self.arrange();
         self.battery_extras();
+    }
+    /// A Wi-Fi or Bluetooth list comes on: from here its rows keep their places.
+    fn arrange(&mut self) {
+        let items = match self.page {
+            Page::Wifi => &mut self.data.networks,
+            Page::Bluetooth => &mut self.data.devices,
+            _ => return,
+        };
+        self.links
+            .arrange(self.page == Page::Wifi, items, Instant::now());
+    }
+    /// A live list from Windows. True when a row changed.
+    pub fn take_rows(
+        &mut self,
+        wifi: bool,
+        fresh: Vec<glass_sys::panel_data::Item>,
+        now: Instant,
+    ) -> bool {
+        let items = if wifi {
+            &mut self.data.networks
+        } else {
+            &mut self.data.devices
+        };
+        let before = items.clone();
+        let was = self.links.any(wifi);
+        self.links.merge(wifi, items, fresh, false, now);
+        before != *items || was != self.links.any(wifi)
+    }
+    /// The open radio page looks for new rows, or has finished. True when that changed.
+    pub fn search(&mut self, on: bool, now: Instant) -> bool {
+        self.search_until = on.then(|| now + SEARCH);
+        std::mem::replace(&mut self.busy, on) != on
+    }
+    /// A read of the whole panel came. True when that ended the page's "Searching…": a live
+    /// list ends it itself.
+    pub fn read_done(&mut self) -> bool {
+        self.search_until.is_none() && std::mem::take(&mut self.busy)
+    }
+    /// The rows' own time: a click's end that was read, one Windows never answered, a row gone
+    /// for good, a search that never ended. Whether to draw again.
+    pub fn rows_tick(&mut self, now: Instant) -> bool {
+        let d = &mut self.data;
+        let mut changed = self.links.tick([&mut d.networks, &mut d.devices], now);
+        if self.search_until.is_some_and(|at| now >= at) {
+            changed |= self.search(false, now);
+        }
+        // The password page waits no longer than its network's row does.
+        if let Some(j) = self.join.as_mut().filter(|j| j.waiting) {
+            let row = glass_sys::panel_data::Item {
+                name: j.ssid.clone(),
+                ..Default::default()
+            };
+            let end = self.links.of(true, &row).map(|l| l.1);
+            if let Some(Some(Err(error))) = end {
+                (j.waiting, j.error) = (false, error)
+            } else if end.is_none() {
+                j.waiting = false
+            }
+        }
+        changed
+    }
+    /// When the rows need their next tick.
+    pub fn rows_next(&self) -> Option<Instant> {
+        self.links.next().into_iter().chain(self.search_until).min()
     }
     /// True once when a list that was loading has arrived (the caller redraws).
     pub fn energy_arrived(&mut self) -> bool {
@@ -327,8 +449,21 @@ impl State {
     /// A typed character (WM_CHAR) on the join page: the field takes it, Backspace removes one,
     /// Enter joins. Returns the action to dispatch; None when the page isn't typing.
     pub fn key(&mut self, c: u16) -> Option<Action> {
+        if self.page == Page::Calendar && self.schedule.day.is_none() && self.google.0 {
+            self.adding.key(c, self.picked_day());
+            return Some(Action::None);
+        }
         if self.page != Page::Join {
             return None;
+        }
+        if c == 22 {
+            // Ctrl+V.
+            // shortcut: the shared paste reader skips text a password manager marks "do not
+            // read"; a plain reader in glass-sys if that is wanted here.
+            if self.live && !cfg!(test) {
+                self.paste(glass_sys::lyrics_paste::read());
+            }
+            return Some(Action::None);
         }
         let j = self.join.as_mut().filter(|j| !j.waiting)?;
         match c {
@@ -340,6 +475,41 @@ impl State {
         }
         j.error = "";
         Some(Action::None)
+    }
+    /// A menu title on the bar opens its list: that list is the first page.
+    pub fn open_menu(&mut self, index: usize) {
+        self.dispatch(Action::AppMenu(index), 0, |_| false);
+        self.menu_base = self.path.len();
+    }
+    /// Take the microphone list; true when it changed.
+    pub fn absorb_inputs(&mut self, inputs: Vec<glass_sys::panel_data::Item>) -> bool {
+        let changed = self.inputs != inputs;
+        self.inputs = inputs;
+        changed
+    }
+    /// What a slider shows now (None: unavailable).
+    pub fn level_now(&self, level: Level) -> Option<u8> {
+        match level {
+            Level::Sound => self.data.volume,
+            Level::Display => self.data.brightness,
+            // The value of now: Settings can move it while this panel is open.
+            Level::Glass if self.live => Some(glass_sys::tint::liquid()),
+            Level::Glass => Some(self.glass),
+            Level::Mic => self.inputs.iter().find(|i| i.connected)?.level,
+            Level::App(i) => self.data.apps.get(i).map(|a| a.volume),
+        }
+    }
+    /// Ctrl+V on the join page.
+    pub(crate) fn paste(&mut self, text: Option<String>) {
+        let Some(text) = text else { return };
+        if let Some(j) = self.join.as_mut().filter(|j| !j.waiting) {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                j.key.push(c);
+            }
+            j.error = "";
+        }
+        // It may be the password: wipe our copy. Never logged.
+        text.into_bytes().fill(0);
     }
     pub fn menu(&self) -> &[Menu] {
         let mut level = self.menus.as_slice();
@@ -360,7 +530,10 @@ impl State {
                 .is_some_and(|tile| self.grid.contains(tile))
     }
     pub fn back(&self) -> bool {
-        self.root != self.page || !self.path.is_empty() || self.schedule.day.is_some()
+        self.root != self.page
+            || self.path.len() > self.menu_base
+            || self.schedule.day.is_some()
+            || self.focus_apps.editing.is_some()
     }
     pub fn level(&mut self, level: Level, value: u8) -> Option<Command> {
         let v = value.min(100);
@@ -373,10 +546,10 @@ impl State {
                 *self.data.brightness.as_mut()? = v;
                 Some(Command::Brightness(v))
             }
-            Level::Output(i) => {
-                let item = self.data.outputs.get_mut(i)?;
+            Level::Mic => {
+                let item = self.inputs.iter_mut().find(|i| i.connected)?;
                 *item.level.as_mut()? = v;
-                Some(Command::OutputVolume(item.id.clone(), v))
+                Some(Command::MicVolume(v))
             }
             Level::App(i) => {
                 let app = self.data.apps.get_mut(i)?;
@@ -386,7 +559,7 @@ impl State {
             Level::Glass => {
                 self.glass = v;
                 if self.live {
-                    crate::live::tint(v)
+                    crate::live::liquid(v)
                 }
                 None
             }
@@ -395,16 +568,22 @@ impl State {
     pub fn dispatch(&mut self, action: Action, value: u8, submit: impl FnOnce(Command) -> bool) {
         self.message = "";
         self.last_switch = None;
+        self.scrolled = self.scroll;
         if let Some(command) = self.act(action, value) {
             if !self.live {
                 self.switching = [None; 2];
                 self.toggling = [None; 8];
-                self.pending = None;
+                self.links.forget(true, None);
+                self.links.forget(false, None);
                 if let Some(j) = &mut self.join {
                     j.waiting = false
                 }
                 self.message = "Preview only"
             } else if !submit(command.clone()) {
+                if command.link() {
+                    // Its row says so.
+                    return self.settle(&command, Err(Failure::Disabled));
+                }
                 self.settle(&command, Err(Failure::Busy));
                 self.message = Self::BUSY;
             } else {
@@ -421,9 +600,14 @@ impl State {
     pub fn level_refresh(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let count = self.level_targets.len();
         self.level_targets.retain(|_, (_, until)| now < *until);
+        let picked = self.picked_output.take_if(|p| now >= p.2).is_some();
         (
-            count != self.level_targets.len(),
-            self.level_targets.values().map(|(_, until)| *until).min(),
+            picked || count != self.level_targets.len(),
+            self.level_targets
+                .values()
+                .map(|(_, until)| *until)
+                .chain(self.picked_output.as_ref().map(|p| p.2))
+                .min(),
         )
     }
     /// Take a full read, keeping radios switched here until Windows has answered.
@@ -438,6 +622,40 @@ impl State {
                 _ => *slot = None,
             }
         }
+        // The rows on show stay in place; only a radio that is off has none.
+        let d = &self.data;
+        for (wifi, off, old, new) in [
+            (
+                true,
+                data.wifi == Some(false) || data.location_off,
+                &d.networks,
+                &mut data.networks,
+            ),
+            (
+                false,
+                data.bluetooth == Some(false),
+                &d.devices,
+                &mut data.devices,
+            ),
+        ] {
+            if off {
+                self.links.clear(wifi);
+                new.clear();
+                continue;
+            }
+            let fresh = std::mem::replace(new, old.clone());
+            self.links.merge(wifi, new, fresh, true, now);
+        }
+        // The reader's stand-in name for a program it could not identify: nothing to pick by.
+        data.apps.retain(|a| a.name != "App" || a.icon.is_some());
+        // A read begun before the speaker switch keeps the tick where it was put.
+        if let Some((_, to, until)) = &self.picked_output {
+            if now >= *until || in_use(&data.outputs) == Some(to) {
+                self.picked_output = None;
+            } else if let Some(level) = tick(&mut data.outputs, to) {
+                data.volume = level.or(data.volume);
+            }
+        }
         // Suppress a stale read queued during the drag. Accept a matching
         // echo immediately, or the actual hardware level after the deadline.
         self.level_targets.retain(|key, &mut (v, until)| {
@@ -447,11 +665,6 @@ impl State {
             let value = match key {
                 Slider::Sound => data.volume.as_mut(),
                 Slider::Display => data.brightness.as_mut(),
-                Slider::Output(id) => data
-                    .outputs
-                    .iter_mut()
-                    .find(|item| item.id == *id)
-                    .and_then(|item| item.level.as_mut()),
                 Slider::App(pid) => data
                     .apps
                     .iter_mut()
@@ -634,6 +847,14 @@ impl State {
                 }
             }
         }
+        // Windows kept the old speaker: the tick and the slider go back to it.
+        if let Command::DefaultOutput(id) = command
+            && result.is_err()
+            && let Some((was, ..)) = self.picked_output.take_if(|p| p.1 == *id)
+            && let Some(level) = was.and_then(|was| tick(&mut self.data.outputs, &was))
+        {
+            self.data.volume = level.or(self.data.volume);
+        }
         let radio = match command {
             Command::Wifi(on) => Some((0, *on)),
             Command::Bluetooth(on) => Some((1, *on)),
@@ -659,37 +880,53 @@ impl State {
                 *[&mut self.data.wifi, &mut self.data.bluetooth][i] = Some(!on);
             }
         }
-        self.message = match result {
-            Ok(()) => done(command),
-            Err(e) => failure(command, e),
-        };
-        match (command, result) {
-            (Command::JoinWifi(..) | Command::ConnectWifi(_), _) => self.pending = None,
-            _ => return,
+        if !command.link() {
+            self.message = match result {
+                Ok(()) => done(command),
+                Err(e) => failure(command, e),
+            };
+            return;
         }
+        // The row says how it went, not the foot of the page.
+        let items = match command {
+            Command::ConnectWifi(_) | Command::JoinWifi(..) | Command::DisconnectWifi => {
+                &mut self.data.networks
+            }
+            _ => &mut self.data.devices,
+        };
+        let taken = self.links.settle(command, result, items, Instant::now());
+        let error = result.map_or_else(
+            |e| crate::links::why(true, crate::links::Doing::Connect, e),
+            |_| "",
+        );
         match (command, result) {
             (Command::JoinWifi(..), Ok(())) => {
                 self.join = None;
                 if self.page == Page::Join {
-                    self.page = Page::Wifi
+                    self.page = Page::Wifi;
+                    self.arrange()
                 }
             }
             (Command::JoinWifi(ssid, _), Err(_)) => {
                 if let Some(j) = self.join.as_mut().filter(|j| &j.ssid == ssid) {
                     j.waiting = false;
-                    j.error = self.message
+                    j.error = error
                 }
             }
-            // A saved network's password changed: ask for the new one (V1).
-            (Command::ConnectWifi(profile), Err(Failure::Refused)) => {
+            // A saved network's password changed: ask for the new one (V1). A late answer
+            // leaves another page, and a newer click, alone.
+            (Command::ConnectWifi(profile), Err(Failure::Refused))
+                if taken && self.page == Page::Wifi =>
+            {
                 if let Some(n) = self.data.networks.iter().find(|n| &n.id == profile) {
+                    self.links.forget(true, Some(&n.name));
                     self.join = Some(Join {
                         ssid: n.name.clone(),
                         security: n.security,
                         key: Secret::new(),
                         show: false,
                         waiting: false,
-                        error: self.message,
+                        error,
                     });
                     self.page = Page::Join;
                     self.scroll = 0;
@@ -702,6 +939,10 @@ impl State {
         use Action::*;
         let d = &mut self.data;
         match action {
+            AddEvent => {
+                let day = self.picked_day();
+                self.adding.add(day);
+            }
             Gauge(i) => {
                 if self.page == Page::Logo && !self.essentials && i < self.system.meters.len() {
                     self.gauge = i;
@@ -747,6 +988,7 @@ impl State {
                     0
                 };
                 self.plans = false;
+                self.arrange();
                 self.battery_extras()
             }
             Back if self.schedule.day.is_some() => {
@@ -756,18 +998,23 @@ impl State {
             Back if self.page == Page::Join => {
                 self.join = Option::None;
                 self.page = Page::Wifi;
-                self.scroll = self.home_scroll
+                self.scroll = self.home_scroll;
+                self.arrange()
+            }
+            Back if self.focus_apps.editing.is_some() => {
+                self.focus_apps.editing = Option::None;
+                self.scroll = 0;
             }
             Back => {
                 self.clear_file();
-                if self.path.pop().is_none() {
+                if self.path.len() > self.menu_base {
+                    self.path.pop();
+                    self.scroll = 0
+                } else {
                     self.page = self.root;
                     self.scroll = self.home_scroll
-                } else {
-                    self.scroll = 0
                 }
             }
-            NextTile => self.local_index += 1,
             Edit => {
                 self.editing = !self.editing;
                 self.picked = std::option::Option::None;
@@ -837,23 +1084,25 @@ impl State {
                 }
                 return Some(Command::PowerPlan(id));
             }
-            Network(i) => {
-                let item = d.networks.get(i)?;
-                if item.connected {
-                    return Some(Command::DisconnectWifi);
-                }
-                if self.pending.is_some() {
+            Network(slot) => {
+                let item = &d.networks[self.links.row(true, &d.networks, slot)?];
+                if self.links.working(true, item) {
                     return Option::None;
                 }
-                self.pending = Some(item.name.clone());
-                if !item.id.is_empty() {
-                    return Some(Command::ConnectWifi(item.id.clone()));
-                }
                 // Open networks join at once; a new secured one asks for its password first.
-                if matches!(item.security, "Open" | "Enhanced Open") {
-                    return Some(Command::JoinWifi(item.name.clone(), Secret::new()));
+                let command = if item.connected {
+                    Some(Command::DisconnectWifi)
+                } else if !item.id.is_empty() {
+                    Some(Command::ConnectWifi(item.id.clone()))
+                } else if matches!(item.security, "Open" | "Enhanced Open") {
+                    Some(Command::JoinWifi(item.name.clone(), Secret::new()))
+                } else {
+                    Option::None
+                };
+                if let Some(command) = command {
+                    self.links.begin(&command, &item.name, Instant::now());
+                    return Some(command);
                 }
-                self.pending = Option::None;
                 self.join = Some(self::Join {
                     ssid: item.name.clone(),
                     security: item.security,
@@ -881,8 +1130,9 @@ impl State {
                 }
                 j.waiting = true;
                 j.error = "";
-                self.pending = Some(j.ssid.clone());
-                return Some(Command::JoinWifi(j.ssid.clone(), j.key.clone()));
+                let command = Command::JoinWifi(j.ssid.clone(), j.key.clone());
+                self.links.begin(&command, &j.ssid, Instant::now());
+                return Some(command);
             }
             Reveal => {
                 if let Some(j) = &mut self.join {
@@ -904,18 +1154,25 @@ impl State {
                 }
                 return Some(Command::NetTool(t));
             }
-            Device(i) => {
-                let item = d.devices.get(i)?;
+            Device(slot) => {
+                let item = &d.devices[self.links.row(false, &d.devices, slot)?];
+                if self.links.working(false, item) {
+                    return Option::None;
+                }
                 let id = item.id.clone();
-                return Some(if item.connected {
+                let command = if item.connected {
                     Command::DisconnectDevice(id)
                 } else if item.paired {
                     Command::ConnectDevice(id)
                 } else {
                     Command::PairDevice(id)
-                });
+                };
+                self.links.begin(&command, &item.id, Instant::now());
+                return Some(command);
             }
-            Scan => self.busy = true,
+            Scan => {
+                self.search(true, Instant::now());
+            }
             Media(i) => {
                 return [Transport::Previous, Transport::Toggle, Transport::Next]
                     .get(i)
@@ -932,6 +1189,7 @@ impl State {
                 if self.focus_mode.is_empty() {
                     self.focus_mode = "dnd".into();
                 }
+                self.used_focus(self.focus_mode.clone());
                 self.focus_until =
                     crate::focus::until(crate::focus::now_ticks(), choice, self.focus_until);
             }
@@ -951,10 +1209,12 @@ impl State {
                 self.focus_mode = if self.focus_mode == key {
                     String::new()
                 } else {
-                    self.last_focus = key.into();
                     key.into()
                 };
+                // (Also when it goes off: it may have been turned on elsewhere.)
+                self.used_focus(key.into());
             }
+            Presenter => self.presenting = !self.presenting,
             Confirm(p) => {
                 self.confirm = p.with_update(self.system.staged);
                 self.home_scroll = self.scroll;
@@ -965,7 +1225,7 @@ impl State {
             Appearance(_)
             | Keyboard(_)
             | KeepAwake(_)
-            | Launch(self::Launch::Shot(_) | self::Launch::Cast(_))
+            | Launch(self::Launch::Shot(_) | self::Launch::Cast(_) | self::Launch::Join(_))
                 if !self.live =>
             {
                 self.message = "Preview only"
@@ -994,6 +1254,13 @@ impl State {
             }
             Launch(self::Launch::Cast(project)) => {
                 crate::live::after_close(move || glass_sys::quick::cast(project))
+            }
+            Launch(self::Launch::Player) => return Some(Command::Media(Transport::Show)),
+            Launch(self::Launch::Join(i)) => {
+                let event = self.schedule.event(i)?.clone();
+                crate::live::after_close(move || {
+                    glass_sys::agenda::join(&event);
+                })
             }
             Launch(self::Launch::Picker) => {
                 return Some(Command::Tray(self.system.picker.clone()?, false));
@@ -1029,13 +1296,21 @@ impl State {
                     self::Launch::Recent(i) => {
                         self::Open::File(self.system.recent.get(i)?.path.clone())
                     }
-                    self::Launch::Shot(_) | self::Launch::Cast(_) | self::Launch::Picker => {
+                    self::Launch::Shot(_)
+                    | self::Launch::Cast(_)
+                    | self::Launch::Player
+                    | self::Launch::Join(_)
+                    | self::Launch::Picker => {
                         return Option::None;
                     }
                 }));
             }
             TrayIcon(i, right) => return Some(Command::Tray(self.tray.get(i)?.key.clone(), right)),
             AppMenu(i) => {
+                // The menus were read again since the bar opened a list: start over.
+                if self.path.len() < self.menu_base {
+                    self.menu_base = 0;
+                }
                 let item = self.menu().get(i)?;
                 if item.enabled && !item.children.is_empty() {
                     self.path.push(i);
@@ -1070,30 +1345,77 @@ impl State {
                     self.scroll.saturating_sub(1)
                 }
             }
+            Output(i) => {
+                let was = in_use(&d.outputs).cloned();
+                let id = pick(&mut d.outputs, i)?;
+                d.volume = d.outputs[i].level.or(d.volume);
+                // A level just set was the old speaker's.
+                self.level_targets.remove(&Slider::Sound);
+                let until = Instant::now() + Duration::from_secs(2);
+                self.picked_output = Some((was, id.clone(), until));
+                return Some(Command::DefaultOutput(id));
+            }
+            Input(i) => return pick(&mut self.inputs, i).map(Command::DefaultInput),
             Close | None => {}
         }
         std::option::Option::None
     }
 }
+fn in_use(list: &[glass_sys::panel_data::Item]) -> Option<&String> {
+    list.iter().find(|i| i.connected).map(|i| &i.id)
+}
+/// Tick `id` alone and give its level; None (nothing changed) when it is not in the list.
+fn tick(list: &mut [glass_sys::panel_data::Item], id: &str) -> Option<Option<u8>> {
+    let level = list.iter().find(|i| i.id == id)?.level;
+    for item in list {
+        item.connected = item.id == id;
+    }
+    Some(level)
+}
+/// The new default's id (None: it already is), ticked here at once.
+fn pick(list: &mut [glass_sys::panel_data::Item], index: usize) -> Option<String> {
+    let id = list.get(index).filter(|i| !i.connected)?.id.clone();
+    for item in list {
+        item.connected = item.id == id;
+    }
+    Some(id)
+}
 #[derive(PartialEq, Eq, Hash)]
 enum Slider {
     Sound,
     Display,
-    Output(String),
     App(u32),
 }
 fn slider_level(command: &Command) -> Option<(Slider, u8)> {
     match command {
         Command::Volume(v) => Some((Slider::Sound, *v)),
         Command::Brightness(v) => Some((Slider::Display, *v)),
-        Command::OutputVolume(id, v) => Some((Slider::Output(id.clone()), *v)),
         Command::AppVolume(pid, v) => Some((Slider::App(*pid), *v)),
         _ => None,
     }
 }
 #[test]
+fn a_brightness_that_took_says_nothing() {
+    let mut s = State::new(Grid::parse(""), Date::new(2026, 12, 1));
+    s.live = true;
+    let mut read = Snapshot {
+        brightness: Some(80),
+        ..Default::default()
+    };
+    s.absorb(read.clone(), Instant::now());
+    s.dispatch(Action::Level(Level::Display), 66, |_| true);
+    // The screen took the level, but its driver answers with an error.
+    s.settle(&Command::Brightness(66), Err(Failure::Failed));
+    assert_eq!(s.message, "");
+    read.brightness = Some(66);
+    s.absorb(read, Instant::now());
+    assert_eq!(s.data.brightness, Some(66));
+    s.settle(&Command::Brightness(66), Err(Failure::Busy));
+    assert_eq!(s.message, "Not while a game is running");
+}
+#[test]
 fn mixer_reconciles_by_identity_after_reorder() {
-    use glass_sys::panel_data::{App, Item};
+    use glass_sys::panel_data::App;
     let mut s = State::new(Grid::parse(""), Date::new(2026, 12, 1));
     s.live = true;
     s.data.apps = vec![
@@ -1106,36 +1428,19 @@ fn mixer_reconciles_by_identity_after_reorder() {
             ..Default::default()
         },
     ];
-    s.data.outputs = vec![
-        Item {
-            id: "a".into(),
-            level: Some(1),
-            ..Default::default()
-        },
-        Item {
-            id: "b".into(),
-            level: Some(2),
-            ..Default::default()
-        },
-    ];
     let mut stale = s.data.clone();
     stale.apps.reverse();
-    stale.outputs.reverse();
     s.dispatch(Action::Level(Level::App(0)), 73, |_| true);
-    s.dispatch(Action::Level(Level::Output(0)), 22, |_| true);
+    s.dispatch(Action::Level(Level::App(1)), 22, |_| true);
     let now = Instant::now();
     s.absorb(stale.clone(), now);
-    assert_eq!((s.data.apps[0].volume, s.data.apps[1].volume), (0, 73));
-    assert_eq!(
-        (s.data.outputs[0].level, s.data.outputs[1].level),
-        (Some(2), Some(22))
-    );
+    assert_eq!((s.data.apps[0].volume, s.data.apps[1].volume), (22, 73));
     s.settle(&Command::AppVolume(4, 73), Err(Failure::Busy));
     s.absorb(stale.clone(), now);
     assert_eq!(s.data.apps[1].volume, 0);
     assert!(s.level_refresh(now + Duration::from_secs(3)).0);
     s.absorb(stale, now + Duration::from_secs(3));
-    assert_eq!(s.data.outputs[1].level, Some(1));
+    assert_eq!(s.data.apps[0].volume, 0);
 }
 #[test]
 fn stale_reads_and_earlier_failures_do_not_pull_back_sliders() {
@@ -1175,10 +1480,9 @@ fn progress(command: &Command) -> &'static str {
     match command {
         Wifi(true) | Bluetooth(true) => "Turning on…",
         Wifi(false) | Bluetooth(false) => "Turning off…",
-        ConnectWifi(_) | JoinWifi(..) | ConnectDevice(_) => "Connecting…",
+        // Its row says so.
+        c if c.link() => "",
         NetTool(_) => "Working…",
-        DisconnectWifi | DisconnectDevice(_) => "Disconnecting…",
-        PairDevice(_) => "Pairing…",
         Toggle(_, true) => "Turning on…",
         Toggle(_, false) => "Turning off…",
         Power(p) => match p {
@@ -1196,7 +1500,6 @@ fn progress(command: &Command) -> &'static str {
 /// What a command that worked says (V1 tool results).
 fn done(command: &Command) -> &'static str {
     match command {
-        Command::ConnectWifi(_) | Command::JoinWifi(..) => "Connected",
         Command::NetTool(t) => match t {
             Tool::FlushDns => "DNS cache flushed",
             Tool::RenewIp => "IP address renewed",
@@ -1211,27 +1514,12 @@ fn failure(command: &Command, e: Failure) -> &'static str {
     use {Command::*, Failure::*};
     match (command, e) {
         (_, Busy) => "Not while a game is running",
-        (JoinWifi(..) | ConnectWifi(_), Refused) => "Wrong password. Check it and try again.",
-        (JoinWifi(..), Unavailable) => "Needs a sign-in: use Wi-Fi Settings",
-        (JoinWifi(..), TimedOut) => "No answer: move closer and try again",
-        (JoinWifi(..), _) => "Couldn't join: try Wi-Fi Settings",
         (NetTool(self::Tool::RenewIp | self::Tool::CopyIp), Unavailable) => "No Wi-Fi connection",
         (NetTool(_), _) => "Didn't finish (cancelled?)",
         (Wifi(_), TimedOut) => "Wi-Fi didn't answer in time",
         (Wifi(_), _) => "Couldn't switch Wi-Fi",
         (Bluetooth(_), TimedOut) => "Bluetooth didn't answer in time",
         (Bluetooth(_), _) => "Couldn't switch Bluetooth",
-        (ConnectWifi(_), TimedOut) => "Network didn't answer in time",
-        (ConnectWifi(_), _) => "Couldn't connect to the network",
-        // Only audio devices connect from here (V1 L80); a keyboard, pad or LE device does it itself.
-        (ConnectDevice(_), Unavailable) => "Connect it from the device itself",
-        (ConnectDevice(_), TimedOut) => "No answer: is it on and nearby?",
-        (DisconnectDevice(_), Unavailable) => "Disconnect it in Windows Settings",
-        (DisconnectDevice(_) | DisconnectWifi, _) => "Couldn't disconnect",
-        (PairDevice(_), Unavailable) => "Pair it in Windows Settings",
-        (PairDevice(_), TimedOut) => "Pairing timed out",
-        (PairDevice(_), _) => "Couldn't pair: is it in pairing mode?",
-        (ConnectDevice(_), _) => "Couldn't connect",
         (Toggle(system::Toggle::Camera, _), Unavailable) => "Camera access needs admin rights",
         (Toggle(system::Toggle::Captions, _), TimedOut) => "Live Captions didn't answer",
         (Toggle(system::Toggle::Hotspot, _), _) => "Couldn't switch Mobile hotspot",
@@ -1240,11 +1528,15 @@ fn failure(command: &Command, e: Failure) -> &'static str {
         (Toggle(..), _) => "Windows didn't take the change",
         (Power(_), _) => "Windows refused: try again",
         (Open(_), _) => "Couldn't open it",
+        // Some screens take a level and still answer with an error. The read that follows puts
+        // the slider at the real level, so it says itself when nothing changed.
+        (Brightness(_), _) => "",
         // glass-sys: Unavailable = G-Helper not running or its mode list changed; Failed =
         // ModePicker failed or G-Helper hadn't shown the new mode within its 2 s wait.
         (PowerPlan(_), Unavailable) => "Open G-Helper to switch modes",
         (PowerPlan(_), _) => "G-Helper is still switching",
         (Tray(..), _) => "That app didn't answer",
+        (DefaultOutput(_), _) => "Couldn't switch the speaker",
         _ => "Unavailable",
     }
 }
@@ -1350,12 +1642,48 @@ fn device_rows_pick_connect_disconnect_or_pair() {
             Command::PairDevice("c".into()),
         ]
     );
-    assert_eq!(s.message, "");
+    // Every row works by itself; more clicks on it send nothing.
+    let of = |s: &State, i: usize| s.links.of(false, &s.data.devices[i]).map(|l| l.1);
+    for i in 0..3 {
+        assert_eq!(of(&s, i), Some(None));
+        s.dispatch(Action::Device(i), 0, |_| panic!("already on its way"));
+    }
+    assert_eq!(s.message, "", "nothing under the page");
     s.settle(
         &Command::ConnectDevice("b".into()),
         Err(Failure::Unavailable),
     );
-    assert_eq!(s.message, "Connect it from the device itself");
+    assert_eq!(s.message, "");
+    assert_eq!(
+        of(&s, 1),
+        Some(Some(Err("Switch it on: it connects by itself")))
+    );
+    // Clicked again after a failure: sent again. Refused by a blocked bar: the row says so.
+    s.dispatch(Action::Device(1), 0, |_| false);
+    assert_eq!(of(&s, 1), Some(Some(Err("Stopped. Click to try again."))));
+    let mut again = false;
+    s.dispatch(Action::Device(1), 0, |_| {
+        again = true;
+        true
+    });
+    assert!(again && of(&s, 1) == Some(None));
+    // A preview sends nothing and leaves nothing waiting.
+    s.live = false;
+    s.settle(&Command::ConnectDevice("b".into()), Err(Failure::Failed));
+    s.dispatch(Action::Device(1), 0, |_| panic!("preview"));
+    assert!(of(&s, 1).is_none());
+}
+#[test]
+fn a_page_searches_until_windows_has_finished() {
+    let mut s = State::new(Grid::parse(""), Date::new(2026, 12, 1));
+    let now = Instant::now();
+    assert!(s.search(true, now) && s.busy && !s.search(true, now));
+    // A read of the whole panel is no end of the search.
+    s.absorb(Snapshot::default(), now);
+    assert!(!s.read_done() && s.busy);
+    assert!(!s.rows_tick(now) && s.rows_next() == Some(now + SEARCH));
+    assert!(s.rows_tick(now + SEARCH) && s.rows_next().is_none());
+    assert!(!s.busy);
 }
 
 #[test]
@@ -1420,6 +1748,16 @@ fn system_switches_confirm_and_launch() {
     assert_eq!(s.focus_mode, "work");
     s.dispatch(Action::FocusMode(1), 0, |_| panic!("focus is local"));
     assert!(s.focus_mode.is_empty());
+    // One that was turned on elsewhere is the last used once it goes off here.
+    s.focus_mode = "sleep".into();
+    s.dispatch(Action::FocusMode(3), 0, |_| panic!("focus is local"));
+    assert_eq!(
+        (s.focus_mode.as_str(), s.last_focus.as_str()),
+        ("", "sleep")
+    );
+    // So is Presenter.
+    s.dispatch(Action::Presenter, 0, |_| panic!("presenter is local"));
+    assert!(s.presenting);
 }
 #[cfg(test)]
 fn wifi_rows(s: &mut State) {
@@ -1449,13 +1787,21 @@ fn join_asks_for_a_password_and_keeps_it_out_of_the_way() {
         true
     });
     assert!(sent == [Command::ConnectWifi("Saved".into())]);
-    assert_eq!(
-        (s.message, s.pending.as_deref()),
-        ("Connecting…", Some("Saved"))
-    );
-    s.dispatch(Action::Network(1), 0, |_| panic!("one join at a time"));
+    let of = |s: &State, name: &str| {
+        let n = s.data.networks.iter().find(|n| n.name == name);
+        s.links.of(true, n.expect("row")).map(|l| l.1)
+    };
+    let slot = |s: &State, name: &str| {
+        let i = s.data.networks.iter().position(|n| n.name == name);
+        s.links.slot(true, &s.data.networks, i.expect("row"))
+    };
+    assert_eq!((s.message, of(&s, "Saved")), ("", Some(None)));
+    s.dispatch(Action::Network(slot(&s, "Saved")), 0, |_| {
+        panic!("already on its way")
+    });
     s.settle(&sent[0], Ok(()));
-    assert_eq!((s.message, s.pending.as_deref()), ("Connected", None));
+    assert_eq!((s.message, of(&s, "Saved")), ("", Some(Some(Ok(())))));
+    assert!(s.data.networks[0].connected, "before the list says it");
     // Open: joins at once with no key.
     sent.clear();
     s.dispatch(Action::Network(1), 0, |c| {
@@ -1464,10 +1810,13 @@ fn join_asks_for_a_password_and_keeps_it_out_of_the_way() {
     });
     assert!(sent == [Command::JoinWifi("Lobby".into(), Secret::new())]);
     s.settle(&sent[0], Err(Failure::TimedOut));
-    assert_eq!(s.message, "No answer: move closer and try again");
+    assert_eq!(
+        of(&s, "Lobby"),
+        Some(Some(Err("No answer. Move closer and try again.")))
+    );
     // Secured and new: the join page, nothing sent yet.
     s.dispatch(Action::Network(2), 0, |_| panic!("asks first"));
-    assert!(s.page == Page::Join && s.pending.is_none());
+    assert!(s.page == Page::Join && of(&s, "Loft").is_none());
     assert_eq!(s.join.as_ref().map(|j| j.security), Some("WPA2-Personal"));
     // Typing: characters, Backspace, controls ignored; Enter joins.
     for c in "pass1234x".encode_utf16().chain([8, 27, 9]) {
@@ -1509,23 +1858,52 @@ fn join_asks_for_a_password_and_keeps_it_out_of_the_way() {
     s.dispatch(Action::Back, 0, |_| panic!("local"));
     assert!(s.page == Page::Wifi && s.join.is_none());
     // Success: back on the list.
-    s.dispatch(Action::Network(2), 0, |_| panic!("asks first"));
+    s.dispatch(Action::Network(slot(&s, "Loft")), 0, |_| {
+        panic!("asks first")
+    });
     "12345678".encode_utf16().for_each(|c| {
         s.key(c);
     });
     s.dispatch(Action::Join, 0, |_| true);
     s.settle(&Command::JoinWifi("Loft".into(), Secret::new()), Ok(()));
-    assert!(s.page == Page::Wifi && s.join.is_none() && s.message == "Connected");
-    // A saved network's password changed: its join page opens.
+    assert!(s.page == Page::Wifi && s.join.is_none());
+    assert_eq!(of(&s, "Loft"), Some(Some(Ok(()))));
+    // A saved network's password changed: its join page opens, but not over a newer click.
+    s.dispatch(Action::Network(slot(&s, "Saved")), 0, |_| true);
+    s.dispatch(Action::Network(slot(&s, "Lobby")), 0, |_| true);
+    s.settle(&Command::ConnectWifi("Saved".into()), Err(Failure::Refused));
+    assert!(s.page == Page::Wifi && of(&s, "Lobby") == Some(None));
+    s.dispatch(Action::Network(slot(&s, "Saved")), 0, |_| true);
     s.settle(&Command::ConnectWifi("Saved".into()), Err(Failure::Refused));
     assert!(s.page == Page::Join && s.join.as_ref().is_some_and(|j| j.ssid == "Saved"));
-    // Preview: nothing sent, nothing left waiting.
-    s.live = false;
+    // Windows never answers: the page gives up with the row and can be tried again.
     "abcdefgh".encode_utf16().for_each(|c| {
         s.key(c);
     });
+    s.dispatch(Action::Join, 0, |_| true);
+    let waits = |s: &State| s.join.as_ref().map(|j| (j.waiting, j.error));
+    s.rows_tick(Instant::now());
+    assert_eq!(waits(&s), Some((true, "")));
+    s.rows_tick(Instant::now() + Duration::from_secs(23));
+    let error = "No answer. Move closer and try again.";
+    assert_eq!(waits(&s), Some((false, error)));
+    // Preview: nothing sent, nothing left waiting.
+    s.live = false;
     s.dispatch(Action::Join, 0, |_| panic!("preview"));
-    assert!(s.join.as_ref().is_some_and(|j| !j.waiting) && s.pending.is_none());
+    assert!(s.join.as_ref().is_some_and(|j| !j.waiting) && of(&s, "Saved").is_none());
+}
+#[test]
+fn a_late_wrong_password_leaves_the_page_being_read() {
+    let mut s = State::new(Grid::parse(""), Date::new(2026, 12, 1));
+    s.live = true;
+    s.open(Page::Wifi);
+    wifi_rows(&mut s);
+    s.dispatch(Action::Network(0), 0, |_| true);
+    s.open(Page::Logo);
+    s.settle(&Command::ConnectWifi("Saved".into()), Err(Failure::Refused));
+    assert!(s.page == Page::Logo && s.join.is_none() && s.message.is_empty());
+    let end = Some(Err("Wrong password. Check it and try again."));
+    assert_eq!(s.links.any(true).map(|l| l.1), Some(end));
 }
 #[test]
 fn studio_routes_every_camera_effect_and_its_settings() {
@@ -1668,4 +2046,14 @@ fn day_view_back_preserves_week_and_selection() {
     s.dispatch(Action::Date(today), 0, |_| panic!());
     s.open(Page::Calendar);
     assert!(!s.back());
+}
+#[test]
+fn the_glass_tile_shows_the_one_value_100_clear() {
+    let mut s = State::new(Grid::parse(""), Date::new(2026, 12, 1));
+    // Another Glass process moved it while this panel is open.
+    glass_sys::tint::force_liquid(Some(30));
+    s.live = true;
+    let shown = s.level_now(Level::Glass);
+    glass_sys::tint::force_liquid(None);
+    assert_eq!(shown, Some(30));
 }

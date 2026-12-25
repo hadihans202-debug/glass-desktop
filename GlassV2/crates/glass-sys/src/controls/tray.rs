@@ -6,13 +6,15 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::*,
+    UI::Input::KeyboardAndMouse::GetDoubleClickTime,
     UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
         GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-        SendNotifyMessageW, WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOPMOST, WS_POPUP,
+        SendNotifyMessageW, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOPMOST, WS_POPUP,
     },
 };
 
@@ -45,6 +47,8 @@ pub struct Entry {
     pub callback: u32,
     pub id: u32,
     pub version: u32,
+    /// NIF_SHOWTIP: the app wants the standard tooltip even at version 4.
+    pub show_tip: bool,
     pub pid: u32,
     pub hidden: bool,
     /// The order apps first came, so a restarted app keeps its place.
@@ -169,12 +173,92 @@ pub(super) fn click(key: &str, right: bool) -> windows::core::Result<()> {
             *b = menus();
         }
         let _ = AllowSetForegroundWindow(e.pid); // lets the app bring up its window or menu
-        for m in messages(e.version, right) {
+        let double = LAST.lock().is_ok_and(|mut last| {
+            let limit = Duration::from_millis(GetDoubleClickTime().into());
+            second(&mut last, key, right, Instant::now(), limit)
+        });
+        for m in messages(e.version, right, double) {
             let (w, l) = packed(e.version, e.id, m, at);
             SendNotifyMessageW(HWND(e.hwnd as _), e.callback, w, l)?;
         }
     }
     Ok(())
+}
+/// The pointer came to rest on icon `key` (`enter`) or left it, told as Explorer does: a version
+/// 4 app drawing its own card gets NIN_POPUPOPEN / NIN_POPUPCLOSE, the rest a mouse move.
+/// Returns true when the app draws its own tip (show none). No enter in a game. Call it after the
+/// bar's own tooltip delay.
+pub fn hover(key: &str, enter: bool) -> bool {
+    if cfg!(test) || refused(enter, crate::desktop::game_holds_screen()) {
+        return false;
+    }
+    let Some(e) = ENTRIES
+        .lock()
+        .ok()
+        .and_then(|l| l.iter().rev().find(|e| e.icon.key == key).cloned())
+    else {
+        return false;
+    };
+    if e.callback < WM_USER || !alive(e.hwnd) {
+        return false;
+    }
+    let own = own_tip(e.version, e.show_tip);
+    let Some(message) = hover_message(own, enter) else {
+        return own;
+    };
+    let mut at = POINT::default();
+    // SAFETY: a live window of another app; SendNotifyMessage does not wait on it.
+    unsafe {
+        let _ = GetCursorPos(&mut at);
+        if enter && let Ok(mut c) = CLICKED.lock() {
+            *c = Some((key.to_owned(), at));
+        }
+        let (w, l) = packed(e.version, e.id, message, at);
+        let _ = SendNotifyMessageW(HWND(e.hwnd as _), e.callback, w, l);
+    }
+    own
+}
+fn own_tip(version: u32, show_tip: bool) -> bool {
+    version >= 4 && !show_tip
+}
+fn hover_message(own: bool, enter: bool) -> Option<u32> {
+    // NIN_POPUPOPEN, NIN_POPUPCLOSE, WM_MOUSEMOVE.
+    match (own, enter) {
+        (true, true) => Some(WM_USER + 6),
+        (true, false) => Some(WM_USER + 7),
+        (false, true) => Some(0x200),
+        (false, false) => None,
+    }
+}
+#[test]
+fn hovering_sends_what_explorer_sends() {
+    assert!(own_tip(4, false) && !own_tip(4, true) && !own_tip(3, false));
+    assert_eq!(hover_message(true, true), Some(0x406), "NIN_POPUPOPEN");
+    assert_eq!(hover_message(true, false), Some(0x407), "NIN_POPUPCLOSE");
+    assert_eq!(hover_message(false, true), Some(0x200), "WM_MOUSEMOVE");
+    assert_eq!(hover_message(false, false), None);
+}
+/// The last single left click, to tell a double-click from two clicks.
+static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// Whether this click is the second of a double-click; a pair is used up by it.
+fn second(
+    last: &mut Option<(String, Instant)>,
+    key: &str,
+    right: bool,
+    now: Instant,
+    limit: Duration,
+) -> bool {
+    if right {
+        *last = None;
+        return false;
+    }
+    let pair = last
+        .take()
+        .is_some_and(|(k, at)| k == key && now.duration_since(at) <= limit);
+    if !pair {
+        *last = Some((key.to_owned(), now));
+    }
+    pair
 }
 /// The app behind icon `key` answers a click in front: a popup menu (#32768), its flyout, or
 /// the hidden window apps bring forward for TrackPopupMenu, or any process's menu-like popup that
@@ -279,8 +363,13 @@ fn menu_like_windows() {
     );
     assert!(!menu_like("tooltips_class32", popup, true), "a tooltip");
 }
-/// Down, up, then NIN_SELECT / WM_CONTEXTMENU for version 3 and up (as Explorer).
-fn messages(version: u32, right: bool) -> Vec<u32> {
+/// Down, up, then NIN_SELECT / WM_CONTEXTMENU for version 3 and up (as Explorer). The second
+/// press of a double-click is WM_LBUTTONDBLCLK and no NIN_SELECT (V1 TrayService.Click: an app
+/// opening on NIN_SELECT shut again).
+fn messages(version: u32, right: bool, double: bool) -> Vec<u32> {
+    if double && !right {
+        return vec![WM_LBUTTONDBLCLK, WM_LBUTTONUP];
+    }
     let mut m = if right {
         vec![WM_RBUTTONDOWN, WM_RBUTTONUP]
     } else {
@@ -364,6 +453,7 @@ mod tests {
             id: 1,
             callback: WM_USER,
             version: 4,
+            show_tip: false,
             pid: 4,
             hidden,
             first,
@@ -406,11 +496,33 @@ mod tests {
             (WPARAM(7), LPARAM(WM_RBUTTONUP as isize))
         );
         assert_eq!(
-            messages(4, true),
+            messages(4, true, false),
             [WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU]
         );
-        assert_eq!(messages(0, false), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        assert_eq!(messages(0, false, false), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
         assert!(click("missing", false).is_err());
+    }
+    #[test]
+    fn a_second_left_click_in_time_is_a_double_click() {
+        let (mut last, at, limit) = (None, Instant::now(), Duration::from_millis(500));
+        let ms = |n| at + Duration::from_millis(n);
+        assert!(!second(&mut last, "a", false, at, limit));
+        assert!(second(&mut last, "a", false, ms(200), limit));
+        assert!(
+            !second(&mut last, "a", false, ms(300), limit),
+            "a third click starts over"
+        );
+        assert!(
+            !second(&mut last, "b", false, ms(400), limit),
+            "another icon"
+        );
+        assert!(!second(&mut last, "b", false, ms(1000), limit), "too late");
+        assert!(!second(&mut last, "b", true, ms(1100), limit), "right");
+        assert!(
+            !second(&mut last, "b", false, ms(1200), limit),
+            "after a right click"
+        );
+        assert_eq!(messages(4, false, true), [WM_LBUTTONDBLCLK, WM_LBUTTONUP]);
     }
     #[test]
     fn icon_ink() {
@@ -432,4 +544,13 @@ mod tests {
         assert!(icon.shown(false).is_some_and(|i| i.pixels[0] > 200));
         assert!(icon.shown(true).is_some_and(|i| i.pixels[0] == 10));
     }
+}
+/// A game refuses the enter only: an app's card already up must still be told to close.
+fn refused(enter: bool, game: bool) -> bool {
+    enter && game
+}
+#[test]
+fn a_hover_leave_is_still_told_in_a_game() {
+    assert!(refused(true, true) && !refused(false, true));
+    assert!(!refused(true, false) && !refused(false, false));
 }

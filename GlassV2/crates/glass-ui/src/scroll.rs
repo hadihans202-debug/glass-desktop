@@ -113,6 +113,9 @@ impl Scroll {
             limit: 0.,
         };
         scroll.resize(host, viewport, content)?;
+        host.scrolls
+            .borrow_mut()
+            .insert(content, Arc::downgrade(&scroll.sample));
         Ok(scroll)
     }
     pub fn resize(&mut self, host: &Host, viewport: usize, content: usize) -> Result<()> {
@@ -149,7 +152,8 @@ impl Scroll {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
         let end = y.clamp(0., self.limit);
-        let current = self.position()?;
+        // (A page that just got shorter is already at its new end; the sample is not yet.)
+        let current = self.position()?.min(self.limit);
         if motion.instant || motion.fade || (end - current).abs() < 0.5 {
             return self.drag_to(end);
         }

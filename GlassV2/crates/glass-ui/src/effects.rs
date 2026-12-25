@@ -1,5 +1,5 @@
 //! Event-triggered transitions. Sampled loops run entirely in the compositor.
-use crate::{Curve, Host, Motion, Transform};
+use crate::{Curve, Host, Motion, Transform, motion::constant};
 use windows::{
     Foundation::TimeSpan,
     UI::Composition::{AnimationIterationBehavior, CompositionEasingFunction},
@@ -21,16 +21,62 @@ pub enum Loop {
     /// A gentle up-and-down bob of ±2 DIP (download arrow). It moves the layer's
     /// "Shift" translation, so layout and FLIP keep its offset.
     Bob,
+    /// One soft dim to 0.55 over 1.4 s, then 3 s at rest (the privacy dots, V1).
+    Breathe,
+    /// To and fro along its track (a bar with no known end): 0.75 of its own width to each
+    /// side of where layout put it, so a segment of 40% of the track, centred, never leaves
+    /// it. It moves "Shift", like `Bob`.
+    Slide,
+}
+/// The axis `Host::turn` turns about: `Y` like a card, `X` like a flip clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Axis {
+    X,
+    Y,
+}
+/// The matrix of `Host::tilt` and `Host::turn`, about the layer's centre: turn about
+/// X, then Y, then an eye 3 widths away. "Shift" is inside, so `appear` and `arrive`
+/// still move the layer. Positive X angles bring the bottom edge nearer, positive
+/// Y angles the left edge. At rest it is exactly the shift alone.
+const LEAN: &windows::core::HSTRING = h!(
+    "Matrix4x4.CreateFromTranslation(Vector3(-this.Target.Size.X/2, -this.Target.Size.Y/2, 0)) \
+     * Matrix4x4.CreateFromAxisAngle(Vector3(1,0,0), p.RX + p.TX) \
+     * Matrix4x4.CreateFromAxisAngle(Vector3(0,1,0), p.RY + p.TY) \
+     * Matrix4x4(1,0,0,0, 0,1,0,0, 0,0,1,-1/(3*this.Target.Size.X), 0,0,0,1) \
+     * Matrix4x4.CreateFromTranslation(Vector3(this.Target.Size.X/2 + p.Shift.X, this.Target.Size.Y/2 + p.Shift.Y, p.Shift.Z))"
+);
+const TURN_MS: f32 = 350.;
+/// Put `LEAN` on a layer once and hand back its angles.
+fn lean_props(v: &ContainerVisual) -> Result<windows::UI::Composition::CompositionPropertySet> {
+    let props = v.Properties()?;
+    let mut angle = 0.;
+    if props.TryGetScalar(h!("RX"), &mut angle)?
+        != windows::UI::Composition::CompositionGetValueStatus::Succeeded
+    {
+        shift(v)?;
+        for key in [h!("RX"), h!("RY"), h!("TX"), h!("TY")] {
+            props.InsertScalar(key, 0.)?;
+        }
+        let matrix = v
+            .Compositor()?
+            .CreateExpressionAnimationWithExpression(LEAN)?;
+        matrix.SetReferenceParameter(h!("p"), &props)?;
+        v.StartAnimation(h!("TransformMatrix"), &matrix)?;
+    }
+    Ok(props)
 }
 const RIPPLE: f32 = 0.7;
+const BREATH: f32 = 1.4;
+const REST: f32 = 3.;
 impl Loop {
     /// Spec period in seconds; `Host::cycle` takes the surface's own.
     pub fn period(self) -> f32 {
         match self {
             Self::Height | Self::Blink => 1.,
             Self::Pulse => 1.6,
-            Self::Ripple | Self::Bob => 1.2,
+            Self::Ripple | Self::Bob | Self::Slide => 1.2,
             Self::Sweep | Self::Wobble => 2.,
+            Self::Breathe => BREATH + REST,
         }
     }
 }
@@ -174,6 +220,12 @@ fn value(kind: Loop, t: f32) -> f32 {
         Loop::Ripple => 0.85 * (1. - t.rem_euclid(1.)),
         // DIP of translation, not a factor.
         Loop::Bob => 2. * a.sin(),
+        // Widths of the layer itself.
+        Loop::Slide => 0.75 * a.sin(),
+        Loop::Breathe => {
+            let t = t.rem_euclid(1.) * (BREATH + REST) / BREATH;
+            1. - 0.45 * (std::f32::consts::PI * t.min(1.)).sin().max(0.)
+        }
         Loop::Blink => {
             let t = t.rem_euclid(1.);
             ((0.55 - t) / 0.1)
@@ -183,6 +235,177 @@ fn value(kind: Loop, t: f32) -> f32 {
     }
 }
 impl Host<'_> {
+    /// Lean a layer in real perspective about its centre, on the Press spring (at
+    /// most 0.5 rad per axis; 0, 0 lies flat). Signs as in `LEAN`. Hit testing keeps
+    /// the flat rectangle. Flat with Reduce motion, on simple-battery and in games.
+    /// Never tilt a meter bar (`meter_height` owns that matrix) or a glass plate.
+    pub fn tilt(&mut self, id: usize, rx: f32, ry: f32, motion: Motion) -> Result<()> {
+        let valid = |a: f32| a.abs() <= 0.5;
+        if !valid(rx) || !valid(ry) || self.lighting.contains_key(&id) {
+            return Err(E_INVALIDARG.into());
+        }
+        let layer = self.layer(id)?.clone();
+        let to = (motion.live && !motion.instant && !motion.fade).then_some([rx, ry]);
+        let known = self.leans.get(&id).is_some_and(|t| t.drives(&layer));
+        if !known {
+            if to.is_none_or(|a| a == [0.; 2]) {
+                return Ok(());
+            }
+            self.leans.insert(id, Transform::owned(&layer)?);
+        }
+        crate::motion::touch(false);
+        let props = lean_props(&layer)?;
+        let motion = Motion {
+            preset: crate::Preset::Press,
+            ..motion
+        };
+        match self.leans.get_mut(&id) {
+            Some(t) => t.lean(&props, to, motion),
+            None => Ok(()),
+        }
+    }
+    /// Sweep a cover's gleam (`face_gleam`'s `id`) once across it, ending at rest. One
+    /// compositor animation; with motion off (Reduce motion, a game) it just rests.
+    pub fn gleam_sweep(&mut self, id: usize, motion: Motion) -> Result<()> {
+        let layer = self.layer(id)?.clone();
+        let live = motion.live && !motion.instant && !motion.fade;
+        if !live {
+            self.leans.remove(&id);
+        }
+        let from = gleam_offset([-1., -1.], layer.Size()?.X);
+        // It comes to rest where the pointer holds it.
+        let lean = self.leans.get(&id).filter(|t| t.drives(&layer));
+        let rest = lean.map_or([0.; 2], Transform::aim);
+        let c = layer.Compositor()?;
+        let out = crate::Curve::Out.easing(&c)?;
+        for (key, from, rest) in [
+            (h!("Offset.X"), from[0], rest[0]),
+            (h!("Offset.Y"), from[1], rest[1]),
+        ] {
+            if !live {
+                constant(&layer.cast()?, key, 0.)?;
+                continue;
+            }
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            // From wherever it is drawn now: it slides to the start instead of jumping there.
+            a.InsertExpressionKeyFrame(0., h!("this.StartingValue"))?;
+            a.InsertKeyFrameWithEasingFunction(0.2, from, &out)?;
+            a.InsertKeyFrameWithEasingFunction(1., rest, &out)?;
+            a.SetDuration(time(600., motion))?;
+            layer.StartAnimation(key, &a)?;
+        }
+        crate::motion::touch(false);
+        Ok(())
+    }
+    /// Lean the gleam toward the pointer (`at`: -1..1 across the cover, `[0, 0]` at rest).
+    /// Rests with motion off.
+    pub fn gleam_lean(&mut self, id: usize, at: [f32; 2], motion: Motion) -> Result<()> {
+        if !at.iter().all(|v| v.is_finite()) {
+            return Err(E_INVALIDARG.into());
+        }
+        let layer = self.layer(id)?.clone();
+        let live = motion.live && !motion.instant && !motion.fade;
+        let to = if live {
+            gleam_offset(at, layer.Size()?.X)
+        } else {
+            [0.; 2]
+        };
+        if !self.leans.get(&id).is_some_and(|t| t.drives(&layer)) {
+            if to == [0.; 2] {
+                return Ok(());
+            }
+            self.leans.insert(id, Transform::owned(&layer)?);
+        }
+        crate::motion::touch(false);
+        // Windows' own spring (`Press` is baked from the value this side knows): it takes over
+        // from what is drawn, also in the middle of a sweep.
+        let motion = Motion {
+            preset: crate::Preset::Snappy,
+            instant: !live,
+            ..motion
+        };
+        match self.leans.get_mut(&id) {
+            Some(t) => t.target(to, [1.; 2], motion),
+            None => Ok(()),
+        }
+    }
+    /// Turn a leaf Image or Text node over to new content. `swap` repaints it now
+    /// (`replace` or `set_tree`); the compositor keeps showing the old face until the
+    /// layer is edge on, then shows the new one. `forward` sends the right edge (Y)
+    /// or the bottom edge (X) toward the eye first. A swap that changes nothing does not turn.
+    /// Without motion (Reduce motion, simple-battery, games) `swap` just runs.
+    pub fn turn(
+        &mut self,
+        id: usize,
+        axis: Axis,
+        forward: bool,
+        motion: Motion,
+        swap: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let layer = self.layer(id)?.clone();
+        let now = std::time::Instant::now();
+        let state = self.leans.get_mut(&id).filter(|t| t.drives(&layer));
+        if !motion.live || motion.instant || motion.fade || self.lighting.contains_key(&id) {
+            if let Some(t) = state
+                && t.turning.take().is_some()
+            {
+                let props: windows::UI::Composition::CompositionObject =
+                    layer.Properties()?.cast()?;
+                constant(&props, h!("TX"), 0.)?;
+                constant(&props, h!("TY"), 0.)?;
+            }
+            return swap(self);
+        }
+        // shortcut: a swap within a running turn does not turn again (the new face is
+        // simply painted on the turning layer); queue one if skipping looks wrong.
+        if state.is_some_and(|t| t.turning.is_some_and(|end| now < end)) {
+            return swap(self);
+        }
+        let old = layer.Children()?.First()?.Current()?;
+        swap(self)?;
+        if self.layer(id).ok() != Some(&layer) || layer.Children()?.First()?.Current()? == old {
+            return Ok(());
+        }
+        let new = layer.Children()?.First()?.Current()?;
+        // shortcut: the hidden old face keeps its surface until the next repaint.
+        layer.Children()?.InsertAtTop(&old)?;
+        let props = lean_props(&layer)?;
+        let c = layer.Compositor()?;
+        let length = time(TURN_MS, motion);
+        // Right edge toward the eye is a negative Y angle, bottom edge a positive X one.
+        let (key, sign) = match axis {
+            Axis::X => (h!("TX"), 1.),
+            Axis::Y => (h!("TY"), -1.),
+        };
+        let edge = std::f32::consts::FRAC_PI_2 * if forward { sign } else { -sign };
+        // Half way the layer is edge on: jump to the other side and change faces.
+        const HALF: f32 = 0.5;
+        const PAST: f32 = 0.500_001;
+        let angle = c.CreateScalarKeyFrameAnimation()?;
+        angle.InsertKeyFrame(0., 0.)?;
+        angle.InsertKeyFrameWithEasingFunction(HALF, edge, &Curve::Leave.easing(&c)?)?;
+        angle.InsertKeyFrame(PAST, -edge)?;
+        angle.InsertKeyFrameWithEasingFunction(1., 0., &Curve::Out.easing(&c)?)?;
+        angle.SetDuration(length)?;
+        props.StartAnimation(key, &angle)?;
+        for (face, before) in [(&old, 1.), (&new, 0.)] {
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrame(0., before)?;
+            fade.InsertKeyFrame(HALF, before)?;
+            fade.InsertKeyFrame(PAST, 1. - before)?;
+            fade.InsertKeyFrame(1., 1. - before)?;
+            fade.SetDuration(length)?;
+            face.StartAnimation(h!("Opacity"), &fade)?;
+        }
+        if !self.leans.get(&id).is_some_and(|t| t.drives(&layer)) {
+            self.leans.insert(id, Transform::owned(&layer)?);
+        }
+        if let Some(t) = self.leans.get_mut(&id) {
+            t.turning = Some(now + std::time::Duration::from_nanos(length.Duration as u64 * 100));
+        }
+        crate::motion::touch(false);
+        Ok(())
+    }
     /// Lift only the artwork, never the label or its hit region. The Press
     /// spring shares ownership with layout, so fast reversals keep velocity.
     /// Some callers retire the previous icon while changing pages.
@@ -192,20 +415,12 @@ impl Host<'_> {
         }
         let lift = active && motion.live && !motion.instant && !motion.fade;
         self.press(id, lift, 1.08, motion)?;
-        let layer = self.layer(id)?;
-        if !motion.live || motion.instant || motion.fade {
-            layer.StopAnimation(h!("RotationAngle"))?;
-            return layer.SetRotationAngle(0.);
+        // A glass plate is never tilted: its backdrop would show through wrong.
+        if self.lighting.contains_key(&id) {
+            return Ok(());
         }
-        layer.SetRotationAxis(Vector3::new(0.8, -0.6, 0.))?;
-        self.ease(
-            id,
-            "RotationAngle",
-            if lift { 0.24 } else { 0. },
-            if lift { 100. } else { 200. },
-            Curve::Out,
-            motion,
-        )
+        let [rx, ry] = if lift { [0.19, -0.14] } else { [0.; 2] };
+        self.tilt(id, rx, ry, motion)
     }
 
     /// A partial download has no known fraction. Only the compositor ticks.
@@ -277,8 +492,39 @@ impl Host<'_> {
         a.SetDuration(time(460., motion))?;
         v.StartAnimation(h!("RotationAngle"), &a)
     }
+    /// Something was dropped in: squashes onto its bottom edge and springs back (V1 Trash).
+    pub fn squash(&self, id: usize, motion: Motion) -> Result<()> {
+        let keys = [([1.15, 0.82], 150.), ([0.95, 1.06], 300.), ([1., 1.], 450.)];
+        self.squash_keys(id, [0.5, 1.], &keys, motion)
+    }
+    /// Timed scales (ms from now, ascending) about `pivot` (fractions of the layer).
+    /// Nothing moves with Reduce motion, on simple-battery or in games.
+    pub fn squash_keys(
+        &self,
+        id: usize,
+        pivot: [f32; 2],
+        keys: &[([f32; 2], f32)],
+        motion: Motion,
+    ) -> Result<()> {
+        let Some(&(_, total)) = keys.last() else {
+            return Err(E_INVALIDARG.into());
+        };
+        if !motion.live || motion.instant || motion.fade {
+            return Ok(());
+        }
+        let v = self.layer(id)?;
+        let size = v.Size()?;
+        // Set on every call: the bell pivots the same layer about its top.
+        v.SetCenterPoint(Vector3::new(size.X * pivot[0], size.Y * pivot[1], 0.))?;
+        let a = v.Compositor()?.CreateVector3KeyFrameAnimation()?;
+        for &([x, y], ms) in keys {
+            a.InsertKeyFrame(ms / total, Vector3::new(x, y, 1.))?
+        }
+        a.SetDuration(time(total, motion))?;
+        v.StartAnimation(h!("Scale"), &a)
+    }
     pub fn conceal(&self) {
-        self.clear_lens();
+        self.drop_lens();
         use windows::Win32::UI::WindowsAndMessaging::*;
         // SAFETY: only the calling host's owned window is hidden.
         unsafe {
@@ -334,10 +580,21 @@ impl Host<'_> {
         };
         self.transition(id, a, out, motion)
     }
+    /// ms the entrance of a layer from the latest `animate_tree` waits (`handoff`), for an
+    /// animation of the caller's that runs beside it.
+    pub fn held(&self, id: usize) -> f32 {
+        self.holds.get(&id).copied().unwrap_or(0.)
+    }
     /// Move a layer in from `a` (fade, offset, scale) or out to it. A layer that is
     /// still moving continues from its presented value; nothing restarts from zero.
-    pub fn transition(&self, id: usize, a: Appear, out: bool, motion: Motion) -> Result<()> {
+    ///
+    /// An entrance of a layer that arrived with the latest `animate_tree` also waits for
+    /// whatever it lands on to leave (see `handoff`), so callers add no delay for that.
+    pub fn transition(&self, id: usize, mut a: Appear, out: bool, motion: Motion) -> Result<()> {
         let v = self.layer(id)?;
+        if !out {
+            a.delay += self.holds.get(&id).copied().unwrap_or(0.);
+        }
         if !(0.01..=2.).contains(&a.scale) || !a.offset.iter().all(|x| x.is_finite()) {
             return Err(E_INVALIDARG.into());
         }
@@ -476,16 +733,25 @@ impl Host<'_> {
         let wobble = kind == Loop::Wobble;
         let ripple = kind == Loop::Ripple;
         let bob = kind == Loop::Bob;
-        let target: windows::UI::Composition::CompositionObject = if bob {
+        let slide = kind == Loop::Slide;
+        let target: windows::UI::Composition::CompositionObject = if bob || slide {
             shift(layer)?.cast()?
         } else {
             layer.cast()?
         };
-        let unit = if bob { self.scale() } else { 1. };
+        let unit = if bob {
+            self.scale()
+        } else if slide {
+            layer.Size()?.X
+        } else {
+            1.
+        };
         let key = if wobble {
             h!("RotationAngle")
         } else if bob {
             h!("Shift.Y")
+        } else if slide {
+            h!("Shift.X")
         } else if height {
             h!("Scale.Y")
         } else {
@@ -497,7 +763,7 @@ impl Host<'_> {
         if !on {
             let rest = c.CreateScalarKeyFrameAnimation()?;
             let ease = Curve::Out.easing(&c)?;
-            let at_rest = if wobble || bob { 0. } else { 1. };
+            let at_rest = if wobble || bob || slide { 0. } else { 1. };
             rest.InsertKeyFrameWithEasingFunction(1., at_rest, &ease)?;
             rest.SetDuration(TimeSpan {
                 Duration: 2_000_000,
@@ -592,12 +858,22 @@ impl Host<'_> {
         let old = self.outgoing.remove(&id);
         let layer = self.layer(id)?;
         let c = layer.Compositor()?;
-        let sprite = layer.Children()?.First()?.Current()?;
+        let children = layer.Children()?;
+        // An earlier reveal left its faded old sprite underneath: `First` would revive it.
+        if self.labels.contains_key(&id) {
+            while children.Count()? > 1 {
+                children.Remove(&children.First()?.Current()?)?;
+            }
+        }
+        let sprite = children.First()?.Current()?;
         let transition =
             |visual: &windows::UI::Composition::Visual, entering: bool| -> Result<()> {
                 let fade = c.CreateScalarKeyFrameAnimation()?;
                 let (from, to) = if entering { (0., 1.) } else { (1., 0.) };
-                fade.InsertKeyFrame(0., from)?;
+                // Leaving words start from the brightness they have now (no first keyframe).
+                if entering {
+                    fade.InsertKeyFrame(0., from)?;
+                }
                 fade.InsertKeyFrame(1., to)?;
                 let mut duration = motion.fade_duration();
                 if entering && hold > 0 {
@@ -730,6 +1006,112 @@ impl Drop for Accent {
     fn drop(&mut self) {
         let _ = self.parent.Remove(&self.visual);
     }
+}
+/// The farthest a gleam moves from rest, as a share of its cover: its bright part stays on it.
+const GLEAM_TRAVEL: f32 = 0.25;
+/// Where the gleam layer goes (px) for a pointer `at` -1..1 across a cover `side` px wide.
+fn gleam_offset(at: [f32; 2], side: f32) -> [f32; 2] {
+    at.map(|v| v.clamp(-1., 1.) * GLEAM_TRAVEL * side)
+}
+#[test]
+fn a_gleam_never_travels_off_its_cover() {
+    assert_eq!(gleam_offset([0., 0.], 128.), [0., 0.]);
+    assert_eq!(gleam_offset([1., -1.], 128.), [32., -32.]);
+    assert_eq!(gleam_offset([9., -9.], 128.), [32., -32.]);
+}
+#[test]
+fn a_gleam_leans_only_while_motion_is_on() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let tree = crate::Node::leaf(64, 64, crate::Paint::Empty)?
+        .keyed(1)
+        .with_children(vec![(0, 0, crate::face_gleam(64, 14., 900)?.keyed(2))])?;
+    let mut host = ui.host(crate::Kind::Bar, &tree, 200, false)?;
+    let on = Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let off = Motion { live: false, ..on };
+    // Reduce motion or a game: nothing is set up, and a sweep just rests.
+    host.gleam_lean(900, [1., 1.], off)?;
+    host.gleam_sweep(900, off)?;
+    assert!(!host.leans.contains_key(&900));
+    host.gleam_lean(900, [1., 1.], on)?;
+    assert!(host.leans.contains_key(&900));
+    assert!(host.gleam_lean(900, [f32::NAN, 0.], on).is_err());
+    host.gleam_sweep(900, off)?;
+    assert!(!host.leans.contains_key(&900));
+    Ok(())
+}
+/// The drawn pixels: neither a lean during a sweep nor a sweep during a lean jumps, and a
+/// sweep ends where the pointer holds the gleam.
+#[test]
+fn a_gleam_never_jumps_between_its_sweep_and_the_pointer() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let ui = crate::Ui::new_proof()?;
+    let leaf = |w, h, argb| {
+        let (radius, border) = (0., None);
+        crate::Node::leaf(
+            w,
+            h,
+            crate::Paint::Rect {
+                argb,
+                radius,
+                border,
+            },
+        )
+    };
+    // As the real gleam: at 0, 0 in a layer of its own.
+    let clip = crate::Node::leaf(64, 64, crate::Paint::Empty)?
+        .keyed(2)
+        .with_children(vec![(0, 0, leaf(64, 64, 0xffffffff)?.keyed(900))])?;
+    let tree = leaf(240, 100, 0xff000000)?
+        .keyed(1)
+        .with_children(vec![(88, 18, clip)])?;
+    let mut host = ui.host(crate::Kind::Bar, &tree, 200, false)?;
+    let on = Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let mut shot = crate::diagnostics::Observer::proof(&host)?;
+    // Where the white square (128 px wide) was drawn, frame by frame, from its rest at 0.
+    let mut watch = |host: &crate::Host, ms| -> Result<Vec<i32>> {
+        let (start, mut seen) = (Instant::now(), vec![]);
+        while start.elapsed() < Duration::from_millis(ms) {
+            crate::Input::pump(&mut [])?;
+            crate::Input::wait(host, Duration::from_millis(4))?;
+            shot.inspect_fixture(None, |w, h, px| {
+                let row = &px[(h / 2 * w * 4) as usize..][..(w * 4) as usize];
+                let left = row.as_chunks::<4>().0.iter().position(|p| p[0] > 128);
+                seen.extend(left.map(|x| x as i32 - 176));
+            })?;
+        }
+        Ok(seen)
+    };
+    watch(&host, 200)?;
+    let between = |seen: &[i32]| seen.iter().filter(|x| (-14..=-2).contains(*x)).count();
+    host.gleam_sweep(900, on)?;
+    let swept = watch(&host, 110)?;
+    assert!(swept.iter().any(|x| *x < -24), "the sweep began: {swept:?}");
+    host.gleam_lean(900, [1., 0.], on)?;
+    let leaned = watch(&host, 700)?;
+    assert!(between(&leaned) > 0, "jumped to the pointer: {leaned:?}");
+    assert_eq!(leaned.last(), Some(&32), "{leaned:?} from {swept:?}");
+    host.gleam_sweep(900, on)?;
+    let swept = watch(&host, 900)?;
+    let turn = swept.iter().position(|x| *x < -24).unwrap_or(0);
+    let gone = |x: &&i32| (-20..=26).contains(*x);
+    assert!(
+        swept[..turn].iter().any(|x| gone(&x)),
+        "jumped to the start: {swept:?}"
+    );
+    assert_eq!(swept.last(), Some(&32), "back where the pointer holds it");
+    Ok(())
 }
 pub(crate) fn time(ms: f32, motion: Motion) -> TimeSpan {
     TimeSpan {
@@ -1037,6 +1419,29 @@ impl Host<'_> {
         }
         v.StartAnimation(key, &a)
     }
+    /// Once through `keys` (second, DIP from the layout place, the curve into it), then at rest
+    /// on the last one: nothing is left running.
+    pub fn widget_path(&self, id: usize, keys: &[(f32, [f32; 2], Curve)]) -> Result<()> {
+        let v = self.layer(id)?;
+        let c = v.Compositor()?;
+        let origin = self.widget_origin(id)?;
+        let Some(end) = keys.last().map(|k| k.0).filter(|&s| s > 0.) else {
+            return Ok(());
+        };
+        let a = c.CreateVector3KeyFrameAnimation()?;
+        for &(at, [x, y], curve) in keys {
+            let to = Vector3::new(
+                origin.X + x * self.scale(),
+                origin.Y + y * self.scale(),
+                origin.Z,
+            );
+            a.InsertKeyFrameWithEasingFunction(at / end, to, &curve.easing(&c)?)?;
+        }
+        a.SetDuration(TimeSpan {
+            Duration: (end * 10_000_000.) as i64,
+        })?;
+        v.StartAnimation(h!("Offset"), &a)
+    }
     pub fn widget_bob(&self, id: usize, enabled: bool) -> Result<()> {
         let v = self.layer(id)?;
         let key = h!("Offset");
@@ -1129,6 +1534,14 @@ fn loops_interpolate_on_ac_and_step_on_battery() {
     let peak = bob.iter().fold(0f32, |m, v| m.max(v.abs()));
     assert!((peak - 2.).abs() < 1e-3 && bob[0].abs() < 1e-6 && bob[400].abs() < 1e-4);
     assert_eq!(Loop::Bob.period(), 1.2);
+    // Privacy breath: dips to 0.55 once, then rests fully lit for 3 of its 4.4 s.
+    let breath = |s: f32| value(Loop::Breathe, s / Loop::Breathe.period());
+    assert!((breath(0.7) - 0.55).abs() < 1e-3);
+    assert!(
+        [0., 1.4, 2., 3., 4.39]
+            .iter()
+            .all(|&s| (breath(s) - 1.).abs() < 1e-3)
+    );
 }
 
 /// A synchronous reflow while a rounded card is still shrinking must paint
@@ -1420,6 +1833,36 @@ impl Done {
         }
     }
 }
+/// [`Host::batched`] without a host.
+pub(crate) fn batch(
+    c: &windows::UI::Composition::Compositor,
+    f: impl FnOnce() -> Result<()>,
+) -> Result<Done> {
+    let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
+    let run = f();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = done.clone();
+    // SAFETY: only the numeric ID of this STA is kept, to wake its pump.
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    let token = batch.Completed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+        use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        // SAFETY: WM_NULL has no side effects or pointer payload.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        Ok(())
+    }));
+    // Always end the batch, or it would capture every later animation.
+    batch.End()?;
+    run?;
+    Ok(Done {
+        batch,
+        token: token?,
+        done,
+        until: std::time::Instant::now() + FALLBACK,
+    })
+}
 impl Drop for Done {
     fn drop(&mut self) {
         let _ = self.batch.RemoveCompleted(self.token);
@@ -1475,33 +1918,7 @@ impl Host<'_> {
     /// drop a window when `Done::finished` turns true (the pump is woken then),
     /// never on a timer. Covers `transition`, `ease`, `animate_tree`, springs.
     pub fn batched(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<Done> {
-        let batch = self
-            .ui
-            .c
-            .CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        let run = f(self);
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = done.clone();
-        // SAFETY: only the numeric ID of this STA is kept, to wake its pump.
-        let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        let token = batch.Completed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-            use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
-            flag.store(true, std::sync::atomic::Ordering::Release);
-            // SAFETY: WM_NULL has no side effects or pointer payload.
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_NULL, WPARAM(0), LPARAM(0));
-            }
-            Ok(())
-        }));
-        // Always end the batch, or it would capture every later animation.
-        batch.End()?;
-        run?;
-        Ok(Done {
-            batch,
-            token: token?,
-            done,
-            until: std::time::Instant::now() + FALLBACK,
-        })
+        batch(&self.ui.c, || f(self))
     }
     /// A stroked progress ring on the empty layer `id`. Each call glides the arc
     /// from its presented length (TrimEnd); a new colour crossfades in 200 ms.
@@ -1566,14 +1983,19 @@ impl Host<'_> {
             *progress = r.progress;
         }
         if *argb != r.argb {
+            // A clear end takes the other end's colour, or the fade flashes black.
+            let (start, end) = crate::native::tint_ends(*argb, false, r.argb);
+            let from = start.unwrap_or(*argb);
             *argb = r.argb;
-            let to = crate::native::rgba(r.argb);
             if motion.instant {
                 brush.StopAnimation(h!("Color"))?;
-                brush.SetColor(to)?;
+                brush.SetColor(crate::native::rgba(r.argb))?;
             } else {
-                let a = c.CreateColorKeyFrameAnimation()?;
-                a.InsertKeyFrameWithEasingFunction(1., to, &Curve::Standard.easing(&c)?)?;
+                if let Some(start) = start {
+                    brush.SetColor(crate::native::rgba(start))?;
+                }
+                let a = crate::native::colour_animation(&c)?;
+                crate::native::colour_frames(&c, &a, from, end, Curve::Standard)?;
                 a.SetDuration(if motion.fade {
                     motion.fade_duration()
                 } else {
@@ -1615,6 +2037,239 @@ impl Host<'_> {
         let to = layer.Size()?.X * (1. - fraction);
         glide(&clip.cast()?, h!("RightInset"), to, ms, curve, motion)
     }
+    /// Whether the text now on layer `id` is under a `sweep`: a new text or size is not yet.
+    pub fn swept(&self, id: usize) -> bool {
+        use windows::UI::Composition::{CompositionMaskBrush, SpriteVisual};
+        self.labels.get(&id).is_some_and(|v| {
+            v.cast::<SpriteVisual>()
+                .and_then(|v| v.Brush()?.cast::<CompositionMaskBrush>())
+                .is_ok()
+        })
+    }
+    /// Reveal the text leaf `id` along its line behind a soft edge 8 DIP wide, in one
+    /// compositor animation (karaoke, letter by letter). `keys` are (ms from now, where the
+    /// middle of the edge is: DIP from the side reading starts at, the right with `rtl`), in
+    /// time order, joined at an even speed that follows the clock, not the speed setting. A
+    /// first key at 0 ms starts there; without one the edge moves on from where it is shown.
+    /// Reduce motion and animations off get a hard edge: give them the words' ends.
+    pub fn sweep(&self, id: usize, keys: &[(f32, f32)], rtl: bool, motion: Motion) -> Result<()> {
+        use windows::UI::Composition::{
+            CompositionMaskBrush, CompositionStretch, CompositionSurfaceBrush, SpriteVisual,
+        };
+        let Some(&(end, last)) = keys.last() else {
+            return Err(E_INVALIDARG.into());
+        };
+        if keys.iter().any(|k| !(k.0 >= 0. && k.1.is_finite())) || !keys.is_sorted_by_key(|k| k.0) {
+            return Err(E_INVALIDARG.into());
+        }
+        let s = self.scale();
+        let line = self.layer(id)?.Size()?.X;
+        let sprite: SpriteVisual = self.labels.get(&id).ok_or(E_INVALIDARG)?.cast()?;
+        let size = sprite.Size()?;
+        let soft = if motion.fade || motion.instant {
+            0.
+        } else {
+            (8. * s).round()
+        };
+        let brush = sprite.Brush()?;
+        let mask: CompositionSurfaceBrush = match brush.cast::<CompositionMaskBrush>() {
+            Ok(masked) => masked.Mask()?.cast()?,
+            Err(_) => {
+                let c = sprite.Compositor()?;
+                let mask = c.CreateSurfaceBrush()?;
+                mask.SetStretch(CompositionStretch::None)?;
+                mask.SetHorizontalAlignmentRatio(0.)?;
+                mask.SetVerticalAlignmentRatio(0.)?;
+                let masked = c.CreateMaskBrush()?;
+                masked.SetSource(&brush)?;
+                masked.SetMask(&mask)?;
+                sprite.SetBrush(&masked)?;
+                mask
+            }
+        };
+        let ramp = self.ramp([size.X as u32, size.Y as u32, soft as u32])?;
+        if mask.Surface().ok().as_ref() != Some(&ramp) {
+            mask.SetSurface(&ramp)?;
+        }
+        // The text's shadow room lies round the layer, evenly.
+        let room = (size.X - line) / 2.;
+        let place = |x: f32| {
+            if rtl {
+                room + line - x * s - 0.5 * soft
+            } else {
+                room + x * s - size.X.ceil() - 1.5 * soft
+            }
+        };
+        let (mask, key) = (mask.cast()?, h!("Offset.X"));
+        if end < 1. || motion.instant {
+            return constant(&mask, key, place(last));
+        }
+        let c = sprite.Compositor()?;
+        let even = c.CreateLinearEasingFunction()?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        for &(ms, x) in keys {
+            a.InsertKeyFrameWithEasingFunction((ms / end).min(1.), place(x), &even)?;
+        }
+        a.SetDuration(glide_time(end, Curve::Linear, motion))?;
+        mask.StartAnimation(key, &a)
+    }
+    /// `sweep`'s mask for a `w` x `h` px sprite: solid for `w`, with a `soft` px fade at both
+    /// ends. One per host: the copies of a line share it.
+    fn ramp(
+        &self,
+        size @ [w, h, soft]: [u32; 3],
+    ) -> Result<windows::UI::Composition::ICompositionSurface> {
+        let mut kept = self.ramp.borrow_mut();
+        if let Some((_, _, surface)) = kept
+            .as_ref()
+            .filter(|k| k.0 == size && k.1 == self.generation)
+        {
+            return surface.cast();
+        }
+        let wide = w + 2 * soft;
+        let row = (0..wide).flat_map(|x| {
+            let from_end = x.min(wide - 1 - x) as f32 + 0.5;
+            [(from_end / soft.max(1) as f32 * 255.).min(255.) as u8; 4]
+        });
+        let row: Vec<u8> = if soft == 0 {
+            vec![255; wide as usize * 4]
+        } else {
+            row.collect()
+        };
+        let picture = crate::Node::leaf(
+            wide,
+            h,
+            crate::Paint::Image {
+                width: wide,
+                height: h,
+                bgra: row.repeat(h as usize).into(),
+            },
+        )?;
+        let surface = self.ui.raster(&picture, 1.)?;
+        let out = surface.cast();
+        *kept = Some((size, self.generation, surface));
+        out
+    }
+}
+
+/// Hidden compositor proof of `sweep`: the edge is soft and moves letter by letter at an even
+/// speed, what it passed is whole and what is ahead is empty, a pause holds it, and a new text
+/// has to be swept again. Left to right and right to left.
+#[test]
+fn a_sweep_reveals_softly_and_evenly() -> Result<()> {
+    use crate::{Kind, Node, Paint};
+    use std::time::{Duration, Instant};
+    let ui = crate::Ui::new_proof()?;
+    // Full blocks: a solid bar (faint seams apart) whose alpha is the mask's.
+    let tree = |argb: u32| -> Result<Node> {
+        let text = ui.label(
+            "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}",
+            40.,
+            600,
+            400,
+            false,
+            argb,
+        )?;
+        let (w, h) = text.size();
+        Node::leaf(w + 20, h + 20, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(10, 10, text.keyed(9))])
+    };
+    let first = tree(u32::MAX)?;
+    let wide = (first.size().0 - 20) as f32;
+    let m = moving();
+    for rtl in [false, true] {
+        let mut host = ui.host(Kind::Bar, &first, 100, false)?;
+        let mut shot = Shot::new(&host)?;
+        assert!(!host.swept(9));
+        // Alpha of the row through the bar, in reading order.
+        let row = |shot: &Shot| -> Vec<u8> {
+            let y = (first.size().1 / 2) as f32;
+            let mut a: Vec<u8> = (10..10 + wide as u32)
+                .map(|x| shot.at(x as f32, y)[3])
+                .collect();
+            if rtl {
+                a.reverse();
+            }
+            a
+        };
+        // The middle of the edge: everything lit, summed.
+        let front = |a: &[u8]| a.iter().map(|&v| f32::from(v)).sum::<f32>() / 255.;
+        host.sweep(9, &[(0., wide / 2.)], rtl, m)?;
+        shot.run(&host, 150)?;
+        assert!(host.swept(9));
+        let a = row(&shot);
+        let mid = wide as usize / 2;
+        assert!(a[2..mid - 5].iter().all(|&v| v > 200), "passed: {a:?}");
+        assert!(a[mid + 5..].iter().all(|&v| v < 5), "ahead: {a:?}");
+        let edge = &a[mid - 4..mid + 4];
+        assert!(edge.windows(2).all(|p| p[0] > p[1]), "soft edge: {edge:?}");
+        assert!((front(&a) - wide / 2.).abs() < 1.5, "{}", front(&a));
+        // A slow word, then a quick one.
+        host.sweep(
+            9,
+            &[(0., -4.), (700., wide * 0.4), (1000., wide + 4.)],
+            rtl,
+            m,
+        )?;
+        let mut seen = vec![];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(600) {
+            shot.run(&host, 4)?;
+            seen.push(front(&row(&shot)));
+        }
+        // The capture still brings a frame or more from before the restart.
+        let seen: Vec<f32> = seen.into_iter().skip_while(|v| *v > wide * 0.3).collect();
+        // Paused: it stands where it was, also after the same text is drawn again.
+        host.sweep(9, &[(120., wide * 0.4)], rtl, m)?;
+        shot.run(&host, 250)?;
+        let held = front(&row(&shot));
+        shot.run(&host, 150)?;
+        assert!((front(&row(&shot)) - held).abs() < 0.5);
+        assert!((held - wide * 0.4).abs() < 1.5, "{held}");
+        assert!(
+            seen.windows(2).all(|p| p[1] > p[0] - 0.6),
+            "went back: {seen:?}"
+        );
+        let places: std::collections::BTreeSet<_> = seen.iter().map(|v| (v * 2.) as i32).collect();
+        assert!(places.len() >= 12, "jumped: {seen:?}");
+        host.animate_tree(tree(u32::MAX)?, m)?;
+        assert!(host.swept(9), "the same text keeps its sweep");
+        host.animate_tree(tree(0xfff0_f0ff)?, m)?;
+        assert!(!host.swept(9), "a new text starts without one");
+        // Reduce motion: the word ends at a hard edge.
+        let still = Motion { fade: true, ..m };
+        host.sweep(9, &[(0., wide / 2.)], rtl, still)?;
+        shot.run(&host, 400)?;
+        let a = row(&shot);
+        assert!(a[2..mid - 1].iter().all(|&v| v > 200), "hard edge: {a:?}");
+        assert!(a[mid + 2..].iter().all(|&v| v < 5), "hard edge: {a:?}");
+    }
+    Ok(())
+}
+#[test]
+fn caret_x_finds_words_in_both_directions() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let label = |t: &str| ui.label(t, 17., 700, 400, false, u32::MAX);
+    let text = "Stay until \u{1f9d1}\u{200d}\u{1f680} sky";
+    let node = label(text)?;
+    let xs: Vec<f32> = ["", "Stay ", "Stay until ", text]
+        .iter()
+        .map(|p| node.caret_x(p).expect("text"))
+        .collect();
+    assert!(xs[0] == 0. && xs.windows(2).all(|p| p[1] > p[0]), "{xs:?}");
+    assert!((xs[3] - node.size().0 as f32).abs() <= 1.);
+    let wide = node.fixed_width(300, crate::Align::Center)?;
+    assert!(wide.caret_x("").is_some_and(|x| x > 20.));
+    let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{643}";
+    let node = label(arabic)?;
+    let word = &arabic[..arabic.find(' ').unwrap_or(0) + 1];
+    let (a, b) = (node.caret_x("").expect("x"), node.caret_x(word).expect("x"));
+    assert!((a - node.size().0 as f32).abs() <= 1. && b < a, "{a} {b}");
+    let end = node.caret_x(arabic).expect("x");
+    assert!(end.abs() <= 1., "read to the left side: {end}");
+    Ok(())
 }
 
 /// Hidden compositor proof: completion without a timer, glides (fill, seek, clip,
@@ -1850,5 +2505,574 @@ fn seek_bar_holds_paused_and_runs_at_real_speed() -> Result<()> {
     );
     let last = *seen.last().expect("frames");
     assert!((59..=67).contains(&last), "speed: {seen:?}");
+    Ok(())
+}
+
+/// Where the matrix under `Host::tilt` should put a point given from the layer's
+/// centre (Numerics row vectors: X turn, then Y turn, then the eye at `d`).
+#[cfg(test)]
+fn project([x, y]: [f32; 2], rx: f32, ry: f32, d: f32) -> [f32; 2] {
+    let (y, z) = (y * rx.cos(), y * rx.sin());
+    let (x, z) = (x * ry.cos() + z * ry.sin(), -x * ry.sin() + z * ry.cos());
+    let w = 1. - z / d;
+    [x / w, y / w]
+}
+
+/// The last captured frame of a hidden host: the visual tree, never the screen. A frame
+/// with no opaque blue-ish pixel is skipped, so fixtures use colours with blue.
+#[cfg(test)]
+struct Shot {
+    observer: crate::diagnostics::Observer,
+    w: u32,
+    px: Vec<u8>,
+}
+#[cfg(test)]
+impl Shot {
+    fn new(host: &crate::Host) -> Result<Self> {
+        Ok(Self {
+            observer: crate::diagnostics::Observer::proof(host)?,
+            w: 0,
+            px: Vec::new(),
+        })
+    }
+    fn take(&mut self) -> Result<bool> {
+        let (w, px) = (&mut self.w, &mut self.px);
+        self.observer.inspect_fixture(None, |width, _, frame| {
+            *w = width;
+            px.clear();
+            px.extend_from_slice(frame);
+        })
+    }
+    fn run(&mut self, host: &crate::Host, ms: u64) -> Result<()> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(ms) {
+            crate::Input::pump(&mut [])?;
+            crate::Input::wait(host, std::time::Duration::from_millis(3))?;
+            self.take()?;
+        }
+        Ok(())
+    }
+    /// BGRA of one pixel.
+    fn at(&self, x: f32, y: f32) -> [u8; 4] {
+        let i = (y as u32 * self.w + x as u32) as usize * 4;
+        self.px[i..i + 4].try_into().unwrap_or_default()
+    }
+    /// Opaque pixels of one row or column.
+    fn width(&self, y: f32) -> usize {
+        (0..self.w)
+            .filter(|&x| self.at(x as f32, y)[3] > 128)
+            .count()
+    }
+    fn height(&self, x: f32) -> usize {
+        let h = self.px.len() as u32 / 4 / self.w.max(1);
+        (0..h).filter(|&y| self.at(x, y as f32)[3] > 128).count()
+    }
+    /// Each corner of the drawn shape is within 1.5 px of the computed one.
+    fn corners(&self, centre: [f32; 2], half: [f32; 2], rx: f32, ry: f32, d: f32) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for s in [[-1f32, -1.], [1., -1.], [-1., 1.], [1., 1.]] {
+            let p = project([s[0] * half[0], s[1] * half[1]], rx, ry, d);
+            let c = [centre[0] + p[0], centre[1] + p[1]];
+            let inside = self.at(c[0] - s[0] * 1.5, c[1] - s[1] * 1.5)[3];
+            let outside = self.at(c[0] + s[0] * 1.5, c[1] + s[1] * 1.5)[3];
+            if inside <= 128 || outside >= 128 {
+                wrong.push(format!("corner {s:?} at {c:?}: in {inside}, out {outside}"));
+            }
+        }
+        wrong
+    }
+}
+
+/// Step 1 of the 3D base: what a perspective matrix on one layer really draws.
+#[test]
+fn perspective_proof() -> Result<()> {
+    use crate::{Kind, Node, Paint};
+    use windows::UI::Composition::CompositionBackfaceVisibility;
+    let ui = crate::Ui::new_proof()?;
+    let square = |key, argb| -> Result<Node> {
+        Ok(Node::leaf(
+            100,
+            100,
+            Paint::Rect {
+                argb,
+                radius: 0.,
+                border: None,
+            },
+        )?
+        .keyed(key))
+    };
+    let tree = |kids| -> Result<Node> {
+        Node::leaf(260, 200, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(kids)
+    };
+    // The engine's matrix, put on by hand: the proof does not use `tilt`.
+    let install = |host: &crate::Host, id| lean_props(host.layer(id)?);
+    for percent in [100u32, 200] {
+        let s = percent as f32 / 100.;
+        let host = ui.host(
+            Kind::Bar,
+            &tree(vec![
+                (50, 50, square(2, 0xffff00ff)?),
+                (
+                    0,
+                    0,
+                    Node::leaf(
+                        8,
+                        8,
+                        Paint::Rect {
+                            argb: u32::MAX,
+                            radius: 0.,
+                            border: None,
+                        },
+                    )?
+                    .keyed(9),
+                ),
+            ])?,
+            percent,
+            false,
+        )?;
+        let mut shot = Shot::new(&host)?;
+        let (centre, half, d) = ([100. * s; 2], [50. * s; 2], 300. * s);
+        shot.run(&host, 150)?;
+        assert!(shot.corners(centre, half, 0., 0., d).is_empty());
+        let p = install(&host, 2)?;
+        for (rx, ry) in [(0.35f32, 0.), (0., 0.35), (0.19, -0.14)] {
+            p.InsertScalar(h!("RX"), rx)?;
+            p.InsertScalar(h!("RY"), ry)?;
+            shot.run(&host, 150)?;
+            let wrong = shot.corners(centre, half, rx, ry, d);
+            assert!(wrong.is_empty(), "{percent}% {rx} {ry}: {wrong:?}");
+        }
+        // Real perspective: flattened or orthographic keeps the edges equal.
+        p.InsertScalar(h!("RX"), 0.)?;
+        p.InsertScalar(h!("RY"), 0.35)?;
+        shot.run(&host, 150)?;
+        let (left, right) = (
+            shot.height(centre[0] - 40. * s),
+            shot.height(centre[0] + 40. * s),
+        );
+        eprintln!("{percent}%: left edge {left} px, right edge {right} px");
+        assert!(left as f32 > right as f32 + 6. * s, "{left} {right}");
+        // Composes with a shift and a scale about the centre.
+        p.InsertVector3(h!("Shift"), Vector3::new(10. * s, 0., 0.))?;
+        let layer = host.layer(2)?;
+        layer.SetCenterPoint(Vector3::new(half[0], half[1], 0.))?;
+        layer.SetScale(Vector3::new(0.9, 0.9, 1.))?;
+        shot.run(&host, 150)?;
+        // The shift is inside the matrix, so the scale shrinks it too.
+        let wrong = shot.corners(
+            [centre[0] + 9. * s, centre[1]],
+            [45. * s; 2],
+            0.,
+            0.35,
+            0.9 * d,
+        );
+        assert!(wrong.is_empty(), "{percent}% shift and scale: {wrong:?}");
+        layer.SetScale(Vector3::new(1., 1., 1.))?;
+        p.InsertVector3(h!("Shift"), Vector3::default())?;
+        // A face turned away: drawn mirrored by default, gone when hidden.
+        p.InsertScalar(h!("RY"), std::f32::consts::PI)?;
+        shot.run(&host, 150)?;
+        let shown = shot.at(centre[0], centre[1])[3];
+        layer.SetBackfaceVisibility(CompositionBackfaceVisibility::Hidden)?;
+        shot.run(&host, 150)?;
+        let hidden = shot.at(centre[0], centre[1])[3];
+        eprintln!("{percent}%: back face alpha {shown} by default, {hidden} hidden");
+        assert!(shown > 250);
+    }
+    // Text at rest is pixel identical with the matrix on it.
+    {
+        let label = ui.label("Perspective", 15., 600, 120, false, u32::MAX)?;
+        let host = ui.host(
+            Kind::Bar,
+            &tree(vec![(20, 20, label.keyed(2))])?,
+            100,
+            false,
+        )?;
+        let mut shot = Shot::new(&host)?;
+        shot.run(&host, 150)?;
+        let before = shot.px.clone();
+        install(&host, 2)?;
+        shot.run(&host, 150)?;
+        assert!(before.iter().any(|&b| b > 128));
+        assert_eq!(before, shot.px, "the matrix at rest softened the text");
+    }
+    // Two layers: is it child order or depth that wins? Cyan is on top; the magenta
+    // square's right half leans toward the eye through cyan's plane.
+    {
+        let kids = vec![
+            (20, 50, square(2, 0xffff00ff)?),
+            (90, 50, square(3, 0xff00ffff)?),
+        ];
+        let host = ui.host(Kind::Bar, &tree(kids)?, 100, false)?;
+        let mut shot = Shot::new(&host)?;
+        let p = install(&host, 2)?;
+        p.InsertScalar(h!("RY"), -0.5)?;
+        shot.run(&host, 150)?;
+        let both = shot.at(105., 100.);
+        eprintln!("overlap BGRA {both:?}");
+        assert_eq!(both, [255, 255, 0, 255], "not child order");
+    }
+    // The compositor moves it without this thread, and its frame times.
+    {
+        let host = ui.host(
+            Kind::Bar,
+            &tree(vec![(50, 50, square(2, 0xffff00ff)?)])?,
+            100,
+            false,
+        )?;
+        let mut shot = Shot::new(&host)?;
+        let p = install(&host, 2)?;
+        shot.run(&host, 150)?;
+        let c = host.layer(2)?.Compositor()?;
+        let spin = c.CreateScalarKeyFrameAnimation()?;
+        spin.InsertKeyFrame(0., 0.)?;
+        spin.InsertKeyFrameWithEasingFunction(1., 1.2, &Curve::Linear.easing(&c)?)?;
+        spin.SetDuration(time(
+            800.,
+            Motion::resolve(crate::Preset::Smooth, "p", |_| None, true, false, false),
+        ))?;
+        p.StartAnimation(h!("RY"), &spin)?;
+        crate::Input::pump(&mut [])?;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        while shot.take()? {}
+        let start = std::time::Instant::now();
+        while !shot.take()? {
+            assert!(start.elapsed().as_millis() < 300, "no frame while asleep");
+        }
+        let moving = shot.width(100.);
+        shot.run(&host, 900)?;
+        let end = shot.width(100.);
+        eprintln!("untouched for 250 ms: {moving} px wide, at rest {end} px");
+        assert!(moving < 97 && moving > end + 3, "{moving} {end}");
+
+        let mut times = Vec::new();
+        let counts = crate::diagnostics::composition_counts()?;
+        p.StartAnimation(h!("RY"), &spin)?;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(800) {
+            crate::Input::pump(&mut [])?;
+            crate::Input::wait(&host, std::time::Duration::from_millis(1))?;
+            while let Some(t) = shot.observer.time()? {
+                times.push(t);
+            }
+        }
+        let now = crate::diagnostics::composition_counts()?;
+        let mut gaps: Vec<f64> = times
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as f64 / 1e4)
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        assert!(gaps.len() > 4, "{times:?}");
+        let average = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        eprintln!(
+            "frames {}: average {average:.2} ms, p99 {:.2}, worst {:.2}; grid {:?}; counts {counts:?} to {now:?}",
+            times.len(),
+            gaps[(gaps.len() - 1) * 99 / 100],
+            gaps[gaps.len() - 1],
+            crate::diagnostics::refresh_grid(),
+        );
+    }
+    Ok(())
+}
+
+/// A number that rolls again with no new text, and a line that changes while the last
+/// reveal still runs: a text layer keeps one sprite, plus the outgoing one of a new text.
+#[test]
+fn repeated_reveals_leave_one_sprite() -> Result<()> {
+    use crate::{Kind, Node, Paint};
+    let ui = crate::Ui::new_proof()?;
+    let tree = |text: &str| -> Result<Node> {
+        let label = ui.label(text, 13., 400, 80, false, u32::MAX)?.keyed(9);
+        Node::leaf(120, 40, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(0, 0, label)])
+    };
+    let mut host = ui.host(Kind::Bar, &tree("48")?, 100, false)?;
+    let m = moving();
+    let count = |host: &Host| host.layer(9)?.Children()?.Count();
+    host.animate_tree(tree("50")?, m)?;
+    host.reveal(9, true, m)?;
+    assert_eq!(count(&host)?, 2, "new and outgoing");
+    for _ in 0..3 {
+        host.animate_tree(tree("50")?, m)?;
+        host.reveal(9, true, m)?;
+        assert_eq!(count(&host)?, 1);
+    }
+    // A new line while the last reveal still runs: it sits on top of the one leaving.
+    for text in ["52", "54"] {
+        host.animate_tree(tree(text)?, m)?;
+        let current = host.layer(9)?.Children()?.First()?.Current()?;
+        host.reveal_after_layout(9, m)?;
+        assert_eq!(count(&host)?, 2);
+        let children = host.layer(9)?.Children()?.First()?;
+        children.MoveNext()?;
+        assert!(children.Current()? == current, "the new text is on top");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn moving() -> Motion {
+    Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    }
+}
+/// A solid square (key 2) on a transparent 260 x 200 root.
+#[cfg(test)]
+fn one_tile(side: u32, argb: u32) -> Result<crate::Node> {
+    use crate::{Node, Paint};
+    let tile = Node::leaf(
+        side,
+        side,
+        Paint::Rect {
+            argb,
+            radius: 0.,
+            border: None,
+        },
+    )?
+    .keyed(2);
+    Node::leaf(260, 200, Paint::Empty)?
+        .keyed(1)
+        .transparent()
+        .with_children(vec![(50, 50, tile)])
+}
+
+#[test]
+fn tilt_reaches_the_pixels_and_respects_reduce_motion() -> Result<()> {
+    use crate::{Kind, Node, Paint};
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(Kind::Bar, &one_tile(100, 0xffff00ff)?, 100, false)?;
+    let mut shot = Shot::new(&host)?;
+    let m = moving();
+    let still = [
+        Motion { fade: true, ..m },
+        Motion { live: false, ..m },
+        Motion { instant: true, ..m },
+    ];
+    let (centre, half) = ([100.; 2], [50.; 2]);
+    let square = |shot: &Shot| shot.corners(centre, half, 0., 0., 300.);
+    let leaning = |shot: &Shot| shot.corners(centre, half, 0.19, -0.14, 300.);
+    shot.run(&host, 150)?;
+    // A layer that never leaned is left alone.
+    for off in still {
+        host.tilt(2, 0.19, -0.14, off)?;
+    }
+    host.tilt(2, 0., 0., m)?;
+    let mut x = 0.;
+    assert_ne!(
+        host.layer(2)?
+            .Properties()?
+            .TryGetScalar(h!("RX"), &mut x)?,
+        windows::UI::Composition::CompositionGetValueStatus::Succeeded
+    );
+    for off in still {
+        host.tilt(2, 0.19, -0.14, m)?;
+        shot.run(&host, 500)?;
+        assert_eq!(leaning(&shot), Vec::<String>::new());
+        host.tilt(2, 0.19, -0.14, off)?;
+        shot.run(&host, 200)?;
+        assert_eq!(square(&shot), Vec::<String>::new(), "{off:?}");
+    }
+    // The same lean again after it was cleared, then an arrival on top of it.
+    host.tilt(2, 0.19, -0.14, m)?;
+    host.arrive(2, [20., 0.], m)?;
+    shot.run(&host, 900)?;
+    assert_eq!(leaning(&shot), Vec::<String>::new());
+    assert!(host.tilt(2, 0.6, 0., m).is_err());
+    assert!(host.tilt(2, 0., f32::NAN, m).is_err());
+    assert!(host.tilt(77, 0.1, 0., m).is_err());
+    let plate = Node::leaf(
+        100,
+        100,
+        Paint::Rect {
+            argb: 0x40ffffff,
+            radius: 10.,
+            border: None,
+        },
+    )?
+    .keyed(2)
+    .material(Default::default());
+    let mut host = ui.host(Kind::Popup, &plate, 100, false)?;
+    assert!(host.tilt(2, 0.1, 0., m).is_err(), "a glass plate leaned");
+    host.icon_depth(2, true, m)?;
+    Ok(())
+}
+
+/// A repaint or a leave and return must not strand a leaning layer.
+#[test]
+fn tilt_survives_a_repaint() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(Kind::Bar, &one_tile(100, 0xffff00ff)?, 100, false)?;
+    let mut shot = Shot::new(&host)?;
+    let m = moving();
+    use crate::Kind;
+    let square = |shot: &Shot| shot.corners([100.; 2], [50.; 2], 0., 0., 300.);
+    let leaning = |shot: &Shot| shot.corners([100.; 2], [50.; 2], 0., 0.3, 300.);
+    host.tilt(2, 0., 0.3, m)?;
+    shot.run(&host, 500)?;
+    assert_eq!(leaning(&shot), Vec::<String>::new());
+    host.set_tree(one_tile(100, 0xff0000ff)?)?;
+    shot.run(&host, 200)?;
+    assert_eq!(leaning(&shot), Vec::<String>::new());
+    host.tilt(2, 0., 0., m)?;
+    shot.run(&host, 500)?;
+    assert_eq!(square(&shot), Vec::<String>::new(), "stuck after a repaint");
+    // Leaves, comes back during its exit, then is told to lie flat.
+    host.tilt(2, 0., 0.3, m)?;
+    shot.run(&host, 500)?;
+    let empty = crate::Node::leaf(260, 200, crate::Paint::Empty)?
+        .keyed(1)
+        .transparent();
+    host.animate_tree(empty, m)?;
+    host.animate_tree(one_tile(100, 0xff0000ff)?, m)?;
+    host.tilt(2, 0., 0., m)?;
+    shot.run(&host, 700)?;
+    assert_eq!(square(&shot), Vec::<String>::new(), "stuck after a return");
+    Ok(())
+}
+
+#[test]
+fn icon_depth_leans_with_perspective() -> Result<()> {
+    use crate::Kind;
+    let ui = crate::Ui::new_proof()?;
+    // The real icon size at 200 %: the two sides must differ by 3 px or more.
+    let mut host = ui.host(Kind::Bar, &one_tile(64, 0xffff00ff)?, 200, false)?;
+    let mut shot = Shot::new(&host)?;
+    let m = moving();
+    shot.run(&host, 150)?;
+    let centre = (50. + 32.) * 2.;
+    let sides = |shot: &Shot| (shot.height(centre - 56.), shot.height(centre + 56.));
+    assert_eq!(sides(&shot), (128, 128));
+    host.icon_depth(2, true, m)?;
+    shot.run(&host, 500)?;
+    let (left, right) = sides(&shot);
+    assert!(right >= left + 3, "no nearer side: {left} {right}");
+    host.icon_depth(2, false, m)?;
+    shot.run(&host, 600)?;
+    assert_eq!(sides(&shot), (128, 128));
+    Ok(())
+}
+
+#[test]
+fn turn_swaps_faces_on_the_compositor() -> Result<()> {
+    use crate::{Kind, Node, Paint};
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255; 4];
+    let ui = crate::Ui::new_proof()?;
+    let face = |bgra: [u8; 4]| -> Result<Node> {
+        let pixels: Vec<u8> = bgra.repeat(100 * 100);
+        Ok(Node::leaf(
+            100,
+            100,
+            Paint::Image {
+                width: 100,
+                height: 100,
+                bgra: pixels.into(),
+            },
+        )?
+        .keyed(2))
+    };
+    // A white marker keeps frames captured while the card is edge on (or red).
+    let tree = |bgra| -> Result<Node> {
+        let marker = Node::leaf(
+            8,
+            8,
+            Paint::Rect {
+                argb: u32::MAX,
+                radius: 0.,
+                border: None,
+            },
+        )?
+        .keyed(9);
+        Node::leaf(260, 200, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(50, 50, face(bgra)?), (0, 0, marker)])
+    };
+    let mut host = ui.host(Kind::Bar, &tree(RED)?, 100, false)?;
+    let mut shot = Shot::new(&host)?;
+    let m = moving();
+    shot.run(&host, 150)?;
+    // Width of the middle row and the colour at its centre, frame by frame.
+    let watch = |shot: &mut Shot, host: &crate::Host, ms| -> Result<Vec<(usize, [u8; 4])>> {
+        let mut seen = vec![];
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(ms) {
+            crate::Input::pump(&mut [])?;
+            crate::Input::wait(host, std::time::Duration::from_millis(3))?;
+            if shot.take()? {
+                seen.push((shot.width(100.), shot.at(100., 100.)));
+            }
+        }
+        Ok(seen)
+    };
+    let narrow = |seen: &[(usize, [u8; 4])], old, new| {
+        let first_new = seen.iter().position(|s| s.1 == new && s.0 > 0);
+        assert!(seen.iter().any(|s| s.0 < 80 && s.1 == old), "old: {seen:?}");
+        assert!(seen.iter().any(|s| s.0 < 80 && s.1 == new), "new: {seen:?}");
+        let at = first_new.unwrap_or(seen.len());
+        assert!(seen[at..].iter().all(|s| s.1 != old), "went back: {seen:?}");
+        assert_eq!(seen.last(), Some(&(100, new)));
+    };
+    // Twice: the second turn must move too. Once about each axis.
+    host.turn(2, Axis::Y, true, m, |h| h.replace(2, face(BLUE)?))?;
+    let seen = watch(&mut shot, &host, 700)?;
+    narrow(&seen, RED, BLUE);
+    host.turn(2, Axis::Y, false, m, |h| h.replace(2, face(RED)?))?;
+    let seen = watch(&mut shot, &host, 700)?;
+    narrow(&seen, BLUE, RED);
+    host.turn(2, Axis::X, true, m, |h| h.set_tree(tree(BLUE)?).map(drop))?;
+    let mut tall = vec![];
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(700) {
+        crate::Input::pump(&mut [])?;
+        crate::Input::wait(&host, std::time::Duration::from_millis(3))?;
+        if shot.take()? {
+            tall.push(shot.height(100.));
+        }
+    }
+    assert!(tall.iter().any(|&h| h < 80), "no X turn: {tall:?}");
+    assert_eq!(tall.last(), Some(&100));
+    // The same face again is not turned.
+    host.turn(2, Axis::Y, true, m, |h| h.set_tree(tree(BLUE)?).map(drop))?;
+    let seen = watch(&mut shot, &host, 500)?;
+    assert!(
+        seen.iter().all(|s| s.0 == 100),
+        "turned for nothing: {seen:?}"
+    );
+    // A second swap while turning: it keeps turning and never shows a blank face.
+    host.turn(2, Axis::Y, true, m, |h| h.replace(2, face(RED)?))?;
+    let mut seen = watch(&mut shot, &host, 80)?;
+    host.turn(2, Axis::Y, true, m, |h| h.replace(2, face(WHITE)?))?;
+    seen.extend(watch(&mut shot, &host, 700)?);
+    assert!(
+        seen.iter().all(|s| s.0 < 20 || s.1[3] == 255),
+        "blank: {seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&(100, WHITE)));
+    // Reduce motion, battery and instant: the content changes, nothing moves.
+    let still = [
+        (Motion { fade: true, ..m }, RED),
+        (Motion { live: false, ..m }, BLUE),
+        (Motion { instant: true, ..m }, RED),
+    ];
+    for (off, colour) in still {
+        host.turn(2, Axis::Y, true, off, |h| h.replace(2, face(colour)?))?;
+        let seen = watch(&mut shot, &host, 300)?;
+        assert!(
+            seen.iter().all(|s| *s == (100, colour)),
+            "{off:?}: {seen:?}"
+        );
+        assert!(!seen.is_empty());
+    }
     Ok(())
 }

@@ -3,6 +3,7 @@ mod desktops;
 pub mod force;
 mod glide;
 mod layout;
+mod looks;
 mod screens;
 use crate::Result;
 use glass_sys::{
@@ -17,6 +18,7 @@ use glass_ui::{
     Appear, Curve, Event, Host, Input, Kind, MenuFocus, Motion, Preset, Ui, diagnostics,
 };
 use layout::{Frame, ROOT, key};
+pub(crate) use looks::prepare;
 use std::{
     collections::HashMap,
     path::Path,
@@ -33,6 +35,8 @@ struct Model {
     size: [u32; 2],
     motion: Motion,
     fixture: bool,
+    /// The windows are known: before the first list nothing says there are none.
+    loaded: bool,
     ids: HashMap<(isize, u32), usize>,
     serial: usize,
     origin: [i32; 2],
@@ -51,6 +55,7 @@ impl Model {
             size,
             motion,
             fixture,
+            loaded: false,
             ids: HashMap::new(),
             serial: 0,
             origin: [0, 0],
@@ -69,6 +74,7 @@ impl Model {
     fn update(&mut self, items: Vec<Source>) {
         let previous = self.selected.map(|i| self.id(i));
         self.sources = items;
+        self.loaded = true;
         self.ids
             .retain(|k, _| self.sources.iter().any(|s| *k == (s.app.id, s.app.pid)));
         for s in &self.sources {
@@ -92,6 +98,16 @@ impl Model {
     fn id(&self, index: usize) -> usize {
         let app = &self.sources[index].app;
         key(self.ids[&(app.id, app.pid)])
+    }
+    /// Escape empties a typed filter first (V1); true when there was one.
+    fn clear_filter(&mut self) -> bool {
+        if self.query.is_empty() {
+            return false;
+        }
+        self.query.clear();
+        self.page = 0;
+        self.selected = None;
+        true
     }
     fn index(&self, id: usize) -> Option<usize> {
         (0..self.sources.len()).find(|&i| self.id(i) == id || self.id(i) + 1 == id)
@@ -139,13 +155,7 @@ fn fixtures(count: usize) -> Vec<Source> {
 }
 fn motion() -> Result<Motion> {
     let settings = glass_sys::settings_text();
-    let get = |key: &str| {
-        settings
-            .lines()
-            .filter_map(|v| v.split_once('='))
-            .find(|p| p.0 == key)
-            .map(|p| p.1)
-    };
+    let get = |key: &str| glass_sys::quick::value(&settings, key);
     // Re-read on every open: settings, reduce motion, power and the game gate.
     Ok(Motion::current(Preset::Default, "mission", get))
 }
@@ -165,12 +175,21 @@ struct Pane<'a> {
     /// The tile whose hover parts are lit.
     lit: Option<usize>,
 }
+/// The close: the last part of the pictures' flight home, so no window is seen twice.
+const LEAVE: Appear = Appear {
+    ms: 100.,
+    delay: 180.,
+    offset: [0.; 2],
+    scale: 1.,
+    curve: Curve::Exit,
+};
+const DIM: f32 = 200.;
 impl<'a> Pane<'a> {
     fn new(ui: &'a Ui, model: Model) -> Result<Self> {
         Self::build(ui, model, true)
     }
-    /// `hidden`: keep it out of screen captures (production). The frame proof needs it
-    /// seen, as a click-through preview that never takes focus.
+    /// `hidden`: production, built unseen. The frame proof needs it seen, as a click-through
+    /// preview that never takes focus.
     fn build(ui: &'a Ui, model: Model, hidden: bool) -> Result<Self> {
         let frame = layout::frame(ui, &model, None)?;
         let mut host = ui.host(
@@ -189,9 +208,6 @@ impl<'a> Pane<'a> {
         )?;
         host.place(model.origin, 0., 0)?;
         host.sync_dpi()?;
-        if hidden {
-            host.exclude_capture()?;
-        }
         let mut pane = Self {
             glides: Default::default(),
             focus: None,
@@ -268,6 +284,12 @@ impl<'a> Pane<'a> {
 
         Ok(())
     }
+    /// The frame as it stands, with nothing moving: before a show and after a close.
+    fn settle(&mut self, ui: &Ui) -> Result<()> {
+        self.frame = layout::frame(ui, &self.model, None)?;
+        self.host.set_tree(self.frame.tree.clone())?;
+        self.light(&|_| true)
+    }
     fn show(&mut self, ui: &Ui) -> Result<()> {
         self.action = None;
         self.closing = None;
@@ -284,12 +306,13 @@ impl<'a> Pane<'a> {
                 .target(&self.host, &self.frame, &self.model, true)?;
         }
         self.glides.tick(self.model.motion);
-        // Full screen: fade in over 350 ms on `enter`; a reopen turns around mid-fade.
+        // Full screen: the pictures fly for 350 ms on `enter`; the dim is ahead of them, so no
+        // window is seen twice. A reopen turns around mid-fade.
         if !self.open {
             self.host.seed(ROOT, 1., 0.)?;
         }
         let m = self.model.motion;
-        self.host.ease(ROOT, "Opacity", 1., 350., Curve::Enter, m)?;
+        self.host.ease(ROOT, "Opacity", 1., DIM, Curve::Enter, m)?;
         if !self.open {
             if self.model.origin == [0, 0] {
                 self.before = if self.model.fixture {
@@ -308,11 +331,7 @@ impl<'a> Pane<'a> {
     fn close(&mut self) -> Result<()> {
         let m = self.model.motion;
         self.glides.home(m);
-        // Full screen: 280 ms `exit`, the same length as the thumbnails flying home.
-        self.closing = Some(
-            self.host
-                .batched(|h| h.ease(ROOT, "Opacity", 0., 280., Curve::Exit, m))?,
-        );
+        self.closing = Some(self.host.batched(|h| h.transition(ROOT, LEAVE, true, m))?);
         Ok(())
     }
     fn hide(&mut self, ui: &Ui) -> Result<()> {
@@ -329,6 +348,7 @@ impl<'a> Pane<'a> {
         self.glides = Default::default();
         if !self.model.fixture {
             self.model.update(vec![]);
+            self.model.loaded = false;
             self.model.ribbon.sync(None);
         }
         self.model.selected = None;
@@ -337,9 +357,7 @@ impl<'a> Pane<'a> {
         self.open = false;
         self.closing = None;
         self.model.close_hint = None;
-        self.frame = layout::frame(ui, &self.model, None)?;
-        self.host.set_tree(self.frame.tree.clone())?;
-        self.light(&|_| true)
+        self.settle(ui)
     }
     fn key_event(&mut self, key: u16) -> Option<Event> {
         match key {
@@ -360,6 +378,20 @@ impl<'a> Pane<'a> {
         if self.closing.is_some() {
             return Ok(());
         }
+        if event == Event::Close
+            && matches!(self.input.command(), Some((27, ..)))
+            && self.model.clear_filter()
+        {
+            return self.render(ui, false);
+        }
+        // A middle click closes the window, like its X.
+        let event = match event {
+            Event::Middle(id) => match self.model.index(id) {
+                Some(i) => Event::Activate(self.model.id(i) + 1),
+                None => return Ok(()),
+            },
+            e => e,
+        };
         let model = &mut self.model;
         match event {
             Event::Close | Event::Activate(ROOT) => return self.close(),
@@ -642,6 +674,63 @@ mod tests {
         let tiles: Vec<_> = (0..4).map(|i| model.id(i)).collect();
         let gaps = glass_ui::diagnostics::press_gaps(&ui, &frame.tree, &frame.keys, &tiles)?;
         assert_eq!(gaps, [layout::ROOT], "targets with no press");
+        Ok(())
+    }
+    /// The strongest fill as large as the screen.
+    fn cover(frame: &Frame, [w, h]: [u32; 2]) -> u32 {
+        let nodes = frame.tree.children().iter();
+        nodes
+            .filter(|n| n.size() == (w, h))
+            .filter_map(|n| match n.paint() {
+                glass_ui::Paint::Rect { argb, .. } => Some(argb >> 24),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    #[test]
+    fn nothing_is_claimed_before_the_first_list() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let m = synthetic(1).motion;
+        let mut model = Model::new([1280, 720], false, m);
+        let frame = layout::frame(&ui, &model, None)?;
+        assert!(frame.tree.rect_of(10).is_none(), "the list is still read");
+        assert!(cover(&frame, model.size) < 0xa0, "the windows still show");
+        model.update(vec![]);
+        let frame = layout::frame(&ui, &model, None)?;
+        assert!(
+            frame.tree.rect_of(10).is_some(),
+            "now it is known: no windows"
+        );
+        // With their tiles up, the real windows are covered: none shows twice.
+        model.update(fixtures(4));
+        let frame = layout::frame(&ui, &model, None)?;
+        assert!(cover(&frame, model.size) >= 0xe6);
+        // Closing, the real windows stay covered until their pictures are nearly home, and both
+        // end together ("Full screen": 280 ms `exit`).
+        assert_eq!(LEAVE.delay + LEAVE.ms, 280.);
+        for ms in 0..=280 {
+            let t = ms as f32;
+            let flown = Curve::Exit.at(t / 280.);
+            let shown = LEAVE.curve.at(((t - LEAVE.delay) / LEAVE.ms).clamp(0., 1.));
+            assert!(flown > 0.5 || shown < 0.15, "{ms} ms: {shown} seen twice");
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_tile_takes_its_icon_when_it_arrives() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut model = synthetic(2);
+        layout::frame(&ui, &model, None)?;
+        let letters: Vec<_> = model.tiles.borrow().keys().cloned().collect();
+        model.sources[0].icon = Some(glass_sys::pilot_data::Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4].into(),
+        });
+        layout::frame(&ui, &model, None)?;
+        let tiles = model.tiles.borrow();
+        assert_eq!(letters.iter().filter(|k| tiles.contains_key(*k)).count(), 1);
         Ok(())
     }
     #[test]

@@ -1,9 +1,11 @@
 //! `GlassV2.exe --desktop-preview`: hidden pictures and short on-screen previews for Part D.
 //! Preview runs never act: every command is only named on stdout.
 use crate::{
-    Act, Frame, Look, MARGIN, Result, about::Specs, corners, fx, menu, pictures, sheets, stacks,
+    Act, Frame, Look, MARGIN, Result, about::Specs, corners, fx, laptop::Laptop, menu, pictures,
+    sheets, stacks,
 };
 use glass_ui::{Event, Host, Input, Kind, Motion, Preset, Ui};
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
 
@@ -84,39 +86,198 @@ fn report(
     }
     false
 }
+/// Menus, sheets and stacks are live glass; called before a thread's first window.
+fn live_glass() {
+    glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
+}
 /// One glass popup: springs open from `at` (or centred), hover, activate, Esc/click-away.
 fn popup(
     ui: &Ui,
-    render: &dyn Fn(Option<usize>) -> Result<Frame>,
+    look: Look,
+    render: &dyn Fn(Look, Option<usize>) -> Result<Frame>,
     at: Option<[i32; 2]>,
     m: Motion,
     end: Instant,
 ) -> Result<Option<Act>> {
-    sheet(ui, render, at, m, end, true)
+    sheet(ui, look, render, at, m, end, true, None, &|_| {})
+}
+/// The File tools menu of one stack file, where its own menu stood; a heading opens one more.
+fn file_tools(
+    ui: &Ui,
+    look: Look,
+    path: std::path::PathBuf,
+    at: [i32; 2],
+    m: Motion,
+    end: impl Fn() -> Instant,
+) -> Result<()> {
+    use glass_sys::file_tools::{self, Pick};
+    let files = vec![path];
+    let offered = file_tools::actions(&files);
+    let mut open = None;
+    loop {
+        let rows = file_tools::menu(&offered, open);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let items = menu::tools(&rows);
+        let draw = |look, h| menu::render(ui, look, &items, menu::DESKTOP_WIDTH, h);
+        let Some(Act::Tool(i)) = popup(ui, look, &draw, Some(at), m, end())? else {
+            return Ok(());
+        };
+        match rows.get(i) {
+            Some(Pick::Group(name)) => open = Some(*name),
+            Some(Pick::Tool(tool)) => {
+                file_tools::choose(*tool, files);
+                return Ok(());
+            }
+            None => return Ok(()),
+        }
+    }
+}
+/// About This Laptop, with the 3D model when this is the laptop it is drawn after.
+fn about_sheet(
+    ui: &Ui,
+    look: Look,
+    spec: &dyn Fn() -> Specs,
+    turn: Motion,
+    m: Motion,
+    end: Instant,
+) -> Result<Option<Act>> {
+    let laptop = spec().g14.then(|| {
+        let mut l = Laptop::new(1., sheets::accent(), turn.instant || turn.fade);
+        l.watch();
+        RefCell::new(l)
+    });
+    let render = |look, hover| {
+        let l = laptop.as_ref().map(RefCell::borrow);
+        sheets::about(ui, look, &spec(), hover, l.as_deref())
+    };
+    sheet(
+        ui,
+        look,
+        &render,
+        None,
+        m,
+        end,
+        true,
+        laptop.as_ref(),
+        &|_| {},
+    )
+}
+/// One frame of the laptop: only its own picture is drawn again. False when nothing moved.
+fn turn(host: &mut Host, l: &mut Laptop, dt: f32) -> Result<bool> {
+    l.look();
+    let turned = l.step(dt);
+    if turned {
+        host.replace(sheets::LAPTOP, sheets::picture(l, None)?)?;
+    }
+    Ok(turned)
+}
+#[test]
+fn the_lid_opens_in_frames_and_a_card_lights_its_part() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let (look, specs) = (Look::new(|_| None, 0x101014), Specs::fixture());
+    let mut l = Laptop::new(1., sheets::accent(), false);
+    let render = |l: &Laptop, hover| sheets::about(&ui, look, &specs, hover, Some(l));
+    let mut host = ui.host(Kind::Popup, &render(&l, None)?.tree, 100, false)?;
+    l.rescale(host.scale());
+    let m = Motion::resolve(Preset::Snappy, "menus", |_| None, true, false, false);
+    let place = render(&l, None)?.tree.rect_of(sheets::LAPTOP);
+    let [x, y, w, h] = place.ok_or("picture")?.map(|v| v as usize);
+    let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+    let mut seen: Vec<Vec<u8>> = vec![];
+    let mut watch = |seen: &mut Vec<Vec<u8>>| -> Result<()> {
+        Input::pump(&mut [])?;
+        glass_ui::flush_frame()?;
+        o.inspect_fixture(None, |wide, _, px| {
+            let row = |r: usize| &px[(r * wide as usize + x) * 4..][..w * 4];
+            let now = (y..y + h).flat_map(row).copied().collect::<Vec<_>>();
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        })?;
+        Ok(())
+    };
+    while turn(&mut host, &mut l, 1. / 60.)? {
+        watch(&mut seen)?;
+    }
+    assert!(seen.len() > 15, "{} pictures", seen.len());
+    // The last picture may still be on its way, then nothing more is drawn.
+    for _ in 0..30 {
+        watch(&mut seen)?;
+    }
+    let open = seen.len();
+    for _ in 0..30 {
+        assert!(!turn(&mut host, &mut l, 1. / 60.)?);
+        watch(&mut seen)?;
+    }
+    assert_eq!(seen.len(), open, "still at rest");
+    host.animate_tree(render(&l, Some(120))?.tree, m)?;
+    for _ in 0..40 {
+        watch(&mut seen)?;
+    }
+    assert!(seen.len() > open + 2, "the light fades in");
+    Ok(())
+}
+/// The laptop's own switch in Settings > Animations.
+fn about_motion(s: &glass_core::Settings) -> Result<Motion> {
+    Ok(Motion::resolve(
+        Preset::Smooth,
+        "about3d",
+        |k| s.get(k),
+        glass_ui::windows_motion()?,
+        glass_sys::status::power().is_ok_and(|p| p.ac == Some(false)),
+        false,
+    ))
 }
 /// Opened by nobody's click (`asked` false: What's New after an update) it is a no-activate
 /// window that never takes the keyboard from the app or game in front; clicks on it still
 /// work, and it closes when the front app changes (its click-away).
+/// `picked` hears the choice at once, before the closing animation.
+#[allow(clippy::too_many_arguments)]
 fn sheet(
     ui: &Ui,
-    render: &dyn Fn(Option<usize>) -> Result<Frame>,
+    look: Look,
+    render: &dyn Fn(Look, Option<usize>) -> Result<Frame>,
     at: Option<[i32; 2]>,
     m: Motion,
     end: Instant,
     asked: bool,
+    laptop: Option<&RefCell<Laptop>>,
+    picked: &dyn Fn(Act),
 ) -> Result<Option<Act>> {
-    let mut frame = render(None)?;
+    let mut frame = render(look, None)?;
     let kind = if asked { Kind::Popup } else { Kind::Bar };
-    let mut host = ui.host(kind, &frame.tree, 0, false)?;
-    host.animate_close();
+    // A sheet shows its glass at once and is filled on it; a menu is small enough to come whole.
+    let bare = |look: Look, [w, h]: [u32; 2]| look.sheet(w, h, sheets::RADIUS, vec![]);
+    let (w, h) = frame.tree.size();
+    let inner = [w - 2 * MARGIN, h - 2 * MARGIN];
+    let mut host = if at.is_some() {
+        sheet_host(ui, kind, &frame.tree)?
+    } else {
+        sheet_host(ui, kind, &bare(look, inner)?)?
+    };
     let scale = host.scale();
     let plate = plate_px(&frame, scale);
     drop(take_panel_tree(&mut frame)?);
     let a = area();
     let cursor = at.unwrap_or([(a[0] + a[2] - plate[0]) / 2, (a[1] + a[3] - plate[1]) / 2]);
-    let (origin, pivot) = menu::place(cursor, plate, (MARGIN as f32 * scale).round() as i32, a);
+    let margin = (MARGIN as f32 * scale).round() as i32;
+    let (origin, pivot) = menu::place(cursor, plate, margin, a);
     let pivot = if at.is_some() { pivot } else { [0.5, 0.5] };
     host.place(origin, 0., 0)?;
+    if at.is_none() {
+        front_settled()?;
+    }
+    // Dark or light from what is behind it, before the first frame; it stays while open.
+    let at_px = [origin[0] + margin, origin[1] + margin, plate[0], plate[1]];
+    let look = look.on(glass_ui::tone_at(at_px, scale));
+    if at.is_some() {
+        frame = render(look, None)?;
+        host.set_tree(take_panel_tree(&mut frame)?)?;
+    } else {
+        host.set_tree(bare(look, inner)?)?;
+    }
     fx::prepare(&host, if at.is_some() { fx::MENU } else { fx::SHEET })?;
     let focus = if asked {
         Some(host.show_menu()?)
@@ -127,10 +288,29 @@ fn sheet(
     // SAFETY: a plain read of the front window.
     let front = || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     let first = front();
+    // The Dock, widgets and stacks never take the front, so a press on them is no focus loss.
+    let outside = asked.then(|| {
+        let w = glass_sys::click_away::Watcher::new(|| {});
+        w.watch(Some(host.hwnd().0 as isize));
+        w
+    });
     let mut t = fx::open(&host, pivot, m)?;
-    let keys = menu::nav_order(&frame);
+    // Inside the shell (About, its menus) the shell's end closes the sheet, with its exit.
+    let shell = glass_sys::preview::Watch::new().ok().flatten();
     let mut input = Input::default();
+    if at.is_none() {
+        // One turn of the queue hands the empty glass to the compositor.
+        Input::pump(&mut [])?;
+        if let Some(l) = laptop {
+            l.borrow_mut().rescale(scale);
+        }
+        frame = render(look, None)?;
+        host.animate_tree(take_panel_tree(&mut frame)?, m)?;
+    }
+    let mut keys = menu::nav_order(&frame);
     let mut hover = None;
+    let mut rested = laptop.is_none_or(|l| l.borrow().at_rest());
+    let mut glass = glass_sys::tint::generation();
     // Restart, Shut Down and Log Out fill a ring for 0.6 s, held with the mouse or with
     // Enter/Space; letting go, sliding off, moving focus or Esc cancels.
     let mut hold = menu::Hold::default();
@@ -138,18 +318,33 @@ fn sheet(
     let mut keyboard = false;
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
+    let mut last = start;
     let result = loop {
         let away = match &focus {
             Some(f) => f.lost(),
             None => front() != first || !host.visible(),
         };
-        if Instant::now() > end || away {
+        let outside = outside
+            .as_ref()
+            .is_some_and(glass_sys::click_away::Watcher::pressed);
+        let stopped = shell.as_ref().is_some_and(|s| s.stopped());
+        if stopped || menu_gone(Instant::now() > end, away, outside) {
             break None;
         }
-        Input::wait(
-            &host,
-            Duration::from_millis(if ring.is_some() { 16 } else { 100 }),
-        )?;
+        let turning = laptop.is_some_and(|l| l.borrow().moving());
+        let wait = match (turning, ring.is_some()) {
+            // `flush_frame` below paces it.
+            (true, _) => 0,
+            (_, true) => 16,
+            _ => 100,
+        };
+        Input::wait(&host, Duration::from_millis(wait))?;
+        // The slider moved in Settings or Control Center: the inner cards and colours follow.
+        if glass != glass_sys::tint::generation() {
+            glass = glass_sys::tint::generation();
+            frame = render(look, hover)?;
+            host.animate_tree(take_panel_tree(&mut frame)?, m)?;
+        }
         if keyboard && !key_down(VK_RETURN) && !key_down(VK_SPACE) {
             hold.release();
             (ring, keyboard) = (None, false);
@@ -182,7 +377,17 @@ fn sheet(
                     }
                     Some(id)
                 }
+                Event::Drag(id, dx, dy) if laptop.is_some() && sheets::on_laptop(id) => {
+                    if let Some(l) = laptop {
+                        let [dx, dy] = [dx, dy].map(|v| v as f32 / host.scale());
+                        l.borrow_mut().drag(dx, dy);
+                    }
+                    hover
+                }
                 Event::Cancel | Event::Release(_) | Event::Drag(..) => {
+                    if let Some(l) = laptop {
+                        l.borrow_mut().release();
+                    }
                     hold.release();
                     (ring, keyboard) = (None, false);
                     hover
@@ -198,6 +403,13 @@ fn sheet(
                     keyboard = true;
                     Some(id)
                 }
+                // A click, not a drag: it turns back to how it stood.
+                Event::Activate(id) if frame.act(id) == Some(Act::Turn) => {
+                    if let Some(l) = laptop {
+                        l.borrow_mut().home();
+                    }
+                    Some(id)
+                }
                 Event::Activate(id) => {
                     picked = Some(frame.act(id));
                     break;
@@ -210,7 +422,7 @@ fn sheet(
             };
             if next != hover {
                 hover = next;
-                frame = render(hover)?;
+                frame = render(look, hover)?;
                 host.animate_tree(take_panel_tree(&mut frame)?, m)?;
                 if hover.and_then(|h| frame.act(h)) == Some(Act::Lock) {
                     fx::shackle(&host, m)?
@@ -224,14 +436,89 @@ fn sheet(
             }
             break p;
         }
+        if let Some(l) = laptop {
+            // The first frame of a move has nothing before it to measure.
+            let dt = if turning {
+                last.elapsed().as_secs_f32().min(1. / 30.)
+            } else {
+                1. / 120.
+            };
+            last = Instant::now();
+            let turned = turn(&mut host, &mut l.borrow_mut(), dt)?;
+            let rest = l.borrow().at_rest();
+            // Its parts can be pointed at only while it stands still.
+            if rest != rested {
+                rested = rest;
+                frame = render(look, hover)?;
+                keys = menu::nav_order(&frame);
+                host.animate_tree(take_panel_tree(&mut frame)?, m)?;
+            }
+            if turned {
+                glass_ui::flush_frame()?;
+            }
+        }
     };
+    if let Some(a) = result {
+        picked(a);
+    }
     let done = host.batched(|h| fx::close(h, &mut t, m))?;
     settle(&mut host, &mut input, &done)?;
     drop(focus);
     Ok(result)
 }
+/// Before a window that opens on its own glass looks behind itself: the menu it was asked from has
+/// gone and given the front back, and what is behind rests. A look before that was thrown away at
+/// once: a haze or a white plate stood there until the next look. And a menu that gave the front
+/// back after the window had taken it closed the window (the front went elsewhere).
+pub fn front_settled() -> Result<()> {
+    use glass_sys::desktop::{Front, front, shuffled_within};
+    let end = Instant::now() + Duration::from_millis(500);
+    // (300 ms: what the glass itself calls at rest, glass-ui liquid/sample.rs)
+    while unsettled(front(false) == Front::Ours, shuffled_within(300)) && Instant::now() < end {
+        Input::pump(&mut [])?;
+        glass_ui::flush_frame()?;
+    }
+    Ok(())
+}
+fn unsettled(menu_in_front: bool, flying: bool) -> bool {
+    menu_in_front || flying
+}
+/// The hidden sheet window (About, What's New); its close waits for the exit animation.
+fn sheet_host<'a>(ui: &'a Ui, kind: Kind, tree: &glass_ui::Node) -> Result<Host<'a>> {
+    let host = ui.host(kind, tree, 0, false)?;
+    host.animate_close();
+    Ok(host)
+}
+/// The empty glass a sheet opens with is the finished sheet's own: filling it moves nothing.
+#[test]
+fn a_sheet_is_filled_on_the_glass_it_opened_with() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let look = Look::new(|_| None, 0x101014);
+    let full = sheets::about(&ui, look, &Specs::fixture(), None, None)?.tree;
+    let (w, h) = full.size();
+    let bare = look.sheet(w - 2 * MARGIN, h - 2 * MARGIN, sheets::RADIUS, vec![])?;
+    assert_eq!(bare.size(), full.size());
+    // The plate and its shadow keep their layers, so they do not come twice.
+    for id in [3, 4] {
+        assert!(bare.rect_of(id).is_some());
+        assert_eq!(bare.rect_of(id), full.rect_of(id));
+    }
+    Ok(())
+}
+#[test]
+fn about_sheet_close_waits_for_the_animation() -> Result<()> {
+    let ui = Ui::new()?;
+    let tree = glass_ui::Node::leaf(240, 120, glass_ui::Paint::Empty)?;
+    for kind in [Kind::Popup, Kind::Bar] {
+        let mut host = sheet_host(&ui, kind, &tree)?;
+        host.request_close();
+        let event = Input::default().poll(&mut host, &[])?;
+        assert_eq!(event, Some(Event::Close));
+    }
+    Ok(())
+}
 /// Pump the queue until the compositor reports the batch done (a blocking sleep froze the window and input).
-fn settle(host: &mut Host, input: &mut Input, done: &glass_ui::Done) -> Result<()> {
+pub(crate) fn settle(host: &mut Host, input: &mut Input, done: &glass_ui::Done) -> Result<()> {
     while !done.finished() {
         while input.poll(host, &[])?.is_some() {}
         Input::wait(host, done.left())?;
@@ -273,7 +560,8 @@ fn stacks_preview(
     ui: &Ui,
     look: Look,
     m: Motion,
-    keep: &mut dyn FnMut() -> bool,
+    // None: close. Else whether shortcuts make a pile; Some(v) writes that setting first.
+    owner: &mut dyn FnMut(Option<bool>) -> Option<bool>,
     live: bool,
 ) -> Result<()> {
     use crate::files;
@@ -289,8 +577,25 @@ fn stacks_preview(
     let mut hover = None;
     let mut note: Option<Instant> = None;
     let mut pending: Option<(std::path::PathBuf, usize, std::sync::mpsc::Receiver<_>)> = None;
-    let draw = |files: &[stacks::File], kind: Option<&str>, hover, note: bool| {
-        let piles = stacks::group(files, false);
+    let Some(mut shortcuts) = owner(None) else {
+        return Ok(());
+    };
+    // Watched only while a fan is open. No window has this handle, so every press is reported;
+    // where it landed is judged here (the stacks window also covers bare desktop).
+    let away = glass_sys::click_away::Watcher::new(glass_sys::preview::wake());
+    // On the desktop itself: its look and its rim come from the wallpaper there, never from a
+    // picture of the screen.
+    let origin = [a[2] - (stacks::WIDTH as f32 * scale).round() as i32, a[1]];
+    let ground = move || {
+        // (the wallpaper under the first column of piles, not under the room for an open one)
+        let [x, h] =
+            [stacks::pile_at(0, height)[0], height].map(|v| (v as f32 * scale).round() as i32);
+        let left = origin[0] + x;
+        look.on(glass_ui::wall_tone([left, origin[1], a[2] - left, h]))
+    };
+    let mut look = ground();
+    let draw = |look, files: &[stacks::File], shortcuts, kind: Option<&str>, hover, note: bool| {
+        let piles = stacks::group(files, shortcuts);
         let open = kind.and_then(|k| piles.iter().position(|p| p.0 == k));
         let f = stacks::render_note(
             ui,
@@ -304,15 +609,15 @@ fn stacks_preview(
         );
         f.map(|f| (f, open))
     };
-    let (mut frame, _) = draw(&files, kind, hover, false)?;
+    let (mut frame, _) = draw(look, &files, shortcuts, kind, hover, false)?;
     let mut host = ui.host(Kind::Bar, &frame.tree, 0, false)?;
     drop(take_panel_tree(&mut frame)?);
-    let origin = [a[2] - (stacks::WIDTH as f32 * scale).round() as i32, a[1]];
-    let install = |host: &mut Host, f: &Frame| -> Result<()> {
+    let install = |host: &mut Host, f: &Frame| -> Result<bool> {
         host.regions(&f.hits.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>())?;
-        Ok(host.desktop(origin, false)?)
+        host.desktop(origin, false)?;
+        Ok(host.backing(true)?)
     };
-    install(&mut host, &frame)?;
+    let mut rimmed = install(&mut host, &frame)?;
     let open_file = |path: Option<std::path::PathBuf>, reveal: bool| match path {
         Some(p) => drop(files::worker(move || {
             if reveal {
@@ -327,9 +632,22 @@ fn stacks_preview(
     let mut input = Input::default();
     let mut fan: Option<stacks::Fan> = None;
     let mut dirty = false;
-    while keep() {
+    let mut epoch = glass_ui::preferences_epoch();
+    let mut glass = glass_sys::tint::generation();
+    while let Some(now_on) = owner(None) {
+        if now_on != shortcuts {
+            (shortcuts, dirty) = (now_on, true);
+        }
         let busy = fan.as_ref().is_some_and(stacks::Fan::closing) || pending.is_some();
-        Input::wait(&host, Duration::from_millis(if busy { 20 } else { 100 }))?;
+        away.watch(fan.as_ref().filter(|f| !f.closing()).map(|_| -1));
+        let left = note.map(|t| Duration::from_secs(4).saturating_sub(t.elapsed()));
+        Input::wait(&host, stacks_wait(busy, left))?;
+        if away.pressed()
+            && off_the_fan(corners::cursor(), origin, host.scale(), &frame.hits)
+            && let Some(f) = &mut fan
+        {
+            f.close(&host, m)?;
+        }
         if let Some(rx) = &updates {
             while let Ok(f) = rx.try_recv() {
                 (files, dirty) = (f, true);
@@ -355,12 +673,29 @@ fn stacks_preview(
             }
             dirty = true;
         }
+        // A theme or appearance switch: the piles take their colours again.
+        if epoch != glass_ui::preferences_epoch() {
+            (epoch, dirty) = (glass_ui::preferences_epoch(), true);
+            look = ground();
+        }
+        // The wallpaper was still being read: its worker's wake asks again.
+        if !rimmed {
+            rimmed = host.backing(true)?;
+            if rimmed {
+                let now = ground();
+                dirty |= now.tone != look.tone;
+                look = now;
+            }
+        }
+        if glass != glass_sys::tint::generation() {
+            (glass, dirty) = (glass_sys::tint::generation(), true);
+        }
         if dirty {
             dirty = false;
-            let (f, open) = draw(&files, kind, hover, note.is_some())?;
+            let (f, open) = draw(look, &files, shortcuts, kind, hover, note.is_some())?;
             frame = f;
             host.animate_tree(take_panel_tree(&mut frame)?, m)?;
-            install(&mut host, &frame)?;
+            rimmed = install(&mut host, &frame)?;
             if open.is_none() {
                 kind = None;
             }
@@ -373,7 +708,7 @@ fn stacks_preview(
                 Event::Hover(h) => hover = h,
                 Event::Activate(id) => match frame.act(id) {
                     Some(Act::Pile(p)) => {
-                        let k = stacks::group(&files, false).get(p).map(|p| p.0);
+                        let k = stacks::group(&files, shortcuts).get(p).map(|p| p.0);
                         if k.is_some() && k == kind {
                             if let Some(f) = &mut fan {
                                 if f.closing() {
@@ -387,23 +722,72 @@ fn stacks_preview(
                         (kind, start) = (k, true);
                     }
                     Some(Act::File(i)) => open_file(files[i].path.clone(), false),
-                    Some(Act::More) => println!("show all (fixture: nothing opened)"),
+                    Some(Act::More) => open_file(more_folder(live, files::desktop_dir()), false),
                     _ => {}
                 },
+                // Right-click a fanned file: a small menu; only "Move to Recycle Bin" squashes it.
+                // Right-click a pile: its own menu.
+                Event::Context(id) if matches!(frame.act(id), Some(Act::Pile(_))) => {
+                    let icons = !live || files::icons_shown();
+                    let items = menu::pile(shortcuts, icons);
+                    let choice = popup(
+                        ui,
+                        look,
+                        &|look, h| menu::render(ui, look, &items, menu::DESKTOP_WIDTH, h),
+                        Some(corners::cursor()),
+                        m,
+                        later(),
+                    )?;
+                    away.pressed();
+                    match choice {
+                        Some(Act::OpenDesktop) => {
+                            open_file(more_folder(live, files::desktop_dir()), false)
+                        }
+                        Some(Act::Shortcuts) => {
+                            shortcuts = owner(Some(!shortcuts)).unwrap_or(shortcuts)
+                        }
+                        Some(Act::Icons) if live => files::toggle_icons(),
+                        _ => continue,
+                    }
+                }
+                // A file dragged off the fan goes wherever it is dropped.
+                Event::Drag(id, ..) => {
+                    if let Some(Act::File(i)) = frame.act(id)
+                        && let Some(path) = &files[i].path
+                    {
+                        files::drag_out(host.hwnd(), path);
+                        away.pressed();
+                    }
+                    continue;
+                }
                 // Right-click a fanned file: a small menu; only "Move to Recycle Bin" squashes it.
                 Event::Context(id) => {
                     let Some(Act::File(i)) = frame.act(id) else {
                         continue;
                     };
-                    let items = menu::file();
+                    let tools = live
+                        && glass_sys::preview::in_shell()
+                        && files[i].path.is_some()
+                        && glass_sys::file_tools::enabled();
+                    let items = menu::file(tools);
+                    let at = corners::cursor();
                     let choice = popup(
                         ui,
-                        &|h| menu::render(ui, look, &items, menu::DESKTOP_WIDTH, h),
-                        Some(corners::cursor()),
+                        look,
+                        &|look, h| menu::render(ui, look, &items, menu::DESKTOP_WIDTH, h),
+                        Some(at),
                         m,
                         later(),
                     )?;
+                    away.pressed();
                     match choice {
+                        Some(Act::FileTools) => {
+                            if let Some(path) = files[i].path.clone() {
+                                file_tools(ui, look, path, at, m, later)?;
+                                away.pressed();
+                            }
+                            continue;
+                        }
                         Some(Act::Open) => open_file(files[i].path.clone(), false),
                         Some(Act::Reveal) => open_file(files[i].path.clone(), true),
                         Some(Act::Recycle) => {
@@ -431,10 +815,10 @@ fn stacks_preview(
                 }
                 _ => continue,
             }
-            let (f, open) = draw(&files, kind, hover, note.is_some())?;
+            let (f, open) = draw(look, &files, shortcuts, kind, hover, note.is_some())?;
             frame = f;
             host.animate_tree(take_panel_tree(&mut frame)?, m)?;
-            install(&mut host, &frame)?;
+            rimmed = install(&mut host, &frame)?;
             if open.is_none() {
                 kind = None;
             }
@@ -507,7 +891,7 @@ fn motion_check(ui: &Ui, look: Look, m: Motion) -> Result<()> {
         };
     let specs = Specs::fixture();
     let desk = menu::desktop(true, true);
-    let logo = menu::logo(&specs);
+    let logo = menu::logo(&specs, "");
     type Render<'a> = Box<dyn Fn(Option<usize>) -> Result<Frame> + 'a>;
     let screens: [(&str, Render); 4] = [
         (
@@ -518,7 +902,10 @@ fn motion_check(ui: &Ui, look: Look, m: Motion) -> Result<()> {
             "logo",
             Box::new(|h| menu::render(ui, look, &logo, menu::LOGO_WIDTH, h)),
         ),
-        ("about", Box::new(|h| sheets::about(ui, look, &specs, h))),
+        (
+            "about",
+            Box::new(|h| sheets::about(ui, look, &specs, h, None)),
+        ),
         ("whatsnew", Box::new(|h| sheets::whats_new(ui, look, h))),
     ];
     let first = dx::presentation_counts()?;
@@ -676,6 +1063,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let end = Instant::now() + LIMIT;
     // Laptop facts and update state: read once now on a worker, refreshed every minute.
     let specs = Specs::live();
+    live_glass();
     let ui = Ui::new()?;
     let mut s = settings()?;
     let tone = glass_sys::preview::wallpaper_tone().unwrap_or(0x808890);
@@ -717,7 +1105,8 @@ pub fn run(args: &[String]) -> Result<()> {
         let items = menu::desktop(paste, stacks_on(s.get("desktop_stacks")));
         popup(
             &ui,
-            &|h| menu::render(&ui, look, &items, menu::DESKTOP_WIDTH, h),
+            look,
+            &|look, h| menu::render(&ui, look, &items, menu::DESKTOP_WIDTH, h),
             Some(at),
             m,
             end,
@@ -725,7 +1114,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     if arg(0) == Some("--hook") {
         use crate::hook;
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::atomic::AtomicBool;
         // Production only: in preview V1's own hook owns the desktop right-click.
         let on = s.get("desktop_menu") != Some("0");
         if !hook::wanted(on, live, false, false) {
@@ -740,12 +1129,14 @@ pub fn run(args: &[String]) -> Result<()> {
         while Instant::now() < end {
             // Once a second, like V1: no hook at all while a game or full-screen app is in front.
             // shortcut: games are caught by the full-screen check only; feed GameHold in at integration.
-            WANT.store(hook::wanted(on, live, fs.active(&[])?, false), Relaxed);
+            hook::set(&WANT, hook::wanted(on, live, fs.active(&[])?, false));
             // Every click the hook kept is acted on: it always opens the menu.
-            if let Ok(p) = points.recv_timeout(Duration::from_secs(1))
-                && let Some(a) = desktop_menu([p.x, p.y])?
-            {
-                jobs.push((a, crate::files::perform(a, live)));
+            if let Ok(p) = points.recv_timeout(Duration::from_secs(1)) {
+                let choice = desktop_menu([p.x, p.y])?;
+                drop_queued(&points);
+                if let Some(a) = choice {
+                    jobs.push((a, crate::files::perform(a, live)));
+                }
             }
             jobs.retain(|(a, rx)| match rx.try_recv() {
                 Ok(r) => report(*a, Ok(r)),
@@ -753,18 +1144,22 @@ pub fn run(args: &[String]) -> Result<()> {
                 Err(e) => report(*a, Err(e)),
             });
         }
-        RUN.store(false, Relaxed);
+        hook::set(&RUN, false);
         return Ok(());
     }
     let mut act = match arg(1).unwrap_or("menu") {
         "menu" => desktop_menu(corners::cursor())?,
         "logo" => {
             let a = area();
+            // Read once: the menu keeps its height and its keys while it is open.
+            let running = glass_sys::cut_off::line();
             popup(
                 &ui,
-                &|h| {
+                look,
+                &|look, h| {
                     let spec = specs.lock().map(|s| s.clone()).unwrap_or_default();
-                    menu::render(&ui, look, &menu::logo(&spec), menu::LOGO_WIDTH, h)
+                    let items = menu::logo(&spec, &running);
+                    menu::render(&ui, look, &items, menu::LOGO_WIDTH, h)
                 },
                 Some([a[0] + 8, a[1] + 6]),
                 m,
@@ -773,24 +1168,33 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         "about" => Some(Act::About),
         "whatsnew" => Some(Act::WhatsNew),
-        "stacks" => return stacks_preview(&ui, look, m, &mut || Instant::now() < end, live),
+        "stacks" => {
+            let mut owner = |set: Option<bool>| {
+                if let Some(v) = set {
+                    let _ = s.set("stacks_shortcuts", if v { "1" } else { "0" });
+                }
+                (Instant::now() < end).then(|| shortcuts_on(s.get("stacks_shortcuts")))
+            };
+            return stacks_preview(&ui, look, m, &mut owner, live);
+        }
         "wallpaper" => return wallpaper_preview(&ui, m, end),
         other => return Err(format!("unknown screen {other}").into()),
     };
     // Follow-on sheets open from the menus; everything else is only named.
     while let Some(a) = act.take() {
         act = match a {
-            Act::About => popup(
+            Act::About => {
+                let spec = || specs.lock().map(|s| s.clone()).unwrap_or_default();
+                about_sheet(&ui, look, &spec, about_motion(&s)?, m, end)?
+            }
+            Act::WhatsNew => popup(
                 &ui,
-                &|h| {
-                    let spec = specs.lock().map(|s| s.clone()).unwrap_or_default();
-                    sheets::about(&ui, look, &spec, h)
-                },
+                look,
+                &|look, h| sheets::whats_new(&ui, look, h),
                 None,
                 m,
                 end,
             )?,
-            Act::WhatsNew => popup(&ui, &|h| sheets::whats_new(&ui, look, h), None, m, end)?,
             Act::Stacks => {
                 let on = !stacks_on(s.get("desktop_stacks"));
                 s.set("desktop_stacks", if on { "1" } else { "0" })?;
@@ -814,6 +1218,47 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The stacks are placed once when built, so a new work area or scale builds them again.
+fn stacks_keep(wanted: bool, built: ([i32; 4], u32), now: ([i32; 4], u32)) -> bool {
+    wanted && built == now
+}
+/// What the stacks' placement was made from.
+fn screen() -> ([i32; 4], u32) {
+    (area(), glass_sys::preview::display().percent)
+}
+/// "N more in File Explorer": the Desktop folder in real use, nothing in a preview.
+fn more_folder(
+    live: bool,
+    desktop: crate::Result<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    live.then(|| desktop.ok()).flatten()
+}
+/// Right-clicks made while the menu was open would each open another one later.
+fn drop_queued<T>(clicks: &std::sync::mpsc::Receiver<T>) {
+    while clicks.try_recv().is_ok() {}
+}
+#[test]
+fn stacks_are_rebuilt_after_a_screen_change() {
+    let built = ([0, 32, 1920, 1080], 100);
+    assert!(stacks_keep(true, built, built));
+    assert!(!stacks_keep(false, built, built));
+    assert!(!stacks_keep(true, built, ([0, 32, 1280, 720], 100)));
+    assert!(!stacks_keep(true, built, (built.0, 150)));
+}
+#[test]
+fn more_opens_the_desktop_only_in_real_use() {
+    let dir = || Ok(std::path::PathBuf::from("desk"));
+    assert_eq!(more_folder(true, dir()), Some("desk".into()));
+    assert_eq!(more_folder(false, dir()), None);
+}
+#[test]
+fn a_click_kept_behind_an_open_menu_is_dropped() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(1).expect("queued");
+    tx.send(2).expect("queued");
+    drop_queued(&rx);
+    assert!(rx.try_recv().is_err());
+}
 /// Stacks start off, as V1's Stacks widget did until added; "Use Stacks" turns them on.
 fn stacks_on(v: Option<&str>) -> bool {
     v == Some("1")
@@ -874,17 +1319,26 @@ fn corner_act(act: &str) {
     }
 }
 /// A desktop-menu choice, in production. Glass's own windows open through the shell's routes.
+/// The Glass window a menu row opens, each a process of its own.
+fn own_window(a: Act) -> Option<&'static str> {
+    match a {
+        Act::Settings | Act::Glass => Some("settings"),
+        Act::About => Some("about"),
+        Act::ForceQuit => Some("force-quit"),
+        _ => None,
+    }
+}
 fn menu_act(a: Act, live: &mut Live) {
-    let open = |name| drop(glass_sys::preview::launch_surface(name));
+    if let Some(name) = own_window(a) {
+        let _ = glass_sys::preview::launch_surface(name);
+        return;
+    }
     match a {
         Act::Stacks => {
             let s = live.get();
             let on = !stacks_on(s.get("desktop_stacks"));
             let _ = s.set("desktop_stacks", if on { "1" } else { "0" });
         }
-        Act::Settings | Act::Glass => open("settings"),
-        Act::About => open("about"),
-        Act::ForceQuit => open("force-quit"),
         Act::Widgets => drop(glass_sys::preview::ask("widgets")),
         Act::Wallpaper => drop(crate::files::worker(|| {
             crate::files::launch("ms-settings:personalization-background").map(|_| true)
@@ -907,13 +1361,20 @@ pub fn shell_corners(stopped: &dyn Fn() -> bool) -> Result<()> {
     let mut velvet = crate::velvet::Controller::default();
     whats_new_later(live.get());
     while !stopped() {
+        let off = glass_sys::screen::off();
         // The full-screen test once a second, not on every 30-80 ms corner poll.
         if checked.elapsed() >= Duration::from_secs(1) {
+            // Also with the screen off: the theme tick must not switch under a running game.
             (game, checked) = (glass_sys::desktop::game_holds_screen(), Instant::now());
             let power = glass_sys::status::power().ok();
             let plugged = power.as_ref().is_none_or(|p| p.ac != Some(false));
             let sync = velvet.tick(live.get(), power.as_ref(), game);
             theme.tick(live.get(), plugged, game, sync);
+        }
+        // Screen off or locked: no corner to reach. The theme still ticks once a second.
+        if off {
+            glass_sys::screen::wait_on(Duration::from_secs(1));
+            continue;
         }
         let s = live.get();
         let wallpaper = s.get("wallpaper_click") != Some("0");
@@ -936,7 +1397,7 @@ pub fn shell_corners(stopped: &dyn Fn() -> bool) -> Result<()> {
             Some(corners::Fired::Wallpaper) => corners::toggle_desktop(),
             None => {}
         }
-        std::thread::sleep(Duration::from_millis(wait));
+        std::thread::sleep(Duration::from_millis(corner_wait(game, wait)));
     }
     Ok(())
 }
@@ -993,6 +1454,7 @@ fn show_news(build: &str) -> Result<()> {
     // Marked before it shows: a shell restart meanwhile never shows it twice.
     let mut s = glass_core::shared()?;
     s.set("whats_new_seen", build)?;
+    live_glass();
     let ui = Ui::new()?;
     let tone = glass_sys::preview::wallpaper_tone().unwrap_or(0x808890);
     let look = Look::new(|k| s.get(k), tone);
@@ -1004,8 +1466,8 @@ fn show_news(build: &str) -> Result<()> {
         glass_sys::status::power().is_ok_and(|p| p.ac == Some(false)),
         false,
     );
-    let news = |h| sheets::whats_new(&ui, look, h);
-    sheet(&ui, &news, None, m, later(), false)?;
+    let news = |look, h| sheets::whats_new(&ui, look, h);
+    sheet(&ui, look, &news, None, m, later(), false, None, &|_| {})?;
     Ok(())
 }
 #[test]
@@ -1019,30 +1481,36 @@ fn whats_new_once_per_build() {
 /// The desktop right-click menu (a low-level mouse hook, off in games and full screen).
 pub fn shell_menu(stopped: &dyn Fn() -> bool) -> Result<()> {
     use crate::hook;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::atomic::AtomicBool;
     static WANT: AtomicBool = AtomicBool::new(false);
     static RUN: AtomicBool = AtomicBool::new(true);
     struct Off;
     impl Drop for Off {
         // Also on an error or panic: the hook thread removes the hook and ends.
         fn drop(&mut self) {
-            WANT.store(false, Relaxed);
-            RUN.store(false, Relaxed);
+            hook::set(&WANT, false);
+            hook::set(&RUN, false);
         }
     }
+    live_glass();
     let ui = Ui::new()?;
     let mut live = Live::new()?;
-    RUN.store(true, Relaxed);
+    RUN.store(true, std::sync::atomic::Ordering::Relaxed);
     let _off = Off;
     let points = hook::start(&WANT, &RUN);
     let mut fs = glass_sys::desktop::Fullscreen::default();
     while !stopped() {
+        if glass_sys::screen::off() {
+            hook::set(&WANT, false);
+            glass_sys::screen::wait_on(Duration::from_secs(1));
+            continue;
+        }
         let on = live.get().get("desktop_menu") != Some("0");
         // Once a second, like V1: no hook at all while a game or full-screen app is in front.
         let full = fs.active(&[]).unwrap_or(true);
-        WANT.store(
+        hook::set(
+            &WANT,
             hook::wanted(on, true, full, glass_sys::desktop::game_holds_screen()),
-            Relaxed,
         );
         let Ok(p) = points.recv_timeout(Duration::from_secs(1)) else {
             continue;
@@ -1063,8 +1531,17 @@ pub fn shell_menu(stopped: &dyn Fn() -> bool) -> Result<()> {
             battery,
             false,
         );
-        let render = |h| menu::render(&ui, look, &items, menu::DESKTOP_WIDTH, h);
-        if let Some(a) = popup(&ui, &render, Some([p.x, p.y]), m, later())? {
+        let render = |look, h| menu::render(&ui, look, &items, menu::DESKTOP_WIDTH, h);
+        // Glass's own windows start as the menu leaves, not after it: a process takes a while.
+        let early = |a| {
+            if let Some(name) = own_window(a) {
+                let _ = glass_sys::preview::launch_surface(name);
+            }
+        };
+        let at = Some([p.x, p.y]);
+        let choice = sheet(&ui, look, &render, at, m, later(), true, None, &early)?;
+        drop_queued(&points);
+        if let Some(a) = choice.filter(|a| own_window(*a).is_none()) {
             menu_act(a, &mut live);
         }
     }
@@ -1075,6 +1552,8 @@ pub fn shell_stacks(stopped: &dyn Fn() -> bool) -> Result<()> {
     let mut live = Live::new()?;
     let wanted = |live: &mut Live| {
         stacks_on(live.get().get("desktop_stacks"))
+            // His files' names, on a screen others watch.
+            && !glass_sys::presenter::active()
             && !glass_sys::desktop::game_holds_screen()
             && !stopped()
     };
@@ -1084,6 +1563,7 @@ pub fn shell_stacks(stopped: &dyn Fn() -> bool) -> Result<()> {
             continue;
         }
         // The stacks window lives only while wanted; checked every pass of its loop.
+        live_glass();
         let ui = Ui::new()?;
         let s = live.get();
         let tone = glass_sys::preview::wallpaper_tone().unwrap_or(0x808890);
@@ -1098,17 +1578,29 @@ pub fn shell_stacks(stopped: &dyn Fn() -> bool) -> Result<()> {
         );
         let mut checked = Instant::now();
         let mut on = true;
+        let built = screen();
+        let mut shortcuts = shortcuts_on(live.get().get("stacks_shortcuts"));
         stacks_preview(
             &ui,
             look,
             m,
-            &mut || {
+            &mut |set| {
+                if let Some(v) = set {
+                    let _ = live
+                        .get()
+                        .set("stacks_shortcuts", if v { "1" } else { "0" });
+                    shortcuts = v;
+                }
                 // shortcut: polled once a second inside the stacks loop, not pushed.
                 if checked.elapsed() >= Duration::from_secs(1) {
-                    on = wanted(&mut live);
+                    // Nothing to check with the screen off; a stop still counts.
+                    on = !stopped()
+                        && (glass_sys::screen::off()
+                            || stacks_keep(wanted(&mut live), built, screen()));
+                    shortcuts = shortcuts_on(live.get().get("stacks_shortcuts"));
                     checked = Instant::now();
                 }
-                on
+                on.then_some(shortcuts)
             },
             true,
         )?;
@@ -1116,11 +1608,41 @@ pub fn shell_stacks(stopped: &dyn Fn() -> bool) -> Result<()> {
     Ok(())
 }
 /// `GlassV2.exe --about`: About This Laptop (logo and desktop menus) and What's New, until closed.
-pub fn about_window() -> Result<()> {
+/// `--whats-new` (Settings > About) starts on What's New.
+pub fn about_window(start: Act) -> Result<()> {
     // Overlap hardware reads with UI setup. The popup only redraws on
     // input, so never open it with an empty snapshot.
     let pending = Specs::spawn();
+    // Its own process: Reduce transparency and Colourful icons come from the saved settings.
+    glass_sys::tint::load();
+    live_glass();
     let ui = Ui::new()?;
+    let _glass = glass_core::settings_dir()
+        .and_then(|d| glass_sys::preview::Changes::new(&d, glass_sys::tint::load).ok());
+    about_on(&ui, start, &|| Ok(pending.recv()?))
+}
+/// About inside the running shell, whose graphics device and glass are ready: there in a frame or
+/// two instead of a process start later. `show` false only makes that glass.
+pub fn about_here(ui: &Ui, show: bool) -> Result<()> {
+    live_glass();
+    if show {
+        // (one About at a time, also with one that runs by itself)
+        return match glass_sys::preview::single("About")? {
+            Some(_one) => about_on(ui, Act::About, &|| Ok(Specs::read())),
+            None => Ok(()),
+        };
+    }
+    let mut live = Live::new()?;
+    let s = live.get();
+    let tone = glass_sys::preview::wallpaper_tone().unwrap_or(0x808890);
+    let look = Look::new(|k| s.get(k), tone);
+    let (w, h) = sheets::about(ui, look, &Specs::read(), None, None)?
+        .tree
+        .size();
+    let bare = look.sheet(w - 2 * MARGIN, h - 2 * MARGIN, sheets::RADIUS, vec![])?;
+    sheet_host(ui, Kind::Popup, &bare).map(drop)
+}
+fn about_on(ui: &Ui, start: Act, spec: &dyn Fn() -> Result<Specs>) -> Result<()> {
     let mut live = Live::new()?;
     let s = live.get();
     let tone = glass_sys::preview::wallpaper_tone().unwrap_or(0x808890);
@@ -1133,18 +1655,20 @@ pub fn about_window() -> Result<()> {
         glass_sys::status::power().is_ok_and(|p| p.ac == Some(false)),
         false,
     );
-    let spec = pending.recv()?;
-    let mut act = Some(Act::About);
+    let turn = about_motion(s)?;
+    let spec = spec()?;
+    let mut act = Some(start);
     while let Some(a) = act.take() {
         act = match a {
-            Act::About => popup(
-                &ui,
-                &|h| sheets::about(&ui, look, &spec, h),
+            Act::About => about_sheet(ui, look, &|| spec.clone(), turn, m, later())?,
+            Act::WhatsNew => popup(
+                ui,
+                look,
+                &|look, h| sheets::whats_new(ui, look, h),
                 None,
                 m,
                 later(),
             )?,
-            Act::WhatsNew => popup(&ui, &|h| sheets::whats_new(&ui, look, h), None, m, later())?,
             other => {
                 menu_act(other, &mut live);
                 None
@@ -1152,4 +1676,149 @@ pub fn about_window() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where the time before About's first glass goes: in its own process, then in one that has a
+/// device already (the shell). Hidden.
+#[test]
+#[ignore = "timing: run it alone"]
+fn the_way_to_abouts_first_glass() -> Result<()> {
+    let round = |round: &str| -> Result<()> {
+        let mut last = Instant::now();
+        let mut lap = |name: &str| {
+            eprintln!(
+                "{round} {name}: {:.1} ms",
+                last.elapsed().as_secs_f32() * 1000.
+            );
+            last = Instant::now();
+        };
+        let specs = Specs::read();
+        lap("hardware read");
+        let ui = Ui::new()?;
+        lap("graphics device");
+        let mut live = Live::new()?;
+        let s = live.get();
+        let look = Look::new(|k| s.get(k), 0x808890);
+        lap("settings");
+        let _ = glass_sys::preview::wallpaper_tone();
+        lap("wallpaper");
+        let frame = sheets::about(&ui, look, &specs, None, None)?;
+        lap("sheet's words");
+        let (w, h) = frame.tree.size();
+        let bare = look.sheet(w - 2 * MARGIN, h - 2 * MARGIN, sheets::RADIUS, vec![])?;
+        let host = sheet_host(&ui, Kind::Popup, &bare)?;
+        lap("window");
+        glass_ui::tone_at([200, 200, 900, 700], 2.);
+        lap("a look behind");
+        fx::prepare(&host, fx::SHEET)?;
+        lap("glass");
+        Ok(())
+    };
+    round("cold")?;
+    // The shell's bar and Dock keep the device and their windows on other threads.
+    let (up, ready) = std::sync::mpsc::channel();
+    let (_shell, stopped) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let ui = Ui::new().expect("ui");
+        let dot = glass_ui::Node::leaf(9, 9, glass_ui::Paint::Empty).expect("dot");
+        let _host = ui.host(Kind::Popup, &dot, 0, false).expect("host");
+        up.send(()).expect("up");
+        let _ = stopped.recv();
+    });
+    ready.recv()?;
+    round("in the shell")?;
+    Ok(())
+}
+fn menu_gone(expired: bool, lost: bool, outside: bool) -> bool {
+    expired || lost || outside
+}
+/// Files and input wake the stacks loop by themselves; only a fold, a move or a note needs time.
+fn stacks_wait(busy: bool, note: Option<Duration>) -> Duration {
+    let rest = Duration::from_secs(1);
+    if busy {
+        Duration::from_millis(20)
+    } else {
+        note.map_or(rest, |left| left.min(rest))
+    }
+}
+/// No corner fires in a game, so it is looked at less often there.
+fn corner_wait(game: bool, wait: u64) -> u64 {
+    if game { wait.max(270) } else { wait }
+}
+/// Whether a screen point misses every pile and fanned row of the stacks window.
+fn off_the_fan(
+    at: [i32; 2],
+    origin: [i32; 2],
+    scale: f32,
+    hits: &[(usize, [u32; 4], Act)],
+) -> bool {
+    let [x, y] = [0, 1].map(|i| (at[i] - origin[i]) as f32 / scale);
+    !hits.iter().any(|(_, [l, t, w, h], _)| {
+        x >= *l as f32 && x < (l + w) as f32 && y >= *t as f32 && y < (t + h) as f32
+    })
+}
+fn shortcuts_on(v: Option<&str>) -> bool {
+    matches!(v, Some("1" | "on" | "true"))
+}
+#[test]
+fn a_press_outside_closes_a_desktop_menu() {
+    assert!(menu_gone(false, false, true), "Dock, widget or stack click");
+    assert!(menu_gone(false, true, false) && menu_gone(true, false, false));
+    assert!(!menu_gone(false, false, false));
+    assert!(
+        include_str!("cli.rs")
+            .contains(concat!("menu_gone(Instant::now() > end, ", "away, outside"))
+    );
+}
+#[test]
+fn a_sheet_waits_for_the_menu_that_opened_it() {
+    assert!(unsettled(true, false), "it would take the front back");
+    assert!(unsettled(false, true), "its picture would be thrown away");
+    assert!(!unsettled(false, false));
+    // Before the look behind and before it takes the front.
+    let sheet = include_str!("cli.rs")
+        .split_once(concat!("fn ", "sheet("))
+        .map_or("", |(_, s)| s);
+    let at = |what: &str| sheet.find(what).expect("in sheet");
+    assert!(at("front_settled()?") < at("tone_at(") && at("front_settled()?") < at("show_menu()"));
+}
+#[test]
+fn an_open_fan_closes_on_a_press_elsewhere() {
+    let hits = [(1000, [100, 50, 200, 46], Act::File(0))];
+    let off = |x, y| off_the_fan([x, y], [1000, 40], 2., &hits);
+    assert!(!off(1200, 140), "the row's first pixel");
+    assert!(!off(1599, 231), "its last");
+    assert!(off(1600, 140) && off(1200, 232) && off(0, 0));
+    let src = include_str!("cli.rs");
+    assert!(src.contains(concat!("off_the_fan(", "corners::cursor()")));
+}
+#[test]
+fn stacks_drag_files_and_follow_the_shortcuts_setting() {
+    let src = include_str!("cli.rs");
+    assert!(src.contains(concat!("stacks::group(files, ", "shortcuts)")));
+    assert!(src.contains(concat!("files::drag_out", "(host.hwnd()")));
+    assert!(src.contains(concat!("menu::pile", "(shortcuts")));
+}
+#[test]
+fn stacks_leave_while_presenting() {
+    let src = include_str!("cli.rs");
+    let rule = src
+        .split_once(concat!("let wanted = |live: ", "&mut Live| {"))
+        .and_then(|(_, s)| s.split_once("};"));
+    assert!(rule.is_some_and(|(r, _)| r.contains("!glass_sys::presenter::active()")));
+}
+#[test]
+fn desktop_loops_rest_when_nothing_happens() {
+    let ms = Duration::from_millis;
+    assert_eq!(stacks_wait(true, None), ms(20));
+    assert_eq!(stacks_wait(false, None), ms(1000));
+    assert_eq!(
+        stacks_wait(false, Some(ms(300))),
+        ms(300),
+        "the note's time left"
+    );
+    assert_eq!(corner_wait(true, 80), 270, "nothing fires in a game");
+    assert_eq!(corner_wait(false, 80), 80, "same corner dwell");
+    let src = include_str!("cli.rs");
+    assert!(src.contains(concat!("glass_sys::screen::", "wait_on")));
 }

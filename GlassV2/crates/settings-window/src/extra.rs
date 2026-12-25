@@ -278,6 +278,10 @@ pub fn secret_saved(target: &str) -> bool {
     if target == glass_sys::spotify::auth::CLIENT_TARGET {
         return false;
     }
+    #[cfg(test)]
+    if target == "glass-test-saved" {
+        return true;
+    }
     let mut c = std::ptr::null_mut();
     // SAFETY: the API-owned record is only checked for presence and freed once.
     unsafe {
@@ -331,6 +335,20 @@ pub fn draft(s: &Store, r: &Row) -> String {
         _ => String::new(),
     }
 }
+/// A script the bar can run (glass-sys lyrics_server/script.rs): a file on a drive; or none.
+fn script_ok(path: &str) -> bool {
+    use std::path::{Component, Prefix};
+    let p = Path::new(path);
+    path.is_empty()
+        || p.is_absolute()
+            && matches!(p.components().next(), Some(Component::Prefix(x)) if matches!(x.kind(), Prefix::Disk(_)))
+            && p.symlink_metadata().is_ok_and(|m| m.is_file())
+            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                ["exe", "ps1", "py", "bat", "cmd"]
+                    .iter()
+                    .any(|k| e.eq_ignore_ascii_case(k))
+            })
+}
 /// Saves a finished edit. Text and lists go to the settings file; a secret only to Credential
 /// Manager. Returns false when saving failed.
 pub fn commit(s: &mut Store, r: &Row, draft: &str) -> bool {
@@ -341,8 +359,29 @@ pub fn commit(s: &mut Store, r: &Row, draft: &str) -> bool {
         }
         Ctl::Secret => save_secret(r.key, draft),
         _ if crate::extra::draft(s, r) == draft => true,
+        Ctl::Text(_) if r.key == "lyrics_script" && !script_ok(draft.trim()) => false,
+        // Only what the bar will ask (V1 LyricSources.UrlProblem); empty removes it.
+        Ctl::Text(_)
+            if r.key == "lyrics_custom_url"
+                && !draft.trim().is_empty()
+                && !glass_sys::lyrics_server::usable(draft.trim()) =>
+        {
+            false
+        }
         Ctl::Text(_) => {
             s.set(r.key, draft.trim());
+            // A new script gets a fresh start: the bar rests a failing one (lyrics_off_script).
+            if r.key == "lyrics_script" && !draft.trim().is_empty() {
+                s.set("lyrics_off_script", "0");
+            }
+            // The bar asks this address only with lyrics_network=1: typing it is that consent.
+            // An explicit "0" stays.
+            if r.key == "lyrics_custom_url"
+                && !draft.trim().is_empty()
+                && s.get("lyrics_network").is_none()
+            {
+                s.set("lyrics_network", "1");
+            }
             true
         }
         Ctl::List(_) => {
@@ -356,6 +395,30 @@ pub fn commit(s: &mut Store, r: &Row, draft: &str) -> bool {
         }
         _ => false,
     }
+}
+#[test]
+fn typing_your_lyrics_server_turns_its_network_use_on() -> Result<(), Box<dyn std::error::Error>> {
+    let root = crate::fixture_root("lyrics-server")?;
+    let mut s = Store::open(&root, None)?;
+    let row = crate::catalog::pages()
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|x| x.rows)
+        .find(|r| r.key == "lyrics_custom_url")
+        .expect("row");
+    assert!(commit(&mut s, row, "https://example.invalid/?t={title}"));
+    let asked = bar::lyrics::Options::from_values(&s.values).sources();
+    assert!(asked.contains(&"custom"), "{asked:?}");
+    assert!(
+        crate::store::targets("lyrics_network")[0].1,
+        "reaches the bar"
+    );
+    // An explicit "off" is not overruled.
+    s.set("lyrics_network", "0");
+    assert!(commit(&mut s, row, "https://example.invalid/?x={title}"));
+    assert_eq!(s.get("lyrics_network"), Some("0"));
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
 }
 /// The rows every test in this crate sees, as if the file sat next to the exe.
 #[cfg(test)]
@@ -650,4 +713,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
+}
+#[test]
+fn lyrics_inputs_are_validated() -> Result<(), Box<dyn std::error::Error>> {
+    let root = crate::fixture_root("lyrics-inputs")?;
+    let mut s = Store::open(&root, None)?;
+    let row = |k: &str| {
+        crate::catalog::pages()
+            .iter()
+            .flat_map(|p| p.sections)
+            .flat_map(|s| s.rows)
+            .find(|r| r.key == k)
+            .expect("row")
+    };
+    let script = root.join("lyrics.cmd");
+    let text = root.join("lyrics.txt");
+    std::fs::write(&script, "")?;
+    std::fs::write(&text, "")?;
+    let (script, text) = (script.to_string_lossy(), text.to_string_lossy());
+    let r = row("lyrics_script");
+    for bad in ["lyrics.cmd", r"C:\no\such.cmd", &text] {
+        assert!(!commit(&mut s, r, bad), "{bad}");
+    }
+    assert!(commit(&mut s, r, &script));
+    assert!(commit(&mut s, r, ""), "empty removes it");
+    assert_eq!(s.get("lyrics_script"), Some(""));
+    let r = row("lyrics_custom_url");
+    for bad in [
+        "http://example.invalid/?t={title}",
+        "https://example.invalid/lyrics",
+        "https://{title}/?t={title}",
+    ] {
+        assert!(!commit(&mut s, r, bad), "{bad}");
+    }
+    assert!(commit(
+        &mut s,
+        r,
+        "https://example.invalid/?t={title}&a={artist}"
+    ));
+    assert!(commit(&mut s, r, ""));
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
 }

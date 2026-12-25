@@ -15,6 +15,23 @@ pub(crate) fn base(key: usize) -> usize {
     }
 }
 
+/// The frame round a pill's own parts ([`Scene::steady`]), from its base. Its inset clears the
+/// round ends of both pill heights, so it costs no clip.
+pub(crate) const INNER: usize = 30;
+pub(super) const PILL_INSET: [u32; 4] = [8, 1, 8, 1];
+/// "Moved to the Trash": the page over its bin, from the island's base.
+pub(crate) const PAGE: usize = 26;
+pub(crate) fn trashed(item: &Item) -> bool {
+    item.kind == Kind::Undo && item.glyph == '\u{e74d}'
+}
+
+/// First key of the glows, over every other in the bar.
+const HALO: usize = 2_000_000;
+/// The glow of the pill that `key` draws: one layer at every width, so a changed word or digit
+/// only swaps its picture and the glow stays lit.
+pub(crate) fn halo_key(key: usize) -> usize {
+    HALO + base(key)
+}
 pub(super) fn halo(
     scene: &mut Scene,
     r: Rect,
@@ -81,7 +98,7 @@ pub(super) fn halo(
                 bgra,
             },
         )?
-        .keyed(base(key) + 21),
+        .keyed(halo_key(key)),
     )
 }
 pub(crate) fn ring(progress: f32, size: u32, color: u32) -> Result<Node> {
@@ -146,8 +163,8 @@ fn ring_layer(c: &mut Scene, icon: Rect, side: u32, ring: Ring) -> Result<()> {
     RINGS.with_borrow_mut(|r| r.push((ring.0, ring.1, ring.2 | 0xff000000, ring.3)));
     c.centered(icon, Node::leaf(side, side, Paint::Empty)?.keyed(ring.0))
 }
-// At the readable material's 190/255 opacity, reserve label contrast even on the
-// opposite extreme backdrop. Keep the selected tint unless it crosses that bound.
+// Reserve label contrast for the solid plate of "Reduce transparency" (on glass the fill is
+// faint and the words carry a halo). Keep the selected tint unless it crosses that bound.
 fn plate(light: bool, color: u32, tint: u32) -> u32 {
     let surface = if light { 0xfff8f9ff } else { 0xff0b0b0e };
     let opposite = if light { 0xff000000 } else { 0xffffffff };
@@ -171,6 +188,7 @@ fn paint(ui: &Ui, r: Rect, item: &Item, options: &Options, key: usize, mini: boo
     } else {
         mix(item.color, 0xffffffff, 20)
     };
+    let accent = legible(options.black, accent, ink);
     let fill = plate(light, item.color, options.tint);
     let mut shell = shape(
         r,
@@ -181,7 +199,7 @@ fn paint(ui: &Ui, r: Rect, item: &Item, options: &Options, key: usize, mini: boo
     .keyed(key)
     .accessible(&item.label, Role::Button);
     if options.tint > 0 {
-        shell = shell.readable_tint().material(glass_ui::Material {
+        shell = shell.material(glass_ui::Material {
             wash: item.color & 0xffffff,
             ..Default::default()
         });
@@ -194,8 +212,14 @@ fn paint(ui: &Ui, r: Rect, item: &Item, options: &Options, key: usize, mini: boo
     let icon = if compact {
         r
     } else {
-        rect(r.x + 10, r.y, side, r.h)
+        let wide = match item.kind {
+            Kind::Port => glass_ui::LAPTOP_SIDE.0,
+            _ => side,
+        };
+        rect(r.x + 10, r.y, wide, r.h)
     };
+    // On clear glass: the tone opposite to the ink right behind a coloured mark.
+    let clear = options.tint > 0 && r.h >= side + 2 && !glass_sys::tint::solid();
     if let Some(phase) = item.friday {
         friday(
             ui,
@@ -207,25 +231,44 @@ fn paint(ui: &Ui, r: Rect, item: &Item, options: &Options, key: usize, mini: boo
             phase,
             id,
             compact,
-            [ink, accent],
+            [ink, accent, if clear { behind(ink) } else { 0 }],
         )?;
-        return c.finish(shell);
+        return c.steady(shell, id + INNER, PILL_INSET);
     }
     if item.call_meter() && !compact {
+        if clear {
+            let near = rect(icon.x - 2, icon.y + (icon.h - 16) / 2, 19, 16);
+            c.add(near, id + 28, behind(ink), 4.)?;
+        }
         for (i, bar) in call_bars(icon).into_iter().enumerate() {
             c.add(bar, id + 5 + i, accent, 1.5)?;
         }
+    } else if item.kind == Kind::Port && !compact {
+        // (Its glow has an entrance of its own.)
+        c.centered(
+            icon,
+            glass_ui::laptop_side(item.socket, ink, accent, id + 5)?,
+        )?;
     } else if matches!(
         item.kind,
-        Kind::Timer | Kind::Calendar | Kind::Download | Kind::Copy
+        Kind::Timer | Kind::Calendar | Kind::Download | Kind::Copy | Kind::Job
     ) && let Some(f) = item.progress
     {
         // Faint track (dashed for transfers), then the arc on the compositor.
-        let dashes = if matches!(item.kind, Kind::Download | Kind::Copy) {
+        let dashes = if matches!(item.kind, Kind::Download | Kind::Copy | Kind::Job) {
             12
         } else {
             0
         };
+        if clear {
+            let near = rect(
+                icon.x + (icon.w - side) / 2 - 1,
+                icon.y + (icon.h - side) / 2 - 1,
+                side + 2,
+                side + 2,
+            );
+            c.add(near, id + 28, behind(ink), side as f32 / 2. + 1.)?;
+        }
         c.centered(icon, track(0., side, accent, dashes)?.keyed(id + 4))?;
         let clock = matches!(item.kind, Kind::Timer | Kind::Calendar);
         ring_layer(&mut c, icon, side, (id + 1, f.clamp(0., 1.), accent, clock))?;
@@ -239,14 +282,28 @@ fn paint(ui: &Ui, r: Rect, item: &Item, options: &Options, key: usize, mini: boo
             item.kind == Kind::Charging,
             accent,
         )?;
-        let w = battery.size().0;
+        let (w, h) = battery.size();
+        if clear {
+            let near = rect(r.x + 8, r.y + (r.h - h - 2) / 2, w + 4, h + 2);
+            c.add(near, id + 28, behind(ink), 5.)?;
+        }
         c.centered(rect(r.x + 10, r.y, w, r.h), battery)?;
         let x = r.x + 10 + w + 6;
-        let text = label(ui, &item.label, true, r.end() - x - 11, ink)?.keyed(id + 17);
+        let text = label(ui, &item.label, true, r.end() - x - 11, ink)?
+            .keyed(id + 17)
+            .leaving(WORDS_OUT);
         c.centered(rect(x, r.y, r.end() - x - 11, r.h), text)?;
-        return c.finish(shell);
+        return c.steady(shell, id + INNER, PILL_INSET);
     } else {
         c.centered(icon, glyph(ui, item.glyph, 13., accent)?.keyed(id + 2))?;
+        if trashed(item) && !compact {
+            // The page that falls into the bin; animations.rs plays it once and hides it.
+            let page = glyph(ui, '\u{e8a5}', 9., ink)?;
+            let (w, h) = page.size();
+            let y = (r.y + r.h / 2).saturating_sub(10 + h / 2).max(r.y + 1);
+            let page = page.keyed(id + PAGE).entering(glass_ui::Appear::NONE);
+            c.place(icon.x + icon.w.saturating_sub(w) / 2, y, page)?;
+        }
     }
     // V1 NowBar.ShowPrivacy: the mic (orange) and camera (green) dots at the island's edge;
     // each pops in from 0.4 like the menu bar's own dots.
@@ -283,10 +340,17 @@ fn paint(ui: &Ui, r: Rect, item: &Item, options: &Options, key: usize, mini: boo
         let x = icon.end() + 6;
         let area = rect(x, r.y, (r.end() - x - 11).saturating_sub(room), r.h);
         let text = word_label(ui, item, area.w, ink)?;
-        c.centered(area, text.keyed(id + 3))?;
+        c.centered(area, text.keyed(id + 3).leaving(WORDS_OUT))?;
     }
-    c.finish(shell)
+    c.steady(shell, id + INNER, PILL_INSET)
 }
+/// The island's words when their pill goes back to a smaller one: gone before its end reaches
+/// them (the engine's own way out holds them for the pill to cut).
+const WORDS_OUT: glass_ui::Appear = glass_ui::Appear {
+    ms: 70.,
+    curve: glass_ui::Curve::Out,
+    ..glass_ui::Appear::EXIT
+};
 /// The island's words (a last-10-seconds countdown in large figures).
 fn word_label(ui: &Ui, item: &Item, max: u32, ink: u32) -> Result<Node> {
     if matches!(item.countdown, Some(1..=10)) && !item.paused {
@@ -298,7 +362,10 @@ fn word_label(ui: &Ui, item: &Item, max: u32, ink: u32) -> Result<Node> {
 fn measure_label(ui: &Ui, item: &Item) -> Result<u32> {
     Ok(word_label(ui, item, 1000, 0xffffffff)?.size().0)
 }
-/// FRIDAY's parts. Ids from the island base: 1 ring, 2 mark, 3 words,
+/// Her three turning rings (from the island's base), and their stroke (DIP).
+pub(crate) const GYRO: [usize; 3] = [21, 25, 27];
+pub(crate) const GYRO_W: f32 = 1.;
+/// FRIDAY's parts. Ids from the island base: 1 ring (or [`GYRO`]), 2 mark, 3 words,
 /// 5..=11 voice bars, 12 ripple, 13 orbit, 14 wash or amber dot, 15/16 Send,
 /// 18/19 Keep local, 20 chevron. Loops start in animations.rs.
 #[allow(clippy::too_many_arguments)]
@@ -312,7 +379,7 @@ fn friday(
     phase: crate::friday::Phase,
     id: usize,
     compact: bool,
-    [ink, accent]: [u32; 2],
+    [ink, accent, near]: [u32; 3],
 ) -> Result<()> {
     use crate::friday::{KEEP, Phase::*, SEND};
     let look = &options.friday;
@@ -326,9 +393,21 @@ fn friday(
         )?;
     }
     let side = icon.w.min(icon.h).min(18);
+    if near != 0 && r.w >= side + 2 {
+        let round = side + 2;
+        let (x, y) = ((icon.w - side) / 2, (icon.h - side) / 2);
+        let disc = rect(icon.x + x - 1, icon.y + y - 1, round, round);
+        c.add(disc, id + 28, near, round as f32 / 2.)?;
+    }
     let ring_color = if grey { 0xff8e8e93 } else { accent };
     // Stroked on the compositor, so a phase recolour crossfades instead of snapping.
-    ring_layer(c, icon, side, (id + 1, 1., ring_color, false))?;
+    if look.rings && matches!(phase, Listening | Thinking | Speaking) {
+        for ring in GYRO {
+            ring_layer(c, icon, side, (id + ring, 1., ring_color, false))?;
+        }
+    } else {
+        ring_layer(c, icon, side, (id + 1, 1., ring_color, false))?;
+    }
     if phase == Listening {
         ring_layer(c, icon, side, (id + 12, 1., ring_color, false))?;
     }
@@ -357,9 +436,13 @@ fn friday(
         _ => &[],
     };
     let thin = bars.len() == 7;
+    let step = if thin { 4 } else { 5 };
+    if let Some(tall) = bars.iter().max() {
+        let wide = bars.len() as u32 * step - 2;
+        c.edge(rect(x, r.y + (r.h - tall) / 2, wide, *tall), id + 29, near)?;
+    }
     for (i, &h) in bars.iter().enumerate() {
         let w = if thin { 2 } else { 3 };
-        let step = if thin { 4 } else { 5 };
         c.add(
             rect(x + i as u32 * step, r.y + (r.h - h) / 2, w, h),
             id + 5 + i,
@@ -368,7 +451,7 @@ fn friday(
         )?;
     }
     if !bars.is_empty() {
-        x += bars.len() as u32 * if thin { 4 } else { 5 } + 4;
+        x += bars.len() as u32 * step + 4;
     }
     let mut end = r.end() - 11;
     // The 2nd pick asks in a card below the island instead (friday_card).
@@ -403,7 +486,9 @@ fn friday(
     let area = rect(x, r.y, end - x, r.h);
     c.centered(
         area,
-        label(ui, &item.label, true, area.w, ink)?.keyed(id + 3),
+        label(ui, &item.label, true, area.w, ink)?
+            .keyed(id + 3)
+            .leaving(WORDS_OUT),
     )
 }
 /// A dot riding the ring; rotating the whole layer makes it orbit.
@@ -434,9 +519,9 @@ fn orbit(size: u32, color: u32) -> Result<Node> {
 /// BUTTON + 0, 1, 2 are Send, Keep local and Edit.
 pub(crate) const ROW: usize = 880;
 pub(crate) const BUTTON: usize = 890;
-const CARD_W: u32 = 340;
+pub(super) const CARD_W: u32 = 340;
 /// A hit area: layer id and [x, y, w, h] in the card's frame.
-type Hit = (usize, [u32; 4]);
+pub(super) type Hit = (usize, [u32; 4]);
 /// Greedy word wrap at 13 px into at most `lines` lines; the last one keeps
 /// the rest, and its label ends in an ellipsis where it overflows.
 fn wrap(ui: &Ui, text: &str, width: u32, lines: usize, ink: u32) -> Result<Vec<String>> {
@@ -497,7 +582,7 @@ pub(crate) fn friday_card(
     ask: bool,
 ) -> Result<(Node, Vec<Hit>)> {
     let light = s.enabled(LIGHT);
-    let violet = 0xff7f77dd;
+    let violet = glass_sys::tint::hue(0xff7f77dd, 0xff8e8e93);
     // Opaque like the song card, so the island under a grown card never shows through.
     let (fill, ink, _) = album_plate(violet, light, true);
     let accent = mix(violet, if light { 0xff000000 } else { 0xffffffff }, 20);
@@ -510,13 +595,13 @@ pub(crate) fn friday_card(
     c.centered(head, ring(1., 18, accent)?.keyed(920))?;
     c.add(rect(left + 6, 37, 6, 6), 921, accent, 3.)?;
     let mut end = right;
-    if let Some((kind, _)) = f.ask.as_ref().filter(|_| ask) {
-        let text = ui.label(kind, 11., 600, 120, false, soft(220))?;
+    if let Some((kind, _)) = f.ask.as_ref().filter(|a| ask && !a.0.is_empty()) {
+        let text = ui.label(kind, 11., 600, 120, false, quiet(ink, 220))?;
         let chip = rect(right - text.size().0 - 16, 30, text.size().0 + 16, 20);
         c.add(chip, 922, (accent & 0xffffff) | 0x2e000000, 10.)?;
         c.centered(chip, text.keyed(923))?;
         end = chip.x - 8;
-    } else if !ask {
+    } else if !ask && f.level.is_none() {
         let r = rect(right - 86, 26, 86, 28);
         let mut g = Scene::new(r);
         g.centered(
@@ -535,7 +620,13 @@ pub(crate) fn friday_card(
         hits.push((BUTTON + 7, [r.x, r.y, r.w, r.h]));
         end = r.x - 8;
     }
-    let title = if ask { "Send to cloud?" } else { "FRIDAY" };
+    let door = f.level.is_some();
+    let title = match () {
+        _ if ask && door => "Send this?",
+        _ if ask => "Send to cloud?",
+        _ if door => "Assistant",
+        _ => "FRIDAY",
+    };
     let x = head.end() + 8;
     let title = ui.label(title, 13., 600, end.saturating_sub(x).max(1), false, ink)?;
     c.centered(rect(x, 30, title.size().0, 20), title.keyed(924))?;
@@ -563,7 +654,7 @@ pub(crate) fn friday_card(
             y += inset * 2 / 3;
         }
         for (i, line) in wrapped.iter().enumerate() {
-            let color = if ask { soft(210) } else { ink };
+            let color = if ask { quiet(ink, 210) } else { ink };
             let w = right - left - 2 * inset;
             let n = ui.label(line, 13., 400, w, false, color)?;
             c.centered(rect(left + inset, y, n.size().0, lh), n.keyed(930 + i))?;
@@ -571,11 +662,18 @@ pub(crate) fn friday_card(
         }
         if let Some(checked) = remember {
             let width = right - left - 2 * inset;
-            c.add(rect(left + inset, y + 5, width, 1), 926, soft(34), 0.)?;
+            c.add(rect(left + inset, y + 5, width, 1), 926, soft(0x40), 0.)?;
+            // The second hairline shows where the first one cannot.
+            c.add(rect(left + inset, y + 6, width, 1), 919, behind(ink), 0.)?;
             let row = rect(left + inset, y + 10, width, 30);
             let mut choice = Scene::new(row);
             let mark = rect(row.x, row.y + 6, 18, 18);
-            choice.add(mark, 927, if checked { violet } else { soft(44) }, 5.)?;
+            let (back, edge) = if checked {
+                (violet, None)
+            } else {
+                (behind(ink), Some(quiet(ink, 0x99)))
+            };
+            choice.place(mark.x, mark.y, shape(mark, back, 5., edge)?.keyed(927))?;
             if checked {
                 choice.centered(
                     mark,
@@ -638,7 +736,7 @@ pub(crate) fn friday_card(
         for (i, title, source) in &f.found {
             let r = rect(18, y, CARD_W - 16, 34);
             let mut g = Scene::new(r);
-            let src = ui.label(source, 11., 400, 110, false, soft(150))?;
+            let src = ui.label(source, 11., 400, 110, false, quiet(ink, 150))?;
             let sw = src.size().0;
             g.centered(rect(right - sw, y, sw, 34), src.keyed(910 + *i as usize))?;
             let tw = right - sw - 10 - left;
@@ -664,7 +762,7 @@ pub(crate) fn friday_card(
 }
 /// An island card's glass plate (`wash` tinted) and soft shadow around `c`, whose bottom edge
 /// (padding included) is `y`, in the card frame (10 px shadow margin).
-fn card_plate(s: &Settings, c: Scene, y: u32, fill: u32, wash: u32) -> Result<Node> {
+pub(super) fn card_plate(s: &Settings, c: Scene, y: u32, fill: u32, wash: u32) -> Result<Node> {
     let b = rect(10, 10, CARD_W, y - 10);
     let plate = Scene {
         bounds: b,
@@ -678,56 +776,62 @@ fn card_plate(s: &Settings, c: Scene, y: u32, fill: u32, wash: u32) -> Result<No
             squircle: true,
             active: false,
         })
-        .readable_tint()
         .keyed(849);
     let bounds = rect(0, 0, CARD_W + 20, b.h + 20);
     let mut scene = Scene::new(bounds);
-    for (i, spread) in [8, 6, 4, 2].into_iter().enumerate() {
-        let shadow = rect(
-            10 - spread,
-            12 - spread,
-            CARD_W + spread * 2,
-            b.h + spread * 2,
-        );
-        scene.place(
-            shadow.x,
-            shadow.y,
-            shape(
-                shadow,
-                0x09000000 + (i as u32) * 0x05000000,
-                radius + spread as f32 / 1.25,
-                None,
-            )?
-            .continuous(true)
-            .keyed(840 + i),
-        )?;
-    }
-    scene.place(b.x, b.y, plate.finish(shell)?)?;
+    shadow(&mut scene, b, radius, true)?;
+    scene.place(b.x, b.y, plate.steady(shell, 845, [8, 14, 8, 12])?)?;
     scene.finish(
         Node::leaf(bounds.w, bounds.h, Paint::Empty)?
             .transparent()
             .keyed(800),
     )
 }
-/// The shelf card (V1 ShelfCard): rows are SHELF_ROW + i (drag one out), their x SHELF_X + i,
-/// and SHELF_CLEAR. At most SHELF_ROWS rows show.
-pub(crate) const SHELF_ROW: usize = 1000;
-pub(crate) const SHELF_X: usize = 1020;
+/// The shelf card (V1 ShelfCard): a file's row is SHELF_ROW (drag it out), its x SHELF_X, each
+/// plus SHELF_STEP times the file's own number, so a row that goes leaves the others theirs and
+/// they glide up. And SHELF_CLEAR. At most SHELF_ROWS rows show.
+pub(crate) const SHELF_ROW: usize = 100_000;
+pub(crate) const SHELF_X: usize = SHELF_ROW + 1;
+pub(crate) const SHELF_STEP: usize = 8;
+/// The row's parts after its x and its "..." (`SHELF_MORE`): icon, name, the x's cross.
+const SHELF_ICON: usize = SHELF_ROW + 3;
+const SHELF_NAME: usize = SHELF_ROW + 4;
+const SHELF_CROSS: usize = SHELF_ROW + 5;
 pub(crate) const SHELF_CLEAR: usize = 1040;
 pub(crate) const SHELF_ROWS: usize = 8;
+/// Under the last row's own gap: the rows end above the glass's bent rim (28 DIP at its deepest).
+const LIST_END: u32 = 25;
 pub(crate) fn shelf_card(
     ui: &Ui,
     s: &Settings,
-    files: &[&std::path::Path],
+    files: &[(&std::path::Path, bool, usize)],
+    job: Option<&glass_sys::file_tools::View>,
+    tools: &ShelfTools,
 ) -> Result<(Node, Vec<Hit>)> {
     let light = s.enabled(LIGHT);
-    let lilac = 0xff7d7aff;
+    let lilac = glass_sys::tint::hue(0xff7d7aff, 0xff8e8e93);
     let (fill, ink, _) = album_plate(lilac, light, true);
     let soft = |a: u32| (ink & 0xffffff) | (a << 24);
     let (left, right) = (30, 10 + CARD_W - 20);
     let mut c = Scene::new(rect(10, 10, CARD_W, 1000));
     let mut hits = Vec::new();
+    // One job at a time: no other tool is offered while one works.
+    let on = tools.on && job.is_none_or(|j| j.end.is_some());
+    let page = tools.page.as_ref().filter(|_| on);
     let clear = rect(right - 60, 28, 60, 24);
+    if files.is_empty() || page.is_some() {
+        let title = ui.label("Shelf", 14., 600, right - left, false, ink)?;
+        c.centered(rect(left, 30, title.size().0, 20), title.keyed(1042))?;
+        let mut y = 58;
+        if let Some(job) = job {
+            y = shelf_tools::job_row(ui, &mut c, &mut hits, job, (y, ink, lilac))?;
+        }
+        if let Some(page) = page {
+            y = shelf_tools::tools_page(ui, &mut c, &mut hits, page, (y, ink))?;
+        }
+        let end = if page.is_some() { LIST_END } else { 12 };
+        return Ok((card_plate(s, c, y + end, fill, lilac)?, hits));
+    }
     let mut g = Scene::new(clear);
     g.centered(
         clear,
@@ -743,44 +847,48 @@ pub(crate) fn shelf_card(
         )?,
     )?;
     hits.push((SHELF_CLEAR, [clear.x, clear.y, clear.w, clear.h]));
-    let title = ui.label("Shelf", 14., 600, clear.x - left - 8, false, ink)?;
+    if on {
+        let r = rect(clear.x - 86, 28, 80, 24);
+        let button = (shelf_tools::SHELF_TOOLS, r, "File tools");
+        shelf_tools::chip(ui, &mut c, &mut hits, button, ink)?;
+    }
+    let title = ui.label("Shelf", 14., 600, clear.x - left - 94, false, ink)?;
     c.centered(rect(left, 30, title.size().0, 20), title.keyed(1042))?;
     let mut y = 58;
+    if let Some(job) = job {
+        y = shelf_tools::job_row(ui, &mut c, &mut hits, job, (y, ink, lilac))?;
+    }
     let hint = "Drag a file out to drop it anywhere. Nothing is moved until you do. \
                 Files leave the shelf after a day.";
-    for (i, line) in wrap(ui, hint, right - left, 3, soft(160))?
+    for (i, line) in wrap(ui, hint, right - left, 3, quiet(ink, 160))?
         .iter()
         .enumerate()
     {
-        let n = ui.label(line, 12., 400, right - left, false, soft(160))?;
+        let n = ui.label(line, 12., 400, right - left, false, quiet(ink, 160))?;
         c.centered(rect(left, y, n.size().0, 17), n.keyed(1043 + i))?;
         y += 17;
     }
     y += 8;
-    for (i, file) in files.iter().take(SHELF_ROWS).enumerate() {
+    for &(file, folder, number) in files.iter().take(SHELF_ROWS) {
+        let i = SHELF_STEP * number;
         let row = rect(18, y, CARD_W - 16, 36);
-        let there = file.exists();
-        let color = if there { ink } else { soft(110) };
+        let color = ink;
         let mut g = Scene::new(row);
-        let icon = glyph(
-            ui,
-            if file.is_dir() {
-                '\u{e8b7}'
-            } else {
-                '\u{e8a5}'
-            },
-            16.,
-            color,
-        )?;
-        g.centered(rect(left, y, 20, 36), icon.keyed(1060 + i))?;
+        let icon = glyph(ui, if folder { '\u{e8b7}' } else { '\u{e8a5}' }, 16., color)?;
+        g.centered(rect(left, y, 20, 36), icon.keyed(SHELF_ICON + i))?;
         let name = file
             .file_name()
             .map_or_else(|| file.to_string_lossy(), |n| n.to_string_lossy());
         let x = rect(right - 24, y + 6, 24, 24);
-        let n = ui.label(&name, 13., 500, x.x - left - 36, false, color)?;
-        g.centered(rect(left + 28, y, n.size().0, 36), n.keyed(1070 + i))?;
+        // Where the row's own click and drag area ends.
+        let end = if on { x.x - 28 } else { x.x };
+        let n = ui.label(&name, 13., 500, end - left - 36, false, color)?;
+        g.centered(rect(left + 28, y, n.size().0, 36), n.keyed(SHELF_NAME + i))?;
         let mut b = Scene::new(x);
-        b.centered(x, glyph(ui, '\u{e711}', 10., soft(190))?.keyed(1080 + i))?;
+        b.centered(
+            x,
+            glyph(ui, '\u{e711}', 10., quiet(ink, 190))?.keyed(SHELF_CROSS + i),
+        )?;
         g.place(
             x.x,
             x.y,
@@ -790,6 +898,10 @@ pub(crate) fn shelf_card(
                     .accessible("Remove from Shelf", Role::Button),
             )?,
         )?;
+        if on {
+            let more = rect(end, x.y, 24, 24);
+            shelf_tools::more_button(ui, &mut g, &mut hits, (i, more), ink)?;
+        }
         c.place(
             row.x,
             row.y,
@@ -801,17 +913,116 @@ pub(crate) fn shelf_card(
         )?;
         // The row's drag area stops short of its x.
         hits.push((SHELF_X + i, [x.x, x.y, x.w, x.h]));
-        hits.push((SHELF_ROW + i, [row.x, row.y, x.x - row.x - 4, row.h]));
+        hits.push((SHELF_ROW + i, [row.x, row.y, end - row.x - 4, row.h]));
         y += 40;
     }
     if files.len() > SHELF_ROWS {
         let more = format!("+{} more", files.len() - SHELF_ROWS);
-        let n = ui.label(&more, 12., 400, right - left, false, soft(150))?;
+        let n = ui.label(&more, 12., 400, right - left, false, quiet(ink, 150))?;
         c.centered(rect(left, y, n.size().0, 20), n.keyed(1090))?;
         y += 24;
     }
-    y += 12;
-    Ok((card_plate(s, c, y, fill, lilac)?, hits))
+    Ok((card_plate(s, c, y + LIST_END, fill, lilac)?, hits))
+}
+/// The timer card's buttons are CLOCK_BUTTON + 0..4 (Pause, +1, +5, Stop); the stopwatch's
+/// + 0..3 (Pause, Lap, Reset).
+pub(crate) const CLOCK_BUTTON: usize = 1100;
+/// V1 TimerCard / StopwatchCard: the time, its buttons, and the newest five laps.
+pub(crate) fn clock_card(
+    ui: &Ui,
+    s: &Settings,
+    deck: &crate::activities::Deck,
+    kind: Kind,
+    now: u64,
+) -> Result<(Node, Vec<Hit>)> {
+    let light = s.enabled(LIGHT);
+    let timer = kind == Kind::Timer;
+    let recording = kind == Kind::Recording;
+    let session = timer && deck.in_session();
+    let tone = match () {
+        _ if recording => 0xffff453a,
+        _ if session => glass_sys::tint::hue(0xff5e5ce6, 0xff8e8e93),
+        _ if timer => glass_sys::tint::hue(0xffff9f0a, 0xff8e8e93),
+        _ => glass_sys::tint::hue(0xff64d2ff, 0xff8e8e93),
+    };
+    let (fill, ink, _) = album_plate(tone, light, true);
+    let soft = |a: u32| (ink & 0xffffff) | (a << 24);
+    let (left, right) = (30, 10 + CARD_W - 20);
+    let (time, paused, share) = deck.clock_face(kind, now).ok_or("no clock to show")?;
+    let mut c = Scene::new(rect(10, 10, CARD_W, 1000));
+    let mut hits = Vec::new();
+    let title = match () {
+        _ if recording => "Screen recording",
+        _ if session => "Focus",
+        _ if timer => "Timer",
+        _ => "Stopwatch",
+    };
+    let title = ui.label(title, 14., 600, right - left, false, ink)?;
+    c.centered(rect(left, 30, title.size().0, 20), title.keyed(1110))?;
+    let big = ui.label(&time, 40., 300, right - left, false, ink)?;
+    let h = big.size().1;
+    c.place(left, 54, big.keyed(1111))?;
+    let mut y = 54 + h + 8;
+    if let Some(share) = share {
+        let width = right - left;
+        c.place(left - 1, y - 1, rail(1112, width, 4, ink)?)?;
+        let done = ((1. - share) * width as f32) as u32;
+        c.add(rect(left, y, done.clamp(4, width), 4), 1113, tone, 2.)?;
+        y += 16;
+    }
+    let pause = if paused { "Resume" } else { "Pause" };
+    let names: &[&str] = if recording {
+        &["Stop", "Open folder"]
+    } else if timer {
+        &[pause, "+1 min", "+5 min", "Stop"]
+    } else {
+        &[pause, "Lap", "Reset"]
+    };
+    let n = names.len() as u32;
+    let each = (right - left - 8 * (n - 1)) / n;
+    for (i, &text) in names.iter().enumerate() {
+        let r = rect(left + i as u32 * (each + 8), y, each, 30);
+        let mut g = Scene::new(r);
+        g.centered(
+            r,
+            ui.label(text, 12., 500, each - 8, false, ink)?
+                .keyed(1104 + i),
+        )?;
+        let id = CLOCK_BUTTON + i;
+        c.place(
+            r.x,
+            r.y,
+            g.finish(
+                shape(r, soft(26), 15., None)?
+                    .keyed(id)
+                    .accessible(text, Role::Button),
+            )?,
+        )?;
+        hits.push((id, [r.x, r.y, r.w, r.h]));
+    }
+    y += 30;
+    if !timer && !recording {
+        let laps = deck.laps();
+        for (row, (i, ms)) in laps.iter().enumerate().rev().take(5).enumerate() {
+            y += if row == 0 { 10 } else { 0 };
+            let name = ui.label(
+                &format!("Lap {}", i + 1),
+                12.,
+                400,
+                150,
+                false,
+                quiet(ink, 160),
+            )?;
+            c.place(left, y, name.keyed(1120 + row))?;
+            let secs = ms / 1000;
+            let text = format!("{}:{:02}", secs / 60, secs % 60);
+            let text = ui.label(&text, 12., 500, 100, false, ink)?;
+            c.place(right - text.size().0, y, text.keyed(1130 + row))?;
+            y += 18;
+        }
+    }
+    y += 20;
+    Ok((card_plate(s, c, y, fill, tone)?, hits))
 }
 pub(super) fn pill(ui: &Ui, r: Rect, item: &Item, options: &Options, key: usize) -> Result<Node> {
     if r.w <= r.h {
@@ -828,10 +1039,18 @@ fn readable_activity_text_at_full_tint() {
     for color in [
         0xffd60a, 0xff453a, 0x30d158, 0x0a84ff, 0x5e5ce6, 0xffffff, 0x000000,
     ] {
-        let bright = mix(plate(false, color, 45), 0xffffffff, 26);
-        let dark = mix(plate(true, color, 45), 0xff000000, 26);
-        assert!(1.05 / (y(bright) + 0.05) >= 4.5);
-        assert!((y(dark) + 0.05) / (y(0xff16181d) + 0.05) >= 4.5);
+        for (light, ink) in [(false, 0xffffffff), (true, 0xff16181d)] {
+            let fill = plate(light, color, 45);
+            for g in [0, 25, 50, 75, 100] {
+                for window in [0, 0xffffff] {
+                    let seen = super::glass_edge(ink, fill, g, false, window);
+                    assert!(seen >= 4.5, "{color:06x} {g} {window:06x}: {seen:.2}");
+                }
+            }
+            // Reduce transparency: the plate itself, nearly opaque.
+            let (a, b) = (y(fill) + 0.05, y(ink) + 0.05);
+            assert!(a.max(b) / a.min(b) >= 4.5);
+        }
     }
 }
 #[test]
@@ -919,4 +1138,31 @@ fn island_call_bars_rest_flat_at_double_scale() {
     for bar in bars {
         assert_eq!((bar.y * 2, bar.h * 2), (14, 24));
     }
+}
+
+/// A digit more or less moves the pill's edge: the glow keeps its layer and stays lit.
+#[test]
+fn the_glow_keeps_its_layer_at_every_width() -> Result<()> {
+    let options = Options::default();
+    assert!(options.glow > 0);
+    let item = Item {
+        kind: crate::activities::Kind::Timer,
+        label: String::new(),
+        color: 0x00ff_8800,
+        glyph: ' ',
+        progress: None,
+        paused: false,
+        countdown: None,
+        friday: None,
+        dots: 0,
+        socket: None,
+    };
+    let key = |width| -> Result<Option<usize>> {
+        let mut scene = Scene::new(rect(0, 0, 400, 48));
+        halo(&mut scene, rect(20, 8, width, 32), &item, &options, 139)?;
+        Ok(scene.children.first().and_then(|c| c.2.key()))
+    };
+    assert_eq!(key(120)?, Some(halo_key(139)));
+    assert_eq!(key(128)?, Some(halo_key(139)));
+    Ok(())
 }

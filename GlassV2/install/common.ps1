@@ -153,16 +153,23 @@ function Get-GlassTaskDacl($Definition, [string]$Exe, [string]$Sddl, [Security.P
     }
     $d.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
 }
+# Only a convenience: without it the sign-in switch asks the admin helper. So a failure warns and never
+# stops an install or rolls back a healthy update.
 function Grant-GlassTaskToggle {
+    [CmdletBinding()] param()
     if ($Ctx.Fake -or !(Get-Task $V2Glass)) { return }
-    Invoke-Change 'Allow this user to toggle the limited Glass sign-in task' {
-        $svc = New-Object -ComObject Schedule.Service
-        $svc.Connect()
-        $n = Split-Task $V2Glass
-        $task = $svc.GetFolder($n.TaskPath.TrimEnd('\')).GetTask($n.TaskName)
-        $old = $task.GetSecurityDescriptor(4)
-        $next = Get-GlassTaskDacl $task.Definition (Join-Path $Ctx.V2Dir 'GlassV2.exe') $old ([Security.Principal.WindowsIdentity]::GetCurrent().User)
-        if ($next -ne $old) { $task.SetSecurityDescriptor($next, 0x10) }
+    try {
+        Invoke-Change 'Allow this user to toggle the limited Glass sign-in task' {
+            $svc = New-Object -ComObject Schedule.Service
+            $svc.Connect()
+            $n = Split-Task $V2Glass
+            $task = $svc.GetFolder($n.TaskPath.TrimEnd('\')).GetTask($n.TaskName)
+            $old = $task.GetSecurityDescriptor(4)
+            $next = Get-GlassTaskDacl $task.Definition (Join-Path $Ctx.V2Dir 'GlassV2.exe') $old ([Security.Principal.WindowsIdentity]::GetCurrent().User)
+            if ($next -ne $old) { $task.SetSecurityDescriptor($next, 0x10) }
+        }
+    } catch {
+        Write-Warning "Sign-in switch permission not granted (the switch will ask for admin instead): $($_.Exception.Message)"
     }
 }
 

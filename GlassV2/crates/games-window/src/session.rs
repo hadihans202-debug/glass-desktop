@@ -29,14 +29,12 @@ struct Service {
     busy: AtomicUsize,
     learning: AtomicBool,
     listener: Mutex<Option<Listener>>,
-    offers: Mutex<Vec<(String, u32)>>,
 }
 static SERVICE: Service = Service {
     watching: Mutex::new(BTreeSet::new()),
     busy: AtomicUsize::new(0),
     learning: AtomicBool::new(false),
     listener: Mutex::new(None),
-    offers: Mutex::new(Vec::new()),
 };
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,17 +47,50 @@ fn tell(note: Note) {
     match (&*lock(&SERVICE.listener), note) {
         (Some(l), n) => l(n),
         // No window open: an offer waits for the next one.
-        (None, Note::Offer(exe, s)) => lock(&SERVICE.offers).push((exe, s)),
+        (None, Note::Offer(exe, s)) => {
+            let windows = std::env::var("SystemRoot").unwrap_or_default();
+            write(|p| remember_offer(p, &exe, s, &windows));
+        }
         _ => {}
     }
+}
+/// The shell watches while no window is open, so an offer waits in the settings file.
+fn remember_offer(
+    p: &mut model::Prefs,
+    exe: &str,
+    secs: u32,
+    windows: &str,
+) -> std::io::Result<()> {
+    if p.get("games_learn") == "0"
+        || !model::worth(exe, secs.into(), false, &p.set_of("games_ignored"), windows)
+    {
+        return Ok(());
+    }
+    let mut rows = glass_core::decode(p.get("games_offers"), 2);
+    rows.retain(|r| !r[0].eq_ignore_ascii_case(exe));
+    rows.push(vec![exe.into(), secs.to_string()]);
+    let old = rows.len().saturating_sub(8);
+    p.set("games_offers", &glass_core::encode(&rows[old..]))
+}
+/// The oldest saved offer still `worth` asking about; it and those passed over are dropped.
+pub(crate) fn take_offer(
+    p: &mut model::Prefs,
+    worth: impl Fn(&str, u32) -> bool,
+) -> std::io::Result<Option<(String, u32)>> {
+    let mut rows = glass_core::decode(p.get("games_offers"), 2).into_iter();
+    let found = rows.by_ref().find_map(|r| {
+        let secs = r[1].parse().ok()?;
+        worth(&r[0], secs).then(|| (r[0].clone(), secs))
+    });
+    p.set(
+        "games_offers",
+        &glass_core::encode(&rows.collect::<Vec<_>>()),
+    )?;
+    Ok(found)
 }
 /// The open window's ears (`None` when it closes).
 pub fn listen(l: Option<Listener>) {
     *lock(&SERVICE.listener) = l;
-}
-/// Offers made while no window was open.
-pub fn offers() -> Vec<(String, u32)> {
-    std::mem::take(&mut *lock(&SERVICE.offers))
 }
 /// A game is being watched or a mode given back: a host process must stay until this is false.
 pub fn busy() -> bool {
@@ -204,6 +235,7 @@ pub fn play(t: Title, args: String, plan: Option<u8>) {
 }
 /// At Glass's start (not on window open): a mode still owed from before a restart.
 pub fn resume_pending() {
+    learn();
     let Some(d) = dir() else { return };
     let _guard = lock(&PLAN);
     let serial = SERIAL.load(Ordering::Relaxed);
@@ -286,7 +318,7 @@ pub fn restore_loop(
 
 /// The program's processes (and, for a program, anything under its folder, as launcher stubs
 /// start the real game there).
-fn running(t: &Title) -> bool {
+fn running(t: &Title) -> Option<u32> {
     let under = |f: &str| format!("{}\\", f.trim_end_matches('\\').to_lowercase());
     let folders: Vec<String> = t
         .folder
@@ -296,23 +328,40 @@ fn running(t: &Title) -> bool {
         .map(|f| under(&f))
         .collect();
     let exe = t.location.to_lowercase();
-    crate::sys::processes().iter().any(|p| {
-        let p = p.to_lowercase();
-        p == exe || folders.iter().any(|f| p.starts_with(f))
-    })
+    crate::sys::process_list()
+        .into_iter()
+        .find(|(_, p)| {
+            let p = p.to_lowercase();
+            p == exe || folders.iter().any(|f| p.starts_with(f))
+        })
+        .map(|p| p.0)
 }
-/// V1's watch: 5 s looks; gone after three misses; a launcher that never showed gives up at
+/// V1's watch: 5 s looks (none while a found process lives: it is waited on); gone after three misses; a launcher that never showed gives up at
 /// 150 s. Returns the start (unix) and minutes played.
 fn watch(t: &Title) -> Option<(u64, u32)> {
-    let (start, mut first, mut seen, mut misses) = (Instant::now(), None, None, 0);
+    watch_with(
+        || running(t),
+        crate::sys::wait_exit,
+        || std::thread::sleep(Duration::from_secs(5)),
+        Instant::now,
+    )
+}
+fn watch_with(
+    mut find: impl FnMut() -> Option<u32>,
+    mut wait_exit: impl FnMut(u32),
+    mut nap: impl FnMut(),
+    now: impl Fn() -> Instant,
+) -> Option<(u64, u32)> {
+    let (start, mut first, mut seen, mut misses) = (now(), None, None, 0);
     loop {
-        std::thread::sleep(Duration::from_secs(5));
-        if running(t) {
-            first.get_or_insert((Instant::now(), crate::app::now()));
-            seen = Some(Instant::now());
+        nap();
+        if let Some(pid) = find() {
+            first.get_or_insert((now(), crate::app::now()));
+            wait_exit(pid);
+            seen = Some(now());
             misses = 0;
         } else if first.is_none() {
-            if start.elapsed() > Duration::from_secs(150) {
+            if now() - start > Duration::from_secs(150) {
                 break;
             }
         } else {
@@ -328,18 +377,16 @@ fn watch(t: &Title) -> Option<(u64, u32)> {
 
 /// Learn from play, for as long as the host runs (Glass, or the window's process): a program
 /// seen fullscreen is remembered with how long it was in front, and offered once it has quit.
-pub fn learn(on: bool) {
-    if !on {
-        SERVICE.learning.store(false, Ordering::Release);
-        return;
-    }
+// shortcut: it also looks while "Offer to add games I play" is off (that is checked when an
+// offer is saved); stop it there if the 5 s look ever shows in an idle measurement.
+fn learn() {
     if SERVICE.learning.swap(true, Ordering::AcqRel) {
         return;
     }
     std::thread::spawn(|| {
         let mut full = glass_sys::desktop::Fullscreen::default();
         let mut seen: HashMap<String, (Instant, Instant)> = HashMap::new();
-        while SERVICE.learning.load(Ordering::Acquire) {
+        loop {
             std::thread::sleep(Duration::from_secs(5));
             if full.active(&[]).unwrap_or(false)
                 && let Some(exe) = crate::sys::foreground_program()
@@ -493,6 +540,49 @@ mod tests {
         ));
         assert_eq!(waits.get(), 1);
         std::fs::remove_dir_all(d)
+    }
+    #[test]
+    fn an_offer_waits_in_the_settings_for_the_window() -> std::io::Result<()> {
+        let mut p = model::Prefs::memory(&[]);
+        let windows = r"C:\Windows";
+        remember_offer(&mut p, r"D:\a\known.exe", 600, windows)?;
+        remember_offer(&mut p, r"D:\a\short.exe", 60, windows)?;
+        remember_offer(&mut p, r"D:\a\new, game.exe", 600, windows)?;
+        remember_offer(&mut p, r"D:\a\new, game.exe", 900, windows)?;
+        let unknown = |e: &str, _: u32| !e.ends_with("known.exe");
+        assert_eq!(
+            take_offer(&mut p, unknown)?,
+            Some((r"D:\a\new, game.exe".into(), 900))
+        );
+        assert_eq!(
+            take_offer(&mut p, unknown)?,
+            None,
+            "asked once, known dropped"
+        );
+        p.set("games_learn", "0")?;
+        remember_offer(&mut p, r"D:\a\new.exe", 600, windows)?;
+        assert_eq!(take_offer(&mut p, unknown)?, None, "switched off");
+        Ok(())
+    }
+    #[test]
+    fn a_running_game_is_waited_on_not_listed_every_five_seconds() {
+        let clock = Cell::new(Instant::now());
+        let looks = Cell::new(0);
+        let played = watch_with(
+            || {
+                looks.set(looks.get() + 1);
+                // Running for an hour: polling would look 720 times.
+                (looks.get() == 1).then_some(7)
+            },
+            |pid| {
+                assert_eq!(pid, 7);
+                clock.set(clock.get() + Duration::from_secs(3600));
+            },
+            || clock.set(clock.get() + Duration::from_secs(5)),
+            || clock.get(),
+        );
+        assert_eq!(looks.get(), 4, "one look, then three misses after the exit");
+        assert_eq!(played.map(|p| p.1), Some(60));
     }
     #[test]
     fn offers_after_quit() {

@@ -1,4 +1,4 @@
-//! Local lyrics, the owner-approved built-in online sources (LRCLIB, NetEase, Megalobiz, Lrcmux, Genius), the owner's
+//! Local lyrics, the owner-approved built-in online sources (LRCLIB, Lrcmux, Genius), the owner's
 //! script and an explicitly enabled owner endpoint. Only title, artist and length leave the PC. Results are cached on
 //! disk under a hash of the song (never its name). Songs and lyrics never enter diagnostics.
 use crate::Data;
@@ -92,8 +92,9 @@ impl Options {
             .map(PathBuf::from);
         let custom = v
             .get("lyrics_custom_url")
-            .filter(|_| {
+            .filter(|_url| {
                 v.get("lyrics_network").is_some_and(|s| s == "1")
+                    && !_url.is_empty()
                     && enabled("lyrics_src_custom")
                     && enabled("lyrics")
             })
@@ -123,8 +124,7 @@ impl Options {
                 "custom" => custom.is_some().then_some(Slot::Custom),
                 _ => Online::from_id(id)
                     .filter(|o| {
-                        !matches!(o, Online::Netease | Online::Megalobiz)
-                            && enabled("lyrics_network")
+                        enabled("lyrics_network")
                             && enabled(&format!("lyrics_src_{}", o.id()))
                             && !benched(v.get(&format!("lyrics_off_{}", o.id())))
                     })
@@ -144,6 +144,10 @@ impl Options {
             folder,
             offsets,
         }
+    }
+    /// The sources asked, in order (Settings rows are checked against it).
+    pub fn sources(&self) -> Vec<&'static str> {
+        self.order.iter().map(|s| s.id()).collect()
     }
     /// Changes whenever the sources, their order, the script or the custom address change: part of the cache key.
     fn salt(&self) -> u64 {
@@ -168,6 +172,16 @@ impl Options {
             });
         format!("lyrics_offset_{hash:08x}")
     }
+    /// Keep a timing fix for this song; returns the settings key and value (seconds) to save.
+    pub(crate) fn remember(&mut self, d: &Data, ms: i64) -> (String, String) {
+        let key = Self::track_key(d);
+        self.offsets.insert(key[14..].to_owned(), ms);
+        (key, (ms as f64 / 1000.).to_string())
+    }
+    /// Keep the fixes `o` has: a settings file read back late must not undo a newer click.
+    pub(crate) fn keep_offsets(&mut self, o: &Self) {
+        self.offsets.clone_from(&o.offsets);
+    }
     pub(crate) fn offset(&self, d: &Data) -> i64 {
         self.offsets
             .get(&Self::track_key(d)[14..])
@@ -188,7 +202,7 @@ pub struct Lyrics {
 struct Fitted {
     line: String,
     split: usize,
-    output: (String, String),
+    output: (String, String, usize),
 }
 /// One background conversion at a time. A new track invalidates a late result.
 #[derive(Default)]
@@ -333,6 +347,26 @@ impl Lyrics {
             .saturating_sub(self.adjustment);
         Some((&line.text, at.max(0) as u64))
     }
+    /// How far into its line the song is, ms, and when each part of that line starts.
+    pub(crate) fn sung(&self, ms: u64) -> Option<(i64, Vec<(i64, usize)>)> {
+        let (track, i) = (self.track.as_ref()?, self.index(ms)?);
+        let at = i64::try_from(ms)
+            .ok()?
+            .saturating_add(track.offset_ms)
+            .saturating_add(self.adjustment)
+            .saturating_sub(track.lines[i].ms);
+        Some((at, track.spans(i, self.duration)))
+    }
+    /// The line being sung.
+    pub(crate) fn index(&self, ms: u64) -> Option<usize> {
+        self.track
+            .as_ref()?
+            .active(ms.try_into().ok()?, self.adjustment)
+    }
+    /// The total timing fix in force, ms.
+    pub(crate) fn adjustment(&self) -> i64 {
+        self.adjustment
+    }
     pub fn next_line(&self, ms: u64) -> Option<&str> {
         let track = self.track.as_ref()?;
         let index = track
@@ -379,10 +413,94 @@ impl Lyrics {
 pub fn rtl(text: &str) -> bool {
     text.chars().find(|c|c.is_alphabetic()).is_some_and(|c|matches!(c as u32,0x0590..=0x08ff|0xfb1d..=0xfdff|0xfe70..=0xfefc|0x10800..=0x10fff|0x1e800..=0x1eeff))
 }
-/// The measure closure can saturate at 264. Keep complete words so grapheme
+/// The words of `lit` before the one being sung.
+pub(crate) fn sung_before(lit: &str) -> &str {
+    let lit = lit.trim_end();
+    lit.rfind(char::is_whitespace)
+        .map_or("", |i| lit[..i].trim_end())
+}
+/// Half of a sweep's soft edge, DIP: so far outside the words, none or all of them show.
+const EDGE: f32 = 4.;
+/// How long a line's colour takes to catch up after a seek, a timing fix or a resume.
+const CATCH_UP: i64 = 200;
+/// Where the edge of a line's colour is at a time: (ms after the line's start, DIP along it).
+pub(crate) type Key = (i64, f32);
+/// The edges of the word being sung and of the words before it, on the `page` that starts at
+/// byte `start` of a line sung as `spans`. `x` is how far along a byte of the page is, `end`
+/// its far end. The first runs evenly over each word in the word's own time; the second
+/// drains a word over the start of the next one.
+pub(crate) fn fronts(
+    spans: &[(i64, usize)],
+    (page, start): (&str, usize),
+    end: f32,
+    x: impl Fn(usize) -> f32,
+) -> [Vec<Key>; 2] {
+    let push = |keys: &mut Vec<Key>, key: Key| {
+        if keys.last().is_some_and(|k| k.0 >= key.0) {
+            keys.pop();
+        }
+        keys.push(key)
+    };
+    let from = spans.iter().rev().find(|s| s.1 <= start).map_or(0, |s| s.0);
+    let to = (spans.iter().find(|s| s.1 >= start + page.len())).map_or(from, |s| s.0);
+    let inner: Vec<(i64, usize)> = spans
+        .iter()
+        .filter(|s| s.1 > start && s.1 < start + page.len())
+        .map(|s| (s.0, s.1 - start))
+        .collect();
+    // (A syllable mark inside a word starts no word.)
+    let word = |s: &(i64, usize)| page[..s.1].ends_with(char::is_whitespace);
+    let mut at = x(0) - EDGE;
+    let (mut lit, mut sung) = (vec![(from, at)], vec![(from, at)]);
+    let mut before = at;
+    for (i, part) in inner.iter().enumerate() {
+        // Mixed directions: the edge waits, it never goes back.
+        at = at.max(x(part.1)).min(end);
+        push(&mut lit, (part.0, at));
+        if word(part) {
+            let next = inner[i + 1..].iter().find(|s| word(s)).map_or(to, |s| s.0);
+            push(&mut sung, (part.0, before));
+            push(&mut sung, (part.0 + (next - part.0).min(400), at));
+            before = at;
+        }
+    }
+    push(&mut lit, (to, end + EDGE));
+    [lit, sung]
+}
+/// The edge at `t` ms into the line.
+pub(crate) fn front(keys: &[Key], t: i64) -> f32 {
+    let i = keys.partition_point(|k| k.0 <= t);
+    match (i.checked_sub(1).map(|i| keys[i]), keys.get(i)) {
+        (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (t - a.0) as f32 / (b.0 - a.0) as f32,
+        (Some(k), None) | (None, Some(&k)) => k.1,
+        (None, None) => 0.,
+    }
+}
+/// The keys `glass_ui::Host::sweep` runs from `t` on: at once at the right place on a line that
+/// just came (`jump`), else there within `CATCH_UP` from wherever the edge is shown.
+pub(crate) fn keys_from(keys: &[Key], t: i64, jump: bool) -> Vec<(f32, f32)> {
+    let lead = if jump { 0 } else { CATCH_UP };
+    std::iter::once((lead as f32, front(keys, t + lead)))
+        .chain(
+            keys.iter()
+                .filter(|k| k.0 > t + lead)
+                .map(|k| ((k.0 - t) as f32, k.1)),
+        )
+        .collect()
+}
+/// Whether a sweep started at `was` (ms into the line, playing) `since` ms ago is still right at
+/// `now`: a redraw leaves it alone, a seek, a timing fix or a pause does not.
+pub(crate) fn in_time(was: (i64, bool), since: u64, now: (i64, bool)) -> bool {
+    let run = if was.1 { since as i64 } else { 0 };
+    was.1 == now.1 && (was.0 + run - now.0).abs() <= 40
+}
+/// The widest page of a line, DIP: the lyric line's box less room for the text's shadow.
+pub(crate) const PAGE: u32 = 288;
+/// The page of the line on show, its sung part and the byte of the line it starts at. The
+/// measure closure can saturate above `PAGE`. Keep complete words so grapheme
 /// clusters, emoji sequences and bidi text go to DirectWrite in logical order.
 /// A lone oversized word uses the text layer's native trimming.
-pub fn fit(d: &Data, ms: u64, measure: impl Fn(&str) -> u32) -> Option<(String, String)> {
+pub fn fit(d: &Data, ms: u64, measure: impl Fn(&str) -> u32) -> Option<(String, String, usize)> {
     let (lit, dim) = d.lyrics.highlight(ms)?;
     let text = format!("{lit}{dim}");
     let cache = &d.lyrics.fit_cache;
@@ -403,52 +521,32 @@ pub fn fit(d: &Data, ms: u64, measure: impl Fn(&str) -> u32) -> Option<(String, 
 fn fit_line(
     text: &str,
     lit: &str,
-    dim: &str,
+    _dim: &str,
     measure: impl Fn(&str) -> u32,
-) -> Option<(String, String)> {
-    if measure(text) < 264 {
-        return Some((text.to_owned(), lit.to_owned()));
+) -> Option<(String, String, usize)> {
+    if measure(text) <= PAGE {
+        return Some((text.to_owned(), lit.to_owned(), 0));
     }
-    let mut start = lit
-        .trim_end()
-        .rfind(char::is_whitespace)
-        .map_or(0, |i| i + lit[i..].chars().next().map_or(0, char::len_utf8));
-    let mut end = lit.len() + dim.find(char::is_whitespace).unwrap_or(dim.len());
-    if lit.ends_with(char::is_whitespace) {
-        end = lit.len()
-    }
-    // Expand around the active word. Do not remeasure an unbounded number of
-    // zero-width words from an external response.
-    for _ in 0..32 {
-        let mut changed = false;
-        if end < text.len() {
-            let suffix = text[end..].trim_start();
-            let next = text.len() - suffix.len()
-                + suffix.find(char::is_whitespace).unwrap_or(suffix.len());
-            if measure(&text[start..next]) < 264 {
-                end = next;
-                changed = true
-            }
-        }
-        if start > 0 {
-            let prev = text[..start]
-                .trim_end()
-                .char_indices()
-                .rev()
-                .find(|(_, c)| c.is_whitespace())
-                .map_or(0, |(i, c)| i + c.len_utf8());
-            if measure(&text[prev..end]) < 264 {
-                start = prev;
-                changed = true
-            }
-        }
-        if !changed {
+    // Still pages of whole words from the line's start: the text never slides under the singer.
+    let last = lit.trim_end().len();
+    let (mut start, mut end) = (0, 0);
+    // Do not remeasure an unbounded number of zero-width words from an external response.
+    for word in text.split_whitespace().take(256) {
+        let a = word.as_ptr() as usize - text.as_ptr() as usize;
+        let b = a + word.len();
+        if end != 0 && measure(&text[start..b]) <= PAGE {
+            end = b
+        } else if end != 0 && last <= end {
             break;
+        } else {
+            (start, end) = (a, b)
         }
     }
+    let sung = lit.len().min(end).max(start);
     Some((
-        text[start..end].trim_end().to_owned(),
-        lit[start..].trim_end().to_owned(),
+        text[start..end].to_owned(),
+        text[start..sung].trim_end().to_owned(),
+        start,
     ))
 }
 
@@ -477,13 +575,17 @@ struct Chain {
     complete: bool,
     blocked: bool,
 }
-/// Sources that failed are left alone for a day in this process (nothing is written to settings).
+/// Sources that failed are left alone for five minutes in this process (nothing is written to
+/// settings): a network blip after wake must not cost a day of lyrics.
 struct Bench(Mutex<Vec<(Online, Instant)>>);
 static BENCH: Bench = Bench(Mutex::new(Vec::new()));
 impl Bench {
     fn off(&self, o: Online) -> bool {
+        self.off_at(o, Instant::now())
+    }
+    fn off_at(&self, o: Online, now: Instant) -> bool {
         let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        g.retain(|(_, t)| t.elapsed() < Duration::from_secs(86400));
+        g.retain(|(_, t)| now.saturating_duration_since(*t) < Duration::from_secs(300));
         g.iter().any(|(x, _)| *x == o)
     }
     fn set(&self, o: Online) {
@@ -492,6 +594,14 @@ impl Bench {
             .unwrap_or_else(PoisonError::into_inner)
             .push((o, Instant::now()))
     }
+}
+#[test]
+fn a_failed_source_is_back_after_five_minutes() {
+    let bench = Bench(Mutex::new(Vec::new()));
+    let o = Online::ALL[0];
+    bench.set(o);
+    assert!(bench.off(o));
+    assert!(!bench.off_at(o, Instant::now() + Duration::from_secs(301)));
 }
 /// The rules `Lyrics::add` applies, so a chosen answer can always be shown.
 fn valid(text: &str) -> bool {
@@ -1000,9 +1110,9 @@ mod tests {
             d.lyrics
                 .add("[00:00]<00:00>A <00:01>👩🏽‍🚀 <00:02>B <00:03>C", 4)
         );
-        let (text, lit) = fit(&d, 1500, |s| {
+        let (text, lit, _) = fit(&d, 1500, |s| {
             if s.contains('A') || s.contains('B') {
-                264
+                PAGE + 1
             } else {
                 40
             }
@@ -1089,8 +1199,7 @@ mod tests {
         }
     }
     const PLAIN: &str = r#"{"plainLyrics":"one\ntwo","syncedLyrics":null}"#;
-    const NE_SEARCH: &str = r#"{"result":{"songs":[{"id":13,"name":"Song","artists":[{"name":"Band"}],"duration":200000}]},"code":200}"#;
-    const NE_LYRIC: &str = r#"{"lrc":{"lyric":"[00:12.34]one\n[00:15.00]two\n"},"code":200}"#;
+    const LRCMUX: &str = r#"{"lines":[{"text":"one","start":12340},{"text":"two","start":15000}]}"#;
     fn all_online() -> Vec<Slot> {
         Online::ALL.map(Slot::Online).to_vec()
     }
@@ -1114,18 +1223,14 @@ mod tests {
         let mut m = Mock(
             vec![
                 ("https://lrclib.net/api/get?", Some(PLAIN)),
-                ("https://music.163.com/api/search/pc?", Some(NE_SEARCH)),
-                ("https://music.163.com/api/song/lyric?", Some(NE_LYRIC)),
+                ("https://api.lrcmux.dev/get?", Some(LRCMUX)),
             ],
             vec![],
         );
         let out = run(&mut m, &Bench(Mutex::new(vec![])), &all_online());
-        assert!(out.synced.is_some_and(|s| s.contains("[00:12.34]one")));
+        assert!(out.synced.is_some_and(|s| s.contains("[00:12.34] one")));
         assert_eq!(out.plain.as_deref(), Some("one\ntwo"));
-        assert!(
-            !m.1.iter()
-                .any(|u| u.contains("genius") || u.contains("lrcmux"))
-        );
+        assert!(!m.1.iter().any(|u| u.contains("genius")));
         // only plain anywhere: the first plain, after every source was asked
         let mut m = Mock(vec![("https://lrclib.net/api/get?", Some(PLAIN))], vec![]);
         let out = run(&mut m, &Bench(Mutex::new(vec![])), &all_online());
@@ -1177,6 +1282,7 @@ mod tests {
         let mut v = BTreeMap::new();
         assert_eq!(ids(&v), ["lrclib", "lrcmux", "genius"]);
         assert!(ids(&BTreeMap::from([("lyrics_network".into(), "0".into())])).is_empty());
+        // An old settings file naming the removed sources is ignored.
         v.insert("lyrics_order".into(), "netease,megalobiz".into());
         assert_eq!(ids(&v), ["lrclib", "lrcmux", "genius"]);
         v.insert("lyrics_src_netease".into(), "off".into());
@@ -1301,4 +1407,135 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn a_lyric_timing_fix_is_kept_and_read_back() {
+    let d = Data::fixture(true);
+    let mut opts = Options::from_values(&BTreeMap::new());
+    let (key, seconds) = opts.remember(&d, -250);
+    assert_eq!(opts.offset(&d), -250);
+    let saved = Options::from_values(&BTreeMap::from([(key, seconds)]));
+    assert_eq!(saved.offset(&d), -250);
+}
+#[test]
+fn a_timing_fix_sooner_lights_words_earlier_and_a_late_reread_cannot_undo_it() {
+    let mut v = Lyrics::fixture();
+    v.nudge(250);
+    assert_eq!(v.highlight(71_350), Some(("We chase ", "the moon")));
+    v.nudge(0);
+    v.nudge(-250);
+    assert_eq!(v.highlight(71_800), Some(("We ", "chase the moon")));
+    let d = Data::fixture(true);
+    let (mut a, mut b) = (Options::default(), Options::default());
+    a.remember(&d, 500);
+    b.remember(&d, 250);
+    b.keep_offsets(&a);
+    assert!(a == b && b.offset(&d) == 500);
+}
+/// "Stay until the sky", from the plan: the word starts at x = 60, 96, 134, 162, the end 190.
+#[cfg(test)]
+fn stay() -> [Vec<Key>; 2] {
+    let spans = [(0, 0), (500, 5), (1200, 11), (1500, 15), (2000, 18)];
+    fronts(&spans, ("Stay until the sky", 0), 190., |b| match b {
+        0 => 60.,
+        5 => 96.,
+        11 => 134.,
+        _ => 162.,
+    })
+}
+#[test]
+fn the_colour_moves_letter_by_letter_and_never_jumps() {
+    let [lit, sung] = stay();
+    assert_eq!(
+        lit,
+        [
+            (0, 56.),
+            (500, 96.),
+            (1200, 134.),
+            (1500, 162.),
+            (2000, 194.)
+        ]
+    );
+    assert_eq!(
+        sung,
+        [
+            (0, 56.),
+            (500, 56.),
+            (900, 96.),
+            (1200, 96.),
+            (1500, 134.),
+            (1900, 162.)
+        ]
+    );
+    for (t, x) in [
+        (0, 56.),
+        (250, 76.),
+        (850, 115.),
+        (2000, 194.),
+        (9000, 194.),
+    ] {
+        assert_eq!(front(&lit, t), x, "{t}");
+    }
+    let steps = |at: &dyn Fn(i64) -> f32| -> (f32, f32) {
+        (0..260).fold((0f32, 0f32), |(low, high), i| {
+            let step = at(i * 8 + 8) - at(i * 8);
+            (low.min(step), high.max(step))
+        })
+    };
+    let (back, most) = steps(&|t| front(&lit, t));
+    assert!(back >= 0. && most <= 1.2, "{back} {most}");
+    // What it replaces, to the word's end in 120 ms and then waiting, does not pass.
+    let words = [
+        (0, 56., 96.),
+        (500, 96., 134.),
+        (1200, 134., 162.),
+        (1500, 162., 194.),
+    ];
+    let (_, most) = steps(&|t| {
+        let w = words.iter().rev().find(|w| w.0 <= t).unwrap_or(&words[0]);
+        w.1 + (w.2 - w.1) * ((t - w.0) as f32 / 120.).min(1.)
+    });
+    assert!(most > 1.2, "{most}");
+}
+#[test]
+fn a_sweep_starts_in_the_middle_and_only_drift_moves_it() {
+    let [lit, _] = stay();
+    assert_eq!(
+        keys_from(&lit, 850, true),
+        [(0., 115.), (350., 134.), (650., 162.), (1150., 194.)]
+    );
+    // From where it is shown, 200 ms ahead, then on at the song's own speed.
+    assert_eq!(
+        keys_from(&lit, 1200, false),
+        [(200., front(&lit, 1400)), (300., 162.), (800., 194.)]
+    );
+    assert_eq!(keys_from(&lit, 5000, true), [(0., 194.)]);
+    assert!(in_time((100, true), 1000, (1139, true)));
+    assert!(!in_time((100, true), 1000, (1141, true)));
+    assert!(!in_time((100, true), 1000, (1100, false)), "paused");
+    assert!(in_time((100, false), 9000, (100, false)), "still paused");
+}
+#[test]
+fn a_later_page_and_syllables_keep_their_own_keys() {
+    // Page two, "the sky": it starts at its first word and never shows page one's.
+    let spans = [(0, 0), (500, 5), (1200, 11), (1500, 15), (2000, 18)];
+    let [lit, sung] = fronts(
+        &spans,
+        ("the sky", 11),
+        90.,
+        |b| if b == 0 { 30. } else { 58. },
+    );
+    assert_eq!(lit, [(1200, 26.), (1500, 58.), (2000, 94.)]);
+    assert_eq!(sung, [(1200, 26.), (1500, 26.), (1900, 58.)]);
+    // Page one ends as page two's first word starts.
+    let [lit, _] = fronts(&spans, ("Stay until", 0), 80., |b| {
+        if b == 0 { 10. } else { 40. }
+    });
+    assert_eq!(lit, [(0, 6.), (500, 40.), (1200, 84.)]);
+    // "beau-ti-ful": one word, so the words before it stay empty.
+    let spans = [(0, 0), (300, 4), (600, 6), (900, 9)];
+    let [lit, sung] = fronts(&spans, ("beautiful", 0), 60., |b| b as f32 * 6.);
+    assert_eq!(lit, [(0, -4.), (300, 24.), (600, 36.), (900, 64.)]);
+    assert_eq!(sung, [(0, -4.)]);
 }

@@ -202,14 +202,14 @@ impl Buds {
 fn battery(container: GUID) -> Option<Option<u8>> {
     let aqs = HSTRING::from(format!("System.Devices.ContainerId:=\"{{{container:?}}}\""));
     let props: Vec<HSTRING> = [BATTERY, CLASS].map(HSTRING::from).into();
-    let list = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+    let query = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
         &aqs,
         &IIterable::<HSTRING>::from(props),
         DeviceInformationKind::Device,
     )
-    .ok()?
-    .join()
     .ok()?;
+    // Every island source shares this worker: a stuck Bluetooth stack must not hold it.
+    let list = crate::controls::within(query, Duration::from_secs(3)).ok()?;
     let mut sound = false;
     let mut level = None;
     for d in list {

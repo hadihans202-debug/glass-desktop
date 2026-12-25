@@ -385,7 +385,7 @@ fn https(method: &str, path: &str, bearer: Option<&str>, body: &str) -> Reply<Va
                 return if bytes.is_empty() {
                     Ok(Value::Null)
                 } else {
-                    serde_json::from_slice(&bytes).map_err(|_| NETWORK)
+                    reply_body(method, &bytes)
                 };
             }
             if bytes.len() + n as usize > 4 * 1024 * 1024 {
@@ -395,6 +395,23 @@ fn https(method: &str, path: &str, bearer: Option<&str>, body: &str) -> Reply<Va
         }
     }
     Err(NETWORK)
+}
+/// A 2xx reply's body. Player commands may answer with plain text: only a read needs JSON.
+fn reply_body(method: &str, bytes: &[u8]) -> Reply<Value> {
+    serde_json::from_slice(bytes).or_else(|_| {
+        if method == "GET" {
+            Err(NETWORK)
+        } else {
+            Ok(Value::Null)
+        }
+    })
+}
+#[test]
+fn only_a_read_needs_a_json_body() {
+    assert_eq!(reply_body("POST", b"abc123"), Ok(Value::Null));
+    assert_eq!(reply_body("PUT", b"abc123"), Ok(Value::Null));
+    assert_eq!(reply_body("GET", b"abc123"), Err(NETWORK));
+    assert_eq!(reply_body("GET", b"{}"), Ok(serde_json::json!({})));
 }
 fn token(form: &str, id: &str, prior: Option<&str>) -> Reply<Session> {
     let response = https("POST", "/api/token", None, form)?;

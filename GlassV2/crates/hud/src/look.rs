@@ -22,7 +22,14 @@ impl Look {
             tone,
         }
     }
-    /// Bright wallpaper: light glass with dark ink (the bar's rule).
+    /// The same look in the tone of what lies behind the plate (glass-ui decides it).
+    pub fn worn(self, tone: glass_ui::Tone) -> Self {
+        Self {
+            tone: tone.ground(),
+            ..self
+        }
+    }
+    /// Bright picture behind: light glass with dark ink (the bar's rule).
     pub fn light(&self) -> bool {
         glass_core::luminance(self.tone) > 0.32
     }
@@ -30,14 +37,36 @@ impl Look {
         if self.light() { 0xff151d2a } else { 0xfffafbff }
     }
     pub fn muted_ink(&self) -> u32 {
-        if self.light() { 0xff414958 } else { 0xffdee2eb }
+        if self.light() { 0xff2b303b } else { 0xffdfe3ea }
     }
     pub fn red(&self) -> u32 {
-        if self.light() { 0xffd70015 } else { 0xffff6961 }
+        self.legible(if self.light() { 0xffd70015 } else { 0xffff6961 })
     }
     /// Apple's system green (light / dark), for a battery on the charger.
     pub fn green(&self) -> u32 {
-        if self.light() { 0xff248a3d } else { 0xff30d158 }
+        let green = if self.light() { 0xff248a3d } else { 0xff30d158 };
+        self.legible(glass_sys::tint::hue(green, self.ink()))
+    }
+    /// A colour moved toward the ink until it reads as words do on this plate, over any window.
+    pub fn legible(&self, argb: u32) -> u32 {
+        if glass_sys::tint::solid() {
+            return argb;
+        }
+        let light = |c| glass_core::luminance(c) + 0.05;
+        let fill = glass_core::glass_fill(self.wash, self.tone, self.frosted) & 0xffffff
+            | u32::from(glass_ui::plate_alpha(glass_sys::tint::liquid(), false)) << 24;
+        let halo =
+            u32::from(glass_ui::halo_shade()) << 24 | if self.light() { 0xffffff } else { 0 };
+        let backs = [0xff000000, 0xffffffff]
+            .map(|window| light(glass_ui::over(halo, glass_ui::over(fill, window))));
+        (0..10)
+            .map(|part| glass_ui::over(self.ink() & 0xffffff | (part * 255 / 10) << 24, argb))
+            .find(|&c| {
+                backs
+                    .iter()
+                    .all(|&back| light(c).max(back) / light(c).min(back) >= 4.5)
+            })
+            .unwrap_or(self.ink())
     }
     pub fn track(&self) -> u32 {
         if self.light() { 0x2a151d2a } else { 0x3dffffff }
@@ -55,7 +84,6 @@ impl Look {
         )?
         .keyed(key)
         .continuous(true)
-        .readable_tint()
         .material(Material {
             squircle: true,
             wash: self.wash,
@@ -121,8 +149,12 @@ impl Settings {
         };
         let pill = self.motion(Preset::Snappy, "brightness");
         let own = self.motion(Preset::Snappy, id);
+        // The keys' glow also obeys "simple on battery".
+        let read = |k: &str| self.0.get(k).map(String::as_str);
+        let live = own.live && (kind != Keyboard || Motion::current(own.preset, id, read).live);
         Motion {
             instant: pill.instant || own.instant,
+            live,
             ..own
         }
     }
@@ -137,4 +169,36 @@ impl Settings {
             false,
         )
     }
+}
+/// Words on the plate and its cards, over a black and a white window, at every glass value.
+#[test]
+fn words_read_on_clear_glass() {
+    use glass_sys::tint;
+    use glass_ui::over;
+    let light = |c| glass_core::luminance(c) + 0.05;
+    for tone in [0xfffafafa, 0xff101010] {
+        for g in [0, 25, 50, 75, 100] {
+            tint::force_liquid(Some(g));
+            let strength = u32::from(glass_ui::plate_alpha(g, false));
+            let t = Look::new(&Settings::default(), tone);
+            let fill = glass_core::glass_fill(t.wash, t.tone, t.frosted) & 0xffffff;
+            // The halo glass-ui bakes round words on glass, opposite to the ink.
+            let halo =
+                u32::from(glass_ui::halo_shade()) << 24 | if t.light() { 0xffffff } else { 0 };
+            for window in [0xff000000, 0xffffffff] {
+                let plate = over(fill | strength << 24, window);
+                for surface in [plate] {
+                    let back = light(over(halo, surface));
+                    for argb in [t.ink(), t.muted_ink(), t.red(), t.green()] {
+                        let ink = light(argb);
+                        assert!(
+                            ink.max(back) / ink.min(back) >= 4.5,
+                            "{tone:x} {g} {window:x} {argb:x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    tint::force_liquid(None);
 }

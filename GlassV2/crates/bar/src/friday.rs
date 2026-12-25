@@ -35,6 +35,27 @@ pub struct Friday {
     pub remember: Option<bool>,
     /// The answer card is open (the user clicked her island in Answer).
     pub open: bool,
+    /// The voice level of an assistant at the public door (None: her own link, which sends none).
+    pub level: Option<f32>,
+    /// That assistant's own words for Thinking, Ask and Down; empty: ours.
+    pub line: String,
+}
+/// Sessions of the public door carry this bit: a click on one goes back through the door.
+const DOOR: u64 = 1 << 63;
+/// The door's own number of session `id`, if it is one of the door's.
+pub(crate) fn door_session(id: u64) -> Option<u64> {
+    (id & DOOR != 0).then_some(id & !DOOR)
+}
+/// The word the door's assistant gets for `c`; None: not its session.
+pub(crate) fn door_word(c: &Command) -> Option<&'static str> {
+    let (id, word) = match c {
+        Command::Cancel(id) => (id, "cancel"),
+        Command::Send(id) => (id, "send"),
+        Command::Local(id) => (id, "local"),
+        Command::Edit(id) => (id, "edit"),
+        _ => return None,
+    };
+    (id & DOOR != 0).then_some(word)
 }
 impl Friday {
     fn new(phase: Phase, session: u64, reason: Option<Reason>) -> Self {
@@ -49,7 +70,51 @@ impl Friday {
             ask: None,
             remember: None,
             open: false,
+            level: None,
+            line: String::new(),
         }
+    }
+    /// What the door's assistant shows now. A session of her own link is left alone. Returns
+    /// whether the island must redraw (a new level alone only moves the bars).
+    pub fn said(state: &mut Option<Self>, said: glass_sys::rings_door::Said) -> bool {
+        use glass_sys::rings_door::State;
+        if state.as_ref().is_some_and(|f| f.session & DOOR == 0) {
+            return false;
+        }
+        let next = said.and_then(|(id, say)| {
+            let phase = match say.state {
+                State::Idle => return None,
+                State::Listening => Phase::Listening,
+                State::Thinking => Phase::Thinking,
+                State::Speaking => Phase::Speaking,
+                State::Answer => Phase::Answer,
+                State::Ask => Phase::Ask,
+                State::Down => Phase::Down,
+            };
+            let mut f = Self::new(phase, id | DOOR, None);
+            f.level = Some(say.level);
+            match phase {
+                Phase::Listening => f.words = tail(&say.words),
+                Phase::Speaking | Phase::Answer => f.reply = say.words,
+                Phase::Ask => {
+                    f.ask = Some((String::new(), say.words.clone()));
+                    f.line = say.words;
+                }
+                _ => f.line = say.words,
+            }
+            f.open = phase == Phase::Answer
+                && state
+                    .as_ref()
+                    .is_some_and(|s| s.session == f.session && s.open);
+            Some(f)
+        });
+        let was = state.take().map(|mut f| {
+            f.level = next.as_ref().and_then(|n| n.level);
+            f
+        });
+        let changed = was != next;
+        *state = next;
+        changed
     }
     /// Apply one event. Returns whether the island changed.
     pub fn apply(state: &mut Option<Self>, event: Event) -> bool {
@@ -67,16 +132,7 @@ impl Friday {
                 Some(reason),
             )),
             Event::Heard(id, words) if same(id) => state.clone().map(|mut f| {
-                // Keep the end of what was said: the newest words matter most.
-                let words = words.replace(['\n', '\r'], " ");
-                let n = words.chars().count();
-                f.words = if n > WORDS {
-                    std::iter::once('…')
-                        .chain(words.chars().skip(n + 1 - WORDS))
-                        .collect()
-                } else {
-                    words
-                };
+                f.words = tail(&words);
                 f.phase = Phase::Listening;
                 f
             }),
@@ -130,8 +186,21 @@ impl Friday {
         *state = next;
         changed
     }
+    /// A door question the pill would cut: it is asked in the card, in full, beside a Send
+    /// button that could otherwise send words nobody could read.
+    pub(crate) fn wordy_ask(&self) -> bool {
+        self.phase == Phase::Ask && self.session & DOOR != 0 && self.line.chars().count() > 22
+    }
     /// Island text for this phase.
     pub fn label(&self) -> String {
+        if self.line.is_empty() {
+            self.plain()
+        } else {
+            self.line.clone()
+        }
+    }
+    /// The same without an assistant's own line.
+    pub(crate) fn plain(&self) -> String {
         match self.phase {
             Phase::Listening if !self.words.is_empty() => self.words.clone(),
             Phase::Listening => "Listening…".into(),
@@ -146,6 +215,18 @@ impl Friday {
             Phase::Down => self.reason.map_or("Unavailable", Reason::words).into(),
             Phase::Hint => self.words.clone(),
         }
+    }
+}
+/// The end of what was said: the newest words matter most.
+fn tail(words: &str) -> String {
+    let words = words.replace(['\n', '\r'], " ");
+    let n = words.chars().count();
+    if n > WORDS {
+        std::iter::once('…')
+            .chain(words.chars().skip(n + 1 - WORDS))
+            .collect()
+    } else {
+        words
     }
 }
 pub(crate) const SEND: u32 = 40;

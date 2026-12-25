@@ -632,6 +632,10 @@ pub(crate) fn copy(text: &str) -> Result<()> {
     }
 }
 
+/// The scan that was asked for is over, with or without news.
+pub(crate) fn scanned(code: i32) -> bool {
+    code == wlan_notification_acm_scan_complete.0 || code == wlan_notification_acm_scan_fail.0
+}
 /// Notifications after which the network list may have changed.
 pub(crate) fn lists(code: i32) -> bool {
     [
@@ -687,6 +691,8 @@ mod tests {
         );
         assert!(t.elapsed() < Duration::from_secs(1));
         assert!(lists(scan) && !lists(wlan_notification_acm_connection_start.0));
+        assert!(scanned(scan) && scanned(wlan_notification_acm_scan_fail.0));
+        assert!(!scanned(COMPLETE));
         // Why it failed: a wrong key and an out-of-range network are told apart.
         for (reason, code) in [
             (

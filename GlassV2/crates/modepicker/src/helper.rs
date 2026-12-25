@@ -5,6 +5,7 @@
 //! crosses the pipe (`run` takes only targets on the admin-only allow list). Any program of this
 //! user can ask (it can start ModePicker), so every job is held to what it may touch. The
 //! Windows side is in `win`; this part is plain so tests reach it.
+mod toast;
 pub mod win;
 
 use std::net::IpAddr;
@@ -64,8 +65,6 @@ pub enum Action {
     GpuClock(u32),
     /// A fan curve: 8 temperatures (°C) then 8 speeds (%), as the ATK device takes it.
     FanCurve(Fan, [u8; 16]),
-    /// The charge limit, for a PC where the ATK device refuses a normal user.
-    Charge(u32),
     /// Starts an allow-listed app elevated, on the user's desktop.
     Run(PathBuf),
     AllowRemove(PathBuf),
@@ -175,7 +174,6 @@ impl Action {
             Self::DismCleanup => "dism-cleanup",
             Self::GpuClock(_) => "gpu-clock",
             Self::FanCurve(..) => "fan",
-            Self::Charge(_) => "charge",
             Self::Run(_) => "run",
             Self::AllowRemove(_) => "allow-remove",
             Self::HelperRemove => "helper-remove",
@@ -208,7 +206,6 @@ impl Action {
                 if *on { "on" } else { "off" }
             ),
             Self::GpuClock(c) => format!("{k} {c}"),
-            Self::Charge(c) => format!("{k} {c}"),
             Self::FanCurve(f, c) => format!(
                 "{k} {} {}",
                 if *f == Fan::Cpu { "cpu" } else { "gpu" },
@@ -312,13 +309,6 @@ pub fn parse(line: &str) -> Result<Action, &'static str> {
                 _ => Err("0 or 400-2999 MHz"),
             },
             _ => Err("gpu-clock: MHz"),
-        },
-        "charge" => match words[..] {
-            [c] => match c.parse::<u32>() {
-                Ok(c) if (40..=100).contains(&c) => Ok(Action::Charge(c)),
-                _ => Err("40-100%"),
-            },
-            _ => Err("charge: percent"),
         },
         "fan" => match words[..] {
             [f, hex] => {
@@ -430,12 +420,11 @@ pub fn shell(exe: &Path) -> bool {
 /// as admin (the helper's environment is the user's).
 pub fn risky_env(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
-    ["COR_", "CORECLR_", "PYTHON"]
+    // Every DOTNET_ and COMPLUS_ name: the runtime reads its GC, hooks and install root from them.
+    ["COR_", "CORECLR_", "COMPLUS_", "DOTNET_", "PYTHON"]
         .iter()
         .any(|p| n.starts_with(p))
         || [
-            "DOTNET_STARTUP_HOOKS",
-            "DOTNET_ADDITIONAL_DEPS",
             "JAVA_TOOL_OPTIONS",
             "_JAVA_OPTIONS",
             "JDK_JAVA_OPTIONS",
@@ -565,7 +554,6 @@ mod tests {
             Action::GpuClock(0),
             Action::GpuClock(2100),
             Action::FanCurve(Fan::Gpu, curve),
-            Action::Charge(80),
             Action::Run(r"C:\Program Files\App\app.exe".into()),
             Action::AllowRemove(r"C:\Program Files\App\app.lnk".into()),
             Action::HelperRemove,
@@ -579,6 +567,8 @@ mod tests {
 
     #[test]
     fn arguments_are_checked() {
+        // Nothing sends a charge limit, so the elevated helper takes none.
+        assert!(parse("charge 80").is_err());
         for name in ["glass-start-on", "glass-start-off"] {
             assert!(parse(name).is_ok_and(|action| action.pipe_ok()));
             assert!(parse(&format!("{name} other-task")).is_err());
@@ -654,7 +644,24 @@ mod tests {
         assert!(!shell(Path::new(r"C:\Program Files\App\cmdr.exe")));
         assert!(risky_env("Cor_Enable_Profiling") && risky_env("DOTNET_STARTUP_HOOKS"));
         assert!(risky_env("CORECLR_PROFILER_PATH") && risky_env("NODE_OPTIONS"));
-        assert!(!risky_env("PATH") && !risky_env("APPDATA") && !risky_env("DOTNET_ROOT"));
+        assert!(!risky_env("PATH") && !risky_env("APPDATA") && !risky_env("DOTNETX"));
+        for v in [
+            "DOTNET_GCPath",
+            "COMPlus_GCPath",
+            "COMPlus_InstallRoot",
+            "COMPLUS_Version",
+        ] {
+            assert!(risky_env(v), "{v}");
+        }
+        for v in [
+            "DOTNET_ROOT",
+            "Dotnet_Root(x86)",
+            "DOTNET_ROOT_X64",
+            "DOTNET_BUNDLE_EXTRACT_BASE_DIR",
+            "DOTNET_SHARED_STORE",
+        ] {
+            assert!(risky_env(v), "{v}");
+        }
         // The folder may not take new files; folders above may not be renamed or re-permitted.
         assert!(write_mask(1) & 0x2 != 0 && write_mask(1) & 0x40 != 0);
         assert!(write_mask(0) & 0x1_0000 != 0 && write_mask(2) & 0x4 == 0);

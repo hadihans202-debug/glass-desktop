@@ -77,8 +77,15 @@ pub enum Command {
     MicMute(bool),
     AppVolume(u32, u8),
     AppMute(u32, bool),
-    OutputVolume(String, u8),
+    /// Make an output / microphone (`Item::id`) the default for every role.
+    DefaultOutput(String),
+    DefaultInput(String),
+    /// The default communications microphone's level.
+    MicVolume(u8),
     Brightness(u8),
+    /// Wheel notches over a bar icon: percent added to what Windows has now.
+    VolumeStep(i8),
+    BrightnessStep(i8),
     Wifi(bool),
     Bluetooth(bool),
     PowerPlan(u8),
@@ -111,6 +118,8 @@ pub enum Failure {
     TimedOut,
     /// The network turned the password down.
     Refused,
+    /// The network can't be heard from here.
+    OutOfRange,
 }
 /// A typed Wi-Fi password. Never logged or printed; its bytes are zeroed when dropped.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -185,9 +194,13 @@ pub struct Update {
     pub result: Option<Result<(), Failure>>,
     /// Every finished command with its result, oldest first.
     pub done: Vec<(Command, Result<(), Failure>)>,
+    /// Microphones, sent with each `data`: `connected` is the default, `level` its input level.
+    pub inputs: Option<Vec<panel_data::Item>>,
     /// Live lists from the open page's watcher; newer than `data`'s.
     pub networks: Option<Vec<panel_data::Item>>,
     pub devices: Option<Vec<panel_data::Item>>,
+    /// The open radio page started (true) or finished (false) looking for new rows.
+    pub scanning: Option<bool>,
     pub accepted_seek_ms: Option<u64>,
     pub seek_target: Option<(String, String)>,
     /// The switches' real states (and, when asked, the logo menu's card, meters and recents).
@@ -213,6 +226,15 @@ use windows::{
     core::{BSTR, HSTRING, Interface, w},
 };
 
+/// A volume step: the new level (0..1) and whether to unmute (turning up does, as the key).
+fn stepped_volume(level: f32, step: i8) -> (f32, bool) {
+    ((level + f32::from(step) / 100.).clamp(0., 1.), step > 0)
+}
+/// A brightness step from the panel's level (0..1), in percent.
+fn stepped_brightness(level: f32, step: i8) -> u8 {
+    ((level * 100.).round() as i16 + i16::from(step)).clamp(0, 100) as u8
+}
+
 trait Controls {
     fn apply(&mut self, command: &Command) -> Result<(), Failure>;
 }
@@ -221,7 +243,8 @@ impl Command {
     fn valid(&self) -> bool {
         use Command::*;
         match self {
-            Volume(v) | Brightness(v) | AppVolume(_, v) | OutputVolume(_, v) => *v <= 100,
+            Volume(v) | Brightness(v) | AppVolume(_, v) | MicVolume(v) => *v <= 100,
+            VolumeStep(v) | BrightnessStep(v) => (-100..=100).contains(v),
             Studio(i, _) => *i < 4,
             PowerPlan(id) => *id <= 4,
             JoinWifi(name, key) => {
@@ -231,6 +254,8 @@ impl Command {
             | ConnectDevice(id)
             | DisconnectDevice(id)
             | PairDevice(id)
+            | DefaultOutput(id)
+            | DefaultInput(id)
             | Open(system::Open::File(id))
             | Tray(id, _) => !id.is_empty() && id.len() <= 1024 && !id.contains('\0'),
             _ => true,
@@ -238,41 +263,76 @@ impl Command {
     }
     /// Radio work waits seconds for Windows; it runs on its own worker so sliders stay instant.
     pub fn slow(&self) -> bool {
+        self.lane() == Lane::Slow
+    }
+    /// A click on a network or device row.
+    pub fn link(&self) -> bool {
+        self.lane() == Lane::Link
+    }
+    fn lane(&self) -> Lane {
         use Command::*;
-        matches!(
-            self,
+        match self {
+            ConnectWifi(_) | JoinWifi(..) | DisconnectWifi | ConnectDevice(_)
+            | DisconnectDevice(_) | PairDevice(_) => Lane::Link,
             Wifi(_)
-                | Bluetooth(_)
-                | ConnectWifi(_)
-                | JoinWifi(..)
-                | NetTool(self::Tool::FlushDns | self::Tool::RenewIp | self::Tool::ResetWinsock)
-                | DisconnectWifi
-                | ConnectDevice(_)
-                | DisconnectDevice(_)
-                | PairDevice(_)
-                | PowerPlan(_)
-        ) || matches!(self, Toggle(t, _) if t.slow())
+            | Bluetooth(_)
+            | NetTool(self::Tool::FlushDns | self::Tool::RenewIp | self::Tool::ResetWinsock)
+            | PowerPlan(_) => Lane::Slow,
+            Toggle(t, _) if t.slow() => Lane::Slow,
+            _ => Lane::Fast,
+        }
+    }
+    /// A wheel step: relative, so waiting ones add up and no panel read follows.
+    pub fn is_step(&self) -> bool {
+        matches!(self, Command::VolumeStep(_) | Command::BrightnessStep(_))
+    }
+    /// Two steps of one kind as one, clamped so a long scroll is never refused.
+    fn merged(&self, waiting: &Self) -> Option<Self> {
+        use Command::*;
+        let sum = |a: i8, b: i8| a.saturating_add(b).clamp(-100, 100);
+        match (self, waiting) {
+            (VolumeStep(a), VolumeStep(b)) => Some(VolumeStep(sum(*a, *b))),
+            (BrightnessStep(a), BrightnessStep(b)) => Some(BrightnessStep(sum(*a, *b))),
+            _ => None,
+        }
+    }
+    /// Picks the speaker or the microphone.
+    fn is_default(&self) -> bool {
+        matches!(self, Self::DefaultOutput(_) | Self::DefaultInput(_))
     }
     fn replaces(&self, other: &Self) -> bool {
         use Command::*;
         match (self, other) {
-            (Volume(_), Volume(_))
-            | (Brightness(_), Brightness(_))
+            (Volume(_), Volume(_) | VolumeStep(_))
+            | (Brightness(_), Brightness(_) | BrightnessStep(_))
             | (
                 Media(self::Media::Seek(_) | self::Media::SeekMs(_)),
                 Media(self::Media::Seek(_) | self::Media::SeekMs(_)),
             ) => true,
             (AppVolume(a, _), AppVolume(b, _)) | (AppMute(a, _), AppMute(b, _)) => a == b,
-            (OutputVolume(a, _), OutputVolume(b, _)) => a == b,
+            // Only the last pick counts.
+            (DefaultOutput(_), DefaultOutput(_))
+            | (DefaultInput(_), DefaultInput(_))
+            | (MicVolume(_), MicVolume(_)) => true,
             _ => false,
         }
     }
+}
+/// What waits for what. A row's command waits for a device or network for up to 15 s, so each
+/// runs on a thread of its own: a headset that is off holds up no other row and no switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Fast,
+    Slow,
+    Link,
 }
 #[derive(Default)]
 struct Queue {
     live: bool,
     epoch: u64,
     commands: VecDeque<Command>,
+    /// Row commands dropped unrun: their rows still wait for an answer.
+    dropped: Vec<Command>,
     targets: Arc<panel_data::Targets>,
 }
 impl Queue {
@@ -280,19 +340,50 @@ impl Queue {
         if enabled != self.live {
             self.epoch = self.epoch.wrapping_add(1);
             self.live = enabled;
-            self.commands.clear();
+            let dropped = self.commands.drain(..).filter(Command::link);
+            self.dropped.extend(dropped);
         }
     }
     fn bind(&mut self, new: Arc<panel_data::Targets>) {
-        if self.targets != new {
-            self.epoch = self.epoch.wrapping_add(1);
-            self.commands.clear();
-            self.targets = new;
+        if self.targets == new {
+            return;
         }
+        // Only what was aimed at the thing that changed is dropped. The epoch stays: work
+        // already running checks its own target, and a half-done Airplane switch goes on.
+        let old = std::mem::replace(&mut self.targets, new);
+        let new = &self.targets;
+        let dropped = &mut self.dropped;
+        self.commands.retain(|c| {
+            use Command::*;
+            let keep = match c {
+                Volume(_) | Mute(_) | AppVolume(..) | AppMute(..) => old.output == new.output,
+                MicMute(_) | MicVolume(_) => old.mic == new.mic,
+                DisconnectWifi => old.connected == new.connected,
+                Media(action) => {
+                    old.media == new.media
+                        || !action.positional()
+                            && old.media.as_ref().map(|m| &m.0) == new.media.as_ref().map(|m| &m.0)
+                }
+                _ => true,
+            };
+            if !keep && c.link() {
+                dropped.push(c.clone())
+            }
+            keep
+        });
     }
-    fn push(&mut self, cmd: Command) -> bool {
+    fn push(&mut self, mut cmd: Command) -> bool {
         if !self.live || !cmd.valid() {
             return false;
+        }
+        if let Some((i, sum)) = self
+            .commands
+            .iter()
+            .enumerate()
+            .find_map(|(i, old)| Some((i, cmd.merged(old)?)))
+        {
+            self.commands.remove(i);
+            cmd = sum;
         }
         self.commands.retain(|old| !cmd.replaces(old));
         if self.commands.len() >= 32 {
@@ -301,8 +392,8 @@ impl Queue {
         self.commands.push_back(cmd);
         true
     }
-    fn take(&mut self, slow: bool) -> Option<(u64, Command)> {
-        let i = self.commands.iter().position(|c| c.slow() == slow)?;
+    fn take(&mut self, lane: Lane) -> Option<(u64, Command)> {
+        let i = self.commands.iter().position(|c| c.lane() == lane)?;
         Some((self.epoch, self.commands.remove(i)?))
     }
 }
@@ -345,6 +436,8 @@ struct Shared {
     // Page and shutdown are state, not messages that a burst of scans can drop.
     watching: Mutex<Option<Watch>>,
     restart: std::sync::atomic::AtomicBool,
+    /// Wi-Fi connects under way: no fresh scan disturbs them.
+    joining: std::sync::atomic::AtomicUsize,
     transport: Mutex<VecDeque<Transport>>,
     /// The next system read includes the logo menu's parts.
     full: std::sync::atomic::AtomicBool,
@@ -418,20 +511,14 @@ impl Worker {
                 if s.take_studio() {
                     let _ = panel_data::studio(None);
                 }
-                let (mut data, mut targets) = panel_data::read();
-                if let Ok(lists) = s.lists.lock() {
-                    if let Some(n) = &lists[0] {
-                        data.networks.clone_from(n);
-                        targets.connected = connected(n);
-                    }
-                    if let Some(d) = &lists[1] {
-                        data.devices.clone_from(d);
-                    }
-                }
-                s.publish(&*w, |u| {
-                    u.data = Some(data);
-                    u.targets = Some(Arc::new(targets));
-                });
+                let (data, targets) = panel_data::read();
+                publish_read(
+                    &s,
+                    &*w,
+                    data,
+                    targets,
+                    panel_data::inputs().unwrap_or_default(),
+                );
             })?
         };
         let menus = {
@@ -456,20 +543,18 @@ impl Worker {
                 s.publish(&*w, |u| u.system = Some(status));
             })?
         };
-        let actions = |slow| {
+        let actions = |name, lane| {
             let (s, w, refresh) = (
                 shared.clone(),
                 wake.clone(),
                 [panel.clone(), system.clone()],
             );
-            let name = if slow {
-                "glass-radio-controls"
-            } else {
-                "glass-controls"
-            };
-            spawn(name, move || actions(&s, &*w, &refresh, slow))
+            spawn(name, move || actions(&s, &*w, &refresh, lane))
         };
-        let (actions, radio_actions) = (actions(false)?, actions(true)?);
+        let (actions, radio_actions) = (
+            actions("glass-controls", Lane::Fast)?,
+            actions("glass-radio-controls", Lane::Slow)?,
+        );
         let worker = Self {
             player: OnceLock::new(),
             shared,
@@ -612,12 +697,26 @@ impl Worker {
         }) && signal(&self.actions)
     }
     pub fn submit(&self, command: Command) -> bool {
-        let worker = if command.slow() {
-            &self.radio_actions
-        } else {
-            &self.actions
-        };
-        self.shared.queue.lock().is_ok_and(|mut q| q.push(command)) && signal(worker)
+        let lane = command.lane();
+        if !self.shared.queue.lock().is_ok_and(|mut q| q.push(command)) {
+            return false;
+        }
+        match lane {
+            Lane::Fast => signal(&self.actions),
+            Lane::Slow => signal(&self.radio_actions),
+            Lane::Link => {
+                let (s, w) = (self.shared.clone(), self.wake.clone());
+                let refresh = [self.panel.clone(), self.system.clone()];
+                thread::Builder::new()
+                    .name("glass-link".into())
+                    .spawn(move || {
+                        if let Ok(_com) = status::Worker::new() {
+                            actions(&s, &*w, &refresh, Lane::Link)
+                        }
+                    })
+                    .is_ok()
+            }
+        }
     }
     pub fn try_take(&self) -> Option<Update> {
         let mut update = self.shared.update.lock().ok()?.take()?;
@@ -689,12 +788,74 @@ impl Permit<'_> {
         }
     }
 }
+/// Commands that show and focus nothing and must not wait for full screen to end: the sleep
+/// timer's pause and Keep awake's release.
+fn over_fullscreen(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Media(Media::Pause) | Command::Toggle(Toggle::Awake, false)
+    )
+}
+#[test]
+fn the_sleep_timer_and_keep_awake_release_work_in_full_screen() {
+    assert!(over_fullscreen(&Command::Media(Media::Pause)));
+    assert!(over_fullscreen(&Command::Toggle(Toggle::Awake, false)));
+    for c in [
+        Command::Media(Media::Show),
+        Command::Media(Media::Next),
+        Command::Toggle(Toggle::Awake, true),
+    ] {
+        assert!(!over_fullscreen(&c));
+    }
+    let source = include_str!("controls.rs");
+    let apply = &source[source
+        .find("\nimpl Controls for Windows<'_>")
+        .expect("impl")..];
+    let apply = &apply[..apply.find("\n}\n").expect("end")];
+    assert!(
+        apply.contains("!over_fullscreen(command)"),
+        "apply ignores it"
+    );
+}
+/// Over a game only the two radio switches run, and only while the bar peeks there.
+fn through_peek(command: &Command, peeking: bool) -> bool {
+    peeking && matches!(command, Command::Wifi(_) | Command::Bluetooth(_))
+}
+#[test]
+fn a_peek_lets_only_the_radio_switches_through() {
+    for on in [false, true] {
+        assert!(through_peek(&Command::Wifi(on), true));
+        assert!(through_peek(&Command::Bluetooth(on), true));
+        assert!(!through_peek(&Command::Wifi(on), false));
+        assert!(!through_peek(&Command::Bluetooth(on), false));
+    }
+    for c in [
+        Command::PowerPlan(1),
+        Command::Media(Media::Show),
+        Command::Toggle(Toggle::Awake, true),
+        Command::Volume(10),
+        Command::DisconnectWifi,
+    ] {
+        assert!(!through_peek(&c, true));
+    }
+    let source = include_str!("controls.rs");
+    let apply = &source[source
+        .find("\nimpl Controls for Windows<'_>")
+        .expect("impl")..];
+    let apply = &apply[..apply.find("\n}\n").expect("end")];
+    assert!(
+        apply.contains("!through_peek(command, crate::desktop::over_game())"),
+        "apply ignores the peek"
+    );
+}
 struct Windows<'a>(Arc<panel_data::Targets>, Permit<'a>);
 impl Controls for Windows<'_> {
     fn apply(&mut self, command: &Command) -> Result<(), Failure> {
-        if crate::desktop::Fullscreen::default()
-            .active(&[])
-            .unwrap_or(true)
+        if !over_fullscreen(command)
+            && !through_peek(command, crate::desktop::over_game())
+            && crate::desktop::Fullscreen::default()
+                .active(&[])
+                .unwrap_or(true)
         {
             return Err(Failure::Busy);
         }
@@ -702,8 +863,47 @@ impl Controls for Windows<'_> {
             E_ACCESSDENIED | E_NOTIMPL | E_INVALIDARG => Failure::Unavailable,
             c if c == ERROR_TIMEOUT.to_hresult() => Failure::TimedOut,
             c if c == ERROR_INVALID_PASSWORD.to_hresult() => Failure::Refused,
+            c if c == ERROR_NOT_FOUND.to_hresult() => Failure::OutOfRange,
             _ => Failure::Failed,
         })
+    }
+}
+/// Windows' own "set as default" (IPolicyConfig), for all three roles.
+///
+/// # Safety
+/// COM is initialized on this thread.
+pub(crate) unsafe fn set_default(id: &str) -> windows::core::Result<()> {
+    const CLSID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const IID: windows::core::GUID =
+        windows::core::GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    // Tests never change the machine's sound devices.
+    if cfg!(test) {
+        return Err(E_ACCESSDENIED.into());
+    }
+    let id = HSTRING::from(id);
+    // SAFETY: IPolicyConfig's vtable has SetDefaultEndpoint at slot 13 and Release at 2
+    // (stable since Vista); the queried pointer is released once.
+    unsafe {
+        let unknown: windows::core::IUnknown = CoCreateInstance(&CLSID, None, CLSCTX_ALL)?;
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        unknown.query(&IID, &mut p).ok()?;
+        if p.is_null() {
+            return Err(E_NOINTERFACE.into());
+        }
+        let table = *(p as *const *const usize);
+        type Set = unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            windows::core::PCWSTR,
+            i32,
+        ) -> windows::core::HRESULT;
+        type Release = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+        let set: Set = std::mem::transmute(*table.add(13));
+        let release: Release = std::mem::transmute(*table.add(2));
+        let result =
+            (0..3).try_for_each(|role| set(p, windows::core::PCWSTR(id.as_ptr()), role).ok());
+        release(p);
+        result
     }
 }
 fn apply(
@@ -717,10 +917,17 @@ fn apply(
         Bluetooth(enabled) => radio(RadioKind::Bluetooth, *enabled, permit),
         Media(action) => media(*action, targets, permit),
         Brightness(v) => brightness(*v, permit),
-        ConnectWifi(profile) => {
-            panel_data::connection(Some(profile), targets.connected.as_ref(), permit)
+        BrightnessStep(step) => {
+            // The built-in panel only, as `brightness` sets it.
+            let now = status::panel_brightness()?.ok_or(E_NOTIMPL)?;
+            brightness(stepped_brightness(now, *step), permit)
         }
-        DisconnectWifi => panel_data::connection(None, targets.connected.as_ref(), permit),
+        // Straight to Windows: it knows its saved networks, so nothing is listed first.
+        ConnectWifi(profile) => panel_data::Wlan::open().and_then(|mut wlan| {
+            permit.check()?;
+            crate::wifi::connect(&mut wlan, profile)
+        }),
+        DisconnectWifi => panel_data::disconnect(targets.connected.as_ref(), permit),
         JoinWifi(name, key) => crate::wifi::join(name, key, permit),
         NetTool(tool) => crate::wifi::tool(*tool, permit),
         ConnectDevice(id) => crate::bluetooth::connect(id, true, permit),
@@ -848,19 +1055,20 @@ fn media(
             use windows::Win32::UI::WindowsAndMessaging::*;
             let id = id.to_string_lossy();
             let groups = crate::desktop::dock::Tracker::default().snapshot()?;
-            let target = groups
-                .iter()
-                .flat_map(|g| &g.windows)
-                .find(|w| {
-                    w.aumid
-                        .as_ref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(&id))
-                        || (w.aumid.is_none()
-                            && std::path::Path::new(&w.path)
-                                .file_name()
-                                .is_some_and(|v| v.eq_ignore_ascii_case(&id)))
-                })
-                .ok_or(E_INVALIDARG)?;
+            let found = groups.iter().flat_map(|g| &g.windows).find(|w| {
+                w.aumid
+                    .as_ref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&id))
+                    || (w.aumid.is_none()
+                        && std::path::Path::new(&w.path)
+                            .file_name()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(&id)))
+            });
+            let Some(target) = found else {
+                // Closed to the tray: no window to raise, so open it again.
+                permit.check()?;
+                return crate::desktop::dock::launch(&reopen(&id, crate::desktop::running_path));
+            };
             let h = HWND(target.id as _);
             permit.check()?;
             // SAFETY: only an explicit click on the active session can focus its verified window.
@@ -905,6 +1113,16 @@ fn media(
         Ok(())
     } else {
         Err(E_NOTIMPL.into())
+    }
+}
+/// What opens a player that has no window (closed to the tray): a program known by its file
+/// name is started from where it runs, anything else by its app id.
+fn reopen(id: &str, running: impl Fn(&str) -> Option<String>) -> crate::desktop::dock::Identity {
+    use crate::desktop::dock::Identity;
+    let program = id.to_ascii_lowercase().ends_with(".exe");
+    match program.then(|| running(id)).flatten() {
+        Some(path) => Identity::Exe(path),
+        None => Identity::App(id.into()),
     }
 }
 /// Wait at most `limit` for a WinRT operation. A late answer is dropped, never blocks the worker.
@@ -977,16 +1195,16 @@ fn connected(networks: &[panel_data::Item]) -> Option<String> {
         .find(|n| n.connected)
         .map(|n| n.name.clone())
 }
-/// Drain one kind of queued command (fast or slow) and publish each result.
-fn actions(s: &Shared, wake: &dyn Fn(), refresh: &[SyncSender<()>; 2], slow: bool) {
+/// Drain one lane's queued commands and publish each result.
+fn actions(s: &Shared, wake: &dyn Fn(), refresh: &[SyncSender<()>; 2], lane: Lane) {
     let (mut changed, mut switched) = (false, false);
-    loop {
+    let dropped = loop {
         let (epoch, cmd, targets) = {
             let Ok(mut queue) = s.queue.lock() else {
                 return;
             };
-            let Some((epoch, cmd)) = queue.take(slow) else {
-                break;
+            let Some((epoch, cmd)) = queue.take(lane) else {
+                break std::mem::take(&mut queue.dropped);
             };
             (epoch, cmd, queue.targets.clone())
         };
@@ -998,16 +1216,24 @@ fn actions(s: &Shared, wake: &dyn Fn(), refresh: &[SyncSender<()>; 2], slow: boo
         } else {
             None
         };
+        let joins = matches!(cmd, Command::ConnectWifi(_) | Command::JoinWifi(..));
+        let joins = usize::from(joins);
+        s.joining
+            .fetch_add(joins, std::sync::atomic::Ordering::AcqRel);
         let result = dispatch(
             &s.queue,
             epoch,
             &cmd,
             &mut Windows(targets, Permit(&s.queue, epoch, None)),
         );
-        if matches!(result, Err(Failure::Disabled)) {
+        s.joining
+            .fetch_sub(joins, std::sync::atomic::Ordering::AcqRel);
+        if matches!(result, Err(Failure::Disabled)) && lane != Lane::Link {
             continue;
         }
-        changed |= result.is_ok();
+        // The bar's level follows Windows' own events; a read per notch would be waste.
+        // A switch Windows refused is read back too: the old device may be gone.
+        changed |= result.is_ok() && !cmd.is_step() || cmd.is_default();
         switched |= matches!(cmd, Command::Toggle(..));
         if result.is_ok()
             && matches!(cmd, Command::Wifi(true) | Command::Bluetooth(true))
@@ -1027,6 +1253,10 @@ fn actions(s: &Shared, wake: &dyn Fn(), refresh: &[SyncSender<()>; 2], slow: boo
             u.result = Some(result);
             u.done.push((cmd, result));
         });
+    };
+    // A row whose command never ran gets its answer too, or it would wait for ever.
+    for cmd in dropped {
+        s.publish(wake, |u| u.done.push((cmd, Err(Failure::Disabled))));
     }
     if changed {
         signal(&refresh[0]);
@@ -1047,7 +1277,7 @@ fn radios(s: &Arc<Shared>, wake: &Wake, own: &SyncSender<()>, rx: &Receiver<()>)
     let (mut page, mut wifi, mut _bluetooth) = (None, None, None);
     let (mut live, mut list, mut ticks) = (crate::wifi::Live::default(), Vec::new(), 0u32);
     loop {
-        let first = if wifi.is_some() {
+        let first = if page == Some(Watch::Wifi) {
             rx.recv_timeout(TICK)
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -1058,7 +1288,10 @@ fn radios(s: &Arc<Shared>, wake: &Wake, own: &SyncSender<()>, rx: &Receiver<()>)
         let Ok(next) = s.watching.lock().map(|v| *v) else {
             return;
         };
-        let start = s.restart.swap(false, std::sync::atomic::Ordering::AcqRel) || next != page;
+        // (Windows' Wi-Fi service did not open: asked again every tick, or no news would come.)
+        let start = s.restart.swap(false, std::sync::atomic::Ordering::AcqRel)
+            || next != page
+            || (page == Some(Watch::Wifi) && wifi.is_none());
         page = next;
         match first {
             Err(RecvTimeoutError::Disconnected) => return,
@@ -1066,7 +1299,9 @@ fn radios(s: &Arc<Shared>, wake: &Wake, own: &SyncSender<()>, rx: &Receiver<()>)
                 if let Some(w) = &wifi {
                     ticks = ticks.wrapping_add(1);
                     // Windows scans rarely while connected; keep the open list fresh.
-                    if ticks % RESCAN_TICKS == 0 {
+                    if ticks % RESCAN_TICKS == 0
+                        && s.joining.load(std::sync::atomic::Ordering::Acquire) == 0
+                    {
                         let _ = panel_data::Wlan::scan(w);
                     }
                     if live.sample(w, &mut list) {
@@ -1086,20 +1321,33 @@ fn radios(s: &Arc<Shared>, wake: &Wake, own: &SyncSender<()>, rx: &Receiver<()>)
             }
             match page {
                 Some(Watch::Wifi) => {
-                    let own = own.clone();
+                    let (own, told, wakes) = (own.clone(), s.clone(), wake.clone());
                     wifi = panel_data::Wlan::open()
                         .and_then(|mut w| {
-                            w.listen(move |note| !crate::wifi::lists(note.code) || signal(&own))?;
-                            let _ = w.scan();
+                            w.listen(move |note| {
+                                if crate::wifi::scanned(note.code) {
+                                    told.publish(&*wakes, |u| u.scanning = Some(false));
+                                }
+                                !crate::wifi::lists(note.code) || signal(&own)
+                            })?;
+                            s.publish(&**wake, |u| u.scanning = Some(true));
+                            if w.scan().is_err() {
+                                s.publish(&**wake, |u| u.scanning = Some(false));
+                            }
                             Ok(w)
                         })
                         .ok();
                 }
                 Some(Watch::Bluetooth) => {
+                    s.publish(&**wake, |u| u.scanning = Some(true));
                     let (s, wake) = (s.clone(), wake.clone());
-                    _bluetooth =
-                        crate::bluetooth::Watch::start(move |items| patch(&s, &*wake, 1, items))
-                            .ok();
+                    _bluetooth = crate::bluetooth::Watch::start(move |items, all| {
+                        patch(&s, &*wake, 1, items);
+                        if all {
+                            s.publish(&*wake, |u| u.scanning = Some(false));
+                        }
+                    })
+                    .ok();
                 }
                 None => {}
             }
@@ -1109,23 +1357,51 @@ fn radios(s: &Arc<Shared>, wake: &Wake, own: &SyncSender<()>, rx: &Receiver<()>)
             && let Ok(fresh) = w.networks()
         {
             list = fresh;
-            // The network in use may have changed: read its link again.
-            live.link = None;
-            live.sample(w, &mut list);
+            // Which network is in use goes out first; its link line takes twice as long to read.
             patch(s, &**wake, 0, list.clone());
+            live.link = None;
+            if live.sample(w, &mut list) {
+                patch(s, &**wake, 0, list.clone());
+            }
         }
     }
 }
 fn patch(s: &Shared, wake: &dyn Fn(), slot: usize, items: Vec<panel_data::Item>) {
-    if let Ok(mut lists) = s.lists.lock() {
-        lists[slot] = Some(items.clone());
-    }
+    // (Held until it is sent, here and in `publish_read`: an older list never follows a newer one.)
+    let Ok(mut lists) = s.lists.lock() else {
+        return;
+    };
+    lists[slot] = Some(items.clone());
     s.publish(wake, |u| {
         if slot == 0 {
             u.networks = Some(items)
         } else {
             u.devices = Some(items)
         }
+    });
+}
+/// A read of the whole panel, with the open page's live lists over its own older ones.
+fn publish_read(
+    s: &Shared,
+    wake: &dyn Fn(),
+    mut data: panel_data::Snapshot,
+    mut targets: panel_data::Targets,
+    inputs: Vec<panel_data::Item>,
+) {
+    let Ok(lists) = s.lists.lock() else {
+        return;
+    };
+    if let Some(n) = &lists[0] {
+        data.networks.clone_from(n);
+        targets.connected = connected(n);
+    }
+    if let Some(d) = &lists[1] {
+        data.devices.clone_from(d);
+    }
+    s.publish(wake, |u| {
+        u.inputs = Some(inputs);
+        u.data = Some(data);
+        u.targets = Some(Arc::new(targets));
     });
 }
 fn audio(
@@ -1140,33 +1416,49 @@ fn audio(
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = match command {
             Command::MicMute(_) => devices.GetDefaultAudioEndpoint(eCapture, eCommunications)?,
-            Command::OutputVolume(id, _) => {
+            Command::MicVolume(_) => devices.GetDefaultAudioEndpoint(eCapture, eCommunications)?,
+            Command::DefaultOutput(id) | Command::DefaultInput(id) => {
                 if id.is_empty() || id.contains('\0') {
                     return Err(E_INVALIDARG.into());
                 }
                 let d = devices.GetDevice(&HSTRING::from(id))?;
-                if d.cast::<IMMEndpoint>()?.GetDataFlow()? != eRender {
+                let flow = if matches!(command, Command::DefaultInput(_)) {
+                    eCapture
+                } else {
+                    eRender
+                };
+                if d.cast::<IMMEndpoint>()?.GetDataFlow()? != flow {
                     return Err(E_INVALIDARG.into());
                 }
                 d
             }
             _ => devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?,
         };
+        if let Command::DefaultOutput(id) | Command::DefaultInput(id) = command {
+            // An unplugged device can still be named: only one in use now may be picked.
+            if device.GetState()? != DEVICE_STATE_ACTIVE {
+                return Err(E_INVALIDARG.into());
+            }
+            permit.check()?;
+            return set_default(id);
+        }
         let expected = match command {
-            Command::MicMute(_) => targets.mic.as_ref(),
-            Command::OutputVolume(id, _) => Some(id),
+            Command::MicMute(_) | Command::MicVolume(_) => targets.mic.as_ref(),
             _ => targets.output.as_ref(),
         };
-        if expected != Some(&panel_data::device_id(&device)?) {
+        // A step acts on whatever is the default now, as the volume keys do.
+        if !command.is_step() && expected != Some(&panel_data::device_id(&device)?) {
             return Err(E_INVALIDARG.into());
         }
         if let Command::AppVolume(pid, _) | Command::AppMute(pid, _) = command {
             let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
             let sessions = manager.GetSessionEnumerator()?;
             let mut changed = false;
+            let program = panel_data::program(*pid);
             for i in 0..sessions.GetCount()? {
                 let session = sessions.GetSession(i)?;
-                if session.cast::<IAudioSessionControl2>()?.GetProcessId()? == *pid {
+                let one = session.cast::<IAudioSessionControl2>()?.GetProcessId()?;
+                if panel_data::same_program((*pid, &program), (one, &panel_data::program(one))) {
                     permit.check()?;
                     let volume = session.cast::<ISimpleAudioVolume>()?;
                     match command {
@@ -1188,10 +1480,18 @@ fn audio(
         let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
         permit.check()?;
         match command {
-            Command::Volume(v) | Command::OutputVolume(_, v) => {
+            Command::Volume(v) | Command::MicVolume(v) => {
                 endpoint.SetMasterVolumeLevelScalar(scale(*v), std::ptr::null())
             }
             Command::Mute(v) | Command::MicMute(v) => endpoint.SetMute(*v, std::ptr::null()),
+            Command::VolumeStep(step) => {
+                let (level, unmute) = stepped_volume(endpoint.GetMasterVolumeLevelScalar()?, *step);
+                endpoint.SetMasterVolumeLevelScalar(level, std::ptr::null())?;
+                if unmute {
+                    endpoint.SetMute(false, std::ptr::null())?;
+                }
+                Ok(())
+            }
             _ => Err(E_INVALIDARG.into()),
         }
     }
@@ -1294,8 +1594,9 @@ mod tests {
             Command::Mute(false),
             Command::MicMute(true),
             Command::AppVolume(1, 99),
-            Command::OutputVolume("speaker".into(), 45),
             Command::Brightness(100),
+            Command::VolumeStep(2),
+            Command::BrightnessStep(-5),
             Command::Wifi(false),
             Command::Bluetooth(true),
             Command::PowerPlan(1),
@@ -1319,7 +1620,7 @@ mod tests {
                 assert!(!state.push(command.clone()));
                 state.gate(true);
                 assert!(state.push(command.clone()));
-                state.take(command.slow()).expect("job")
+                state.take(command.lane()).expect("job")
             };
             {
                 let mut state = queue.lock().expect("queue");
@@ -1339,6 +1640,43 @@ mod tests {
         }
     }
     #[test]
+    fn waiting_steps_add_up() {
+        use Command::*;
+        let mut state = Queue::default();
+        state.gate(true);
+        for c in [
+            VolumeStep(2),
+            BrightnessStep(5),
+            VolumeStep(2),
+            BrightnessStep(-10),
+        ] {
+            assert!(state.push(c));
+        }
+        assert!(state.commands == [VolumeStep(4), BrightnessStep(-5)]);
+        // A long scroll is clamped, never refused.
+        for _ in 0..80 {
+            assert!(state.push(VolumeStep(2)));
+        }
+        assert!(state.commands == [BrightnessStep(-5), VolumeStep(100)]);
+        // A slider's absolute value overrides the steps still waiting.
+        assert!(state.push(Volume(30)) && state.push(Brightness(40)));
+        assert!(state.commands == [Volume(30), Brightness(40)]);
+        // A step after it applies on top, in order.
+        assert!(state.push(VolumeStep(2)));
+        assert!(state.commands == [Volume(30), Brightness(40), VolumeStep(2)]);
+    }
+    #[test]
+    fn a_step_moves_from_the_current_level_and_up_unmutes() {
+        let near = |a: (f32, bool), b: (f32, bool)| (a.0 - b.0).abs() < 1e-6 && a.1 == b.1;
+        assert!(near(stepped_volume(0.5, 2), (0.52, true)));
+        assert!(near(stepped_volume(0.5, -2), (0.48, false)));
+        assert!(near(stepped_volume(0.99, 4), (1., true)));
+        assert!(near(stepped_volume(0.01, -4), (0., false)));
+        assert_eq!(stepped_brightness(0.5, 5), 55);
+        assert_eq!(stepped_brightness(0.98, 5), 100);
+        assert_eq!(stepped_brightness(0.02, -5), 0);
+    }
+    #[test]
     fn changing_targets_invalidates_queued_commands() {
         let mut state = Queue::default();
         state.gate(true);
@@ -1347,10 +1685,60 @@ mod tests {
             output: Some("Headset".into()),
             ..Default::default()
         }));
-        assert!(state.take(false).is_none());
+        assert!(state.take(Lane::Fast).is_none());
         assert!(state.push(Command::Volume(70)));
         state.bind(state.targets.clone());
-        assert!(state.take(false).is_some());
+        assert!(state.take(Lane::Fast).is_some());
+    }
+    #[test]
+    fn a_new_song_or_network_keeps_the_other_commands() {
+        use Command::*;
+        let song = |app: &str, title: &str| panel_data::Targets {
+            output: Some("Speaker".into()),
+            media: Some((app.into(), title.into())),
+            ..Default::default()
+        };
+        let mut state = Queue::default();
+        state.gate(true);
+        state.bind(Arc::new(song("Player", "One")));
+        let kept = [
+            Volume(40),
+            Toggle(super::Toggle::Airplane, true),
+            ConnectWifi("fixture".into()),
+            DisconnectWifi,
+        ];
+        for c in kept.clone() {
+            assert!(state.push(c));
+        }
+        assert!(state.push(Media(super::Media::SeekMs(5))));
+        let epoch = state.epoch;
+        // A new song: only the seek aimed at the old one goes; work already running goes on.
+        state.bind(Arc::new(song("Player", "Two")));
+        assert!(state.commands.iter().eq(&kept));
+        assert!(state.epoch == epoch, "Airplane would stop half way");
+        // A new network: only the waiting disconnect goes, and its row is still answered.
+        let mut next = song("Player", "Two");
+        next.connected = Some("Other".into());
+        state.bind(Arc::new(next.clone()));
+        assert!(state.commands.iter().eq(&kept[..3]));
+        assert!(state.dropped == [DisconnectWifi]);
+        // A new output device: the volume meant for the old one goes, the switch stays.
+        next.output = Some("Headset".into());
+        state.bind(Arc::new(next));
+        assert!(state.commands.iter().eq(&kept[1..3]));
+        assert!(state.epoch == epoch);
+        // A game starts: the volume and the switch just go, the row's click gets its answer.
+        state.gate(false);
+        assert!(state.dropped == [DisconnectWifi, ConnectWifi("fixture".into())]);
+    }
+    #[test]
+    fn a_closed_player_is_opened_again_by_path_or_app_id() {
+        use crate::desktop::dock::Identity;
+        let running =
+            |name: &str| (name == "Player.exe").then(|| r"D:\Apps\Player.exe".to_string());
+        assert!(reopen("Player.exe", running) == Identity::Exe(r"D:\Apps\Player.exe".into()));
+        assert!(reopen("Gone.exe", running) == Identity::App("Gone.exe".into()));
+        assert!(reopen("Pub.Player_x!App", |_| None) == Identity::App("Pub.Player_x!App".into()));
     }
     #[test]
     fn bounded_independent_sliders() {
@@ -1378,7 +1766,7 @@ mod tests {
         assert!(!state.push(Command::Media(Media::Next)));
         assert!(state.push(Command::Volume(77)));
         state.gate(false);
-        assert!(state.take(false).is_none())
+        assert!(state.take(Lane::Fast).is_none())
     }
     #[test]
     fn player_does_not_wait_for_a_panel_snapshot() {
@@ -1470,15 +1858,58 @@ mod tests {
         // Keep awake belongs to the one fast worker (Windows ties it to the thread).
         assert!(!Command::Toggle(Toggle::Awake, true).slow());
         assert!(Command::Toggle(Toggle::Hotspot, true).slow());
-        let fast: Vec<_> = std::iter::from_fn(|| state.take(false).map(|j| j.1)).collect();
-        assert!(fast == [Command::Volume(10), Command::Brightness(20)]);
-        let slow: Vec<_> = std::iter::from_fn(|| state.take(true).map(|j| j.1)).collect();
+        let mut all =
+            |lane| -> Vec<_> { std::iter::from_fn(|| state.take(lane).map(|j| j.1)).collect() };
+        assert!(all(Lane::Fast) == [Command::Volume(10), Command::Brightness(20)]);
+        // A device that never answers holds up neither the Wi-Fi switch nor another row.
+        assert!(all(Lane::Slow) == [Command::Wifi(true)]);
         assert!(
-            slow == [
-                Command::Wifi(true),
+            all(Lane::Link)
+                == [
+                    Command::ConnectDevice("fixture".into()),
+                    Command::PairDevice("nearby".into())
+                ]
+        );
+        assert!(Command::DisconnectWifi.link() && !Command::Bluetooth(true).link());
+    }
+    #[test]
+    fn a_slow_read_never_sends_an_older_list_after_a_newer_one() {
+        let device = |on| panel_data::Item {
+            id: "buds".into(),
+            connected: on,
+            ..Default::default()
+        };
+        let s = Shared::default();
+        // Nothing can change the live list between its copy and the send.
+        let held = || assert!(s.lists.try_lock().is_err());
+        patch(&s, &held, 1, vec![device(true)]);
+        s.update.lock().expect("update").take();
+        let old = panel_data::Snapshot {
+            devices: vec![device(false)],
+            ..Default::default()
+        };
+        publish_read(&s, &held, old, Default::default(), vec![]);
+        let sent = s.update.lock().expect("update").take().and_then(|u| u.data);
+        assert!(sent.is_some_and(|d| d.devices[0].connected));
+    }
+    #[test]
+    fn a_dropped_row_command_is_answered_and_runs_beside_the_slow_lane() {
+        let worker = Worker::new(true, || {}).expect("worker");
+        // Never sent to Windows: the bar was blocked while the click waited.
+        {
+            let mut q = worker.shared.queue.lock().expect("queue");
+            assert!(q.push(Command::ConnectDevice("fixture".into())));
+            q.gate(false);
+        }
+        assert!(!worker.submit(Command::DisconnectWifi), "blocked");
+        let refresh = [worker.panel.clone(), worker.system.clone()];
+        actions(&worker.shared, &|| {}, &refresh, Lane::Link);
+        let done = worker.try_take().map(|u| u.done).unwrap_or_default();
+        assert!(
+            done == [(
                 Command::ConnectDevice("fixture".into()),
-                Command::PairDevice("nearby".into())
-            ]
+                Err(Failure::Disabled)
+            )]
         );
     }
     #[test]
@@ -1497,4 +1928,32 @@ mod tests {
         );
         assert!(t.elapsed() < Duration::from_millis(300));
     }
+}
+
+#[test]
+fn sound_device_commands_are_checked_and_queued() {
+    assert!(Command::DefaultOutput("id".into()).valid());
+    assert!(!Command::DefaultOutput(String::new()).valid());
+    assert!(!Command::DefaultInput("a\0".into()).valid());
+    assert!(!Command::MicVolume(101).valid());
+    assert!(Command::MicVolume(40).replaces(&Command::MicVolume(10)));
+    assert!(Command::DefaultOutput("b".into()).replaces(&Command::DefaultOutput("a".into())));
+    assert!(Command::DefaultInput("b".into()).replaces(&Command::DefaultInput("a".into())));
+    assert!(!Command::DefaultInput("b".into()).replaces(&Command::DefaultOutput("a".into())));
+    assert!(Command::DefaultOutput("a".into()).is_default() && !Command::Volume(1).is_default());
+    let mut queue = Queue::default();
+    queue.gate(true);
+    queue.bind(Arc::new(panel_data::Targets {
+        mic: Some("one".into()),
+        ..Default::default()
+    }));
+    assert!(queue.push(Command::MicVolume(10)));
+    queue.bind(Arc::new(panel_data::Targets {
+        mic: Some("two".into()),
+        ..Default::default()
+    }));
+    assert!(
+        queue.take(Lane::Fast).is_none(),
+        "aimed at the old microphone"
+    );
 }

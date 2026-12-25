@@ -208,19 +208,19 @@ fn matching_materials() -> Result<()> {
                     let tone = match name {
                         "dock" => dock_bg,
                         "bar" => bar_bg,
+                        // A desktop widget brings its own colours: this one is dark.
+                        "widget" => glass_ui::Tone::Dark.ground(),
                         _ => bg,
                     };
                     let fill = bar::config::glass_fill(m.wash, tone, frosted);
                     let values = diagnostics::material_samples(&node, m);
                     assert!(!values.is_empty(), "{name} {key}");
-                    // Same source on every plate. At the default slider midpoint only
-                    // the liquid icon-only Dock has a lower final alpha ceiling.
-                    let expected = if name == "dock" && !frosted {
-                        assert_eq!(glass_sys::tint::level(), 50);
-                        (fill & 0xffffff) | ((fill >> 24).min(105) << 24)
-                    } else {
-                        fill
-                    };
+                    // Same source on every plate, shown at the one strength of the slider
+                    // (glass-ui `look`), at least 35% for a bar colour picked by name.
+                    let picked = name == "bar" && m.wash != 0;
+                    let clear = glass_ui::plate_alpha(glass_sys::tint::liquid(), false);
+                    let clear = if picked { clear.max(89) } else { clear };
+                    let expected = (fill & 0xffffff) | u32::from(clear) << 24;
                     for (source, shown) in values {
                         assert_eq!(source, fill, "{name} {key} source, frosted={frosted}");
                         assert_eq!(shown, expected, "{name} {key} shown, frosted={frosted}");

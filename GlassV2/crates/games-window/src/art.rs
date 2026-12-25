@@ -7,6 +7,57 @@ pub struct Bitmap {
     pub height: u32,
     pub bgra: std::sync::Arc<[u8]>,
 }
+/// The colour a cover gives the library behind it, or none when it is grey or mixes to mud.
+/// The numbers are first guesses for the live look.
+pub fn wash(b: &Bitmap) -> Option<u32> {
+    let (mut n, mut sum, mut weight) = (0f32, [0f32; 3], 0f32);
+    for y in (0..b.height).step_by(4) {
+        for x in (0..b.width).step_by(4) {
+            let i = ((y * b.width + x) * 4) as usize;
+            // Only opaque: the round corners are premultiplied.
+            let Some(&[blue, green, red, 255]) = b.bgra.get(i..i + 4) else {
+                continue;
+            };
+            let c = [red, green, blue];
+            // Grey counts for nothing.
+            let spread = f32::from(red.max(green).max(blue) - red.min(green).min(blue));
+            for (s, v) in sum.iter_mut().zip(c) {
+                *s += f32::from(v) * spread;
+            }
+            weight += spread;
+            n += 1.;
+        }
+    }
+    if n == 0. || weight / n < 24. {
+        return None;
+    }
+    let c = sum.map(|v| v / weight);
+    let most = c[0].max(c[1]).max(c[2]);
+    if most - c[0].min(c[1]).min(c[2]) < 40. {
+        return None;
+    }
+    let [r, g, b] = c.map(|v| (v / most * 200.).round() as u32);
+    Some(0x2600_0000 | r << 16 | g << 8 | b)
+}
+#[test]
+fn only_a_colourful_cover_gives_a_wash() {
+    let flat = |a: [u8; 4], b: [u8; 4]| Bitmap {
+        width: 16,
+        height: 16,
+        bgra: [a.repeat(128), b.repeat(128)].concat().into(),
+    };
+    let (red, green, grey) = ([20, 20, 220, 255], [20, 220, 20, 255], [90, 90, 90, 255]);
+    assert_eq!(wash(&flat(red, red)), Some(0x26c8_1212));
+    // Grey beside it does not dull it.
+    assert_eq!(wash(&flat(red, grey)), Some(0x26c8_1212));
+    assert_eq!(wash(&flat(grey, grey)), None);
+    assert_eq!(wash(&flat([0, 0, 0, 255], [255; 4])), None);
+    // Opposite colours mix to mud.
+    assert_eq!(wash(&flat([220, 220, 20, 255], [20, 20, 220, 255])), None);
+    assert!(wash(&flat(red, green)).is_none_or(|c| c >> 24 == 0x26));
+    // Round corners are left out.
+    assert_eq!(wash(&flat([0, 0, 90, 90], [0, 0, 90, 90])), None);
+}
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t.clamp(0., 1.))
 }
@@ -88,6 +139,32 @@ pub fn corner(x: u32, y: u32, w: u32, h: u32, r: f32) -> f32 {
         return 1.;
     }
     (r - (dx.powi(4) + dy.powi(4)).sqrt().sqrt() + 0.5).clamp(0., 1.)
+}
+/// A small picture smoothly stretched to `width` x `height`.
+pub fn enlarge(b: &Bitmap, width: u32, height: u32) -> Bitmap {
+    // The two source pixels round a place, and how far it is from the first.
+    let at = |i: u32, to: u32, from: u32| {
+        let p = ((i as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0., (from - 1) as f32);
+        let first = p as u32;
+        (first, (first + 1).min(from - 1), p.fract())
+    };
+    let columns: Vec<_> = (0..width).map(|x| at(x, width, b.width)).collect();
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let (y0, y1, fy) = at(y, height, b.height);
+        for &(x0, x1, fx) in &columns {
+            for c in 0..4 {
+                let v = |x: u32, y: u32| f32::from(b.bgra[((y * b.width + x) * 4) as usize + c]);
+                let row = |y| v(x0, y) + (v(x1, y) - v(x0, y)) * fx;
+                bgra.push((row(y0) + (row(y1) - row(y0)) * fy).round() as u8);
+            }
+        }
+    }
+    Bitmap {
+        width,
+        height,
+        bgra: bgra.into(),
+    }
 }
 /// Round the corners of decoded artwork in place (premultiplied BGRA).
 pub fn round(b: &mut Bitmap, radius: f32) {

@@ -281,7 +281,12 @@ pub fn panel() -> Option<Panel> {
 
 /// The apps on the RTX for the watcher (V1 GpuWatch.Find's reads). Slow: a background thread.
 pub fn rtx_apps() -> Vec<RtxApp> {
-    let mut os = stats::Windows::default();
+    // One reader for the whole run: building the GPU counter query each minute costs more.
+    static READER: std::sync::Mutex<Option<stats::Windows>> = std::sync::Mutex::new(None);
+    let mut reader = READER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let os = reader.get_or_insert_with(Default::default);
     let (Some(bytes), Some(procs)) = (os.gpu_bytes(), os.processes()) else {
         return Vec::new();
     };
@@ -832,6 +837,34 @@ pub(crate) fn send(inputs: &[INPUT]) {
         SendInput(inputs, size_of::<INPUT>() as i32);
     }
 }
+/// The clipboard holds something a text-only put-back would destroy (a picture, files).
+pub(crate) fn non_text(formats: &[u32]) -> bool {
+    // CF_HDROP (files), or anything without CF_UNICODETEXT (Windows makes it from other text).
+    !formats.is_empty() && (formats.contains(&15) || !formats.contains(&13))
+}
+/// `non_text` of the real clipboard; one that can't be read counts, so it is never emptied.
+pub fn clipboard_holds_non_text() -> bool {
+    let mut formats = Vec::new();
+    // SAFETY: the clipboard is opened, its format list read and closed.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return true;
+        }
+        let mut f = EnumClipboardFormats(0);
+        while f != 0 {
+            formats.push(f);
+            f = EnumClipboardFormats(f);
+        }
+        let _ = CloseClipboard();
+    }
+    non_text(&formats)
+}
+#[test]
+fn a_copied_picture_or_file_is_not_text() {
+    // CF_BITMAP and CF_DIB; CF_HDROP; files with a text form; plain text; empty.
+    assert!(non_text(&[2, 8]) && non_text(&[15]) && non_text(&[15, 13]));
+    assert!(!non_text(&[13, 1, 7, 16]) && !non_text(&[]));
+}
 /// The selected text in the app in front (V1 WindowTools.SelectedText): Ctrl+C with the clipboard
 /// put back after (text only). In a terminal, what is already copied. Blocks ~1 s: a thread.
 pub fn selected_text(gate: Gate) -> Option<String> {
@@ -887,15 +920,25 @@ pub fn sleep_report(gate: Gate) -> Option<PathBuf> {
     );
     out.exists().then_some(out)
 }
-/// The Wi-Fi's name, for "Connected to …" (V1 Wifi.Ssid).
+/// The Wi-Fi's name, for "Connected to …" (V1 Wifi.Ssid). Read in process: no netsh.
 pub fn wifi_ssid() -> Option<String> {
-    let text = sys::tool_text("netsh.exe", &["wlan", "show", "interfaces"], 5000);
-    text.lines()
-        .map(str::trim)
-        .find(|l| l.split(':').next().is_some_and(|k| k.trim() == "SSID"))
-        .and_then(|l| l.split_once(':'))
-        .map(|(_, v)| v.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
+    NetworkInformation::GetConnectionProfiles()
+        .ok()?
+        .into_iter()
+        .filter(|p| {
+            p.IsWlanConnectionProfile().is_ok_and(|w| w)
+                && p.GetNetworkConnectivityLevel()
+                    .is_ok_and(|l| l != NetworkConnectivityLevel::None)
+        })
+        .find_map(|p| {
+            let name = p
+                .WlanConnectionProfileDetails()
+                .ok()?
+                .GetConnectedSsid()
+                .ok()?;
+            Some(name.to_string()).filter(|s| !s.is_empty())
+        })
 }
 /// The app in front is a terminal (Ctrl+C there stops programs, so search uses what's copied).
 pub fn front_is_terminal() -> bool {
@@ -1018,11 +1061,17 @@ unsafe extern "system" fn dim_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
     // SAFETY: default handling for our own window.
     unsafe { DefWindowProcW(h, m, w, l) }
 }
+/// Any topmost window can knock an exclusive D3D game out of fullscreen (the HUD's rule,
+/// hud/src/osd.rs `exclusive`).
+fn may_dim(state: Option<QUERY_USER_NOTIFICATION_STATE>) -> bool {
+    state != Some(QUNS_RUNNING_D3D_FULL_SCREEN)
+}
 /// A click-through black veil over one screen (V1 Dimmer); dropped = gone.
 pub struct Dimmer(HWND);
 impl Dimmer {
     pub fn show(gate: Gate) -> Option<Self> {
-        if !gate.allow() {
+        // SAFETY: a plain state query.
+        if !gate.allow() || !may_dim(unsafe { SHQueryUserNotificationState() }.ok()) {
             return None;
         }
         // SAFETY: registers a class (again is harmless), makes and shows our own window.
@@ -1158,6 +1207,15 @@ pub fn accent_restore(gate: Gate, get: impl Fn(&str) -> Option<String>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dimmer_stays_off_an_exclusive_game() {
+        assert!(!may_dim(Some(QUNS_RUNNING_D3D_FULL_SCREEN)));
+        // Borderless games and video read as busy or ordinary: dimmed as before.
+        assert!(may_dim(Some(QUNS_BUSY)));
+        assert!(may_dim(Some(QUNS_ACCEPTS_NOTIFICATIONS)));
+        assert!(may_dim(None));
+    }
 
     #[test]
     fn the_gate_is_shut_in_tests_and_changes_refuse() {

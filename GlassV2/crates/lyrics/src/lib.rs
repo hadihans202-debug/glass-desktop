@@ -152,28 +152,58 @@ impl Track {
             .saturating_add(self.offset_ms)
             .saturating_add(adjust_ms)
             .saturating_sub(line.ms);
-        let split = if line.starts.is_empty() {
-            let span = self
-                .lines
-                .get(i + 1)
-                .map_or(duration_ms, |l| l.ms)
-                .saturating_sub(line.ms);
-            let span = if span > 0 { span } else { 4000 };
-            let n = line.text.split_whitespace().count();
-            let words = (elapsed as u128 * n as u128 / span as u128).min(n as u128) as usize;
-            line.text
-                .split_whitespace()
-                .nth(words.saturating_add(1))
-                .map_or(line.text.len(), |next| {
-                    next.as_ptr() as usize - line.text.as_ptr() as usize
-                })
-        } else {
-            let index = line.starts.partition_point(|&(ms, _)| ms <= elapsed);
-            line.starts
-                .get(index)
-                .map_or(line.text.len(), |&(_, pos)| pos)
-        };
+        let split = self
+            .spans(i, duration_ms)
+            .into_iter()
+            .find(|&(ms, _)| ms > elapsed)
+            .map_or(line.text.len(), |(_, byte)| byte);
         Some(line.text.split_at(split))
+    }
+    /// When each part of line `i` starts, (ms after the line's start, byte), closed by the
+    /// time its last word ends. Timed words keep their times; a line without them shares its
+    /// time by letters, so it is sung at one speed.
+    pub fn spans(&self, i: usize, duration_ms: i64) -> Vec<(i64, usize)> {
+        let Some(line) = self.lines.get(i) else {
+            return vec![];
+        };
+        let end = line.text.len();
+        let room = self
+            .lines
+            .get(i + 1)
+            .map_or(duration_ms, |l| l.ms)
+            .saturating_sub(line.ms);
+        if let (Some(&(first, _)), Some(&(last, byte))) = (line.starts.first(), line.starts.last())
+        {
+            let mut out = line.starts.to_vec();
+            if byte < end {
+                // Nothing says when the last word ends: as long as this line's usual word.
+                let word = match line.starts.len() as i64 {
+                    1 => 1000,
+                    n => ((last - first) / (n - 1)).clamp(300, 3000),
+                };
+                let stop = last.saturating_add(word);
+                let stop = if room > 0 { stop.min(room) } else { stop };
+                out.push((stop.max(last), end));
+            }
+            return out;
+        }
+        let mut span = if room > 0 { room } else { 4000 };
+        if self.source != Source::Plain {
+            // shortcut: a guess at how long the line is sung (bytes, so CJK gets more), so a
+            // pause after it does not make its words late; until sources give word times.
+            span = span.min((end as i64 * 90).max(1200));
+        }
+        let letters = |t: &str| t.chars().filter(|c| !c.is_whitespace()).count() as i128;
+        let all = letters(&line.text).max(1);
+        let mut before = 0;
+        let mut out = Vec::new();
+        for word in line.text.split_whitespace() {
+            let at = (i128::from(span) * before / all) as i64;
+            out.push((at, word.as_ptr() as usize - line.text.as_ptr() as usize));
+            before += letters(word);
+        }
+        out.push((span, end));
+        out
     }
     pub fn active(&self, position_ms: i64, adjust_ms: i64) -> Option<usize> {
         let t = position_ms
@@ -184,21 +214,13 @@ impl Track {
             .checked_sub(1)
     }
 }
-/// Call with owner, local and network results in the user's preferred order.
-pub fn choose<'a>(sources: impl IntoIterator<Item = (Source, &'a str)>) -> Option<Track> {
-    sources
-        .into_iter()
-        .find_map(|(s, data)| Track::parse(s, data))
-}
 #[test]
 fn timing() {
-    let t = choose([
-        (Source::Owner, "[00:60]x"),
-        (
-            Source::Local,
-            "[offset:+20]\n[00:03][00:01.20]A\n[00:02.001]B",
-        ),
-    ])
+    assert!(Track::parse(Source::Owner, "[00:60]x").is_none());
+    let t = Track::parse(
+        Source::Local,
+        "[offset:+20]\n[00:03][00:01.20]A\n[00:02.001]B",
+    )
     .expect("track");
     assert_eq!(t.active(1179, 0), None);
     assert_eq!(t.active(1180, 0), Some(0));
@@ -207,89 +229,6 @@ fn timing() {
     assert_eq!(t.active(3000, -1500), Some(0));
     assert_eq!(stamp("1:02.1111"), Some(62111));
 }
-pub enum ScriptOutput {
-    Timed(Track),
-    Plain(String),
-}
-/// Consume the result from the owner's separate provider. Failed or late results
-/// fall through to the next source. Metadata and output never go into diagnostics.
-pub fn script_output(exit: i32, elapsed_ms: u64, stdout: &str) -> Option<ScriptOutput> {
-    if exit != 0 || elapsed_ms > 8000 || stdout.len() > 1_048_576 || stdout.trim().is_empty() {
-        return None;
-    }
-    if let Some(track) = Track::parse(Source::Owner, stdout) {
-        return Some(ScriptOutput::Timed(track));
-    }
-    Some(ScriptOutput::Plain(stdout.trim().to_owned()))
-}
-#[test]
-fn timeout() {
-    assert!(script_output(0, 8001, "text").is_none());
-    assert!(script_output(1, 0, "text").is_none());
-    assert!(matches!(
-        script_output(0, 8000, "text"),
-        Some(ScriptOutput::Plain(_))
-    ));
-}
-
-/// A provider receives borrowed metadata only while resolving a request.
-pub struct Song<'a> {
-    pub artist: &'a str,
-    pub title: &'a str,
-    pub album: &'a str,
-    pub seconds: u32,
-}
-pub trait Provider {
-    fn resolve(&mut self, source: Source, song: &Song<'_>) -> Option<ScriptOutput>;
-}
-/// Preserve the first plain result while looking for synchronized lines.
-pub fn fetch(
-    provider: &mut impl Provider,
-    order: &[Source],
-    song: &Song<'_>,
-) -> Option<ScriptOutput> {
-    let mut fallback = None;
-    for &source in order {
-        let request = Song {
-            album: if source == Source::Owner {
-                song.album
-            } else {
-                ""
-            },
-            ..*song
-        };
-        match provider.resolve(source, &request) {
-            Some(timed @ ScriptOutput::Timed(_)) => return Some(timed),
-            Some(plain @ ScriptOutput::Plain(_)) if fallback.is_none() => fallback = Some(plain),
-            _ => {}
-        }
-    }
-    fallback
-}
-#[test]
-fn prefer_timed() {
-    struct Fixture;
-    impl Provider for Fixture {
-        fn resolve(&mut self, source: Source, _: &Song<'_>) -> Option<ScriptOutput> {
-            if source == Source::Local {
-                script_output(0, 1, "plain")
-            } else {
-                script_output(0, 1, "[00:01]timed")
-            }
-        }
-    }
-    let song = Song {
-        artist: "",
-        title: "",
-        album: "",
-        seconds: 5,
-    };
-    assert!(matches!(
-        fetch(&mut Fixture, &[Source::Local, Source::Owner], &song),
-        Some(ScriptOutput::Timed(_))
-    ));
-}
-
 fn words(mut input: &str, origin: i64) -> (String, Vec<(i64, usize)>) {
     let mut starts = Vec::new();
     let mut out = String::with_capacity(input.len());
@@ -330,34 +269,6 @@ fn chorus() {
 }
 
 #[test]
-fn private_album() {
-    struct Check;
-    impl Provider for Check {
-        fn resolve(&mut self, source: Source, song: &Song<'_>) -> Option<ScriptOutput> {
-            assert_eq!(
-                song.album,
-                if source == Source::Owner {
-                    "example"
-                } else {
-                    ""
-                }
-            );
-            None
-        }
-    }
-    let _ = fetch(
-        &mut Check,
-        &[Source::Local, Source::Lrclib, Source::Plain, Source::Owner],
-        &Song {
-            artist: "",
-            title: "",
-            album: "example",
-            seconds: 0,
-        },
-    );
-}
-
-#[test]
 fn mixed_case_offset_and_word_edges() {
     let t = Track::parse(
         Source::Local,
@@ -390,4 +301,42 @@ fn plain_words_follow_song_length() {
     assert_eq!(track.highlight(2000, 0, 8000), Some(("one   two", "")));
     assert_eq!(track.highlight(4000, 0, 8000), Some(("three", "")));
     assert!(Track::plain(" \n ", 0).is_none());
+}
+#[test]
+fn a_line_is_not_stretched_over_the_pause_after_it() {
+    let t = Track::parse(Source::Lrclib, "[00:10]one two three four\n[00:30]next").expect("track");
+    assert_eq!(
+        t.highlight(11_300, 0, 40_000),
+        Some(("one two three four", ""))
+    );
+    // Plain text has no times at all: it stays spread over the whole song.
+    let t = Track::plain("one two three four\nnext", 40_000).expect("track");
+    assert_eq!(
+        t.highlight(11_300, 0, 40_000),
+        Some(("one two three ", "four"))
+    );
+}
+#[test]
+fn spans_share_by_letters_and_close_the_last_word() {
+    let t = Track::plain("a beautiful", 8000).expect("track");
+    assert_eq!(t.spans(0, 8000), [(0, 0), (800, 2), (8000, 11)]);
+    // A word held for 2 s keeps its 2 s; the last one ends before the next line.
+    let t = Track::parse(
+        Source::Owner,
+        "[00:10]<00:10>Stay <00:12>until <00:12.50>now\n[00:13]next",
+    )
+    .expect("track");
+    assert_eq!(
+        t.spans(0, 60_000),
+        [(0, 0), (2000, 5), (2500, 11), (3000, 14)]
+    );
+    // An end mark is the end; a single timed word gets a second.
+    let t = Track::parse(
+        Source::Owner,
+        "[00:01]<00:01>one<00:01.40>\n[00:09]<00:09>two",
+    )
+    .expect("t");
+    assert_eq!(t.spans(0, 60_000), [(0, 0), (400, 3)]);
+    assert_eq!(t.spans(1, 60_000), [(0, 0), (1000, 3)]);
+    assert!(t.spans(2, 60_000).is_empty());
 }

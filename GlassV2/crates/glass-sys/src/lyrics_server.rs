@@ -36,6 +36,10 @@ fn escape(value: &str) -> String {
     }
     out
 }
+/// Whether `template` is an address [`fetch`] will ask.
+pub fn usable(template: &str) -> bool {
+    endpoint(template, "t", "a", 1).is_some()
+}
 fn endpoint(
     template: &str,
     title: &str,
@@ -211,14 +215,7 @@ fn request(host: &str, port: u16, path: &str, builtin: bool, cap: usize) -> Opti
 }
 
 /// The only sites the built-in sources may ask.
-const HOSTS: [&str; 6] = [
-    "lrclib.net",
-    "music.163.com",
-    "www.megalobiz.com",
-    "megalobiz.com",
-    "api.lrcmux.dev",
-    "genius.com",
-];
+const HOSTS: [&str; 3] = ["lrclib.net", "api.lrcmux.dev", "genius.com"];
 /// A path (query included) as sent: no controls, spaces or fragments; non-ASCII bytes percent-encoded.
 fn clean_path(path: &str) -> Option<String> {
     use std::fmt::Write;
@@ -241,17 +238,14 @@ fn builtin_target(url: &str) -> Option<(&str, String)> {
         .contains(&host)
         .then(|| clean_path(&format!("/{path}")).map(|p| (host, p)))?
 }
-/// A redirect may only stay on the same site: the same host, or its www / apex twin (Megalobiz sends www to the apex).
+/// A redirect may only stay on the same host.
 fn redirect_target(location: &str, host: &str) -> Option<(&'static str, String)> {
-    let www = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_owned();
     let (target, path) = match location.strip_prefix("https://") {
         Some(rest) => rest.split_once('/')?,
         None if location.starts_with('/') && !location.starts_with("//") => (host, &location[1..]),
         None => return None,
     };
-    let target = HOSTS
-        .into_iter()
-        .find(|h| *h == target && www(h) == www(host))?;
+    let target = HOSTS.into_iter().find(|h| *h == target && *h == host)?;
     clean_path(&format!("/{path}")).map(|p| (target, p))
 }
 /// GET for the built-in lyric sources (fixed https hosts only, at most 4 MB, 4 s). `Ok(None)` = HTTP 404.
@@ -310,16 +304,14 @@ mod tests {
             "https://user@lrclib.net/api",
             "https://lrclib.net",
             "https://lrclib.net/a#b",
+            "https://music.163.com/x",
+            "https://www.megalobiz.com/x",
         ] {
             assert!(builtin_target(bad).is_none(), "{bad}");
         }
         assert_eq!(
             redirect_target("/b?c=1", "genius.com"),
             Some(("genius.com", "/b?c=1".into()))
-        );
-        assert_eq!(
-            redirect_target("https://megalobiz.com/s?q=a+b", "www.megalobiz.com"),
-            Some(("megalobiz.com", "/s?q=a+b".into()))
         );
         for (bad, host) in [
             ("//evil/b", "genius.com"),

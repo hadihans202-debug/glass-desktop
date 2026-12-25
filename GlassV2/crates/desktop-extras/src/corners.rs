@@ -210,6 +210,11 @@ pub fn class(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
+/// The top window's class at a screen point.
+fn class_under([x, y]: [i32; 2]) -> String {
+    // SAFETY: read-only window queries; a null handle yields an empty class.
+    class(unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) })
+}
 pub fn desktop_in_front() -> bool {
     // SAFETY: borrowed foreground handle.
     let fg = unsafe { GetForegroundWindow() };
@@ -295,6 +300,18 @@ pub fn toggle_desktop() {
     }
 }
 
+/// The desktop's own top windows: the only place a wallpaper click can land.
+fn on_wallpaper(root_class: &str) -> bool {
+    matches!(root_class, "Progman" | "WorkerW")
+}
+#[test]
+fn only_a_press_on_the_wallpaper_itself_shows_the_desktop() {
+    assert!(on_wallpaper("Progman") && on_wallpaper("WorkerW"));
+    assert!(!on_wallpaper("Shell_TrayWnd") && !on_wallpaper(""));
+    let src = include_str!("corners.rs");
+    assert!(src.contains(concat!("on_wallpaper(&", "class_under(p))")));
+}
+
 /// One poll of corners and wallpaper clicks. Returns what should run; the caller runs
 /// it (or, in preview, only names it).
 #[derive(Default)]
@@ -358,7 +375,7 @@ impl Watch {
         let came = front && !self.front;
         self.front = front;
         // Only a left press that brought the desktop forward counts (not Alt+Tab or closing a window).
-        if came && left {
+        if came && left && on_wallpaper(&class_under(p)) {
             self.press = Some((p, now));
             return (None, 30);
         }

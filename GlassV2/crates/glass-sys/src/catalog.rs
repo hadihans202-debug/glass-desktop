@@ -120,7 +120,10 @@ impl Index {
     fn build(apps: Vec<App>) -> Self {
         let mut map = BTreeMap::new();
         for app in apps {
-            if app.name.trim().is_empty() || app.key.0.is_empty() {
+            if app.name.trim().is_empty()
+                || app.key.0.is_empty()
+                || crate::app_names::bare_family(app.name.trim())
+            {
                 continue;
             }
             let entry = map.entry(app.key.clone()).or_insert_with(Vec::new);
@@ -198,7 +201,9 @@ impl Index {
                 .max()
                 .unwrap_or_default();
             if score > 0 {
-                let bonus = usage.get(i).copied().unwrap_or_default().min(10) * 4;
+                // Use never lifts a match inside a word (40) above a word's start (75).
+                let most = if score == 40 { 34 } else { 40 };
+                let bonus = (usage.get(i).copied().unwrap_or_default().min(10) * 4).min(most);
                 hits.push((std::cmp::Reverse(score + bonus), i));
             }
         }
@@ -507,11 +512,28 @@ fn scan(dir: &Path, depth: u8, shortcuts: bool, apps: &mut Vec<App>) {
 }
 
 const SIDE: usize = 4;
+/// The sizes a small icon is really drawn in.
+const SMALL: [u32; 2] = [48, 32];
+/// Asked for more pixels than an icon has, the shell centres the small one in a thin grey square:
+/// then the small one itself is read.
+fn unframed(px: u32, read: impl Fn(u32) -> Option<Image>) -> Option<Image> {
+    let image = read(px)?;
+    if !crate::desktop::dock::shell::framed(&image) {
+        return Some(image);
+    }
+    SMALL
+        .iter()
+        .filter(|s| **s < px)
+        .find_map(|s| read(*s).filter(|i| !crate::desktop::dock::shell::framed(i)))
+        .or(Some(image))
+}
 /// Sparse page of premultiplied BGRA squares. Keep source pixels at native size.
 pub type IconSlice = (usize, u32, Arc<[u8]>);
 pub struct Atlas {
     pub first: usize,
     pub populated: u16,
+    /// Which of the 16 were asked for.
+    pub asked: u16,
     pub icons: Vec<IconSlice>,
 }
 impl Atlas {
@@ -530,7 +552,13 @@ impl Atlas {
             {
                 continue;
             }
-            let pixels = if (w, h) == (px, px) {
+            // A small icon read at its own size fills its tile like any other.
+            let side = if w == h && SMALL.contains(&(w as u32)) {
+                w
+            } else {
+                px
+            };
+            let pixels = if (w, h) == (side, side) {
                 img.pixels
             } else {
                 let mut square = vec![0; px * px * 4];
@@ -542,12 +570,13 @@ impl Atlas {
                 }
                 square.into()
             };
-            icons.push((first + i, px as u32, pixels));
+            icons.push((first + i, side as u32, pixels));
             populated |= 1 << i;
         }
         Self {
             first,
             populated,
+            asked: u16::MAX,
             icons,
         }
     }
@@ -934,7 +963,7 @@ impl Catalog {
                 }
                 // A refresh can retire a Shell item before an older view finishes.
                 // Resolve only a missing item again, never enumerate per normal icon.
-                let file = |path: &Path| {
+                let file = |path: &Path, px: u32| {
                     // SAFETY: path remains valid throughout the synchronous call.
                     let item = unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) };
                     item.ok()
@@ -945,31 +974,38 @@ impl Catalog {
                             })
                         })
                 };
-                match &a.launch {
-                    Launch::Fixture => None,
-                    Launch::AppId(id) => a
-                        .shortcut_icon
-                        .as_deref()
-                        .and_then(file)
-                        .or_else(|| {
-                            self.items
-                                .get(id)
-                                .and_then(|item| item.cast().ok())
-                                .and_then(|item| catalog_icon(item, px as i32).ok())
-                        })
-                        .or_else(|| crate::pilot_data::sized_icon(id, px as i32).ok()),
-                    Launch::File(path) => file(path),
-                }
-                .or_else(|| {
-                    let exe = Path::new(&a.key.0);
-                    (exe.is_absolute()
-                        && a.key.0.ends_with(".exe")
-                        && !matches!(&a.launch,Launch::File(p) if p == exe))
-                    .then(|| file(exe))
-                    .flatten()
-                })
+                let read = |px: u32| {
+                    let file = |path: &Path| file(path, px);
+                    match &a.launch {
+                        Launch::Fixture => None,
+                        Launch::AppId(id) => a
+                            .shortcut_icon
+                            .as_deref()
+                            .and_then(file)
+                            .or_else(|| {
+                                self.items
+                                    .get(id)
+                                    .and_then(|item| item.cast().ok())
+                                    .and_then(|item| catalog_icon(item, px as i32).ok())
+                            })
+                            .or_else(|| crate::pilot_data::sized_icon(id, px as i32).ok()),
+                        Launch::File(path) => file(path),
+                    }
+                    .or_else(|| {
+                        let exe = Path::new(&a.key.0);
+                        (exe.is_absolute()
+                            && a.key.0.ends_with(".exe")
+                            && !matches!(&a.launch,Launch::File(p) if p == exe))
+                        .then(|| file(exe))
+                        .flatten()
+                    })
+                };
+                unframed(px, read)
             });
-        Atlas::page(start, px as usize, images)
+        Atlas {
+            asked: mask,
+            ..Atlas::page(start, px as usize, images)
+        }
     }
 }
 
@@ -992,13 +1028,6 @@ pub fn paged(px: u32, requests: Receiver<Vec<usize>>) -> std::io::Result<Receive
 }
 pub fn start_index() -> std::io::Result<Receiver<Update>> {
     build(0, None, None, false)
-}
-pub fn start_icons(
-    index: Arc<Index>,
-    px: u32,
-    requests: Receiver<Vec<usize>>,
-) -> std::io::Result<Receiver<Update>> {
-    build(px, Some(requests), Some(index), false)
 }
 /// Apps sends ordered icon indices instead of whole pages. Keep the public
 /// paged API for consumers that do need every slot.
@@ -1105,6 +1134,36 @@ fn build(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn use_never_lifts_a_match_inside_a_word_over_a_words_start() {
+        let index = super::Index::named_fixture(&["Devices bl", "Debuggable"]);
+        assert_eq!(index.ranked("bl", &[0, 10]), [0, 1]);
+    }
+    #[test]
+    fn a_small_icon_in_the_shells_square_is_read_at_its_own_size() {
+        let image = |d: u32, alpha: fn(u32) -> u8| super::Image {
+            width: d,
+            height: d,
+            pixels: (0..d * d)
+                .flat_map(|i| {
+                    let (x, y) = (i % d, i / d);
+                    [0, 0, 0, alpha(x.min(y).min(d - 1 - x).min(d - 1 - y))]
+                })
+                .collect(),
+        };
+        let line = |edge: u32| match edge {
+            0 => 48,
+            24.. => 255,
+            _ => 0,
+        };
+        let got = super::unframed(96, |px| {
+            Some(image(px, if px == 96 { line } else { |_| 255 }))
+        });
+        assert_eq!(got.as_ref().map(|i| i.width), Some(48));
+        // And it fills its tile: kept at 48, not centred in 96.
+        let page = super::Atlas::page(0, 96, [got].into_iter());
+        assert_eq!(page.icons[0].1, 48);
+    }
     use super::*;
     #[test]
     fn aliases_profiles_and_typo() {
@@ -1408,4 +1467,16 @@ mod tests {
         assert!(count > 0 && icons > 0);
         assert_eq!(pages, count.div_ceil(16));
     }
+}
+
+#[test]
+fn a_bare_package_family_name_is_not_an_app() {
+    let row =
+        |name: &str, id: &str| App::new(name.into(), Launch::AppId(id.into()), id, String::new());
+    let index = Index::build(vec![
+        row("NotepadPlusPlus_2247w0b46hfww", "a"),
+        row("Notepad++", "b"),
+    ]);
+    let names: Vec<_> = index.apps().iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["Notepad++"]);
 }

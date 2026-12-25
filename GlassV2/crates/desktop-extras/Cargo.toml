@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+g14-model = { path = "../g14-model" }
 glass-core = { path = "../glass-core" }
 glass-sys = { path = "../glass-sys" }
 glass-ui = { path = "../glass-ui" }
@@ -14,6 +15,7 @@ windows = { version = "=0.62.2", features = [
     "UI",
     "UI_Composition",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Imaging",
     "Win32_Storage_FileSystem",
     "Win32_Security",

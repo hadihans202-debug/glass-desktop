@@ -1,15 +1,21 @@
 //! Spotlight. Only synthetic rows enter the capture path.
 use crate::Result;
+use bar::center::reminders;
 use games_window::ui::Theme;
 use glass_sys::{
     catalog::{Index, Launch},
+    desktop::dock::Command,
+    file_tools::{self, Pick, Tool, names},
+    mission::Open,
     preview, search as shell,
 };
 use glass_ui::{
-    Appear, Curve, Event, Input, Kind, Material, Motion, Node, Paint, Preset, Ui,
+    Align, Appear, Curve, Event, Input, Kind, Material, Motion, Node, Paint, Preset, Tone, Ui,
     diagnostics::Observer,
 };
+use spotlight::picks;
 use std::{
+    path::PathBuf,
     sync::{Arc, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,6 +23,10 @@ const W: u32 = 824;
 const H: u32 = 532;
 const CHIPS: [&str; 6] = ["All", "Apps", "Files", "Folders", "Settings", "Web"];
 const HEAD: usize = 1;
+/// The address of a Glass Settings page's row; Windows pages have their own.
+const GLASS_PAGE: &str = "glass:";
+/// The list note's width on a reminder row (file ages need 72).
+const NOTE_REMINDER: u32 = 120;
 const ESC: usize = 9;
 const TOP: usize = 100;
 // Keys for parts that appear with the grown glass, so the engine fades them in and out.
@@ -24,14 +34,67 @@ const LINE: usize = 2;
 const SPLIT: usize = 5;
 const EMPTY: usize = 7;
 const HOVER: usize = 8;
-const TITLE: usize = 600;
-const NOTE: usize = 700;
-const GROUP: usize = 800;
-const FACE: usize = 900;
+/// What a file tool is about to do, in the chips' place.
+const TASK: usize = 6;
+const NOTE: usize = 1 << 38;
+const GROUP: usize = 1 << 44;
 const ICON: usize = 1 << 40;
 const PANE: usize = 1 << 41;
+/// The selected row's preview; its texts are keyed from here.
+const ROW_PANE: usize = PANE + 1024;
 const PICTURE: usize = 1 << 42;
 const CARET: usize = 1 << 43;
+/// The selection's own picture of the rows, white on the accent, cut to the gliding bar.
+const RIDE: usize = 1 << 45;
+/// So long a click after a late result still means the row that stood there: nobody has seen
+/// the new one yet.
+const LATE: Duration = Duration::from_millis(300);
+/// What leaves while the rest of the list moves up over its place: gone first.
+const QUICK: Appear = Appear {
+    ms: 80.,
+    scale: 1.,
+    curve: Curve::Out,
+    ..Appear::EXIT
+};
+/// A row changes as one thing: the old picture and words leave together (`QUICK`), and the new
+/// ones come together once those are gone (`animate_tree` holds what lands on a leaving layer).
+const SWAP: Appear = Appear {
+    ms: 120.,
+    delay: 0.,
+    offset: [0., 0.],
+    scale: 1.,
+    curve: Curve::Out,
+};
+/// The sign under a logo that has loaded: it stays until the logo covers it.
+const UNDER: Appear = Appear {
+    ms: 40.,
+    delay: 80.,
+    ..SWAP
+};
+/// Steps closer together than this are a held arrow key.
+const HELD: std::time::Duration = std::time::Duration::from_millis(100);
+/// Text that echoes the typing changes in place at once, as the field's does.
+fn echo(n: Node, key: usize) -> Node {
+    n.keyed(key).entering(Appear::NONE).leaving(Appear::NONE)
+}
+/// The layers of one row, all keyed by what the row is (`State::who`) and its place: another row
+/// there has layers of its own, and a row that moved never passes for the one that came.
+const ROWS: usize = 1 << 39;
+#[derive(Clone, Copy)]
+enum Part {
+    Row,
+    Body,
+    Face,
+    Icon,
+    Words,
+    Age,
+}
+fn part(row: usize, p: Part) -> usize {
+    row | (p as usize) << 34
+}
+/// The first action row beside a result, and the way to the next: five end 30 above the rim.
+const ACTIONS: u32 = 337;
+const ACTION: u32 = 33;
 /// The favourite action's key hint (V1 Ctrl+Shift+P).
 const PIN: &str = "Ctrl + Shift + P";
 const AT_FOLDER: &str = "Ctrl + Enter";
@@ -42,16 +105,228 @@ const NO_ADMIN: &str = "Admin unavailable";
 const ADMIN: &str = "Run as administrator";
 const COPY: &str = "Copy path";
 const LOOK: &str = "Quick Look";
+const OPEN_WITH: &str = "Open with";
+const COPY_FILE: &str = "Copy file";
+const FILE_TOOLS: &str = "File tools";
+const PROPERTIES: &str = "Properties";
+const SHORTCUT: &str = "Create Desktop shortcut";
+const APP_SETTINGS: &str = "App settings";
+const UNINSTALL: &str = "Uninstall…";
+const KEEP: &str = "Keep in Dock";
+/// In the right-click menu only: the preview pane has room for five actions.
+const MENU_ONLY: [&str; 6] = [
+    COPY_FILE,
+    PROPERTIES,
+    KEEP,
+    SHORTCUT,
+    APP_SETTINGS,
+    UNINSTALL,
+];
+/// Rows stop above this edge of the plate; the rest is scrolled to. Seven rows under five
+/// headings fit exactly.
+const BOTTOM: u32 = H - 10;
+/// A row and the gap under it, and a heading.
+const ROW: u32 = 41;
+const HEADING: u32 = 23;
+/// The rows kept at the end stand at the bottom under keys of their own (`State::slot`).
+const PINNED: usize = 90;
 /// The right-click menu's rows (keys MENU + row; its sheet MENU - 1, hover fill MENU - 2).
 const MENU: usize = 50;
 /// What the right-click menu offers, in this order, where the row has it (V1 right-click).
-const MENU_ROWS: [&str; 6] = ["Open", ADMIN, NO_ADMIN, REVEAL_APP, REVEAL_FILE, COPY];
+const MENU_ROWS: [&str; 14] = [
+    "Open",
+    ADMIN,
+    NO_ADMIN,
+    REVEAL_APP,
+    REVEAL_FILE,
+    OPEN_WITH,
+    COPY,
+    COPY_FILE,
+    FILE_TOOLS,
+    KEEP,
+    SHORTCUT,
+    PROPERTIES,
+    APP_SETTINGS,
+    UNINSTALL,
+];
+/// V1's commands that V2 can run (Actions.cs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cmd {
+    Lock,
+    Sleep,
+    EmptyTrash,
+    Restart,
+    ShutDown,
+    Mission,
+    Games,
+    Clipboard,
+    Grab,
+    /// Grab again: a click on a code in its frozen picture reads it.
+    Qr,
+}
+const COMMANDS: [(Cmd, &str, char); 10] = [
+    (Cmd::Lock, "Lock Screen", '\u{e72e}'),
+    (Cmd::Sleep, "Sleep", '\u{e708}'),
+    (Cmd::EmptyTrash, "Empty Trash", '\u{e74d}'),
+    (Cmd::Restart, "Restart", '\u{e72c}'),
+    (Cmd::ShutDown, "Shut Down", '\u{e7e8}'),
+    (Cmd::Mission, "Mission Control", '\u{e7c4}'),
+    (Cmd::Games, "Games", '\u{e7fc}'),
+    (Cmd::Clipboard, "Clipboard History", '\u{e77f}'),
+    (Cmd::Grab, "Grab", '\u{e7a8}'),
+    (Cmd::Qr, "Read a QR code on screen", '\u{ed14}'),
+];
+/// What finds the QR row, from "qr" on: its title's other words ("read", "screen") do not.
+fn asks_qr(term: &str) -> bool {
+    let term = term.replace(" a ", " ");
+    term.contains("qr")
+        && [
+            "qr code on screen",
+            "qrcode",
+            "scan qr code",
+            "read qr code",
+            "read qr code on screen",
+        ]
+        .iter()
+        .any(|w| w.starts_with(&term))
+}
+impl Cmd {
+    /// Never on one Enter or one click (V1 asked first).
+    fn asks(self) -> bool {
+        matches!(self, Cmd::Restart | Cmd::ShutDown)
+    }
+    /// Runs the command; false when it could not start.
+    fn run(self) -> bool {
+        use glass_sys::controls::{Command, Power, Worker};
+        let power = match self {
+            Cmd::Lock => Power::Lock,
+            Cmd::Sleep => Power::Sleep,
+            Cmd::Restart => Power::Restart,
+            Cmd::ShutDown => Power::ShutDown,
+            Cmd::EmptyTrash => {
+                // Windows asks to confirm.
+                glass_sys::desktop::dock::empty_trash();
+                return true;
+            }
+            Cmd::Mission => return preview::launch_surface("mission").is_ok(),
+            Cmd::Games => return preview::launch_surface("games").is_ok(),
+            Cmd::Clipboard => {
+                // Win+V goes to the app before Spotlight.
+                once_closed(|| {
+                    glass_sys::island_actions::open_clipboard_history();
+                });
+                return true;
+            }
+            Cmd::Grab | Cmd::Qr => {
+                once_closed(glass_sys::companion::open);
+                return true;
+            }
+        };
+        std::thread::spawn(move || {
+            // V1 waited before sleeping: the Enter key coming up must not wake the screen.
+            std::thread::sleep(Duration::from_millis(300));
+            if let Ok(worker) = Worker::new(true, || {})
+                && worker.submit(Command::Power(power))
+            {
+                // Dropping the worker closes its gate: give the command time to run.
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        true
+    }
+}
+/// Once Spotlight has closed and the app before it has the front.
+fn once_closed(act: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(300));
+        act()
+    });
+}
+/// Windows' "Open with" dialog, as V1 asked for it.
+fn open_with_line(path: &std::path::Path) -> String {
+    format!("shell32.dll,OpenAs_RunDLL {}", path.display())
+}
+fn open_with(path: &std::path::Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    // rundll32 takes the rest of the line as the path: quoting it would break it.
+    std::process::Command::new(std::path::Path::new(&root).join(r"System32\rundll32.exe"))
+        .raw_arg(open_with_line(path))
+        .spawn()
+        .is_ok()
+}
 /// A result's right-click menu: the row it was opened on, where, and its actions' names.
 struct Menu {
     target: Target,
     xy: [u32; 2],
     names: Vec<&'static str>,
     hover: Option<usize>,
+    /// The File tools menu in its place.
+    tools: Option<ToolMenu>,
+}
+struct ToolMenu {
+    files: Vec<PathBuf>,
+    offered: Vec<Tool>,
+    rows: Vec<Pick>,
+}
+/// A file tool that needs a word or a yes first: Spotlight asks nothing else meanwhile.
+struct Task {
+    tool: Tool,
+    files: Vec<PathBuf>,
+    /// The copies' bytes together, for a batch of names.
+    size: u64,
+    /// The two ends of a trim, and the revision they came for.
+    stills: Option<(u64, file_tools::Stills)>,
+}
+/// "0:47", "0:47.5", "1:02:03".
+fn clock(ms: u32) -> String {
+    let (s, tenth) = (ms / 1000, ms % 1000 / 100);
+    let mut text = match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    };
+    if tenth > 0 {
+        text += &format!(".{tenth}");
+    }
+    text
+}
+impl Task {
+    fn rows(&self, typed: &str) -> Vec<Row> {
+        let row = |target, title: String, note: String| Row {
+            target,
+            title,
+            note,
+            stale: false,
+        };
+        let say = |i, title: String| row(Target::Say(i), title, String::new());
+        if let Some(asks) = self.tool.asks().filter(|_| typed.is_empty()) {
+            return vec![say(0, asks.into())];
+        }
+        if let Err(why) = self.tool.understands(typed) {
+            return vec![say(0, why.line().into())];
+        }
+        if self.tool != Tool::Names {
+            let note = "Originals stay".into();
+            return vec![row(Target::Make, self.tool.label().into(), note)];
+        }
+        let names = names::plan(&self.files, typed).unwrap_or_default();
+        let mb = self.size.div_ceil(1_000_000);
+        let mut rows = vec![row(
+            Target::Make,
+            format!("Make {} named copies", names.len()),
+            format!("{mb} MB · Originals stay"),
+        )];
+        rows.extend(names.iter().take(5).enumerate().map(|(i, n)| {
+            let from = n.from.file_name().unwrap_or_default().to_string_lossy();
+            say(i, format!("{from} → {}", n.name().to_string_lossy()))
+        }));
+        if names.len() > 5 {
+            rows.push(say(5, format!("+{} more", names.len() - 5)));
+        }
+        rows
+    }
 }
 /// A key that changes with `what`, so new content crossfades over the old.
 /// `slot` (< 1024) keeps two equal contents in one frame apart.
@@ -60,14 +335,83 @@ fn content_key(base: usize, slot: usize, what: &str) -> usize {
     let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(what) as usize;
     base | (h & 0x3f_ffff) << 10 | slot.min(1023)
 }
+/// How `name` holds the typed `term` (lower case): at its start, at the start of a later word,
+/// or only inside one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Holds {
+    No,
+    Inside,
+    Word,
+    Start,
+}
+fn holds(name: &str, term: &str) -> Holds {
+    let name = name.to_lowercase();
+    if name.starts_with(term) {
+        return Holds::Start;
+    }
+    let mut found = Holds::No;
+    for (at, _) in name.match_indices(term) {
+        if (name[..at].chars().next_back()).is_none_or(|c| !c.is_alphanumeric()) {
+            return Holds::Word;
+        }
+        found = Holds::Inside;
+    }
+    found
+}
+/// The apps for `query`, best first, however often each is used: a name (or the program's file)
+/// that starts so, then the rest, then one that only has the letters inside a word. (By its file
+/// alone, SETLANG.EXE, a language tool stood above Settings for "set".) Windows' and Glass's own
+/// lead where the match is the same.
+pub(crate) fn ranked(index: &Index, query: &str, usage: &[u32]) -> Vec<usize> {
+    let term = query.trim().to_lowercase();
+    let mut found = index.ranked(query, usage);
+    if !term.is_empty() {
+        found.sort_by_key(|&i| {
+            let app = &index.apps()[i];
+            let file = app.identity().0;
+            let program = file.rsplit('\\').next().unwrap_or(file);
+            let whole = || program == format!("{term}.exe");
+            let level = match holds(&app.name, &term) {
+                Holds::Start => 0,
+                // "ch": Google Chrome, whose program starts so, is not behind Character Map.
+                Holds::Word if program.starts_with(&term) => 0,
+                Holds::Inside => 2,
+                _ if whole() => 0,
+                _ => 1,
+            };
+            let own = file.starts_with("windows.immersivecontrolpanel")
+                || file.ends_with(r"\glassv2.exe");
+            (level, !own)
+        });
+    }
+    found
+}
+/// How many rows of the list (`prior`) and of those kept at its end (`tail`) were on screen
+/// already: none of another filter's. No app or page fitting leaves the end rows alone there,
+/// and they still stand still.
+fn stayed(prior: usize, tail: usize, same_chip: bool) -> (usize, usize) {
+    if same_chip { (prior, tail) } else { (0, 0) }
+}
+#[test]
+fn the_two_last_rows_alone_are_not_new_again() {
+    assert_eq!(stayed(0, 2, true), (0, 2));
+    assert_eq!(stayed(3, 2, false), (0, 0));
+}
+/// The menu lies on icons and rows of its own window, where no blur can hide them: a clear
+/// glass leaves it more body than a sheet has.
+fn solid(argb: u32) -> u32 {
+    argb & 0xffffff | (argb >> 24).max(224) << 24
+}
 /// The context menu's look (Apps, Spotlight): 36-DIP rows keyed `key + row` on a sheet keyed
-/// `key - 1`; `hover` lights one row with a fill keyed `key - 2`.
+/// `key - 1`; `hover` lights one row with a fill keyed `key - 2`. A row that `opens` another
+/// menu wears an arrow.
 pub(crate) fn sheet(
     ui: &Ui,
     t: Theme,
     labels: &[&str],
     key: usize,
     hover: Option<usize>,
+    opens: impl Fn(usize) -> bool,
 ) -> Result<Node> {
     let mut parts = vec![];
     if let Some(i) = hover.filter(|i| *i < labels.len()) {
@@ -76,24 +420,89 @@ pub(crate) fn sheet(
     }
     for (i, text) in labels.iter().enumerate() {
         let label = ui.label(text, 14., 500, 171, false, t.ink)?;
+        let mut body = vec![(12, (36 - label.size().1) / 2, label)];
+        if opens(i) {
+            let more = ui.symbol('\u{e76c}', 9., t.muted)?;
+            body.push((174, (36 - more.size().1) / 2, more));
+        }
         let row = Node::leaf(194, 36, Paint::Empty)?
             .keyed(key + i)
             .accessible(text, glass_ui::Role::Button)
-            .with_children(vec![(12, (36 - label.size().1) / 2, label)])?;
+            .with_children(body)?;
         parts.push((4, 4 + i as u32 * 36, row))
     }
     // Menu: in from 0.92 with a 150 ms fade, out 120 ms to 0.96 (spec).
-    Ok(rect(202, labels.len() as u32 * 36 + 8, 16., t.sheet)?
-        .keyed(key - 1)
-        .entering(Appear {
-            scale: 0.92,
-            ..Appear::ENTER
-        })
-        .leaving(Appear {
-            scale: 0.96,
-            ..Appear::EXIT
-        })
-        .with_children(parts)?)
+    Ok(
+        rect(202, labels.len() as u32 * 36 + 8, 16., solid(t.sheet))?
+            .keyed(key - 1)
+            .entering(Appear {
+                scale: 0.92,
+                ..Appear::ENTER
+            })
+            .leaving(Appear {
+                scale: 0.96,
+                ..Appear::EXIT
+            })
+            .with_children(parts)?,
+    )
+}
+/// Where a menu of `rows` rows opens for `[x, y]`: inside the glass, clear of its rim.
+fn menu_place([x, y]: [u32; 2], rows: usize) -> [u32; 2] {
+    const ROOM: u32 = 20;
+    let tall = rows as u32 * 36 + 8;
+    [
+        x.clamp(ROOM, W - 202 - ROOM),
+        y.clamp(ROOM, H.saturating_sub(tall + ROOM).max(ROOM)),
+    ]
+}
+/// The bar and the white names on it come and go as one.
+const BAR: Appear = Appear {
+    scale: 1.,
+    ..Appear::ENTER
+};
+/// Where the list starts, and the bar's rounded ends, which the white names leave free.
+const LIST: u32 = 120;
+const CAP: f32 = 9.;
+/// Cuts the white names to the selection bar, wherever its spring has it.
+fn follow_bar(host: &glass_ui::Host) -> Result<()> {
+    let (Ok(names), Ok(bar)) = (host.layer(RIDE), host.layer(4)) else {
+        return Ok(());
+    };
+    let c = names.Compositor()?;
+    let clip = c.CreateInsetClip()?;
+    clip.SetLeftInset(CAP * host.scale())?;
+    clip.SetRightInset(CAP * host.scale())?;
+    for (inset, follow) in [
+        ("TopInset", "bar.Offset.Y - names.Offset.Y"),
+        (
+            "BottomInset",
+            "names.Offset.Y + names.Size.Y - bar.Offset.Y - bar.Size.Y",
+        ),
+    ] {
+        let e = c.CreateExpressionAnimationWithExpression(&follow.into())?;
+        e.SetReferenceParameter(&"bar".into(), bar)?;
+        e.SetReferenceParameter(&"names".into(), names)?;
+        clip.StartAnimation(&inset.into(), &e)?;
+    }
+    Ok(names.SetClip(&clip)?)
+}
+/// A row's icon and the same icon on the bar.
+fn faces(face: usize) -> impl Iterator<Item = usize> {
+    [face, RIDE + face].into_iter()
+}
+/// Row `row` comes in as the `n`th of the new ones: it rises and fades.
+fn come_in(host: &glass_ui::Host, row: usize, n: usize, m: Motion) -> Result<()> {
+    for on in [0, RIDE] {
+        host.arrive(on + part(row, Part::Body), [0., 7.], m)?;
+        host.stagger(on + part(row, Part::Row), n, false, m)?;
+    }
+    Ok(())
+}
+fn lift(host: &mut glass_ui::Host, face: usize, on: bool, m: Motion) -> Result<()> {
+    for id in faces(face) {
+        host.icon_depth(id, on, m)?;
+    }
+    Ok(())
 }
 /// Hover fill: in 100 ms, out 200 ms (spec "Hover highlight").
 fn hover_fill(n: Node) -> Node {
@@ -128,13 +537,38 @@ enum Target {
     Friday,
     /// Start a countdown of this many seconds in the menu bar (V1 Actions).
     Timer(u32),
+    /// Notifications quiet and a countdown of this many seconds.
+    Focus(u32),
+    /// Add this line to Quick Notes.
+    Note(String),
     /// Start a stopwatch in the menu bar.
     Stopwatch,
+    /// Switch to an open window (`State::windows`).
+    Window(usize),
+    /// Save a reminder: its text and the due time that was shown.
+    Reminder(String, i64),
+    Command(Cmd),
+    /// Start the file tool that asked (`State::task`).
+    Make,
+    /// A line to read, with nothing to run.
+    Say(usize),
 }
 impl Target {
     /// Rows kept at the end of the list, below late file hits.
     fn tail(&self) -> bool {
         matches!(self, Target::Web | Target::Friday)
+    }
+    /// Its words are made from the typed text, so they change with every key.
+    fn echoes(&self) -> bool {
+        !matches!(
+            self,
+            Target::Local(_)
+                | Target::App(_)
+                | Target::Window(_)
+                | Target::Command(_)
+                | Target::Make
+                | Target::Say(_)
+        )
     }
 }
 struct Row {
@@ -149,8 +583,17 @@ impl Row {
             Target::Local(shell::Hit::Page(..)) => "Settings",
             Target::Local(_) => "Files",
             Target::App(_) => "Apps",
-            Target::Answer | Target::Define(_) | Target::Timer(_) | Target::Stopwatch => "Answer",
+            Target::Answer
+            | Target::Define(_)
+            | Target::Timer(_)
+            | Target::Focus(_)
+            | Target::Note(_)
+            | Target::Stopwatch
+            | Target::Reminder(..) => "Answer",
+            Target::Window(_) => "Open windows",
             Target::Url(_) | Target::Web | Target::Friday => "More",
+            Target::Command(_) => "Commands",
+            Target::Make | Target::Say(_) => FILE_TOOLS,
         }
     }
     fn icon(&self) -> char {
@@ -167,7 +610,17 @@ impl Row {
             Target::Web => '\u{e774}',
             Target::Friday => '\u{e99a}',
             Target::Timer(_) => '\u{e823}',
+            Target::Focus(_) => '\u{e708}',
+            Target::Note(_) => '\u{e70b}',
             Target::Stopwatch => '\u{e916}',
+            Target::Window(_) => '\u{e71d}',
+            Target::Reminder(..) => '\u{ea8f}',
+            Target::Make => '\u{e8b9}',
+            Target::Say(_) => '\u{e946}',
+            Target::Command(c) => COMMANDS
+                .iter()
+                .find(|x| x.0 == c)
+                .map_or('\u{e756}', |x| x.2),
         }
     }
 }
@@ -184,12 +637,31 @@ struct State {
     selected: bool,
     chip: usize,
     pick: usize,
-    /// Chip under the pointer (hover fill).
+    /// The chip (10 + n) or action row (30 + n) under the pointer: its hover fill.
     hover: Option<usize>,
+    /// Where the pointer was last seen on the glass (`moved`).
+    pointer: Option<[f32; 2]>,
     rows: Vec<Row>,
     web: bool,
     /// The "Ask FRIDAY" row (setting `spotlight_friday`, FRIDAY installed).
     friday: bool,
+    /// "Open windows" rows (setting `spotlight_windows`).
+    windows_on: bool,
+    /// The "remind …" row (setting `spotlight_reminders`).
+    reminders_on: bool,
+    /// The "note …" row (setting `spotlight_note`).
+    note_on: bool,
+    /// Grab is installed.
+    grab: bool,
+    /// Windows and Glass Settings pages (setting `spotlight_winsettings`).
+    pages_on: bool,
+    /// File tools (setting `file_tools`).
+    tools_on: bool,
+    task: Option<Task>,
+    /// Where the last menu stood: the tools open in the same place.
+    menu_at: Option<[u32; 2]>,
+    /// The open windows, read once per opening and dropped on park. Titles are private.
+    windows: Vec<Open>,
     /// Pinned apps by `token`, newest first, at most 3 (V1 `spotlight_favorites`).
     favorites: Vec<u64>,
     /// Looked-up meanings by word; None: the dictionary had none (or was offline).
@@ -197,6 +669,11 @@ struct State {
     look: bool,
     picture: Option<glass_sys::pilot_data::Image>,
     navigated: bool,
+    /// When an arrow key last moved the pick, and whether that step came right after another.
+    stepped: Option<std::time::Instant>,
+    rapid: bool,
+    /// That step's own picture is still to come (`pace`).
+    jump: bool,
     bytes: Option<u64>,
     indexing: bool,
     paused: bool,
@@ -211,8 +688,120 @@ struct State {
     /// even after the Ui's shared label cache was cleared.
     labels: std::cell::RefCell<std::collections::HashMap<LabelKey, Node>>,
     menu: Option<Menu>,
+    /// The first row in view (the list scrolls a row at a time).
+    top: usize,
+    /// The rows as they stood when a late result last moved them, and when that was.
+    late: Option<(std::time::Instant, Vec<Target>)>,
+    /// Wheel movement not yet a whole notch (touchpads send small steps).
+    roll: i32,
 }
 impl State {
+    /// Only the Web row, because a game holds back the app list.
+    fn paused(&self) -> bool {
+        self.paused && self.chip <= 1 && self.rows.iter().all(|r| r.target == Target::Web)
+    }
+    /// The heading row `i` stands under.
+    fn group(&self, i: usize) -> &'static str {
+        if self.task.is_some() {
+            return FILE_TOOLS;
+        }
+        if self.query.is_empty() {
+            return "Favorites";
+        }
+        if i >= self.body() {
+            return "More";
+        }
+        if i == 0 {
+            return "Top hit";
+        }
+        let row = &self.rows[i];
+        if let (Target::App(first), Target::App(next)) = (&self.rows[0].target, &row.target) {
+            let apps = self.index.apps();
+            if apps.get(*first).zip(apps.get(*next)).is_some_and(|(a, b)| {
+                !a.identity().0.is_empty() && a.identity().0 == b.identity().0
+            }) {
+                return "Related shortcuts";
+            }
+        }
+        row.group()
+    }
+    /// Where the rows kept at the end begin (the number of rows if there are none). They stand at
+    /// the bottom from the first letter on, so a late file fills free space and moves nothing.
+    fn body(&self) -> usize {
+        let files_may_come = self.chip == 0 && self.task.is_none() && !self.query.trim().is_empty();
+        (self.rows.iter())
+            .position(|r| files_may_come && !self.paused() && r.target.tail())
+            .unwrap_or(self.rows.len())
+    }
+    /// Where the rows kept at the end are drawn; the others stop above it.
+    fn floor(&self) -> u32 {
+        match (self.rows.len() - self.body()) as u32 {
+            0 => BOTTOM,
+            n => BOTTOM - HEADING - n * ROW,
+        }
+    }
+    /// The number row `i` is keyed by, and back: a row at the end keeps its own at any place.
+    fn slot(&self, i: usize) -> usize {
+        i.checked_sub(self.body()).map_or(i, |n| PINNED + n)
+    }
+    fn unslot(&self, slot: usize) -> usize {
+        slot.checked_sub(PINNED).map_or(slot, |n| self.body() + n)
+    }
+    /// One past the last row that fits above the kept ones when row `top` is first.
+    fn end(&self, top: usize) -> usize {
+        let (body, floor) = (self.body(), self.floor());
+        let mut y = if self.paused() { 190 } else { LIST };
+        let mut last = "";
+        for i in top..body {
+            let group = self.group(i);
+            if group != last {
+                y += HEADING;
+                last = group;
+            }
+            if y + 40 > floor {
+                return i;
+            }
+            y += ROW;
+        }
+        body
+    }
+    /// The rows in view: from the first one on, and those kept at the end.
+    fn seen(&self) -> impl Iterator<Item = usize> + use<> {
+        (self.top..self.end(self.top)).chain(self.body()..self.rows.len())
+    }
+    /// Scrolls just far enough that the picked row is in view, with no empty end.
+    fn follow(&mut self) {
+        let n = self.body();
+        self.top = self.top.min(self.pick).min(n.saturating_sub(1));
+        while self.pick < n && self.top < self.pick && self.pick >= self.end(self.top) {
+            self.top += 1;
+        }
+        while self.top > 0 && self.end(self.top - 1) == n {
+            self.top -= 1;
+        }
+    }
+    /// A wheel step scrolls the list; the pick stays in view. True when the rows moved.
+    fn wheel(&mut self, delta: i16) -> bool {
+        self.roll += i32::from(delta);
+        let notches = self.roll / 120;
+        self.roll %= 120;
+        let was = self.top;
+        for _ in 0..notches.unsigned_abs() {
+            if notches > 0 {
+                self.top = self.top.saturating_sub(1);
+            } else if self.end(self.top) < self.body() {
+                self.top += 1;
+            }
+        }
+        if was == self.top {
+            return false;
+        }
+        if self.pick < self.body() {
+            self.pick = self.pick.clamp(self.top, self.end(self.top) - 1);
+        }
+        self.navigated = true;
+        true
+    }
     fn label(
         &self,
         ui: &Ui,
@@ -234,48 +823,98 @@ impl State {
         labels.insert(key, node.clone());
         Ok(node)
     }
-    fn app_icon(&self, row: &Row) -> Option<&glass_sys::pilot_data::Image> {
-        let Target::App(i) = row.target else {
-            return None;
-        };
-        self.icons.get(&token(self.index.apps().get(i)?))?.as_ref()
+    /// The app whose logo a row shows (an open window: the app it belongs to), by `token`.
+    fn row_app(&self, row: &Row) -> Option<(u64, Launch)> {
+        let apps = self.index.apps();
+        let known = |a: &glass_sys::catalog::App| (token(a), a.launch.clone());
+        match row.target {
+            Target::App(i) => apps.get(i).map(known),
+            Target::Window(i) => {
+                let w = &self.windows.get(i)?.app;
+                let id = w.aumid.as_deref().filter(|id| !id.is_empty());
+                let same = |a: &&glass_sys::catalog::App| matches!((&a.launch, id), (Launch::AppId(a), Some(id)) if a.eq_ignore_ascii_case(id));
+                let exe = |a: &&glass_sys::catalog::App| {
+                    !w.path.is_empty() && a.identity().0.eq_ignore_ascii_case(&w.path)
+                };
+                if let Some(a) = (apps.iter().find(same)).or_else(|| apps.iter().find(exe)) {
+                    return Some(known(a));
+                }
+                if w.path.is_empty() {
+                    let id = id?;
+                    return Some((token_of(id, ""), Launch::AppId(id.into())));
+                }
+                let key = token_of(&w.path.to_lowercase(), "");
+                Some((key, Launch::File((&w.path).into())))
+            }
+            _ => None,
+        }
     }
-    /// The visible app rows whose logo was never asked for; marks them asked.
+    fn app_icon(&self, row: &Row) -> Option<&glass_sys::pilot_data::Image> {
+        self.icons.get(&self.row_app(row)?.0)?.as_ref()
+    }
+    /// What a row is. Another one at its place comes as a whole; the same one (a logo that
+    /// loaded, a web row while you type) stays, and only its words follow the typing.
+    fn who(&self, row: &Row) -> String {
+        match row.target.echoes() {
+            true => self.face(row),
+            false => format!("{}\0{}", self.face(row), row.title),
+        }
+    }
+    /// What a row's picture stands for.
+    fn face(&self, row: &Row) -> String {
+        match &row.target {
+            Target::Local(shell::Hit::Item { path, .. }) => path.to_string_lossy().into_owned(),
+            Target::Local(shell::Hit::Page(name, uri)) => format!("{name}{uri}"),
+            _ => match self.row_app(row) {
+                Some((id, _)) => id.to_string(),
+                None => row.icon().to_string(),
+            },
+        }
+    }
+    /// The visible app and window rows whose logo was never asked for; marks them asked. What
+    /// Launchpad already read is taken from its store at once: no sign stands in for it.
     fn wanted_icons(&mut self) -> Vec<(u64, Launch)> {
+        let ids: Vec<_> = self.rows.iter().filter_map(|r| self.row_app(r)).collect();
         if self.icons.len() > 256 {
-            self.icons.clear()
+            self.icons.retain(|id, _| ids.iter().any(|v| v.0 == *id))
         }
         let mut wanted = vec![];
-        for row in &self.rows {
-            if let Target::App(i) = row.target
-                && let Some(app) = self.index.apps().get(i)
-                && let std::collections::hash_map::Entry::Vacant(slot) =
-                    self.icons.entry(token(app))
-            {
-                slot.insert(None);
-                wanted.push((token(app), app.launch.clone()))
+        for (id, launch) in ids {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.icons.entry(id) {
+                let app = self.index.apps().iter().find(|a| token(a) == id);
+                let kept = app.and_then(crate::apps::icon);
+                if slot.insert(kept).is_none() {
+                    wanted.push((id, launch))
+                }
             }
         }
         wanted
     }
     fn answer_row(&self) -> Option<Row> {
-        if self.chip != 0 || self.query.trim().is_empty() {
+        if self.chip != 0
+            || self.query.trim().is_empty()
+            || (self.reminders_on && reminders::command(&self.query).is_some())
+            || self.note_text().is_some()
+        {
             return None;
         }
-        let a = spotlight::regional_answer(
-            self.query.trim(),
-            now(),
-            &self.rates,
-            glass_sys::agenda::city_offset,
-            self.hour24,
-            &self.currency,
-        )?;
+        let a = self.answer_to(self.query.trim())?;
         Some(Row {
             target: Target::Answer,
             title: a.value,
             note: a.note,
             stale: a.stale,
         })
+    }
+    fn answer_to(&self, q: &str) -> Option<spotlight::Answer> {
+        spotlight::regional_answer(
+            q,
+            now(),
+            &self.rates,
+            glass_sys::agenda::city_offset,
+            self.hour24,
+            &self.currency,
+        )
     }
     fn refresh_rates(&mut self, rates: spotlight::Rates) -> bool {
         self.rates = rates;
@@ -301,10 +940,155 @@ impl State {
         let enabled = |name| !matches!(get(prefs, name), Some("0" | "false" | "off"));
         self.web = enabled("spotlight_web");
         self.friday = installed && enabled("spotlight_friday");
+        self.windows_on = enabled("spotlight_windows");
+        self.reminders_on = enabled("spotlight_reminders");
+        self.note_on = enabled("spotlight_note");
+        self.pages_on = enabled("spotlight_winsettings");
+        self.tools_on = enabled("file_tools");
         // Do not cache a failed dictionary connection for the shell lifetime.
         self.defined.retain(|_, meaning| meaning.is_some());
     }
+    /// Saves the picked reminder row; on failure the row says so and Spotlight stays open.
+    fn save_reminder(&mut self, dir: Option<&std::path::Path>) -> bool {
+        let Some(row) = self.rows.get_mut(self.pick) else {
+            return false;
+        };
+        let Target::Reminder(ref text, due) = row.target else {
+            return false;
+        };
+        let saved = dir.is_some_and(|d| reminders::add(d, text, due).is_ok());
+        if !saved {
+            row.note = "Not saved".into();
+            row.stale = true;
+        }
+        saved
+    }
+    /// "note …": the row that saves it.
+    fn note_text(&self) -> Option<picks::Pick> {
+        picks::note(&self.query).filter(|_| self.note_on && self.chip == 0)
+    }
+    /// Saves the picked note row; on failure the row says so and Spotlight stays open.
+    fn save_note(&mut self, file: Option<&std::path::Path>) -> bool {
+        let Some(row) = self.rows.get_mut(self.pick) else {
+            return false;
+        };
+        let Target::Note(ref text) = row.target else {
+            return false;
+        };
+        let saved = file.is_some_and(|f| glass_core::notes::save(f, text).is_ok());
+        if !saved {
+            row.note = "Not saved".into();
+            row.stale = true;
+        }
+        saved
+    }
+    /// The settings pages for the query, best first, and whether the first may be the top hit:
+    /// no app's name fits as well (another program's tool gives way when it does), and whole
+    /// words were typed (three letters or more) or the app on top only has it inside a word or in
+    /// its file's name.
+    fn pages(&self) -> (Vec<shell::Hit>, bool) {
+        if !self.pages_on || !matches!(self.chip, 0 | 4) || self.typed_path().is_some() {
+            return (vec![], false);
+        }
+        let q = self.query.trim();
+        let mut found = picks::settings(q);
+        // Next to an app that fits, a guess at a mistyped word is only noise.
+        if self.chip == 0 && self.rows.iter().any(|r| matches!(r.target, Target::App(_))) {
+            found.retain(|p| !p.guess);
+        }
+        let term = q.to_lowercase();
+        let name = |p: &picks::Pick| match p.action {
+            picks::Action::Page(name, _) | picks::Action::GlassPage(name) => name,
+            _ => "",
+        };
+        // Or the app on top has the letters only inside a word, or not in its name at all, and
+        // the page starts one.
+        let starts = |name: &str| holds(name, &term) >= Holds::Word;
+        let weak = || {
+            (self.rows.first())
+                .is_some_and(|r| matches!(r.target, Target::App(_)) && !starts(&r.title))
+        };
+        let lead = !term.is_empty()
+            && found.first().is_some_and(|p| {
+                p.exact && q.chars().count() >= 3 || !p.guess && starts(name(p)) && weak()
+            })
+            && !(self.index.apps().iter()).any(|a| {
+                let page = found.first().map_or(Holds::No, |p| holds(name(p), &term));
+                holds(&a.name, &term) >= page.max(Holds::Word) && !crate::apps::tool(a, "")
+            });
+        let hits = found.into_iter().filter_map(|p| match p.action {
+            picks::Action::Page(name, uri) => Some(shell::Hit::Page(name, uri)),
+            picks::Action::GlassPage(name) => Some(shell::Hit::Page(name, GLASS_PAGE)),
+            _ => None,
+        });
+        (hits.collect(), lead)
+    }
+    /// Whether this opening reads the window list: a real one, never the pre-warm or a preview.
+    fn wants_windows(&self, shown: bool, fixture: bool) -> bool {
+        shown && !fixture && self.windows_on
+    }
+    /// Whether a hover needs a new frame.
+    /// Late results can land on a hover event, so a `dirty` frame is drawn even when the
+    /// hover itself changed nothing: rows on screen must be the rows a click runs.
+    fn hovered(&mut self, h: Option<usize>, at: [f32; 2], dirty: bool) -> bool {
+        let moved = self.moved(h.map(|_| at));
+        if let Some(menu) = self.menu.as_mut() {
+            let h = h
+                .filter(|id| (MENU..MENU + menu.names.len()).contains(id))
+                .map(|id| id - MENU);
+            let changed = h != menu.hover;
+            menu.hover = h;
+            // The pointer is the menu's now: the row that opened it is not lit behind it.
+            return self.hover.take().is_some() || changed || dirty;
+        }
+        match h {
+            Some(id)
+                if moved
+                    && id >= TOP
+                    && self.task.is_none()
+                    && self.pick != self.unslot(id - TOP) =>
+            {
+                self.pick = self.unslot(id - TOP);
+                self.hover = None;
+                true
+            }
+            _ => {
+                let lit = h.filter(|id| matches!(id, 10..16 | 30..40));
+                let changed = lit != self.hover;
+                self.hover = lit;
+                changed || dirty
+            }
+        }
+    }
+    /// Whether the pointer really went somewhere. Rows that slide under a resting pointer send
+    /// a mouse move too, from the place it was; the first one seen may be such a move.
+    fn moved(&mut self, at: Option<[f32; 2]>) -> bool {
+        let was = std::mem::replace(&mut self.pointer, at);
+        was.is_some() && at.is_some() && was != at
+    }
+    /// Parked: nothing from this opening stays, above all no window title.
+    fn park(&mut self) {
+        self.pointer = None;
+        self.labels.get_mut().clear();
+        self.picture = None;
+        self.windows.clear();
+        (self.task, self.menu_at) = (None, None);
+        self.reset_query();
+        self.hover = None;
+        self.menu = None;
+        self.marked.clear();
+        let keep: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row.target {
+                Target::App(i) => self.index.apps().get(i).map(token),
+                _ => None,
+            })
+            .collect();
+        self.icons.retain(|id, _| keep.contains(id));
+    }
     fn reset_query(&mut self) {
+        self.roll = 0;
         self.chip = 0;
         self.selected = true;
         self.edit("");
@@ -312,15 +1096,21 @@ impl State {
     fn update(&mut self) {
         self.navigated = false;
         self.look = false;
+        self.late = None;
         self.picture = None;
         self.revision = self.revision.wrapping_add(1);
         self.pick = 0;
+        self.top = 0;
         let old = std::mem::take(&mut self.rows);
         let q = self.query.trim();
+        if let Some(task) = &self.task {
+            self.rows = task.rows(q);
+            return;
+        }
         if q.is_empty() {
             // An empty field lists the favourites (V1).
             for (i, app) in self.index.apps().iter().enumerate() {
-                if self.chip == 0 && self.favorites.contains(&token(app)) {
+                if self.chip <= 1 && self.favorites.contains(&token(app)) {
                     self.rows.push(Row {
                         target: Target::App(i),
                         title: app.name.clone(),
@@ -339,11 +1129,69 @@ impl State {
             self.rows.sort_by_key(rank);
             return;
         }
+        if let Some(path) = self.typed_path() {
+            // Only what lies there, asked at once: no web search stands above your own file.
+            self.rows = old;
+            (self.rows).retain(|r| {
+                matches!(&r.target, Target::Local(shell::Hit::Item { path: p, folder, .. })
+                    if *p == path && (self.chip == 0 || self.chip == if *folder { 3 } else { 2 }))
+            });
+            return;
+        }
+        if self.chip == 0
+            && self.reminders_on
+            && let Some(rest) = reminders::command(q)
+        {
+            let now = reminders::Local::now();
+            let (text, due) = reminders::parse(rest, now);
+            // A time alone has nothing to save, and the store takes 512 characters.
+            let bare = ["at", "in", "tomorrow"]
+                .iter()
+                .any(|w| text.eq_ignore_ascii_case(w))
+                // "in 5 min", "at 5": nothing left once a word stands in front of the time.
+                || reminders::parse(&format!("x {text}"), now).0 == "x";
+            if !bare && text.chars().count() <= 512 {
+                self.rows.push(Row {
+                    title: format!("Add reminder: {text}"),
+                    note: reminders::when(due, now, self.hour24),
+                    target: Target::Reminder(text, due),
+                    stale: false,
+                })
+            }
+        }
+        if let Some(picks::Pick {
+            title,
+            note,
+            action: picks::Action::Note(text),
+            ..
+        }) = self.note_text()
+        {
+            self.rows.push(Row {
+                target: Target::Note(text),
+                title,
+                note,
+                stale: false,
+            })
+        }
         if let Some(answer) = self.answer_row() {
             self.rows.push(answer);
         }
         if self.chip == 0 && self.rows.is_empty() {
             let lower = q.trim().to_lowercase();
+            if let Some(picks::Pick {
+                title,
+                note,
+                action: picks::Action::Focus(secs),
+                ..
+            }) = picks::focus(q, glass_sys::live::parse_timer)
+            {
+                self.rows.push(Row {
+                    target: Target::Focus(secs),
+                    title,
+                    note,
+                    stale: false,
+                })
+            }
             if let Some(secs) = glass_sys::live::parse_timer(q) {
                 self.rows.push(Row {
                     target: Target::Timer(secs),
@@ -384,8 +1232,13 @@ impl State {
             })
         }
         if self.chip <= 1 {
-            let room = 5 - usize::from(self.friday && self.chip == 0);
-            let mut matches = self.index.ranked(q, &self.usage);
+            // All keeps its short list; the Apps chip scrolls through V1's 14.
+            let room = if self.chip == 1 {
+                14
+            } else {
+                5 - usize::from(self.friday)
+            };
+            let mut matches = ranked(&self.index, q, &self.usage);
             // Profiles and launch arguments remain distinct. Group only matches
             // for the exact same executable, preserving rank inside each group.
             if let Some(&lead) = matches.first() {
@@ -395,6 +1248,18 @@ impl State {
                     matches[1..].sort_by_key(|&id| apps[id].identity().0 != exe);
                 }
             }
+            // Open windows by app name or title, app-name matches first.
+            let mut open = vec![];
+            if self.chip == 0 && self.windows_on {
+                let names: Vec<(&str, &str)> = (self.windows.iter())
+                    .map(|w| (w.name.as_str(), w.title.as_str()))
+                    .collect();
+                open = picks::windows(q, &names);
+                // Next to an app that fits, a guess at a mistyped word is only noise.
+                open.retain(|p| !p.guess || matches.is_empty());
+                open.truncate(if matches.is_empty() { 3 } else { 2 });
+            }
+            let room = room.saturating_sub(open.len()).max(1);
             for i in matches.into_iter().take(room) {
                 self.rows.push(Row {
                     target: Target::App(i),
@@ -403,6 +1268,63 @@ impl State {
                     stale: false,
                 });
             }
+            // Right under the app's own row, so one Down then Enter switches.
+            let at = (self.rows.iter())
+                .position(|r| matches!(r.target, Target::App(_)))
+                .map_or(self.rows.len(), |i| i + 1);
+            self.rows.splice(
+                at..at,
+                open.into_iter().filter_map(|p| match p.action {
+                    picks::Action::Window(i) => Some(Row {
+                        target: Target::Window(i),
+                        title: p.title,
+                        note: p.note,
+                        stale: false,
+                    }),
+                    _ => None,
+                }),
+            );
+        }
+        if self.chip <= 1 {
+            let term = q.to_lowercase();
+            let starts = |name: &str| {
+                let name = name.to_lowercase();
+                name.starts_with(&term) || name.split_whitespace().any(|w| w.starts_with(&term))
+            };
+            for (cmd, name, _) in COMMANDS {
+                let named = if cmd == Cmd::Qr {
+                    asks_qr(&term)
+                } else {
+                    starts(name)
+                };
+                if term.len() < 2 || !named || matches!(cmd, Cmd::Grab | Cmd::Qr) && !self.grab {
+                    continue;
+                }
+                let row = Row {
+                    target: Target::Command(cmd),
+                    title: name.into(),
+                    note: "Command".into(),
+                    stale: false,
+                };
+                // Typed from its first letter, it is the top hit unless an app's name is too.
+                let app_too = self.rows.first().is_some_and(|r| {
+                    !matches!(r.target, Target::Command(_))
+                        && r.title.to_lowercase().starts_with(&term)
+                });
+                if (cmd == Cmd::Qr || name.to_lowercase().starts_with(&term)) && !app_too {
+                    self.rows.insert(0, row)
+                } else {
+                    self.rows.push(row)
+                }
+            }
+        }
+        if self.converts().is_some_and(|rest| rest.is_empty()) {
+            self.rows.push(Row {
+                target: Target::Say(0),
+                title: "Type a file name after convert".into(),
+                note: "Then pick what to make of it".into(),
+                stale: false,
+            })
         }
         if self.web && matches!(self.chip, 0 | 5) {
             self.rows.push(Row {
@@ -422,11 +1344,8 @@ impl State {
                 stale: false,
             })
         }
-        let mut local = shell::find(q, 4, true);
-        if self.chip != 0 && self.chip != 4 {
-            local.clear()
-        }
-        let term = q.to_lowercase();
+        let mut local = self.pages().0;
+        let term = self.file_query().to_lowercase();
         for row in old {
             if let Target::Local(hit @ shell::Hit::Item { folder, .. }) = row.target
                 && (self.chip == 0 || self.chip == if folder { 3 } else { 2 })
@@ -436,12 +1355,119 @@ impl State {
             }
         }
         if !local.is_empty() {
-            self.accept(Found::Hits(self.revision, local));
+            self.place(local, false);
         }
+    }
+    /// "convert holiday": the file name to look for, when it is no sum or unit.
+    fn converts(&self) -> Option<String> {
+        if !self.tools_on || self.task.is_some() || !matches!(self.chip, 0 | 2) {
+            return None;
+        }
+        // ("convert 5 km to m" asks for no file either.)
+        picks::convert_file(&self.query)
+            .filter(|rest| self.answer_row().is_none() && self.answer_to(rest).is_none())
+    }
+    /// The clip whose two ends to show; not while the typed text cannot be read.
+    fn wanted_stills(&self) -> Option<Request> {
+        let task = self.task.as_ref().filter(|k| k.tool == Tool::Trim)?;
+        let typed = self.query.trim();
+        let clear = typed.is_empty() || task.tool.understands(typed).is_ok();
+        let path = task.files.first().filter(|_| clear)?.clone();
+        Some(Request::Stills(self.revision, path, typed.into()))
+    }
+    /// The full path in the field, where files are looked for.
+    fn typed_path(&self) -> Option<PathBuf> {
+        (self.task.is_none() && matches!(self.chip, 0 | 2 | 3))
+            .then(|| as_path(&self.file_query()))
+            .flatten()
+    }
+    /// What the file search is asked.
+    fn file_query(&self) -> String {
+        self.converts()
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or_else(|| self.query.trim().to_owned())
+    }
+    /// The line an empty list shows; none in the moment a typed path is looked at.
+    fn empty_line(&self) -> Option<&'static str> {
+        if self.paused() {
+            Some("Paused while a game is running")
+        } else if self.body() > 0
+            // (the rows kept at the end stand alone: only a finished search says there is nothing)
+            || !self.rows.is_empty() && self.settled != self.revision
+            || self.typed_path().is_some() && self.settled != self.revision
+        {
+            None
+        } else if self.indexing && self.chip <= 1 {
+            Some("Loading apps…")
+        } else {
+            Some("No results")
+        }
+    }
+    /// A tool asks for its word or its yes here.
+    fn begin(&mut self, tool: Tool, files: Vec<PathBuf>) {
+        // (Read once, not per key.)
+        let size = if tool == Tool::Names {
+            names::size(&files)
+        } else {
+            0
+        };
+        self.task = Some(Task {
+            tool,
+            files,
+            size,
+            stills: None,
+        });
+        self.chip = 0;
+        self.selected = true;
+        self.edit("");
+    }
+    /// The File tools menu for the picked file, where its other menu stood.
+    fn offer(&mut self, offered: Vec<Tool>, files: Vec<PathBuf>, group: Option<&'static str>) {
+        let Some(row) = self.rows.get(self.pick) else {
+            return;
+        };
+        let rows = file_tools::menu(&offered, group);
+        if rows.is_empty() {
+            return;
+        }
+        // Beside the actions it was opened from: the preview stays in sight.
+        let at = self.menu_at.unwrap_or([226, H]);
+        self.menu = Some(Menu {
+            target: row.target.clone(),
+            xy: menu_place(at, rows.len()),
+            names: rows.iter().map(|r| r.label()).collect(),
+            hover: None,
+            tools: Some(ToolMenu {
+                files,
+                offered,
+                rows,
+            }),
+        });
+    }
+    /// A click in the File tools menu: a tool to start now, else its next step is on screen.
+    /// None: another menu is up.
+    fn tool_row(&mut self, id: usize) -> Option<Option<(Tool, Vec<PathBuf>)>> {
+        self.menu.as_ref()?.tools.as_ref()?;
+        let ToolMenu {
+            files,
+            offered,
+            rows,
+        } = self.menu.take()?.tools?;
+        match rows.get(id.wrapping_sub(MENU)) {
+            Some(&Pick::Group(name)) => self.offer(offered, files, Some(name)),
+            Some(&Pick::Tool(tool)) if tool.asks().is_none() && tool.warning().is_none() => {
+                return Some(Some((tool, files)));
+            }
+            Some(&Pick::Tool(tool)) => self.begin(tool, files),
+            None => {}
+        }
+        Some(None)
     }
     /// The word to look up, when the query asks for a meaning and web results are on.
     fn define_word(&self) -> Option<String> {
-        spotlight::define_word(&self.query).filter(|_| self.web && self.chip == 0)
+        spotlight::define_word(&self.query)
+            .filter(|_| self.web && self.chip == 0 && self.task.is_none())
+            .filter(|_| self.note_text().is_none())
     }
     /// The word still to look up for this query (not asked before).
     fn wanted_define(&self) -> Option<String> {
@@ -472,7 +1498,7 @@ impl State {
     }
     /// The glass is grown: something typed, or favourites to list.
     fn tall(&self) -> bool {
-        !self.query.is_empty() || !self.rows.is_empty()
+        self.task.is_some() || !self.query.is_empty() || !self.rows.is_empty() || self.chip != 0
     }
     fn favorite(&self) -> bool {
         matches!(self.rows.get(self.pick).map(|r| &r.target), Some(Target::App(i))
@@ -532,9 +1558,21 @@ impl State {
         if self.query.len() + s.len() > 1024 {
             return;
         }
+        self.rapid = false;
         self.query.insert_str(self.caret, s);
         self.caret += s.len();
         self.update()
+    }
+    /// The motion of the next picture, over one with row `shown` picked. While an arrow key is
+    /// held the bar goes to each row at once, as the preview does: a spring aimed at a new row
+    /// every 30 ms stays rows behind it.
+    fn pace(&mut self, shown: usize, m: Motion) -> Motion {
+        // Once: after the key is let go the mouse, the wheel and late results glide again.
+        let jump = std::mem::take(&mut self.jump);
+        Motion {
+            instant: m.instant || (jump && self.pick != shown),
+            ..m
+        }
     }
     fn navigate(&mut self, key: u16, ctrl: bool, shift: bool) {
         let prev = self.query[..self.caret]
@@ -547,10 +1585,16 @@ impl State {
                 .next()
                 .map_or(0, char::len_utf8);
         let count = self.rows.len().max(1);
+        self.rapid = false;
         if matches!(key, 38 | 40) {
-            self.navigated = true
+            self.navigated = true;
+            let now = std::time::Instant::now();
+            self.rapid = (self.stepped.replace(now)).is_some_and(|at| now - at < HELD);
         }
+        self.jump = self.rapid;
         match key {
+            // The new names only show: "Make it" keeps the pick.
+            9 | 38 | 40 if self.task.is_some() => {}
             9 => {
                 let n = if self.web { 6 } else { 5 };
                 self.chip = (self.chip + if shift { n - 1 } else { 1 }) % n;
@@ -594,18 +1638,48 @@ impl State {
                     a.push((LOOK, "Space"))
                 }
                 a.push((COPY, ""));
+                if self.tools_on {
+                    a.push((FILE_TOOLS, ""));
+                }
+                if self.converts().is_some_and(|rest| !rest.is_empty()) {
+                    // Enter goes to the tools; Open takes their place.
+                    let last = a.len() - 1;
+                    (a[0], a[last]) = ((FILE_TOOLS, "Enter"), ("Open", ""));
+                }
+                if !folder {
+                    a.push((OPEN_WITH, ""));
+                    a.push((COPY_FILE, ""));
+                }
+                a.push((PROPERTIES, ""));
                 a
             }
             Target::Answer if row.note.starts_with("ExchangeRate-API") => vec![
-                ("Use result", "Enter"),
+                ("Copy answer", "Enter"),
                 ("Rates by ExchangeRate-API", "Source ↗"),
             ],
-            Target::Answer => vec![("Use result", "Enter")],
+            Target::Answer => vec![("Copy answer", "Enter")],
+            Target::Command(c) if c.asks() => vec![
+                ("Ask first", "Enter"),
+                (
+                    if c == Cmd::Restart {
+                        "Restart now"
+                    } else {
+                        "Shut down now"
+                    },
+                    AT_FOLDER,
+                ),
+            ],
+            Target::Command(_) => vec![("Run", "Enter")],
             Target::Define(_) => vec![("Open dictionary", "Enter")],
             Target::Url(_) => vec![("Open website", "Enter")],
             Target::Web => vec![("Search Google", "Enter")],
             Target::Friday => vec![("Ask FRIDAY", "Enter")],
-            Target::Timer(_) | Target::Stopwatch => vec![("Start", "Enter")],
+            Target::Timer(_) | Target::Stopwatch | Target::Focus(_) => vec![("Start", "Enter")],
+            Target::Note(_) => vec![("Add note", "Enter")],
+            Target::Window(_) => vec![("Switch to", "Enter")],
+            Target::Reminder(..) => vec![("Add reminder", "Enter")],
+            Target::Make => vec![("Make it", "Enter")],
+            Target::Say(_) => vec![],
             Target::App(i) => {
                 let a = &self.index.apps()[i];
                 let mut v = vec![("Open", "Enter")];
@@ -631,6 +1705,19 @@ impl State {
                     },
                     PIN,
                 ));
+                // V1's menu: what Start offers, then Uninstall.
+                let fixture = matches!(a.launch, Launch::Fixture);
+                if fixture || dock_id(&a.launch, a.identity()).is_some() {
+                    v.push((KEEP, ""));
+                }
+                v.push((SHORTCUT, ""));
+                if fixture || app_file(a).is_some() {
+                    v.push((PROPERTIES, ""));
+                }
+                if glass_sys::app_actions::has_settings(a) {
+                    v.push((APP_SETTINGS, ""));
+                }
+                v.push((UNINSTALL, ""));
                 v
             }
         }
@@ -638,7 +1725,7 @@ impl State {
     /// Right-click on row `i` at `[x, y]`: picks it and opens its menu (apps and files only).
     fn context(&mut self, i: usize, [x, y]: [f32; 2]) {
         self.menu = None;
-        if i >= self.rows.len() {
+        if i >= self.rows.len() || self.task.is_some() {
             return;
         }
         self.pick = i;
@@ -647,21 +1734,63 @@ impl State {
         if names.is_empty() {
             return;
         }
-        let tall = names.len() as u32 * 36 + 8;
         self.menu = Some(Menu {
             target: self.rows[i].target.clone(),
-            xy: [
-                (x as u32).clamp(10, W - 212),
-                (y as u32).clamp(10, H.saturating_sub(tall + 10)),
-            ],
+            xy: menu_place([x as u32, y as u32], names.len()),
             names,
             hover: None,
+            tools: None,
         });
+    }
+    /// Up, Down and Enter while the menu is up: the row Enter runs. Any other key closes it.
+    fn menu_key(&mut self, key: u16) -> Option<usize> {
+        let menu = self.menu.as_mut()?;
+        let n = menu.names.len();
+        match key {
+            38 => menu.hover = Some((menu.hover.unwrap_or(0) + n - 1) % n),
+            40 => menu.hover = Some(menu.hover.map_or(0, |i| (i + 1) % n)),
+            13 => return menu.hover.map(|i| MENU + i),
+            _ => self.menu = None,
+        }
+        None
+    }
+    /// The row a click on `slot` means: in the first moment after a late result moved the
+    /// rows, what stood there before. None: nothing did, or it has gone. The rows at the end
+    /// never move.
+    fn meant(&self, slot: usize) -> Option<usize> {
+        let i = self.unslot(slot);
+        match &self.late {
+            Some((at, was)) if i < self.body() && at.elapsed() < LATE => {
+                let pinned = self.body() < self.rows.len();
+                let target = was.get(i).filter(|t| !(pinned && t.tail()))?;
+                self.rows.iter().position(|r| r.target == *target)
+            }
+            _ => Some(i),
+        }
+    }
+    fn targets(&self) -> Vec<Target> {
+        self.rows.iter().map(|r| r.target.clone()).collect()
+    }
+    /// Notes that a late result changed the rows, which were `was`.
+    fn came_late(&mut self, was: Vec<Target>) {
+        if was != self.targets() {
+            self.late = Some((std::time::Instant::now(), was))
+        }
+    }
+    /// A click on result row `slot`: the action to run. The names under "Make it" only show.
+    fn click_row(&mut self, slot: usize) -> Option<usize> {
+        let i = self.meant(slot)?;
+        if self.task.is_some() && i > 0 {
+            return None;
+        }
+        self.pick = i;
+        Some(0)
     }
     /// The action index a menu row runs, with its result row picked; None if that row is gone.
     fn choose(&mut self, k: usize) -> Option<usize> {
         let menu = self.menu.take()?;
         let name = *menu.names.get(k.checked_sub(MENU)?)?;
+        self.menu_at = Some(menu.xy);
         self.pick = self.rows.iter().position(|r| r.target == menu.target)?;
         self.actions().iter().position(|a| a.0 == name)
     }
@@ -673,6 +1802,23 @@ impl State {
             (true, true) => AS_ADMIN,
         };
         self.actions().iter().position(|a| a.1 == hint)
+    }
+    /// A click in the action pane: the first one on an unarmed Restart / Shut Down only asks.
+    fn clicked(&self, action: usize) -> usize {
+        match self.rows.get(self.pick) {
+            Some(Row {
+                target: Target::Command(c),
+                stale: false,
+                ..
+            }) if c.asks() => 0,
+            _ => action,
+        }
+    }
+    /// Ctrl+C / Ctrl+X on the selected query (M18); a failed copy cuts nothing.
+    fn copy_query(&mut self, cut: bool, copy: impl FnOnce(&str) -> bool) {
+        if self.selected && copy(&self.query) && cut {
+            self.edit("")
+        }
     }
     fn activate(&mut self, which: usize, fixture: bool) -> bool {
         let Some(&(name, hint)) = self.actions().get(which) else {
@@ -692,6 +1838,52 @@ impl State {
         }
         let row = &self.rows[self.pick];
         match row.target {
+            Target::Command(c) => {
+                if c.asks() && which == 0 {
+                    let verb = if c == Cmd::Restart {
+                        "restart"
+                    } else {
+                        "shut down"
+                    };
+                    let row = &mut self.rows[self.pick];
+                    row.note = format!("Press Ctrl + Enter to {verb}");
+                    let running = glass_sys::cut_off::line();
+                    if !running.is_empty() {
+                        row.note += &format!("\nAlso running: {running}");
+                    }
+                    row.stale = true;
+                    return false;
+                }
+                !fixture && c.run()
+            }
+            // The run loop owns the window the clipboard needs.
+            Target::Local(_) if name == COPY_FILE => false,
+            Target::Local(shell::Hit::Item { ref path, .. }) if name == FILE_TOOLS => {
+                if !fixture {
+                    let files = vec![path.clone()];
+                    self.offer(file_tools::actions(&files), files, None);
+                    self.menu_at = None;
+                }
+                false
+            }
+            Target::Say(_) => false,
+            Target::Make => {
+                let Some(task) = self.task.as_ref().filter(|_| !fixture) else {
+                    return false;
+                };
+                let started = file_tools::start(task.tool, task.files.clone(), &self.query);
+                if !started {
+                    let row = &mut self.rows[self.pick];
+                    (row.note, row.stale) = ("Another file tool is at work".into(), true);
+                }
+                started
+            }
+            Target::Local(shell::Hit::Item { ref path, .. }) if name == OPEN_WITH => {
+                !fixture && open_with(path)
+            }
+            Target::Local(shell::Hit::Item { ref path, .. }) if name == PROPERTIES => {
+                !fixture && glass_sys::app_actions::properties(path)
+            }
             Target::Local(_) if name == LOOK => {
                 self.look = !self.look;
                 false
@@ -706,14 +1898,11 @@ impl State {
                 }
                 false
             }
+            Target::Local(shell::Hit::Page(name, GLASS_PAGE)) => !fixture && glass_page(name),
             Target::Local(ref hit) => !fixture && hit.open(name == REVEAL_FILE),
             Target::Answer if which == 1 => !fixture && shell::rates_source(),
-            Target::Answer => {
-                let s = row.title.clone();
-                self.selected = true;
-                self.edit(&s);
-                false
-            }
+            // V1: Enter copies the answer and closes.
+            Target::Answer => !fixture && glass_sys::app_actions::copy_text(&row.title),
             // A quick Enter before file hits arrive must not send a file name to the web.
             Target::Web if self.chip == 0 && self.settled != self.revision => false,
             Target::Web => {
@@ -724,6 +1913,27 @@ impl State {
             Target::Friday => !fixture && shell::ask_friday(&self.query),
             Target::Timer(secs) => !fixture && glass_sys::live::start_timer(secs),
             Target::Stopwatch => !fixture && glass_sys::live::start_stopwatch(),
+            Target::Focus(secs) => !fixture && glass_sys::live::start_focus(secs),
+            Target::Note(_) => !fixture && self.save_note(glass_core::notes::path().as_deref()),
+            Target::Window(i) => {
+                if fixture {
+                    return false;
+                }
+                // `perform` checks the process id and program path again.
+                let done = self
+                    .windows
+                    .get(i)
+                    .is_some_and(|w| w.app.perform(Command::Restore).is_ok());
+                if !done {
+                    self.rows[self.pick].note = "Windows didn't allow the switch".into();
+                }
+                done
+            }
+            // shortcut: saves on the input thread (file lock up to 150 ms), move to a
+            // worker if it is ever felt.
+            Target::Reminder(..) => {
+                !fixture && self.save_reminder(glass_core::settings_dir().as_deref())
+            }
             Target::App(i) => {
                 let app = &self.index.apps()[i];
                 if name == COPY {
@@ -732,9 +1942,28 @@ impl State {
                     }
                     return false;
                 }
+                let done = match name {
+                    KEEP => Some(
+                        !fixture
+                            && dock_id(&app.launch, app.identity())
+                                .is_some_and(|id| dock::pin_app(&id)),
+                    ),
+                    SHORTCUT => Some(!fixture && glass_sys::app_actions::desktop_shortcut(app)),
+                    APP_SETTINGS => Some(!fixture && glass_sys::app_actions::app_settings(app)),
+                    PROPERTIES => Some(
+                        !fixture
+                            && app_file(app)
+                                .is_some_and(|f| glass_sys::app_actions::properties(&f)),
+                    ),
+                    _ => None,
+                };
+                if let Some(done) = done {
+                    return done;
+                }
                 let action = match name {
                     REVEAL_APP => 1,
                     ADMIN => 2,
+                    UNINSTALL => 3,
                     _ => 0,
                 };
                 let opened = !fixture && app_action(app, action).is_ok();
@@ -748,15 +1977,41 @@ impl State {
         }
     }
 }
+/// Opens Glass Settings on a page; a window already open turns to it.
+fn glass_page(name: &str) -> bool {
+    glass_core::shared().is_ok_and(|mut s| ask_page(&mut s, name))
+        && glass_sys::preview::launch_surface("settings").is_ok()
+}
+/// One write of both keys, so an open Settings turns once. The new value of the second one asks
+/// also for the page that is already stored.
+fn ask_page(s: &mut glass_core::Settings, name: &str) -> bool {
+    let at = glass_core::unix_ms().to_string();
+    s.set_many([("settings_page", name), ("settings_page_ask", at.as_str())])
+        .is_ok()
+}
+#[test]
+fn the_page_already_stored_can_be_asked_for_again() {
+    let dir = std::env::temp_dir().join(format!("glass-ask-page-{}", std::process::id()));
+    let mut s = glass_core::Settings::open(&dir, None).expect("settings");
+    s.set("settings_page", "Dock").expect("stored");
+    assert!(ask_page(&mut s, "Dock"));
+    assert_eq!(s.get("settings_page"), Some("Dock"));
+    assert!(s.get("settings_page_ask").is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
 /// An app's own logo, scaled into a `size` square.
-fn logo(img: &glass_sys::pilot_data::Image, size: u32) -> Result<Node> {
+/// `on`: the panel's tone, for an icon that would be lost on it; `None` over the blue bar.
+fn logo(img: &glass_sys::pilot_data::Image, size: u32, on: Option<Tone>) -> Result<Node> {
+    let lifted = on.and_then(|on| {
+        glass_ui::lift_icon(&img.pixels, img.width as usize, img.height as usize, on)
+    });
     Ok(Node::leaf(
         size,
         size,
         Paint::Image {
             width: img.width,
             height: img.height,
-            bgra: img.pixels.clone(),
+            bgra: lifted.map_or_else(|| img.pixels.clone(), Into::into),
         },
     )?)
 }
@@ -780,21 +2035,61 @@ struct View {
     caret: u32,
     /// The caret's layer, if one is drawn (it blinks on the compositor).
     caret_key: Option<usize>,
+    /// Each drawn row's slot and its layers' key (`part`).
+    rows: Vec<(usize, usize)>,
 }
 impl View {
+    fn row(&self, slot: usize) -> Option<usize> {
+        self.rows.iter().find(|r| r.0 == slot).map(|r| r.1)
+    }
+    /// The layer of a row's picture (none on screen has the last resort's key).
+    fn face(&self, slot: usize) -> usize {
+        self.row(slot).map_or(ROWS, |row| part(row, Part::Face))
+    }
     /// Restart the caret's blink visible (after every key, like a text caret).
-    fn blink(&self, host: &glass_ui::Host) -> Result<()> {
+    fn blink(&self, host: &glass_ui::Host, on: bool) -> Result<()> {
         if let Some(key) = self.caret_key {
-            host.cycle(key, glass_ui::Loop::Blink, 0., 1., 30, true)?;
+            host.cycle(key, glass_ui::Loop::Blink, 0., 1., 30, on)?;
         }
         Ok(())
     }
 }
+/// Where the shown part of the field starts: at the front, or as far on as the caret (at byte
+/// `caret`) needs to stay in sight.
+// shortcut: worked out from the caret alone, so in a long text the caret walks back along the
+// right edge; keep the last start in `State` if that ever bothers.
+fn field_start(ui: &Ui, field: &str, caret: usize) -> Result<usize> {
+    const ROOM: u32 = 650;
+    let wide = |from: usize| -> Result<bool> {
+        Ok(ui
+            .label(&field[from..caret], 23., 400, 8192, false, 0)?
+            .size()
+            .0
+            > ROOM)
+    };
+    if caret == 0 || !wide(0)? {
+        return Ok(0);
+    }
+    let starts: Vec<usize> = field[..caret].char_indices().map(|c| c.0).collect();
+    // The first start from which all fits; one letter always does.
+    let (mut cut, mut fits) = (0, starts.len() - 1);
+    while cut + 1 < fits {
+        let mid = usize::midpoint(cut, fits);
+        if wide(starts[mid])? {
+            cut = mid
+        } else {
+            fits = mid
+        }
+    }
+    Ok(starts[fits])
+}
 fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
+    let tone = if t.light { Tone::Light } else { Tone::Dark };
     let expanded = s.tall();
     let h = if expanded { H } else { 68 };
     let label = |v: &str, z: f32, b: i32, w, c| ui.label(v, z, b, w, false, c);
     let mut targets = vec![HEAD, ESC];
+    let mut faced = vec![];
     let mut areas = vec![(ESC, [750, 16, 58, 36])];
     let mut p = vec![(21, 21, ui.symbol('\u{e721}', 23., t.muted)?)];
     let mut caret = 61;
@@ -802,11 +2097,15 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
     field.insert_str(s.caret, &s.marked);
     let mut x = 0;
     if field.is_empty() {
-        p.push((60, 17, label("Search", 24., 400, 630, t.muted)?))
+        let ask = s.task.as_ref().map(|k| k.tool);
+        let ask = ask.map_or("Search", |k| k.asks().unwrap_or(k.label()));
+        p.push((60, 17, label(ask, 24., 400, 630, t.muted)?))
     } else {
-        let before = &field[..s.caret + s.marked.len()];
+        let end = s.caret + s.marked.len();
+        let from = field_start(ui, &field, end)?;
+        let (before, field) = (&field[from..end], &field[from..]);
         let text = label(
-            &field,
+            field,
             23.,
             400,
             662,
@@ -855,13 +2154,27 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
     ));
     if expanded {
         p.push((17, 66, rect(W - 34, 1, 0., t.faint)?.keyed(LINE)));
-        let n = if s.web { 6 } else { 5 };
-        p.push((
-            16 + s.chip as u32 * 86,
-            77,
-            rect(82, 32, 16., t.selected)?.keyed(3),
-        ));
-        if let Some(i) = s.hover.filter(|i| *i != s.chip && *i < n) {
+        let n = match &s.task {
+            Some(_) => 0,
+            None if s.web => 6,
+            None => 5,
+        };
+        if let Some(task) = &s.task {
+            let files = match task.files.len() {
+                1 => "1 file".into(),
+                n => format!("{n} files"),
+            };
+            let what = format!("{} · {files}", task.tool.label());
+            p.push((27, 83, label(&what, 13., 600, 760, t.muted)?.keyed(TASK)));
+        } else {
+            p.push((
+                16 + s.chip as u32 * 86,
+                77,
+                rect(82, 32, 16., t.selected)?.keyed(3),
+            ));
+        }
+        let chip = s.hover.and_then(|id| id.checked_sub(10));
+        if let Some(i) = chip.filter(|i| *i != s.chip && *i < n) {
             p.push((
                 16 + i as u32 * 86,
                 77,
@@ -889,48 +2202,19 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
             ))
         }
         p.push((436, 121, rect(1, 387, 0., t.faint)?.keyed(SPLIT)));
-        let paused = s.paused && s.chip <= 1 && s.rows.iter().all(|r| r.target == Target::Web);
-        if s.rows.is_empty() || paused {
-            p.push((
-                27,
-                149,
-                label(
-                    if paused {
-                        "Paused while a game is running"
-                    } else if s.indexing && s.chip <= 1 {
-                        "Loading apps…"
-                    } else {
-                        "No results"
-                    },
-                    17.,
-                    600,
-                    375,
-                    t.muted,
-                )?
-                .keyed(EMPTY),
-            ))
+        let paused = s.paused();
+        if let Some(line) = s.empty_line() {
+            p.push((27, 149, label(line, 17., 600, 375, t.muted)?.keyed(EMPTY)))
         }
-        let mut y = if paused { 190 } else { 120 };
+        let mut y = if paused { 190 } else { LIST };
         let mut last = "";
-        for (i, row) in s.rows.iter().enumerate() {
-            let related = match (&s.rows[0].target, &row.target) {
-                (Target::App(first), Target::App(next)) if i > 0 && !s.query.is_empty() => {
-                    let apps = s.index.apps();
-                    apps.get(*first).zip(apps.get(*next)).is_some_and(|(a, b)| {
-                        !a.identity().0.is_empty() && a.identity().0 == b.identity().0
-                    })
-                }
-                _ => false,
-            };
-            let group = if s.query.is_empty() {
-                "Favorites"
-            } else if i == 0 {
-                "Top hit"
-            } else if related {
-                "Related shortcuts"
-            } else {
-                row.group()
-            };
+        let (mut ride, mut bar) = (vec![], None);
+        for i in s.seen() {
+            let (row, slot) = (&s.rows[i], s.slot(i));
+            if i == s.body() {
+                y = s.floor();
+            }
+            let group = s.group(i);
             if i == 0
                 && let Some(word) = s.correction()
             {
@@ -953,64 +2237,112 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 p.push((
                     28,
                     y + 3,
-                    s.label(ui, group, 12., 600, 380, t.muted)?.keyed(GROUP + i),
+                    // Gone before the row under it has moved up into its place.
+                    s.label(ui, group, 12., 600, 380, t.muted)?
+                        .keyed(content_key(GROUP, slot, group))
+                        .leaving(Appear { ms: 60., ..QUICK }),
                 ));
-                y += 25;
+                y += HEADING;
                 last = group;
             }
             if i == s.pick {
-                p.push((14, y, rect(408, 40, 11., t.accent)?.keyed(4)))
+                bar = Some(y)
             }
-            let fg = if i == s.pick { 0xffffffff } else { t.ink };
-            // A late logo or a new row's icon crossfades over the old one.
-            let icon = |what: &str| content_key(ICON, i, &format!("{what}{}", row.title));
-            let face = match s.app_icon(row) {
-                Some(img) => (11, 8, logo(img, 24)?.keyed(icon("logo"))),
-                None => (
-                    14,
-                    10,
-                    ui.symbol(row.icon(), 18., fg)?
-                        .keyed(icon(&row.icon().to_string())),
-                ),
+            let who = s.who(row);
+            let key = content_key(ROWS, slot, &who);
+            faced.push((slot, key));
+            let reminder = matches!(row.target, Target::Reminder(..))
+                || (row.stale && matches!(row.target, Target::Note(_)));
+            // `over`: the same row for `RIDE`, in white.
+            let body = |over: usize, fg: u32| -> Result<Vec<(u32, u32, Node)>> {
+                let key = over + key;
+                // A late logo fades in over its own row's sign.
+                let sign = content_key(ICON, slot, &format!("{}{who}", row.icon()));
+                let face = match s.app_icon(row) {
+                    Some(img) => {
+                        let on = (over == 0).then_some(tone);
+                        let logo = logo(img, 24, on)?.keyed(part(key, Part::Icon));
+                        (11, 8, logo.entering(SWAP))
+                    }
+                    None => (
+                        14,
+                        10,
+                        ui.symbol(row.icon(), 18., fg)?
+                            .keyed(over + sign)
+                            .leaving(UNDER),
+                    ),
+                };
+                let wide = if reminder { 215 } else { 261 };
+                let title = s.label(ui, &row.title, 15., 500, wide, fg)?;
+                let title = match row.target.echoes() {
+                    true => echo(title, over + content_key(ICON, 512 + slot, &row.title)),
+                    false => title.keyed(part(key, Part::Words)),
+                };
+                let mut body = vec![
+                    (
+                        0,
+                        0,
+                        Node::leaf(46, 40, Paint::Empty)?
+                            .keyed(part(key, Part::Face))
+                            .with_children(vec![face])?,
+                    ),
+                    (48, 8, title),
+                ];
+                // A file's age, or a reminder's time (seen before Enter).
+                if reminder || matches!(row.target, Target::Local(shell::Hit::Item { .. })) {
+                    let wide = if reminder { NOTE_REMINDER } else { 72 };
+                    let age = s.label(ui, &row.note, 11., 400, wide, fg)?;
+                    let x = 393 - age.size().0;
+                    let age = match reminder {
+                        true => echo(age, over + content_key(NOTE, slot, &row.note)),
+                        false => age.keyed(part(key, Part::Age)),
+                    };
+                    body.push((x, 12, age));
+                }
+                Ok(body)
             };
-            let mut body = vec![
-                (
-                    0,
-                    0,
-                    Node::leaf(46, 40, Paint::Empty)?
-                        .keyed(FACE + i)
-                        .with_children(vec![face])?,
-                ),
-                (
-                    48,
-                    8,
-                    s.label(ui, &row.title, 15., 500, 261, fg)?.keyed(TITLE + i),
-                ),
-            ];
-            if matches!(row.target, Target::Local(shell::Hit::Item { .. })) {
-                let age = s.label(ui, &row.note, 11., 400, 72, fg)?.keyed(NOTE + i);
-                body.push((393 - age.size().0, 12, age));
-            }
-            targets.push(TOP + i);
-            areas.push((TOP + i, [14, y, 408, 40]));
+            let row_of = |over: usize, fg: u32| -> Result<Node> {
+                let body = Node::leaf(408, 40, Paint::Empty)?
+                    .keyed(part(over + key, Part::Body))
+                    .with_children(body(over, fg)?)?;
+                let mut whole = vec![(0, 0, body)];
+                if over == 0 {
+                    // What a click hits. It rides inside the row, so it never moves by itself:
+                    // what comes in would wait for it as for a row still sliding away.
+                    let hit = Node::leaf(408, 40, Paint::Empty)?
+                        .keyed(TOP + slot)
+                        .accessible(&row.title, glass_ui::Role::Button);
+                    whole.push((0, 0, hit));
+                }
+                Ok(Node::leaf(408, 40, Paint::Empty)?
+                    .keyed(part(over + key, Part::Row))
+                    .entering(SWAP)
+                    .leaving(QUICK)
+                    .with_children(whole)?)
+            };
+            ride.push((0, y - LIST, row_of(RIDE, 0xffffffff)?));
+            targets.push(TOP + slot);
+            areas.push((TOP + slot, [14, y, 408, 40]));
+            p.push((14, y, row_of(0, t.ink)?));
+            y += ROW;
+        }
+        // The bar glides over the rows, and a name turns white exactly where it is:
+        // `follow_bar` cuts this column to the bar.
+        if let Some(y) = bar {
+            let bar = rect(408, 40, 11., t.accent)?.keyed(4).entering(BAR);
+            p.push((14, y, bar));
             p.push((
                 14,
-                y,
-                Node::leaf(408, 40, Paint::Empty)?
-                    .keyed(TOP + i)
-                    .accessible(&row.title, glass_ui::Role::Button)
-                    .with_children(vec![(
-                        0,
-                        0,
-                        Node::leaf(408, 40, Paint::Empty)?
-                            .keyed(500 + i)
-                            .with_children(body)?,
-                    )])?,
-            ));
-            y += 42;
+                LIST,
+                rect(408, H - LIST, 0., t.accent)?
+                    .keyed(RIDE)
+                    .entering(BAR)
+                    .with_children(ride)?,
+            ))
         }
-        // The preview is one group keyed by what it shows: a new selection slides in
-        // 8 px and crossfades over the old one (the old group fades out).
+        // The preview slides in 8 px once and stays: a new selection crossfades its picture and
+        // each text in place. (A group per selection stood empty between two of them, and its
+        // unkeyed texts flew in from other places.)
         let mut q = vec![];
         let mut pane = PANE;
         if s.look
@@ -1062,33 +2394,119 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 label("Space to dismiss    ↑ ↓ to browse", 13., 500, 300, t.muted)?,
             ));
         } else if let Some(row) = s.rows.get(s.pick) {
-            pane = content_key(PANE, 0, &format!("{}{}", row.group(), row.title));
-            if let Some(img) = s.app_icon(row) {
-                q.push((589, 148, logo(img, 80)?));
+            pane = ROW_PANE;
+            let who = s.who(row);
+            let face = |what: &str| content_key(ICON, 1023, &format!("{what}{who}"));
+            // While an arrow key is held each row is replaced before a fade could show it, and
+            // the pane would stand empty until the key is let go.
+            let (enter, leave) = match s.rapid {
+                true => (Appear::NONE, Appear::NONE),
+                false => (SWAP, QUICK),
+            };
+            // The big picture of this row and no other: the last one leaves with its name.
+            let of_row = |x: u32, y: u32, n: Node| -> Result<(u32, u32, Node)> {
+                let holder = Node::leaf(332, 84, Paint::Empty)?
+                    .keyed(content_key(ICON, 1022, &who))
+                    .entering(enter)
+                    .leaving(leave)
+                    .with_children(vec![(x - 463, y - 146, n)])?;
+                Ok((463, 146, holder))
+            };
+            if let Some(img) = s.picture.as_ref().filter(|_| s.file().is_some()) {
+                // A file's thumbnail stands where the icon stood.
+                let scale = (160. / img.width as f32).min(84. / img.height as f32);
+                let w = (img.width as f32 * scale).round().max(1.) as u32;
+                let h = (img.height as f32 * scale).round().max(1.) as u32;
+                q.push(of_row(
+                    629 - w / 2,
+                    188 - h / 2,
+                    Node::leaf(
+                        w,
+                        h,
+                        Paint::Image {
+                            width: img.width,
+                            height: img.height,
+                            bgra: img.pixels.clone(),
+                        },
+                    )?
+                    .keyed(PICTURE + 3)
+                    .entering(enter),
+                )?);
+            } else if let Some((g, file_tools::Stills(two))) =
+                s.task.as_ref().and_then(|task| task.stills.as_ref())
+            {
+                // Where the icon stood: the first and the last picture that stay.
+                for (i, (ms, img)) in two.iter().enumerate() {
+                    let scale = (160. / img.width as f32).min(84. / img.height as f32);
+                    let w = (img.width as f32 * scale).round().max(1.) as u32;
+                    let h = (img.height as f32 * scale).round().max(1.) as u32;
+                    let x = 545 + i as u32 * 168;
+                    let key = PICTURE + 1024 + *g as usize * 4 + i;
+                    let picture = Paint::Image {
+                        width: img.width,
+                        height: img.height,
+                        bgra: img.pixels.clone(),
+                    };
+                    q.push((
+                        x - w / 2,
+                        172 - h / 2,
+                        Node::leaf(w, h, picture)?.keyed(key),
+                    ));
+                    let time = label(&clock(*ms), 12., 500, 160, t.muted)?;
+                    q.push((x - time.size().0 / 2, 220, time.keyed(key + 2)));
+                }
+            } else if let Some(img) = s.app_icon(row) {
+                q.push(of_row(
+                    589,
+                    148,
+                    logo(img, 80, Some(tone))?
+                        .keyed(face("logo"))
+                        .entering(enter),
+                )?);
             } else {
                 let icon = ui.symbol(row.icon(), 43., 0xffffffff)?;
-                q.push((
+                q.push(of_row(
                     590,
                     149,
-                    rect(78, 78, 21., t.accent)?
+                    rect(78, 78, 21., glass_sys::tint::hue(t.accent, 0xff6c7079))?
                         .continuous(true)
+                        .keyed(face(&row.icon().to_string()))
+                        .leaving(UNDER)
                         .with_children(vec![(
                             39 - icon.size().0 / 2,
                             39 - icon.size().1 / 2,
-                            icon,
+                            icon.keyed(face("sign")),
                         )])?,
-                ));
+                )?);
             }
             // A meaning shows its word as the title and the meaning below the action.
             let (title, meaning) = match &row.target {
-                Target::Define(word) => (word, Some(&row.title)),
-                _ => (&row.title, None),
+                Target::Define(word) => (word, Some(row.title.as_str())),
+                _ => (
+                    &row.title,
+                    s.task.as_ref().and_then(|task| task.tool.warning()),
+                ),
             };
-            for (y, v, z, c) in [
-                (244, title, 20., t.ink),
+            let note = match row.target {
+                Target::Reminder(..) | Target::Note(_) if row.stale => {
+                    "Couldn't save. Press Enter to retry"
+                }
+                _ => row.note.as_str(),
+            };
+            // What a restart would cut off stands under "Press Ctrl + Enter".
+            let (note, running) = note.split_once('\n').unwrap_or((note, ""));
+            for (j, line) in wrap(running, 48, 2).iter().enumerate() {
+                let line = label(line, 12., 500, 334, t.ink)?;
+                let x = 629 - line.size().0 / 2;
+                q.push((x, 297 + j as u32 * 16, line.keyed(ROW_PANE + 4 + j)));
+            }
+            // The words under the picture change with it, never over each other.
+            for (part, y, v, z, c) in [
+                (1021, 244, title.as_str(), 20., t.ink),
                 (
+                    1020,
                     279,
-                    &row.note,
+                    note,
                     13.,
                     if row.stale {
                         if t.light { 0xff934d00 } else { 0xffffbd52 }
@@ -1098,22 +2516,49 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 ),
             ] {
                 let a = label(v, z, 600, 334, c)?;
-                q.push((629 - a.size().0 / 2, y, a))
+                let wide = a.size().0.max(334);
+                let a = a.fixed_width(wide, Align::Center)?;
+                let a = match row.target.echoes() {
+                    true => echo(a, content_key(ICON, part, v)),
+                    false => a
+                        .keyed(content_key(ICON, part, &format!("{v}{who}")))
+                        .entering(enter)
+                        .leaving(leave),
+                };
+                q.push((629 - wide / 2, y, a))
             }
-            q.push((463, 331, rect(332, 1, 0., t.faint)?));
-            for (i, (title, key)) in s.actions().iter().enumerate() {
+            q.push((463, 328, rect(332, 1, 0., t.faint)?.keyed(ROW_PANE + 3)));
+            // Under the rows: it lies on none of their words.
+            let under = q.len();
+            for (i, (title, key)) in (s.actions().iter())
+                .enumerate()
+                .filter(|(_, a)| !MENU_ONLY.contains(&a.0))
+                // Five fit: "Open with" gives its place to the tools and stays in the menu.
+                .filter(|(_, a)| !(s.tools_on && a.0 == OPEN_WITH))
+            {
                 let hint = label(key, 12., 500, 138, t.muted)?;
+                let wide = hint.size().0.max(138);
+                let hint = hint.fixed_width(wide, Align::End)?;
+                let title = label(title, 14., 500, 185, t.ink)?;
+                let room = title.size().0.max(185);
+                let title = title.fixed_width(room, Align::Start)?;
                 let body = vec![
-                    (9, 6, label(title, 14., 500, 185, t.ink)?),
-                    (335 - hint.size().0, 8, hint),
+                    (9, 5, title.keyed(ROW_PANE + 20 + i)),
+                    (335 - wide, 7, hint.keyed(ROW_PANE + 40 + i)),
                 ];
+                let y = ACTIONS + i as u32 * ACTION;
                 targets.push(30 + i);
-                areas.push((30 + i, [455, 345 + i as u32 * 36, 347, 33]));
+                areas.push((30 + i, [455, y, 347, ACTION - 2]));
+                if s.hover == Some(30 + i) {
+                    let fill = rect(347, ACTION - 2, 8., t.control)?.keyed(ROW_PANE + 6);
+                    q.insert(under, (455, y, hover_fill(fill)));
+                }
                 q.push((
                     455,
-                    345 + i as u32 * 36,
-                    rect(347, 33, 8., if i == 0 { t.control } else { 0 })?
+                    y,
+                    rect(347, ACTION - 2, 8., if i == 0 { t.control } else { 0 })?
                         .keyed(30 + i)
+                        .leaving(QUICK)
                         .with_children(body)?,
                 ));
             }
@@ -1123,7 +2568,8 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 .iter()
                 .enumerate()
             {
-                q.push((463, 394 + j as u32 * 21, label(line, 14., 400, 334, t.ink)?));
+                let line = label(line, 14., 400, 334, t.ink)?.keyed(ROW_PANE + 60 + j);
+                q.push((463, 394 + j as u32 * 21, line));
             }
         }
         if !q.is_empty() {
@@ -1146,7 +2592,10 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
     }
     if let Some(menu) = s.menu.as_ref().filter(|_| expanded) {
         let [x, y] = menu.xy;
-        p.push((x, y, sheet(ui, *t, &menu.names, MENU, menu.hover)?));
+        let opens = |i: usize| {
+            (menu.tools.as_ref()).is_some_and(|m| matches!(m.rows.get(i), Some(Pick::Group(_))))
+        };
+        p.push((x, y, sheet(ui, *t, &menu.names, MENU, menu.hover, opens)?));
         // Open, only its rows answer; a click anywhere else on the glass closes it.
         targets = vec![HEAD];
         let rows =
@@ -1161,7 +2610,6 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
             squircle: true,
             frosted: t.frosted,
         })
-        .readable_tint()
         .keyed(HEAD)
         .with_children(p)?;
     areas.push((HEAD, [0, 0, W, h]));
@@ -1173,9 +2621,17 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
         areas,
         caret,
         caret_key,
+        rows: faced,
     })
 }
 
+/// The window keeps its grown size: while only the field shows, clicks below it must reach
+/// what is underneath. A window region also hides what is outside, so it goes on only once a
+/// shrink has landed.
+fn clicks(host: &glass_ui::Host, tall: bool) -> Result<()> {
+    let bar: &[[u32; 4]] = if tall { &[] } else { &[[0, 0, W, 68]] };
+    Ok(host.hit_area(bar)?)
+}
 /// Greedy word wrap into at most `lines` lines of about `width` characters; "…" if cut.
 fn wrap(text: &str, width: usize, lines: usize) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -1232,7 +2688,7 @@ pub fn frames(dir: &std::path::Path) -> Result<Vec<String>> {
     let mut out = vec![];
     let start = Instant::now();
     open(&host, m)?;
-    view.blink(&host)?;
+    view.blink(&host, true)?;
     rec.handled(start);
     rec.run(450)?;
     out.push(rec.report("spotlight open")?);
@@ -1242,10 +2698,12 @@ pub fn frames(dir: &std::path::Path) -> Result<Vec<String>> {
         s.edit(&c.to_string());
         view = draw(&ui, &s, &t)?;
         host.animate_tree(view.tree.clone(), m)?;
-        view.blink(&host)?;
-        for i in prior..s.rows.len() {
-            host.arrive(500 + i, [0., 7.], m)?;
-            host.stagger(TOP + i, i - prior, false, m)?;
+        view.blink(&host, true)?;
+        follow_bar(&host)?;
+        for i in s.seen().filter(|i| *i >= prior) {
+            if let Some(row) = view.row(s.slot(i)) {
+                come_in(&host, row, i - prior, m)?
+            }
         }
         prior = s.rows.len();
         rec.handled(start);
@@ -1271,13 +2729,65 @@ fn close(host: &mut glass_ui::Host, input: &mut Input, m: Motion) -> Result<()> 
     let done = host.batched(|h| h.transition(HEAD, CLOSE, true, m))?;
     crate::settle(host, input, done)
 }
+fn theme(prefs: &str, tone: u32) -> Theme {
+    Theme::new(
+        tone,
+        bar::config::color(get(prefs, "glass_colour").unwrap_or_default()),
+        get(prefs, "glass_material") == Some("frosted"),
+    )
+}
+#[test]
+fn spotlight_theme_follows_the_saved_glass() {
+    let t = theme("glass_colour = ruby\r\nglass_material=frosted", 0x182233);
+    assert_eq!((t.wash, t.frosted), (bar::config::color("ruby"), true));
+    assert!(crate::restyled(&theme("", 0x182233), &t));
+    assert!(!crate::restyled(&t, &t));
+}
 fn settings() -> String {
     glass_sys::settings_text()
 }
-fn get<'a>(s: &'a str, k: &str) -> Option<&'a str> {
-    s.lines()
-        .filter_map(|l| l.trim_start_matches('\u{feff}').split_once('='))
-        .find_map(|(name, v)| (name == k).then_some(v))
+use glass_sys::quick::value as get;
+/// Whether Spotlight goes away: a press elsewhere or the front lost, but never while the
+/// clipboard history or emoji panel has the front. `lost` stays set once the panel took the
+/// front, so it only counts while Spotlight has not got it back (`active`).
+fn leaves(
+    pressed: bool,
+    lost: bool,
+    active: impl FnOnce() -> bool,
+    panel: impl FnOnce() -> bool,
+) -> bool {
+    (pressed || (lost && !active())) && !panel()
+}
+/// Win+V and Win+. are one Windows program's window.
+fn input_panel_front() -> bool {
+    let Ok(root) = std::env::var("SystemRoot") else {
+        return false;
+    };
+    let host =
+        format!(r"{root}\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe");
+    // shortcut: asks for the front program through the game path test (this crate has no
+    // Win32, and games by folder are taken back out); a named glass-sys helper when next there.
+    glass_sys::desktop::game_foreground_with(&[host])
+        && !glass_sys::desktop::game_foreground_with(&[])
+}
+/// The id "Keep in Dock" pins for an app.
+/// The program, else the Store id; None for what a pin could not start again as it is
+/// (a shortcut with arguments, a known-folder id).
+pub(crate) fn dock_id(launch: &Launch, (exe, args): (&str, &str)) -> Option<String> {
+    if matches!(launch, Launch::Fixture) {
+        return None;
+    }
+    if args.is_empty() && exe.ends_with(".exe") && std::path::Path::new(exe).is_absolute() {
+        return Some(exe.into());
+    }
+    match launch {
+        Launch::AppId(id) if !id.contains('\\') => Some(id.clone()),
+        _ => None,
+    }
+}
+/// The shared game gate, hand-added games included: never open or stay over one.
+fn game_on(fullscreen: &mut glass_sys::desktop::Fullscreen) -> Result<bool> {
+    Ok(fullscreen.active(&glass_sys::desktop::owner_games())?)
 }
 fn sample() -> State {
     State {
@@ -1289,6 +2799,11 @@ fn sample() -> State {
             "Studio Recorder",
         ])),
         web: true,
+        windows_on: true,
+        reminders_on: true,
+        note_on: true,
+        pages_on: true,
+        tools_on: true,
         ..Default::default()
     }
 }
@@ -1408,6 +2923,9 @@ pub(crate) fn app_action(app: &glass_sys::catalog::App, action: u8) -> Result<()
 }
 pub(crate) fn token(app: &glass_sys::catalog::App) -> u64 {
     let (a, b) = app.identity();
+    token_of(a, b)
+}
+fn token_of(a: &str, b: &str) -> u64 {
     a.bytes()
         .chain([0])
         .chain(b.bytes())
@@ -1488,7 +3006,7 @@ fn workers(online: bool) -> mpsc::Receiver<Ready> {
 pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
     let fixture = watch.is_none();
     let mut fullscreen = glass_sys::desktop::Fullscreen::default();
-    if fullscreen.active(&[])? {
+    if game_on(&mut fullscreen)? {
         return Ok(());
     }
     let watch = match watch {
@@ -1500,14 +3018,13 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             std::sync::Arc::new(w)
         }
     };
+    // A big panel: one still picture behind the glass, taken as it opens.
+    glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::PANEL));
+    let mut glass = glass_sys::tint::generation();
     let ui = Ui::new()?;
     let prefs = if fixture { String::new() } else { settings() };
     let read = |k: &str| get(&prefs, k);
-    let t = Theme::new(
-        preview::glass_tone(),
-        bar::config::color(read("glass_colour").unwrap_or_default()),
-        read("glass_material") == Some("frosted"),
-    );
+    let mut t = theme(&prefs, glass_ui::Tone::windows().ground());
     let mut m = Motion::current(Preset::Snappy, "spotlight", read);
     let mut s = if fixture {
         sample()
@@ -1534,22 +3051,26 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             Some("0" | "false" | "off")
         ))
     });
+    let mut away = crate::Away::new();
     'mount: loop {
         let mut view = draw(&ui, &s, &t)?;
         let mut host = ui.host(Kind::Panel, &view.tree, 0, false)?;
         let area = glass_sys::desktop::work_area()?;
-        host.place(
+        // The grown glass, in pixels: the bar is its top.
+        let at = {
+            let [w, h] = [W, H].map(|v| (v as f32 * host.scale()) as i32);
             [
-                area.left + (area.right - area.left - (W as f32 * host.scale()) as i32) / 2,
-                area.top + ((area.bottom - area.top - (H as f32 * host.scale()) as i32) / 3).max(0),
-            ],
-            24.,
-            0,
-        )?;
-        host.exclude_capture()?;
+                area.left + (area.right - area.left - w) / 2,
+                area.top + ((area.bottom - area.top - h) / 3).max(0),
+                w,
+                h,
+            ]
+        };
+        host.place([at[0], at[1]], 24., 0)?;
         host.regions(&view.areas)?;
         let mut input = Input::default();
         input.search_keys();
+        input.report_moves(true);
         let _key = fixture.then(|| shell::Shortcut::register(host.hwnd()));
         loop {
             // A pre-warm only mounts (never shown) and waits parked for the first real open.
@@ -1561,13 +3082,38 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 if !fixture {
                     let installed = glass_sys::friday_link::installed_companion().is_some();
                     s.refresh_providers(&now_prefs, installed);
+                    s.grab = glass_sys::companion::installed().is_some();
+                    // Dark or light from what is behind it, before the first frame; a
+                    // kept-ready Spotlight follows the saved glass too.
+                    let tone = glass_ui::tone_at(at, host.scale()).ground();
+                    let next = theme(&now_prefs, tone);
+                    let moved = glass != glass_sys::tint::generation();
+                    if moved || crate::restyled(&t, &next) {
+                        glass = glass_sys::tint::generation();
+                        t = next;
+                        view = draw(&ui, &s, &t)?;
+                        host.set_tree(view.tree.clone())?;
+                        host.regions(&view.areas)?;
+                    }
                 }
                 m = Motion::current(Preset::Snappy, "spotlight", |k| get(&now_prefs, k));
+                // Opened by a file tool that needs a word or a yes.
+                if !fixture && let Some((tool, files)) = names::take() {
+                    s.begin(tool, files);
+                    view = draw(&ui, &s, &t)?;
+                    host.set_tree(view.tree.clone())?;
+                    host.regions(&view.areas)?;
+                }
+                clicks(&host, s.tall())?;
                 open(&host, m)?;
-                view.blink(&host)?;
+                view.blink(&host, true)?;
+                follow_bar(&host)?;
                 crate::mark(0, 1);
                 let focus = host.show_menu()?;
                 crate::shown(0);
+                if !fixture {
+                    away.open(Some(host.hwnd().0 as isize));
+                }
                 Some(focus)
             };
             let mut high = None;
@@ -1581,19 +3127,43 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             for (k, launch) in s.wanted_icons() {
                 let _ = logos.send(Request::Icon(k, launch));
             }
+            if s.wants_windows(focus.is_some(), fixture) {
+                let _ = logos.send(Request::Windows);
+            }
             let (defines, meanings) = file_worker(fixture);
             let mut sent = 0;
-            let mut looking = None;
-            let mut prior = 0;
-            let mut chip = 0;
-            let mut raised = (focus.is_some() && s.pick < s.rows.len()).then_some(FACE + s.pick);
-            if let Some(id) = raised {
-                host.icon_depth(id, true, m)?;
+            // Opened by a tool: nothing has changed yet that would ask for the clip's two ends.
+            if let Some(ask) = s.wanted_stills() {
+                sent = s.revision;
+                let _ = looks.send(ask);
             }
+            let mut looking = None;
+            // The rows on screen: the list's, and those kept at the end.
+            let (mut prior, mut tail) = (0, 0);
+            let mut chip = 0;
+            let mut raised =
+                (focus.is_some() && s.pick < s.rows.len()).then(|| view.face(s.slot(s.pick)));
+            if let Some(id) = raised {
+                lift(&mut host, id, true, m)?;
+            }
+            // The row that is picked on screen.
+            let mut shown = s.pick;
             let mut pressed = None;
+            // The glass shrinking back to the bar: its click area follows once it lands.
+            let mut shrinking: Option<glass_ui::Done> = None;
+            let mut tall = s.tall();
             while let Some(focus) = &focus {
+                if shrinking.as_ref().is_some_and(glass_ui::Done::finished) {
+                    shrinking = None;
+                    clicks(&host, false)?;
+                }
                 let event = input.poll(&mut host, &view.targets)?;
-                let mut dirty = false;
+                // The slider moved: redrawn below, or on the next pass if this one ends early.
+                let now_glass = glass_sys::tint::generation();
+                let mut dirty = glass != now_glass;
+                if dirty {
+                    t = Theme::new(t.tone, t.wash, t.frosted);
+                }
                 if event.is_none() {
                     if changes
                         .as_mut()
@@ -1605,6 +3175,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                             Some("0" | "false" | "off")
                         )));
                     }
+                    let was = s.targets();
                     for result in found
                         .try_iter()
                         .chain(pictures.try_iter())
@@ -1616,6 +3187,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         }
                         dirty |= s.accept(result);
                     }
+                    s.came_late(was);
                     if let Some(rx) = &ready {
                         for change in rx.try_iter() {
                             match change {
@@ -1649,14 +3221,25 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     return Ok(());
                 }
                 if watch.requested()
-                    || focus.lost()
-                    || fullscreen.active(&[])?
+                    // Not a press in the IME's own list while it composes.
+                    || leaves(
+                        away.pressed() && !input.composing_search(),
+                        focus.lost(),
+                        || focus.active(),
+                        input_panel_front,
+                    )
+                    || game_on(&mut fullscreen)?
                     || glass_sys::notifications::sharing()
                 {
                     break;
                 }
                 if let Some(event) = event {
                     let mut action = None;
+                    let under = match event {
+                        Event::Hover(h) => h,
+                        Event::Move(id) => Some(id),
+                        _ => None,
+                    };
                     // The press springs back on release, wherever the button went up.
                     if matches!(
                         event,
@@ -1664,30 +3247,49 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     ) && let Some(id) = pressed.take()
                     {
                         if id >= TOP {
-                            let face = FACE + (id - TOP);
-                            host.icon_depth(face, raised == Some(face), m)?;
+                            let face = view.face(id - TOP);
+                            lift(&mut host, face, raised == Some(face), m)?;
                         } else {
                             host.press(id, false, 1., m)?;
                         }
                     }
                     // The right-click menu takes every event while it is up.
-                    if let Some(menu) = s.menu.as_mut() {
-                        let row = |id: usize| (MENU..MENU + menu.names.len()).contains(&id);
+                    if let Some(menu) = s.menu.as_ref() {
+                        let rows = MENU..MENU + menu.names.len();
+                        let row = |id: usize| rows.contains(&id);
+                        // Enter on the marked row is a click on it.
+                        let event = match event {
+                            Event::Cancel => {
+                                let key = input.command().map_or(0, |c| c.0);
+                                s.menu_key(key).map_or(event, Event::Activate)
+                            }
+                            _ => event,
+                        };
                         match event {
-                            Event::Hover(h) => {
-                                let h = h.filter(|id| row(*id)).map(|id| id - MENU);
-                                if h == menu.hover {
+                            Event::Hover(_) | Event::Move(_) => {
+                                if !s.hovered(under, input.position(), dirty) {
                                     continue;
                                 }
-                                menu.hover = h
                             }
                             Event::Press(id) if row(id) => {
                                 host.press(id, true, 0.96, m)?;
                                 pressed = Some(id);
                                 continue;
                             }
-                            Event::Activate(id) if row(id) => action = s.choose(id),
+                            Event::Activate(id) if row(id) => match s.tool_row(id) {
+                                Some(Some((tool, files))) => {
+                                    // Busy: the island already shows the job that runs.
+                                    if !fixture {
+                                        file_tools::start(tool, files, "");
+                                    }
+                                    break;
+                                }
+                                Some(None) => {}
+                                None => action = s.choose(id),
+                            },
                             Event::Release(_) | Event::Character(_) => continue,
+                            // `menu_key` moved the mark or closed the menu.
+                            Event::Cancel => {}
                             _ => s.menu = None,
                         }
                     } else {
@@ -1718,6 +3320,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                         80 if ctrl && shift => {
                                             action = s.actions().iter().position(|a| a.1 == PIN)
                                         }
+                                        67 | 88 if ctrl => s.copy_query(key == 88, |q| {
+                                            !fixture && glass_sys::app_actions::copy_text(q)
+                                        }),
                                         13 => action = s.chord(ctrl, shift),
                                         _ => s.navigate(key, ctrl, shift),
                                     }
@@ -1735,36 +3340,34 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                     s.edit(&text)
                                 }
                             }
-                            Event::Hover(Some(id)) if id >= TOP && s.pick != id - TOP => {
-                                s.pick = id - TOP;
-                                s.hover = None
-                            }
-                            Event::Hover(h) => {
-                                let chip = h.filter(|id| (10..16).contains(id)).map(|id| id - 10);
-                                if chip == s.hover {
+                            Event::Hover(_) | Event::Move(_) => {
+                                if !s.hovered(under, input.position(), dirty) {
                                     continue;
                                 }
-                                s.hover = chip
                             }
                             Event::Press(id)
                                 if id == ESC || id >= TOP || (10..16).contains(&id) =>
                             {
-                                host.press(
-                                    if id >= TOP { FACE + (id - TOP) } else { id },
-                                    true,
-                                    0.94,
-                                    m,
-                                )?;
+                                if id >= TOP {
+                                    if view.row(id - TOP).is_some() {
+                                        for face in faces(view.face(id - TOP)) {
+                                            host.press(face, true, 0.94, m)?;
+                                        }
+                                    }
+                                } else {
+                                    host.press(id, true, 0.94, m)?;
+                                }
                                 pressed = Some(id);
                                 continue;
                             }
-                            Event::Activate(id) if id >= TOP => {
-                                s.pick = id - TOP;
-                                action = Some(0)
+                            Event::Activate(id) if id >= TOP => action = s.click_row(id - TOP),
+                            Event::Activate(id) if (30..40).contains(&id) => {
+                                action = Some(s.clicked(id - 30))
                             }
-                            Event::Activate(id) if (30..40).contains(&id) => action = Some(id - 30),
                             Event::Context(id) if id >= TOP => {
-                                s.context(id - TOP, input.position())
+                                if let Some(i) = s.meant(id - TOP) {
+                                    s.context(i, input.position())
+                                }
                             }
                             Event::Activate(17) => {
                                 if let Some(word) = s.correction().map(str::to_owned) {
@@ -1776,6 +3379,11 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                 s.chip = id - 10;
                                 s.update()
                             }
+                            Event::Wheel(_, delta) => {
+                                if !s.wheel(delta) && !dirty {
+                                    continue;
+                                }
+                            }
                             _ => {
                                 if !dirty {
                                     continue;
@@ -1784,17 +3392,46 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         }
                     }
                     if let Some(a) = action
-                        && s.activate(a, fixture)
+                        && s.actions().get(a).is_some_and(|v| v.0 == COPY_FILE)
                     {
-                        break;
+                        if !fixture && let Some(path) = s.file() {
+                            let _ = glass_sys::desktop::dock::copy_files(
+                                host.hwnd(),
+                                &[path.to_path_buf()],
+                            );
+                        }
+                    } else if let Some(a) = action {
+                        // Settings' empty glass comes while this panel still fades.
+                        if matches!(
+                            s.rows.get(s.pick).map(|r| &r.target),
+                            Some(Target::Local(shell::Hit::Page(_, GLASS_PAGE)))
+                        ) {
+                            host.out_of_reads(true);
+                        }
+                        if s.activate(a, fixture) {
+                            break;
+                        }
+                    }
+                    // Opened by a key: that key's next Enter needs a marked row.
+                    if matches!(event, Event::Cancel)
+                        && let Some(menu) = s.menu.as_mut()
+                    {
+                        menu.hover = menu.hover.or(Some(0));
                     }
                     dirty = true;
                 }
                 if dirty {
+                    glass = now_glass;
                     if sent != s.revision {
                         sent = s.revision;
-                        if matches!(s.chip, 0 | 2 | 3) && !s.query.trim().is_empty() {
-                            let _ = requests.send(Request::Find(sent, s.chip, s.query.clone()));
+                        if matches!(s.chip, 0 | 2 | 3)
+                            && !s.query.trim().is_empty()
+                            && s.task.is_none()
+                        {
+                            let _ = requests.send(Request::Find(sent, s.chip, s.file_query()));
+                        }
+                        if let Some(ask) = s.wanted_stills() {
+                            let _ = looks.send(ask);
                         }
                         if let Some(word) = s.wanted_define() {
                             let _ = defines.send(Request::Define(word));
@@ -1806,10 +3443,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     if s.file().is_none() {
                         s.look = false
                     }
-                    let current = s
-                        .file()
-                        .filter(|_| s.look)
-                        .map(|p| (s.revision, s.pick, p.to_owned()));
+                    s.follow();
+                    let current = s.file().map(|p| (s.revision, s.pick, p.to_owned()));
                     if looking != current {
                         s.picture = None;
                         s.bytes = None;
@@ -1818,6 +3453,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         }
                         looking = current;
                     }
+                    let pace = s.pace(std::mem::replace(&mut shown, s.pick), m);
                     view = draw(&ui, &s, &t)?;
                     if !s.marked.is_empty() || input.composing_search() {
                         shell::candidate(
@@ -1826,39 +3462,60 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                             (52. * host.scale()) as i32,
                         );
                     }
-                    host.animate_tree(view.tree.clone(), m)?;
+                    if s.tall() {
+                        shrinking = None;
+                        clicks(&host, true)?;
+                        host.animate_tree(view.tree.clone(), pace)?;
+                    } else if tall {
+                        shrinking =
+                            Some(host.batched(|h| h.animate_tree(view.tree.clone(), pace))?);
+                    } else {
+                        host.animate_tree(view.tree.clone(), pace)?;
+                    }
+                    tall = s.tall();
                     let next = (pressed.is_none() && s.menu.is_none() && s.pick < s.rows.len())
-                        .then_some(FACE + s.pick);
+                        .then(|| view.face(s.slot(s.pick)));
                     if raised != next {
                         if let Some(old) = raised {
-                            host.icon_depth(old, false, m)?;
+                            lift(&mut host, old, false, m)?;
                         }
                         if let Some(id) = next {
-                            host.icon_depth(id, true, m)?;
+                            lift(&mut host, id, true, m)?;
                         }
                         raised = next;
                     }
-                    view.blink(&host)?;
+                    view.blink(&host, true)?;
+                    follow_bar(&host)?;
                     host.regions(&view.areas)?;
                     // Rows new to this frame rise in; late rows from the worker too.
-                    let first = if prior == 0 || chip != s.chip {
-                        0
-                    } else {
-                        prior
-                    };
-                    for i in first..s.rows.len() {
-                        host.arrive(500 + i, [0., 7.], m)?;
-                        host.stagger(TOP + i, i - first, false, m)?;
+                    let body = s.body();
+                    let (first, kept) = stayed(prior, tail, chip == s.chip);
+                    for i in s.seen() {
+                        let n = i - if i < body { 0 } else { body };
+                        let old = if i < body { first } else { kept };
+                        if let Some(row) = view.row(s.slot(i)).filter(|_| n >= old) {
+                            come_in(&host, row, n - old, m)?
+                        }
                     }
                     chip = s.chip;
-                    prior = s.rows.len();
+                    (prior, tail) = (body, s.rows.len() - body);
                 } else {
-                    Input::wait_events(Some(&host), &watch.signals(), Duration::MAX)?
+                    let mut wait = shrinking
+                        .as_ref()
+                        .map_or(Duration::MAX, glass_ui::Done::left);
+                    // The input panel has the front: no message says where it goes next.
+                    if focus.lost() && !focus.active() {
+                        wait = wait.min(Duration::from_millis(250));
+                    }
+                    Input::wait_events(Some(&host), &watch.signals(), wait)?
                 }
             }
             if let Some(old) = raised {
-                host.icon_depth(old, false, m)?;
+                lift(&mut host, old, false, m)?;
             }
+            away.open(None);
+            // Nothing blinks on a parked window.
+            view.blink(&host, false)?;
             drop(requests);
             drop(found);
             drop(looks);
@@ -1874,43 +3531,31 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 close(&mut host, &mut input, m)?;
             }
             host.park();
+            host.out_of_reads(false);
             if watch.stopped() {
                 return Ok(());
             }
             // A parked search needs no layouts or thumbnails from the previous query.
-            s.labels.get_mut().clear();
-            s.picture = None;
-            s.reset_query();
-            s.hover = None;
-            s.menu = None;
-            s.marked.clear();
-            let keep: Vec<_> = s
-                .rows
-                .iter()
-                .filter_map(|row| match row.target {
-                    Target::App(i) => s.index.apps().get(i).map(token),
-                    _ => None,
-                })
-                .collect();
-            s.icons.retain(|id, _| keep.contains(id));
+            s.park();
             view = draw(&ui, &s, &t)?;
             host.set_tree(view.tree.clone())?;
             host.regions(&view.areas)?;
             ui.trim_idle();
             input = Input::default();
             input.search_keys();
+            input.report_moves(true);
             let parked = crate::Parked::now(0);
             loop {
                 if watch.stopped() {
                     return Ok(());
                 }
-                let pressed = watch.requested()
+                let pressed = (watch.requested() && !away.swallows())
                     || matches!(input.poll(&mut host, &[])?, Some(Event::Close))
                         && input.command().is_some_and(|v| v.0 == 612);
                 if pressed {
                     crate::mark(0, 0);
                 }
-                if pressed && !fullscreen.active(&[])? && !glass_sys::notifications::sharing() {
+                if pressed && !game_on(&mut fullscreen)? && !glass_sys::notifications::sharing() {
                     break;
                 }
                 let remaining = parked.remaining(fixture);
@@ -2094,13 +3739,18 @@ enum Found {
         std::path::PathBuf,
     ),
     Icon(u64, Option<glass_sys::pilot_data::Image>),
+    Windows(Vec<Open>),
     Defined(String, Option<(String, String)>),
+    Stills(u64, file_tools::Stills),
 }
 enum Request {
     Find(u64, usize, String),
     Define(String),
     Look(u64, usize, std::path::PathBuf),
     Icon(u64, Launch),
+    Windows,
+    /// The two ends of this part of a clip.
+    Stills(u64, PathBuf, String),
 }
 fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) {
     let (tx, rx) = mpsc::channel();
@@ -2110,14 +3760,20 @@ fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) 
         let Ok(_com) = glass_sys::status::Worker::new() else {
             return;
         };
-        while let Ok(mut req) = rx.recv() {
+        // What came while a clip was being read.
+        let mut next = None;
+        while let Ok(mut req) = next.take().map_or_else(|| rx.recv(), Ok) {
             if matches!(req, Request::Look(..)) {
                 for later in rx.try_iter() {
                     req = later;
                 }
             }
             // Only the words you stopped typing go to the index or the dictionary (V1 120/250 ms).
-            while let Request::Find(..) | Request::Define(..) = req {
+            while let Request::Find(..) | Request::Define(..) | Request::Stills(..) = req {
+                // (a path needs no index: it is only looked at)
+                if matches!(&req, Request::Find(_, _, q) if as_path(q).is_some()) {
+                    break;
+                }
                 let ms = if matches!(req, Request::Find(..)) {
                     120
                 } else {
@@ -2130,7 +3786,14 @@ fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) 
                 }
             }
             let result = match req {
-                Request::Find(g, chip, q) => Found::Hits(g, shell::find(&q, chip, fixture)),
+                Request::Find(g, chip, q) => Found::Hits(
+                    g,
+                    match as_path(&q) {
+                        // A preview never touches the disk.
+                        Some(path) if !fixture => at_path(path, chip),
+                        _ => shell::find(&q, chip, fixture),
+                    },
+                ),
                 Request::Look(g, i, p) => Found::Picture(
                     g,
                     i,
@@ -2158,6 +3821,29 @@ fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) 
                     };
                     Found::Defined(word, meaning)
                 }
+                Request::Stills(g, path, typed) => {
+                    let mut newer = || match rx.try_recv() {
+                        Ok(later) => {
+                            next = Some(later);
+                            true
+                        }
+                        Err(e) => e == mpsc::TryRecvError::Disconnected,
+                    };
+                    let stills = if fixture {
+                        Some(file_tools::Stills(
+                            [0, 47_500].map(|ms| (ms, sample_image())),
+                        ))
+                    } else {
+                        file_tools::stills(path, &typed, &mut newer)
+                    };
+                    let Some(file_tools::Stills(two)) = stills else {
+                        continue;
+                    };
+                    Found::Stills(g, file_tools::Stills(two.map(|(ms, p)| (ms, rounded(p)))))
+                }
+                Request::Windows => {
+                    Found::Windows(glass_sys::mission::open_windows().unwrap_or_default())
+                }
                 Request::Icon(k, launch) => Found::Icon(
                     k,
                     match launch {
@@ -2177,77 +3863,212 @@ fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) 
     });
     (tx, results)
 }
+/// A full path as Explorer copies it, with or without quotes: `C:\x`, `C:/x`, `\\host\share`.
+fn as_path(q: &str) -> Option<PathBuf> {
+    let q = q.trim();
+    let q = (q
+        .strip_prefix('"')
+        .map(|q| q.strip_suffix('"').unwrap_or(q)))
+    .unwrap_or(q);
+    let q = q.replace('/', "\\");
+    let bad = |c: char| c.is_control() || "<>|*?\"".contains(c);
+    let network = |rest: &str| {
+        let mut parts = rest.split('\\');
+        (parts.next()).is_some_and(|h| h.starts_with(|c: char| c.is_alphanumeric()))
+            && parts.next().is_some_and(|share| !share.is_empty())
+    };
+    let whole = match q.as_bytes() {
+        [drive, b':', b'\\', ..] => drive.is_ascii_alphabetic() && !q[2..].contains(':'),
+        [b'\\', b'\\', ..] => network(&q[2..]),
+        _ => false,
+    };
+    (whole && !q.contains(bad)).then(|| q.into())
+}
+/// What lies at a typed path, for this chip.
+fn at_path(path: PathBuf, chip: usize) -> Vec<shell::Hit> {
+    // shortcut: a network path is offered as a folder without a look (typing must not call a
+    // server), so a network file is not under the Files chip; look at it if that is asked for.
+    let (folder, modified) = if path.as_os_str().to_string_lossy().starts_with(r"\\") {
+        (true, 0)
+    } else if let Ok(found) = path.metadata() {
+        let time = found.modified().ok();
+        let secs = time.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        (found.is_dir(), secs.map_or(0, |t| t.as_secs() as i64))
+    } else {
+        return vec![];
+    };
+    if chip != 0 && chip != if folder { 3 } else { 2 } {
+        return vec![];
+    }
+    vec![shell::Hit::Item {
+        path,
+        folder,
+        modified,
+    }]
+}
 impl State {
+    /// Files and pages into the list. `late`: rows are on screen already, so none of them goes
+    /// and none moves up; the new ones stand below them, above the web row.
+    fn place(&mut self, hits: Vec<shell::Hit>, late: bool) -> bool {
+        let selected = self.rows.get(self.pick).map(|r| r.target.clone());
+        let page = |t: &Target| matches!(t, Target::Local(shell::Hit::Page(..)));
+        let led = self.rows.first().is_some_and(|r| page(&r.target));
+        let shown = self.rows.iter().filter(|r| !r.target.tail()).count();
+        let old: Vec<_> = (self.rows.iter())
+            .filter_map(|r| match &r.target {
+                Target::Local(hit) => Some(hit.clone()),
+                _ => None,
+            })
+            .collect();
+        self.rows.retain(|r| !matches!(r.target, Target::Local(_)));
+        let at = self
+            .rows
+            .iter()
+            .position(|r| r.target.tail())
+            .unwrap_or(self.rows.len());
+        let tail = self.rows.split_off(at);
+        // Pages first; the worker brings only files, so they are found again here.
+        let (mut pages, lead) = self.pages();
+        let mut hits = hits;
+        hits.retain(|h| !pages.contains(h));
+        // The page asked for by its own word goes on top, unless an answer, a command
+        // or an open window stands there or the owner moved. There it stays.
+        let top = lead
+            && (led
+                || self.pick == 0
+                    && !self.navigated
+                    && (self.rows.first()).is_none_or(|r| matches!(r.target, Target::App(_))));
+        let first = top.then(|| pages.remove(0));
+        let held = usize::from(top);
+        pages.append(&mut hits);
+        let mut hits = pages;
+        hits.sort_by_key(|h| {
+            let at = old.iter().position(|o| o == h).unwrap_or(old.len());
+            (!matches!(h, shell::Hit::Page(..)), at)
+        });
+        // A files, folders or apps chip scrolls through V1's 14.
+        let mut limit = if matches!(self.chip, 1..=3) { 14 } else { 6 } - tail.len() - held;
+        if late {
+            let file = |h: &shell::Hit| matches!(h, shell::Hit::Item { .. });
+            limit = limit.max(shown + usize::from(!old.iter().any(file)) - held);
+        }
+        let reserve = usize::from(!top && matches!(hits.first(), Some(shell::Hit::Page(..))));
+        let capacity = if !hits.is_empty() && self.chip == 0 {
+            // Open-window rows never vanish when late hits arrive.
+            let windows = self
+                .rows
+                .iter()
+                .rposition(|r| matches!(r.target, Target::Window(_)))
+                .map_or(0, |i| i + 1);
+            3.max(self.pick + 1).max(windows).min(limit - reserve)
+        } else {
+            limit - reserve
+        };
+        while !late && self.rows.len() > capacity {
+            let last = self.rows.len() - 1;
+            let kept = |r: &Row| selected.as_ref() == Some(&r.target);
+            // Commands and open windows stay while there is anything else to drop.
+            let at = self.rows.iter().rposition(|r| {
+                !kept(r) && !matches!(r.target, Target::Command(_) | Target::Window(_))
+            });
+            let fallback = last - usize::from(kept(&self.rows[last]));
+            self.rows.remove(at.unwrap_or(fallback));
+        }
+        if self.chip == 0 {
+            // Two pages at most, and a place left for a file.
+            let files = hits.iter().any(|h| matches!(h, shell::Hit::Item { .. }));
+            let room = limit.saturating_sub(self.rows.len());
+            let most = if files {
+                room.saturating_sub(1).max(1 - held)
+            } else {
+                room
+            }
+            .min(2 - held);
+            let mut shown = 0;
+            hits.retain(|h| {
+                let page = matches!(h, shell::Hit::Page(..));
+                shown += usize::from(page);
+                !page || shown <= most
+            });
+        }
+        let limit = limit + held;
+        for hit in first.into_iter().chain(hits) {
+            if self.rows.len() >= limit {
+                break;
+            }
+            let title = match (&hit, hit.name()) {
+                // A drive has no name of its own.
+                (shell::Hit::Item { path, .. }, name) if name.is_empty() => {
+                    path.to_string_lossy().into_owned()
+                }
+                (_, name) => name,
+            };
+            let note = match &hit {
+                shell::Hit::Page(_, GLASS_PAGE) => "Glass Settings".into(),
+                shell::Hit::Page(..) => "Windows Settings".into(),
+                shell::Hit::Item { folder: true, .. } => "Folder".into(),
+                shell::Hit::Item { modified, .. } if *modified > 0 => {
+                    match (now() - *modified).max(0) / 86400 {
+                        0 => "Today".into(),
+                        1 => "Yesterday".into(),
+                        n => format!("{n}d ago"),
+                    }
+                }
+                _ => "File".into(),
+            };
+            self.rows.push(Row {
+                title,
+                note,
+                target: Target::Local(hit),
+                stale: false,
+            })
+        }
+        if top {
+            // The first of the pages just added.
+            let at = self.rows.iter().position(|r| page(&r.target)).unwrap_or(0);
+            self.rows[..=at].rotate_right(1);
+        }
+        self.rows.extend(tail);
+        self.pick = selected
+            .filter(|_| led || !top)
+            .filter(|v| !v.tail() || self.navigated)
+            .and_then(|v| self.rows.iter().position(|r| r.target == v))
+            .unwrap_or(0);
+        true
+    }
     fn accept(&mut self, result: Found) -> bool {
         match result {
-            Found::Hits(g, hits) if g == self.revision => {
-                let selected = self.rows.get(self.pick).map(|r| r.target.clone());
-                self.rows.retain(|r| !matches!(r.target, Target::Local(_)));
-                let at = self
-                    .rows
-                    .iter()
-                    .position(|r| r.target.tail())
-                    .unwrap_or(self.rows.len());
-                let tail = self.rows.split_off(at);
-                let mut hits = hits;
-                hits.sort_by_key(|h| !matches!(h, shell::Hit::Page(..)));
-                let limit = 6 - tail.len();
-                let reserve = usize::from(matches!(hits.first(), Some(shell::Hit::Page(..))));
-                let capacity = if !hits.is_empty() && self.chip == 0 {
-                    3.max(self.pick + 1).min(limit - reserve)
-                } else {
-                    limit - reserve
-                };
-                while self.rows.len() > capacity {
-                    let last = self.rows.len() - 1;
-                    let keep = selected.as_ref() == Some(&self.rows[last].target);
-                    self.rows.remove(last - usize::from(keep));
-                }
-                for hit in hits {
-                    if self.rows.len() >= limit {
-                        break;
-                    }
-                    let title = hit.name();
-                    let note = match &hit {
-                        shell::Hit::Page(..) => "Windows Settings".into(),
-                        shell::Hit::Item { folder: true, .. } => "Folder".into(),
-                        shell::Hit::Item { modified, .. } if *modified > 0 => {
-                            match (now() - *modified).max(0) / 86400 {
-                                0 => "Today".into(),
-                                1 => "Yesterday".into(),
-                                n => format!("{n}d ago"),
-                            }
-                        }
-                        _ => "File".into(),
-                    };
-                    self.rows.push(Row {
-                        title,
-                        note,
-                        target: Target::Local(hit),
-                        stale: false,
-                    })
-                }
-                self.rows.extend(tail);
-                self.pick = selected
-                    .filter(|v| !v.tail() || self.navigated)
-                    .and_then(|v| self.rows.iter().position(|r| r.target == v))
-                    .unwrap_or(0);
-                true
-            }
+            Found::Hits(g, hits) if g == self.revision => self.place(hits, true),
             Found::Picture(g, i, img, bytes, path)
-                if g == self.revision
-                    && i == self.pick
-                    && self.look
-                    && self.file() == Some(path.as_path()) =>
+                if g == self.revision && i == self.pick && self.file() == Some(path.as_path()) =>
             {
                 self.bytes = bytes;
                 self.picture = img;
+                true
+            }
+            Found::Stills(g, stills) if g == self.revision => {
+                if let Some(task) = &mut self.task {
+                    task.stills = Some((g, stills));
+                }
                 true
             }
             Found::Icon(k, img) => {
                 let shown = img.is_some();
                 self.icons.insert(k, img);
                 shown
+            }
+            Found::Windows(windows) => {
+                self.windows = windows;
+                // As for late rates: never under a moved selection or an open menu.
+                if self.query.trim().is_empty()
+                    || self.look
+                    || self.navigated
+                    || self.menu.is_some()
+                {
+                    return false;
+                }
+                self.update();
+                true
             }
             Found::Defined(word, meaning) => {
                 if self.defined.len() > 200 {
@@ -2293,6 +4114,7 @@ impl State {
 }
 #[test]
 fn app_logos_are_asked_once_and_shown() {
+    let _one = crate::apps::ONE_STORE.lock();
     let mut s = sample();
     s.edit("Studio");
     let wanted = s.wanted_icons();
@@ -2580,7 +4402,8 @@ fn reserve_settings_with_a_late_selection() {
             s.revision,
             vec![shell::Hit::Page("Sound", "ms-settings:sound")],
         ));
-        assert_eq!(s.rows.len(), 6);
+        // Six rows were on screen: a late one takes none of them away.
+        assert_eq!(s.rows.len(), 7 + usize::from(web));
         assert!(s.rows[s.pick].target == Target::App(5));
         assert!(s.rows.iter().any(|r| r.group() == "Settings"));
         assert_eq!(s.rows.last().is_some_and(|r| r.target == Target::Web), web);
@@ -2680,6 +4503,221 @@ fn favorites_round_trip_and_list_when_empty() {
     s.update();
     assert!(!s.tall());
 }
+#[cfg(test)]
+fn fake_window(name: &str, title: &str) -> Open {
+    Open {
+        app: glass_sys::desktop::dock::AppWindow {
+            id: 0,
+            pid: 0,
+            path: String::new(),
+            aumid: None,
+            minimized: false,
+            foreground: false,
+            tucked: false,
+        },
+        name: name.into(),
+        title: title.into(),
+    }
+}
+#[cfg(test)]
+fn window_rows(s: &State) -> Vec<usize> {
+    s.rows
+        .iter()
+        .filter_map(|r| match r.target {
+            Target::Window(i) => Some(i),
+            _ => None,
+        })
+        .collect()
+}
+#[test]
+fn open_windows_are_rows_under_their_app() {
+    let mut s = sample();
+    s.windows = vec![
+        fake_window("Notepad", "zebra-secret"),
+        fake_window("Studio", "one"),
+        fake_window("Studio", "two"),
+        fake_window("Studio", ""),
+        fake_window("Edge", "studio tickets"),
+    ];
+    // One letter lists none.
+    s.edit("s");
+    assert!(window_rows(&s).is_empty());
+    s.reset_query();
+    s.edit("studio");
+    // At most 2 under an app, right below the top hit, app-name matches first.
+    assert!(matches!(s.rows[0].target, Target::App(_)));
+    assert!(matches!(s.rows[1].target, Target::Window(1)));
+    assert!(matches!(s.rows[2].target, Target::Window(2)));
+    assert_eq!(window_rows(&s), [1, 2]);
+    assert_eq!(s.rows[1].note, "Switch to · Studio");
+    assert_eq!(s.rows[1].group(), "Open windows");
+    // Late file and settings hits do not cut them off.
+    s.friday = true;
+    s.update();
+    s.accept(Found::Hits(s.revision, shell::find("studio", 0, true)));
+    assert_eq!(window_rows(&s), [1, 2]);
+    // Only the All chip lists them.
+    s.chip = 1;
+    s.update();
+    assert!(window_rows(&s).is_empty());
+    // No app matches: the first window is the top hit, up to 3, found by title.
+    s.chip = 0;
+    s.reset_query();
+    s.windows = (0..4).map(|_| fake_window("Edge", "")).collect();
+    s.edit("edge");
+    assert_eq!(window_rows(&s), [0, 1, 2]);
+    assert_eq!(s.rows[0].title, "Edge", "an empty title shows the app");
+    // Switched off: none.
+    s.windows_on = false;
+    s.update();
+    assert!(window_rows(&s).is_empty());
+}
+#[test]
+fn a_window_title_stays_in_its_row_and_is_dropped_on_park() {
+    let mut s = sample();
+    s.windows = vec![fake_window("Notepad", "zebra-secret")];
+    s.edit("zebra");
+    assert_eq!(window_rows(&s), [0]);
+    assert_eq!(s.actions(), [("Switch to", "Enter")]);
+    assert!(!s.activate(0, true));
+    s.context(0, [0., 0.]);
+    assert!(s.menu.is_none(), "no menu, so nothing to copy");
+    assert!(s.toggle_favorite().is_none());
+    assert_eq!(s.query, "zebra");
+    assert!(s.favorites.is_empty());
+    s.park();
+    assert!(s.windows.is_empty() && s.rows.is_empty() && s.labels.borrow().is_empty());
+}
+#[test]
+fn a_late_window_list_never_leaves_old_rows_on_screen() {
+    let mut s = sample();
+    let list = || Found::Windows(vec![fake_window("Studio", "one")]);
+    // Before anything is typed it is only kept.
+    assert!(!s.accept(list()));
+    assert!(s.rows.is_empty() && s.windows.len() == 1);
+    s.windows.clear();
+    s.edit("studio");
+    assert!(s.accept(list()));
+    assert_eq!(window_rows(&s), [0]);
+    // A row you moved to stays: the next key press shows the windows.
+    s.windows.clear();
+    s.update();
+    s.navigate(40, false, false);
+    assert!(!s.accept(list()));
+    assert!(window_rows(&s).is_empty() && s.pick == 1);
+    // It can land on a hover event that itself changes nothing: the frame is still drawn.
+    s.hover = None;
+    assert!(s.hovered(None, [0.; 2], true));
+    assert!(s.hovered(Some(TOP + s.pick), [0.; 2], true));
+    assert!(!s.hovered(None, [0.; 2], false));
+    s.context(0, [0., 0.]);
+    assert!(s.menu.is_some());
+    assert!(s.hovered(None, [0.; 2], true));
+    assert!(!s.hovered(None, [0.; 2], false));
+}
+#[test]
+fn the_window_list_is_read_only_for_a_real_opening() {
+    let mut s = sample();
+    assert!(s.wants_windows(true, false));
+    assert!(!s.wants_windows(false, false), "pre-warm");
+    assert!(!s.wants_windows(true, true), "preview");
+    s.windows_on = false;
+    assert!(!s.wants_windows(true, false));
+}
+#[test]
+fn feature_switches_default_on() {
+    let mut s = State::default();
+    s.refresh_providers("", false);
+    assert!(s.windows_on && s.reminders_on);
+    s.refresh_providers("spotlight_windows=0\nspotlight_reminders=0", false);
+    assert!(!s.windows_on && !s.reminders_on);
+}
+#[test]
+fn remind_adds_the_row_that_is_saved() {
+    let mut s = sample();
+    s.edit("remind me to call Sam at 5pm tomorrow");
+    let Target::Reminder(ref text, due) = s.rows[0].target else {
+        panic!("no reminder row");
+    };
+    assert_eq!(text, "call Sam");
+    assert!(due > 0);
+    assert_eq!(s.rows[0].title, "Add reminder: call Sam");
+    assert!(s.rows[0].note.starts_with("Tomorrow"), "{}", s.rows[0].note);
+    assert_eq!(s.rows[0].group(), "Answer");
+    assert_eq!(s.actions(), [("Add reminder", "Enter")]);
+    assert!(!s.activate(0, true));
+    for q in [
+        "remind me",
+        "remind me to",
+        "remind me at 5pm",
+        "remind me in 5 min",
+        "remind me in 5min",
+        "remind me at 5",
+        "remind me 5pm",
+        "reminder app",
+    ] {
+        s.reset_query();
+        s.edit(q);
+        let none = !s
+            .rows
+            .iter()
+            .any(|r| matches!(r.target, Target::Reminder(..)));
+        assert!(none, "{q}");
+    }
+    s.reset_query();
+    s.edit(&format!("remind {}", "x".repeat(513)));
+    assert!(
+        !s.rows
+            .iter()
+            .any(|r| matches!(r.target, Target::Reminder(..)))
+    );
+    s.reset_query();
+    s.reminders_on = false;
+    s.edit("remind me to call Sam");
+    assert!(
+        !s.rows
+            .iter()
+            .any(|r| matches!(r.target, Target::Reminder(..)))
+    );
+}
+#[test]
+fn a_reminder_saves_or_says_it_did_not() {
+    let dir = std::env::temp_dir().join(format!("glass-spotlight-remind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&dir);
+    let mut s = sample();
+    s.edit("remind me to call Sam");
+    assert_eq!(s.rows[0].note, "No time set");
+    // A store that cannot be written: stay open and say so.
+    std::fs::write(&dir, "not a folder").expect("write");
+    assert!(!s.save_reminder(Some(&dir)));
+    assert!(s.rows[0].stale && s.rows[0].note == "Not saved");
+    std::fs::remove_file(&dir).expect("remove");
+    // (a new name: Windows can hold a just deleted one for a moment)
+    let dir = dir.with_extension("ok");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(s.save_reminder(Some(&dir)));
+    let saved = bar::center::reminders::list(&dir).expect("list");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].title, "call Sam");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn a_reminder_time_fits_the_list_note() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    for note in [
+        "No time set",
+        "Tomorrow 10:00 AM",
+        "In 999 days, 12:00 PM",
+        "In 999+ days",
+        "Not saved",
+    ] {
+        let fit = ui.label(note, 11., 400, NOTE_REMINDER, false, 0xffffffff)?;
+        let full = ui.label(note, 11., 400, 600, false, 0xffffffff)?;
+        assert_eq!(fit.size().0, full.size().0, "{note} is cut");
+    }
+    Ok(())
+}
 #[test]
 fn parked_search_rechecks_providers_before_another_query() {
     let mut s = sample();
@@ -2758,7 +4796,7 @@ fn define_url_web_and_friday_rows() {
     // Late file hits keep both tail rows at the end, and the total at most 6.
     s.settled = s.revision;
     s.accept(Found::Hits(s.revision, shell::find("Studio", 0, true)));
-    assert!(s.rows.len() <= 6);
+    assert_eq!(s.seen().count(), s.rows.len(), "all in view");
     assert!(s.rows[s.rows.len() - 1].target == Target::Friday);
     assert!(s.rows[s.rows.len() - 2].target == Target::Web);
     assert_eq!(
@@ -2840,7 +4878,10 @@ fn enter_chords_follow_the_row_actions() {
         .position(|r| matches!(r.target, Target::App(_)))
         .expect("app");
     let names: Vec<_> = s.actions().iter().map(|a| a.0).collect();
-    assert_eq!(names, ["Open", REVEAL_APP, ADMIN, COPY, "Pin to favorites"]);
+    let pane: Vec<_> = (names.iter().copied())
+        .filter(|n| !MENU_ONLY.contains(n))
+        .collect();
+    assert_eq!(pane, ["Open", REVEAL_APP, ADMIN, COPY, "Pin to favorites"]);
     assert_eq!(s.chord(false, false), Some(0));
     assert_eq!(s.chord(true, false), Some(1));
     assert_eq!(s.chord(true, true), Some(2));
@@ -2870,14 +4911,20 @@ fn right_click_menu_runs_the_rows_actions() -> Result<()> {
         .expect("app");
     s.context(app, [800., 520.]);
     let menu = s.menu.as_ref().expect("menu");
-    assert_eq!(menu.names, ["Open", ADMIN, REVEAL_APP, COPY]);
+    assert_eq!(
+        menu.names,
+        [
+            "Open", ADMIN, REVEAL_APP, COPY, KEEP, SHORTCUT, PROPERTIES, UNINSTALL
+        ]
+    );
     assert!(
-        menu.xy[0] + 202 <= W && menu.xy[1] + 4 * 36 + 8 <= H,
+        menu.xy[0] + 202 <= W && menu.xy[1] + 8 * 36 + 8 <= H,
         "inside the glass"
     );
     // Open, only its rows answer, and every one of them presses.
     let v = draw(&ui, &s, &t)?;
-    assert_eq!(v.targets, [HEAD, MENU, MENU + 1, MENU + 2, MENU + 3]);
+    let rows: Vec<_> = [HEAD].into_iter().chain(MENU..MENU + 8).collect();
+    assert_eq!(v.targets, rows);
     let gaps = glass_ui::diagnostics::press_gaps(&ui, &v.tree, &v.targets, &v.targets[1..])?;
     assert_eq!(gaps, [HEAD], "targets with no press");
     // "Run as administrator" is the same action as Ctrl+Shift+Enter on that row.
@@ -2892,7 +4939,15 @@ fn right_click_menu_runs_the_rows_actions() -> Result<()> {
         s.context(file, [0., 0.]);
         assert_eq!(
             s.menu.as_ref().expect("file menu").names,
-            ["Open", REVEAL_FILE, COPY]
+            [
+                "Open",
+                REVEAL_FILE,
+                OPEN_WITH,
+                COPY,
+                COPY_FILE,
+                FILE_TOOLS,
+                PROPERTIES
+            ]
         );
     }
     let web = (s.rows.iter())
@@ -2900,5 +4955,1427 @@ fn right_click_menu_runs_the_rows_actions() -> Result<()> {
         .expect("web");
     s.context(web, [0., 0.]);
     assert!(s.menu.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "hidden renders: GLASS_LENS_PICTURES=<folder>"]
+fn lens_pictures() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    // Spotlight names no surface, live or here: only the picture helper gives it a sample.
+    for (panel, query) in [("spotlight", ""), ("spotlight-expanded", "Studio")] {
+        let saved = glass_ui::diagnostics::lens_pictures(&ui, panel, |bright| {
+            let mut s = sample();
+            if !query.is_empty() {
+                s.edit(query);
+                s.accept(Found::Hits(s.revision, shell::find(query, 0, true)));
+            }
+            let t = Theme::new(if bright { 0xffebf3ff } else { 0xff18233b }, 0, false);
+            Ok::<_, Box<dyn std::error::Error>>(draw(&ui, &s, &t)?.tree)
+        })?;
+        saved.iter().for_each(|name| println!("{name}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn spotlight_gate_knows_hand_added_games() {
+    let source = include_str!("search.rs");
+    let live = &source[source.find("\npub fn run(watch").expect("run")..];
+    let live = &live[..live.find("\n}\n").expect("end")];
+    assert!(
+        !live.contains("active(&[])"),
+        "a live gate ignores games_manual"
+    );
+    assert_eq!(live.matches("game_on(&mut fullscreen)?").count(), 3);
+    let gate = &source[source.find("\nfn game_on(").expect("game_on")..];
+    let gate = &gate[..gate.find("\n}").expect("end")];
+    assert!(gate.contains("owner_games()"));
+}
+#[test]
+fn enter_on_an_answer_copies_it() {
+    let mut s = sample();
+    s.edit("2+3");
+    assert_eq!(s.actions()[0], ("Copy answer", "Enter"));
+    assert!(!s.activate(0, true), "a fixture copies nothing and stays");
+    assert_eq!(s.query, "2+3", "the typed sum is not replaced");
+}
+#[test]
+fn a_filter_chip_keeps_the_glass_and_its_chips() {
+    let mut s = sample();
+    s.favorites = vec![token(&s.index.apps()[0])];
+    s.reset_query();
+    assert_eq!(s.rows.len(), 1);
+    for chip in [2, 1] {
+        s.chip = chip;
+        s.update();
+        assert!(s.tall(), "chip {chip} shrank the glass");
+        assert_eq!(
+            s.rows.len(),
+            usize::from(chip == 1),
+            "app favourites under Apps"
+        );
+    }
+}
+#[test]
+fn grab_is_a_command_only_when_installed_and_waits_for_spotlight_to_close() {
+    let mut s = sample();
+    let grab = Target::Command(Cmd::Grab);
+    s.edit("grab");
+    assert!(s.rows.iter().all(|r| r.target != grab));
+    (s.grab, s.selected) = (true, true);
+    s.edit("gra");
+    assert!(s.rows[0].target == grab && s.rows[0].title == "Grab");
+    assert_eq!(s.actions(), [("Run", "Enter")]);
+    let (tx, rx) = mpsc::channel();
+    let begun = std::time::Instant::now();
+    once_closed(move || tx.send(()).expect("the test waits"));
+    rx.recv().expect("it runs");
+    assert!(begun.elapsed() >= Duration::from_millis(300));
+}
+#[test]
+fn a_qr_code_is_read_by_grab_and_only_when_it_is_installed() {
+    let mut s = sample();
+    let qr = Target::Command(Cmd::Qr);
+    for words in [
+        "qr",
+        "QR code",
+        "scan qr",
+        "read qr code",
+        "read a qr code",
+        "scan a qr code",
+        "qr code on screen",
+        "qrcode",
+    ] {
+        s.grab = false;
+        s.edit("");
+        s.selected = true;
+        s.edit(words);
+        assert!(s.rows.iter().all(|r| r.target != qr), "{words}: no Grab");
+        s.grab = true;
+        s.edit("");
+        s.selected = true;
+        s.edit(words);
+        assert!(s.rows[0].target == qr, "{words}");
+        assert_eq!(s.rows[0].title, "Read a QR code on screen");
+        assert_eq!(s.actions(), [("Run", "Enter")]);
+    }
+    for words in ["read", "screen", "code", "scan", "qrs"] {
+        s.edit("");
+        s.selected = true;
+        s.edit(words);
+        assert!(s.rows.iter().all(|r| r.target != qr), "{words}");
+    }
+}
+#[test]
+fn commands_are_rows_and_a_restart_asks_first() {
+    let mut s = sample();
+    s.edit("lock");
+    assert_eq!(s.rows[0].title, "Lock Screen");
+    assert_eq!(s.actions(), [("Run", "Enter")]);
+    s.edit("");
+    s.selected = true;
+    s.edit("restart");
+    assert_eq!(s.rows[0].title, "Restart");
+    assert_eq!(
+        s.actions(),
+        [("Ask first", "Enter"), ("Restart now", AT_FOLDER)]
+    );
+    assert!(!s.activate(0, true), "plain Enter only asks");
+    assert!(s.rows[0].stale && s.rows[0].note.contains("Ctrl + Enter"));
+    assert_eq!(s.chord(true, false), Some(1));
+    s.context(0, [0., 0.]);
+    assert!(s.menu.is_none(), "a command has no right-click menu");
+}
+#[test]
+fn one_click_on_restart_now_only_asks() {
+    let mut s = sample();
+    s.selected = true;
+    s.edit("restart");
+    assert_eq!(s.clicked(1), 0, "the first click arms it");
+    assert!(!s.activate(0, true) && s.rows[0].stale);
+    assert_eq!(s.clicked(1), 1, "the second one runs it");
+}
+#[test]
+fn a_restart_says_what_it_would_cut_off() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.selected = true;
+    s.edit("restart");
+    glass_sys::cut_off::publish("12 downloads · call · 12 file copies · recording");
+    let asked = s.activate(0, true);
+    glass_sys::cut_off::publish("");
+    assert!(!asked);
+    let note = &s.rows[0].note;
+    assert!(note.starts_with("Press Ctrl + Enter to restart\nAlso running: 12 downloads"));
+    draw(&ui, &s, &t)?;
+    // Every word of the longest line is there and fits the pane.
+    let lines = wrap(note.split_once('\n').expect("two parts").1, 48, 2);
+    assert!(lines.last().is_some_and(|l| l.ends_with("recording")));
+    for line in &lines {
+        assert!(ui.label(line, 12., 500, 1000, false, t.ink)?.size().0 <= 334);
+    }
+    // Nothing runs: the old single line.
+    s.selected = true;
+    s.edit("shut down");
+    s.activate(0, true);
+    assert_eq!(s.rows[0].note, "Press Ctrl + Enter to shut down");
+    Ok(())
+}
+#[test]
+fn ctrl_c_and_x_copy_the_selected_query() {
+    let mut s = sample();
+    s.edit("lock");
+    let mut got = String::new();
+    s.copy_query(true, |_| panic!("nothing selected"));
+    s.selected = true;
+    s.copy_query(false, |q| {
+        got = q.into();
+        true
+    });
+    assert_eq!((got.as_str(), s.query.as_str()), ("lock", "lock"));
+    s.copy_query(true, |_| false);
+    assert_eq!(s.query, "lock", "a failed copy keeps the text");
+    s.copy_query(true, |_| true);
+    assert_eq!(s.query, "");
+}
+#[test]
+fn late_hits_do_not_push_a_command_off() {
+    let mut s = sample();
+    s.edit("studio");
+    for cmd in [Cmd::Lock, Cmd::Games] {
+        let at = s
+            .rows
+            .iter()
+            .position(|r| r.target.tail())
+            .expect("the web row");
+        let row = Row {
+            target: Target::Command(cmd),
+            title: String::new(),
+            note: "Command".into(),
+            stale: false,
+        };
+        s.rows.insert(at, row);
+    }
+    s.accept(Found::Hits(s.revision, vec![]));
+    for cmd in [Cmd::Lock, Cmd::Games] {
+        let wanted = Target::Command(cmd);
+        assert!(s.rows.iter().any(|r| r.target == wanted));
+    }
+}
+#[test]
+fn a_late_file_goes_below_the_rows_already_there() {
+    let mut s = sample();
+    s.friday = true;
+    s.edit("studio");
+    let before = s.targets();
+    let apps = before
+        .iter()
+        .filter(|t| matches!(t, Target::App(_)))
+        .count();
+    assert!(apps >= 4, "{apps}");
+    let file = |name: &str| shell::Hit::Item {
+        path: name.into(),
+        folder: false,
+        modified: 1,
+    };
+    assert!(s.accept(Found::Hits(s.revision, vec![file("studio.txt")])));
+    let shown = before.len() - 2;
+    assert!(
+        s.targets()[..shown] == before[..shown],
+        "no row went, none moved"
+    );
+    assert!(s.rows[shown].target == Target::Local(file("studio.txt")));
+    assert!(s.rows[shown + 1..].iter().all(|r| r.target.tail()));
+    assert_eq!(s.seen().count(), s.rows.len(), "and all of it is in view");
+    // A second answer keeps the file that is there where it is.
+    let two = vec![file("a studio.txt"), file("studio.txt")];
+    s.accept(Found::Hits(s.revision, two));
+    assert!(s.rows[shown].target == Target::Local(file("studio.txt")));
+    // In the first moment a click where the file came means nothing; the web row stood still.
+    s.came_late(before.clone());
+    assert!(s.click_row(shown).is_none());
+    assert!(s.click_row(PINNED).is_some() && s.rows[s.pick].target == Target::Web);
+    // Later the click means what is seen there.
+    s.late = (std::time::Instant::now().checked_sub(LATE)).map(|at| (at, before));
+    assert!(s.click_row(shown).is_some() && s.pick == shown);
+}
+/// "Search the web" and "Ask FRIDAY" stand at the bottom from the first letter: late rows fill
+/// the space above them, and seven rows under five headings are all inside the panel.
+#[test]
+fn the_last_rows_keep_their_place_when_files_come() -> Result<()> {
+    let ui = Ui::new()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.friday = true;
+    s.edit("studio");
+    let row = |target, title: &str| Row {
+        target,
+        title: title.into(),
+        note: String::new(),
+        stale: false,
+    };
+    let mut rows = s.rows.split_off(s.body());
+    s.rows.truncate(3);
+    s.rows.push(row(Target::Command(Cmd::Lock), "Lock"));
+    s.rows.append(&mut rows);
+    let areas = |s: &State| -> Result<Vec<(usize, [u32; 4])>> {
+        let mut v = draw(&ui, s, &t)?.areas;
+        v.retain(|a| a.0 >= TOP);
+        Ok(v)
+    };
+    let before = areas(&s)?;
+    assert_eq!(before.len(), 6);
+    let file = shell::Hit::Item {
+        path: "studio.txt".into(),
+        folder: false,
+        modified: 1,
+    };
+    s.rows.insert(4, row(Target::Local(file), "studio.txt"));
+    let after = areas(&s)?;
+    assert!(before.iter().all(|a| after.contains(a)), "nothing moved");
+    let mut groups: Vec<_> = (0..s.rows.len()).map(|i| s.group(i)).collect();
+    groups.dedup();
+    assert_eq!((after.len(), groups.len()), (7, 5));
+    let edge = after.iter().map(|a| a.1[1] + a.1[3]).max();
+    assert!(edge.is_some_and(|y| y <= BOTTOM));
+    // No row lies on another.
+    let mut tops: Vec<_> = after.iter().map(|a| a.1[1]).collect();
+    tops.sort_unstable();
+    assert!(tops.windows(2).all(|w| w[1] >= w[0] + 40), "{tops:?}");
+    // One heading more: the file is scrolled to, the last two rows stand where they stood.
+    let page = shell::Hit::Page("Sound", GLASS_PAGE);
+    s.rows[2] = row(Target::Local(page), "Sound");
+    s.rows.swap(2, 3);
+    let tight = areas(&s)?;
+    assert_eq!(tight.len(), 6);
+    assert!(tight[4..] == after[5..] && s.wheel(-120) && s.end(s.top) == s.body());
+    Ok(())
+}
+/// A white logo gets its shadow on the light panel, not on the dark one nor over the blue bar.
+#[test]
+fn a_white_logo_is_lifted_off_a_light_panel() -> Result<()> {
+    let white = glass_sys::pilot_data::Image {
+        width: 48,
+        height: 48,
+        pixels: (0..48 * 48usize)
+            .flat_map(|i| {
+                let inside = (12..36).contains(&(i % 48)) && (12..36).contains(&(i / 48));
+                [if inside { 255 } else { 0 }; 4]
+            })
+            .collect::<Vec<u8>>()
+            .into(),
+    };
+    for (on, lifted) in [
+        (Some(Tone::Light), true),
+        (Some(Tone::Dark), false),
+        (None, false),
+    ] {
+        let node = logo(&white, 24, on)?;
+        let Paint::Image { bgra, .. } = node.paint() else {
+            panic!("a picture")
+        };
+        assert_eq!(bgra[..] != white.pixels[..], lifted, "{on:?}");
+    }
+    Ok(())
+}
+#[test]
+fn an_icon_launchpad_has_is_there_with_the_row() {
+    let _one = crate::apps::ONE_STORE.lock();
+    let mut s = sample();
+    s.edit("studio");
+    let Target::App(i) = s.rows[0].target else {
+        panic!("an app")
+    };
+    crate::apps::keep_icon(&s.index, i);
+    let asked = s.wanted_icons();
+    crate::apps::forget_icons();
+    assert!(s.app_icon(&s.rows[0]).is_some(), "no sign first");
+    let id = s.row_app(&s.rows[0]).expect("app").0;
+    assert!(asked.iter().all(|a| a.0 != id), "and it is not read again");
+    // Many icons later the rows on screen still have theirs.
+    s.icons.extend((0..300).map(|n| (n, None)));
+    s.wanted_icons();
+    assert!(s.app_icon(&s.rows[0]).is_some());
+}
+#[test]
+fn a_file_chip_lists_all_its_files() {
+    let mut s = sample();
+    s.edit("zzfile");
+    s.chip = 2;
+    s.update();
+    let hits = (0..14)
+        .map(|i| shell::Hit::Item {
+            path: format!(r"C:\Fixture\zzfile{i}.txt").into(),
+            folder: false,
+            modified: 0,
+        })
+        .collect();
+    s.accept(Found::Hits(s.revision, hits));
+    assert_eq!(s.rows.len(), 14);
+}
+#[test]
+fn a_selected_file_gets_its_picture_without_space() {
+    let mut s = sample();
+    s.edit("zzfile");
+    let hit = shell::Hit::Item {
+        path: r"C:\Fixture\zzfile.png".into(),
+        folder: false,
+        modified: 0,
+    };
+    s.accept(Found::Hits(s.revision, vec![hit]));
+    s.pick = 0;
+    let path = s.file().expect("file").to_owned();
+    assert!(!s.look);
+    assert!(s.accept(Found::Picture(
+        s.revision,
+        0,
+        Some(sample_image()),
+        Some(1),
+        path
+    )));
+    let names: Vec<_> = s.actions().iter().map(|a| a.0).collect();
+    assert_eq!(
+        names,
+        [
+            "Open",
+            REVEAL_FILE,
+            LOOK,
+            COPY,
+            FILE_TOOLS,
+            "Open with",
+            "Copy file",
+            "Properties"
+        ]
+    );
+}
+#[test]
+fn an_app_menu_has_shortcut_properties_and_uninstall() {
+    let mut s = sample();
+    s.edit("studio");
+    let app = (s.rows.iter())
+        .position(|r| matches!(r.target, Target::App(_)))
+        .expect("app");
+    s.context(app, [0., 0.]);
+    let names = s.menu.as_ref().expect("menu").names.clone();
+    for name in ["Create Desktop shortcut", "Properties", "Uninstall…"] {
+        assert!(names.contains(&name), "{name} missing: {names:?}");
+    }
+}
+#[test]
+fn the_clipboard_and_emoji_panel_keeps_spotlight_open() {
+    let (yes, no) = (|| true, || false);
+    // A press or a lost front closes, as before.
+    assert!(leaves(true, false, yes, no));
+    assert!(leaves(false, true, no, no));
+    assert!(!leaves(false, false, yes, no));
+    // Not while Win+V or Win+. is the front window: the press is in it, or it took the front.
+    assert!(!leaves(true, false, yes, yes));
+    assert!(!leaves(false, true, no, yes));
+    // The panel closed and the front is Spotlight's again: the old loss no longer counts.
+    assert!(!leaves(false, true, yes, no));
+    let source = include_str!("search.rs");
+    let live = &source[source.find("\npub fn run(watch").expect("run")..];
+    assert!(live[..live.find("\nfn rounded(").expect("end")].contains("leaves("));
+}
+#[test]
+fn keep_in_dock_is_offered_for_what_the_dock_can_pin() {
+    let id = |l: Launch, exe: &str, args: &str| dock_id(&l, (exe, args));
+    let exe = r"c:\apps\tool.exe";
+    let link = Launch::File(r"c:\x\tool.lnk".into());
+    assert_eq!(id(link.clone(), exe, ""), Some(exe.into()));
+    // A profile shortcut would pin the bare program instead.
+    assert_eq!(id(link, exe, "--profile=2"), None);
+    let store = Launch::AppId("Vendor.App_123!App".into());
+    assert_eq!(
+        id(store, "vendor.app_123!app", ""),
+        Some("Vendor.App_123!App".into())
+    );
+    let known = Launch::AppId(r"{guid}\tool.exe".into());
+    assert_eq!(id(known, r"{guid}\tool.exe", ""), None);
+    assert_eq!(id(Launch::Fixture, "", ""), None);
+    let mut s = sample();
+    s.edit("studio");
+    let app = (s.rows.iter())
+        .position(|r| matches!(r.target, Target::App(_)))
+        .expect("app");
+    s.context(app, [0., 0.]);
+    let names = s.menu.as_ref().expect("menu").names.clone();
+    assert!(names.contains(&"Keep in Dock"), "{names:?}");
+    // The preview pane keeps its five actions.
+    assert!(MENU_ONLY.contains(&"Keep in Dock"));
+}
+#[test]
+fn clipboard_history_is_a_command() {
+    let mut s = sample();
+    s.edit("clip");
+    assert_eq!(s.rows[0].title, "Clipboard History");
+    assert_eq!(s.actions(), [("Run", "Enter")]);
+}
+#[test]
+fn a_long_list_scrolls_with_the_pick_and_the_wheel() -> Result<()> {
+    let mut s = sample();
+    s.edit("zzfile");
+    s.chip = 2;
+    s.update();
+    let hits = (0..14)
+        .map(|i| shell::Hit::Item {
+            path: format!(r"C:\Fixture\zzfile{i}.txt").into(),
+            folder: false,
+            modified: 0,
+        })
+        .collect();
+    s.accept(Found::Hits(s.revision, hits));
+    s.follow();
+    let fits = s.end(0);
+    assert!(s.top == 0 && (5..14).contains(&fits), "{fits}");
+    s.pick = 13;
+    s.follow();
+    assert!(s.top > 0 && s.end(s.top) == 14);
+    let ui = Ui::new_proof()?;
+    let view = draw(&ui, &s, &Theme::new(0x182233, 0, false))?;
+    assert!(view.areas.iter().any(|a| a.0 == TOP + 13));
+    assert!(!view.areas.iter().any(|a| a.0 == TOP));
+    let bottom = view.areas.iter().filter(|a| a.0 >= TOP);
+    assert!(bottom.clone().all(|a| a.1[1] + a.1[3] <= BOTTOM));
+    // Small touchpad steps add up to a notch; the pick stays in view.
+    let top = s.top;
+    assert!(!s.wheel(60));
+    assert!(s.wheel(60) && s.top == top - 1);
+    assert!(s.pick >= s.top && s.pick < s.end(s.top));
+    assert!(s.wheel(-1200) && s.end(s.top) == 14, "stops at the end");
+    assert!(!s.wheel(-120));
+    Ok(())
+}
+#[test]
+fn open_with_hands_rundll32_the_bare_path() {
+    assert_eq!(
+        open_with_line(std::path::Path::new(r"C:\a b\c.txt")),
+        r"shell32.dll,OpenAs_RunDLL C:\a b\c.txt"
+    );
+}
+#[test]
+fn the_selection_glides_with_the_names_and_the_preview_stays() -> Result<()> {
+    let ui = Ui::new()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.edit("Studio");
+    let mut panes = vec![];
+    for pick in 0..2 {
+        s.pick = pick;
+        let view = draw(&ui, &s, &t)?;
+        let tree = &view.tree;
+        let parts = tree.children()[0].children();
+        let at = |key| parts.iter().position(|p| p.key() == Some(key));
+        let top = |i| part(view.row(i).expect("row"), Part::Row);
+        let bar = at(4).expect("bar");
+        // Over the rows, with the white names of all of them right on it.
+        assert!(at(top(0)).expect("row") < bar && at(top(1)).expect("row") < bar);
+        assert_eq!(at(RIDE), Some(bar + 1));
+        assert!((0..2).all(|i| {
+            let words = part(view.row(i).expect("row"), Part::Words);
+            let white = tree.rect_of(RIDE + words);
+            white.is_some() && white == tree.rect_of(words)
+        }));
+        let pane = &parts[at(ROW_PANE).expect("one preview for every row")];
+        // An unkeyed part takes its layer from whatever stood at its place in the tree.
+        assert!(pane.children().iter().all(|c| c.key().is_some()));
+        let who = s.who(&s.rows[pick]);
+        let title = content_key(ICON, 1021, &format!("{}{who}", s.rows[pick].title));
+        panes.push(pane.rect_of(title).expect("title"));
+    }
+    assert_eq!(panes[0], panes[1], "the title changes in place");
+    Ok(())
+}
+/// A held arrow key must not leave the preview blank: only a single step fades.
+#[test]
+fn a_held_arrow_key_changes_the_preview_at_once() {
+    let mut s = sample();
+    s.edit("studio");
+    s.navigate(40, false, false);
+    assert!(!s.rapid, "one step fades");
+    s.navigate(40, false, false);
+    assert!(s.rapid, "the next right after it does not");
+    s.stepped = s.stepped.and_then(|at| at.checked_sub(HELD));
+    s.navigate(38, false, false);
+    assert!(!s.rapid);
+    s.navigate(38, false, false);
+    s.edit("s");
+    assert!(!s.rapid, "typing again");
+}
+/// A header is its name's own layer: another name at the same place arrives, held back until
+/// a row moving through has passed, and never swaps its words under it.
+#[test]
+fn a_header_is_keyed_by_its_name() -> Result<()> {
+    let ui = Ui::new()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.edit("Studio");
+    let has = |s: &State, name: &str| -> Result<bool> {
+        let tree = draw(&ui, s, &t)?.tree;
+        let key = content_key(GROUP, 0, name);
+        Ok(tree.children()[0]
+            .children()
+            .iter()
+            .any(|p| p.key() == Some(key)))
+    };
+    assert!(has(&s, "Top hit")? && !has(&s, "Favorites")?);
+    Ok(())
+}
+#[test]
+fn a_menu_on_the_apps_own_icons_hides_them() -> Result<()> {
+    let mut t = Theme::new(0x182233, 0, false);
+    t.sheet = 0xa0222630;
+    let menu = sheet(&Ui::new()?, t, &["Open"], MENU, None, |_| false)?;
+    let Paint::Rect { argb, .. } = menu.paint() else {
+        panic!("a filled sheet")
+    };
+    assert_eq!(*argb, 0xe0222630);
+    Ok(())
+}
+#[test]
+fn a_settings_page_leads_only_when_its_own_word_is_typed() {
+    let typed = |apps: &[&str], q: &str| {
+        let mut s = sample();
+        s.index = Arc::new(Index::named_fixture(apps));
+        s.edit(q);
+        s
+    };
+    let page = |s: &State, i: usize| match s.rows[i].target {
+        Target::Local(shell::Hit::Page(name, uri)) => Some((name, uri)),
+        _ => None,
+    };
+    let s = typed(&["Studio"], "printer");
+    assert_eq!(
+        page(&s, 0),
+        Some(("Printers & scanners", "ms-settings:printers"))
+    );
+    assert_eq!((s.pick, &*s.rows[0].note), (0, "Windows Settings"));
+    // Where Glass replaced Windows its page leads and the Windows one follows.
+    let s = typed(&["Studio"], "taskbar");
+    assert_eq!(page(&s, 0), Some(("Dock", GLASS_PAGE)));
+    assert_eq!(page(&s, 1).map(|p| p.0), Some("Taskbar"));
+    assert_eq!((&*s.rows[0].note, s.rows.len()), ("Glass Settings", 3));
+    // Half a word, or an app with a word that starts with it: under the app.
+    for (apps, q) in [
+        (&["Update Studio"][..], "updat"),
+        (&["Print Update Studio"], "update"),
+        (&["Sound Studio"], "sound"),
+    ] {
+        let s = typed(apps, q);
+        assert!(matches!(s.rows[0].target, Target::App(_)), "{q}");
+        assert!(page(&s, 1).is_some(), "{q}");
+    }
+    // An app with it in a later word only gives way to the page that starts so.
+    assert_eq!(
+        page(&typed(&["Epic Sound"], "sound"), 0).map(|p| p.0),
+        Some("Sound")
+    );
+    // A command and an open window keep their place.
+    assert!(matches!(
+        typed(&["Studio"], "sleep").rows[0].target,
+        Target::Command(Cmd::Sleep)
+    ));
+    // The chip lists more, the switch hides them all, late files change nothing on top.
+    let mut s = typed(&["Studio"], "sound");
+    let file = |i: usize| shell::Hit::Item {
+        path: format!("sound {i}.mp3").into(),
+        folder: false,
+        modified: 1,
+    };
+    s.accept(Found::Hits(s.revision, (0..5).map(file).collect()));
+    assert_eq!(page(&s, 0).map(|p| p.0), Some("Sound"));
+    let pages = |s: &State| (0..s.rows.len()).filter(|&i| page(s, i).is_some()).count();
+    assert_eq!((pages(&s), s.rows.len(), s.pick), (2, 6, 0));
+    s.pick = 3;
+    let chosen = s.rows[3].target.clone();
+    s.accept(Found::Hits(s.revision, (0..5).map(file).collect()));
+    assert!(s.rows[s.pick].target == chosen && page(&s, 0).is_some());
+    s.chip = 4;
+    s.update();
+    assert!(pages(&s) >= 2 && pages(&s) == s.rows.len());
+    s.pages_on = false;
+    s.update();
+    assert_eq!(pages(&s), 0);
+}
+#[test]
+fn every_glass_page_in_spotlight_is_in_settings() {
+    for page in settings_window::page_names() {
+        assert!(picks::glass_pages().any(|p| p == page), "{page} has no row");
+    }
+    for name in picks::glass_pages() {
+        assert!(settings_window::page_names().any(|p| p == name), "{name}");
+        // A preview never opens it.
+        let mut s = sample();
+        s.chip = 4;
+        s.edit(name);
+        assert!(!s.activate(0, true));
+    }
+}
+/// The same place, in every form a path is typed or pasted.
+#[test]
+fn full_paths_are_told_from_words() {
+    let path = |q: &str| as_path(q).map(|p| p.to_string_lossy().into_owned());
+    for q in [
+        r"C:\a b\c.txt",
+        "C:/a b/c.txt",
+        "\"C:\\a b\\c.txt\"",
+        " \"C:/a b/c.txt",
+    ] {
+        assert_eq!(path(q).as_deref(), Some(r"C:\a b\c.txt"), "{q}");
+    }
+    assert_eq!(path(r"\\host\share\x").as_deref(), Some(r"\\host\share\x"));
+    assert_eq!(path(r"d:\").as_deref(), Some(r"d:\"));
+    for q in [
+        "studio",
+        "C:",
+        "c:x",
+        "a/b",
+        r"\\host",
+        r"\\?\C:\x",
+        r"\\.\pipe\x",
+        r"C:\a|b",
+        r"C:\a:b",
+        "1:/2",
+        "https://a.b/c",
+    ] {
+        assert_eq!(path(q), None, "{q}");
+    }
+}
+/// A path that exists: Open and Show in folder on top at once, and no web search there.
+#[test]
+fn a_typed_path_offers_the_file_first() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("glass-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("sound.txt");
+    std::fs::write(&file, "x")?;
+    let mut s = sample();
+    (s.web, s.friday) = (true, true);
+    for (path, folder, q) in [
+        (&file, false, format!("\"{}\"", file.display())),
+        (&dir, true, dir.display().to_string()),
+        (&file, false, format!("convert {}", file.display())),
+    ] {
+        s.selected = true;
+        s.edit(&q);
+        assert!(
+            s.rows.is_empty() && s.empty_line().is_none(),
+            "nothing wrong first"
+        );
+        assert_eq!(s.typed_path().as_ref(), Some(path));
+        s.accept(Found::Hits(s.revision, at_path(path.clone(), s.chip)));
+        assert_eq!(s.rows.len(), 1);
+        assert!(
+            matches!(&s.rows[0].target, Target::Local(shell::Hit::Item { path: p, folder: f, .. })
+            if p == path && *f == folder)
+        );
+        let names: Vec<_> = s.actions().iter().map(|a| a.0).collect();
+        let first = if q.starts_with("convert") {
+            FILE_TOOLS
+        } else {
+            "Open"
+        };
+        assert_eq!(names[..2], [first, REVEAL_FILE]);
+    }
+    // Typed on, the old file goes; a place with nothing in it says so.
+    s.edit("z");
+    assert!(s.rows.is_empty());
+    let none = at_path(s.typed_path().ok_or("a path")?, 0);
+    assert!(none.is_empty());
+    s.settled = s.revision;
+    assert_eq!(s.empty_line(), Some("No results"));
+    assert!(at_path(file, 3).is_empty() && at_path(dir.clone(), 2).is_empty());
+    // A drive shows its letter.
+    s.selected = true;
+    s.edit(r"C:\");
+    s.accept(Found::Hits(s.revision, at_path(r"C:\".into(), 0)));
+    assert_eq!(s.rows[0].title, r"C:\");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+/// An open window shows its app's own icon, asked for once.
+#[test]
+fn a_window_row_has_its_apps_icon() {
+    let mut s = sample();
+    s.windows_on = true;
+    let mut w = fake_window("Quartz", "zq draft");
+    w.app.path = r"C:\Apps\Quartz.exe".into();
+    s.windows = vec![w];
+    s.edit("quartz");
+    let at = window_rows(&s)[0];
+    assert_eq!(at, 0);
+    let wanted = s.wanted_icons();
+    let (id, launch) = wanted.last().expect("the window's icon is asked for");
+    assert!(matches!(launch, Launch::File(p) if p.ends_with("Quartz.exe")));
+    let row = |s: &State| {
+        let at = s.rows.iter().position(|r| r.target == Target::Window(0));
+        s.app_icon(&s.rows[at.expect("a row")]).is_some()
+    };
+    assert!(!row(&s));
+    s.accept(Found::Icon(*id, Some(sample_image())));
+    assert!(row(&s) && s.wanted_icons().is_empty());
+}
+/// A row's picture changes in the frame its name does; a logo that comes later, or the web row
+/// while you type, keeps its place and only fades.
+#[test]
+fn a_picture_never_stands_beside_another_rows_name() -> Result<()> {
+    fn holder(n: &Node, key: usize) -> Option<&Node> {
+        if n.key() == Some(key) {
+            return Some(n);
+        }
+        n.children().iter().find_map(|c| holder(c, key))
+    }
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    // The key of the picture's holder in row `i`, and of the picture in it.
+    let seen = |s: &State, i: usize| -> Result<[Option<usize>; 2]> {
+        let v = draw(&ui, s, &t)?;
+        let face = holder(&v.tree, v.face(s.slot(i))).ok_or("a face")?;
+        assert!(face.children().iter().all(|c| c.key().is_some()));
+        Ok([face.key(), face.children()[0].key()])
+    };
+    let mut s = sample();
+    s.edit("studio");
+    let first = seen(&s, 0)?;
+    let id = s.row_app(&s.rows[0]).ok_or("an app")?.0;
+    s.accept(Found::Icon(id, Some(sample_image())));
+    let logo = seen(&s, 0)?;
+    assert_eq!(
+        logo[0], first[0],
+        "the same app: the logo fades in over its sign"
+    );
+    assert_ne!(logo[1], first[1]);
+    s.rows.swap(0, 1);
+    assert_ne!(
+        seen(&s, 0)?[0],
+        logo[0],
+        "another app: the picture goes with the name"
+    );
+    // The big one as well: only its holder tells whose it is.
+    let big = |s: &State| -> Result<Option<usize>> {
+        let who = s.who(&s.rows[s.pick]);
+        let key = content_key(ICON, 1022, &who);
+        Ok(draw(&ui, s, &t)?.tree.rect_of(key).map(|_| key))
+    };
+    let one = big(&s)?;
+    s.rows.swap(0, 1);
+    assert!(one.is_some() && big(&s)?.is_some_and(|k| Some(k) != one));
+    let web = |s: &State| s.rows.iter().position(|r| r.target == Target::Web);
+    s.web = true;
+    s.selected = true;
+    s.edit("qqqzx");
+    let at = web(&s).ok_or("web")?;
+    let before = seen(&s, at)?;
+    s.edit("w");
+    assert_eq!(web(&s), Some(at));
+    assert_eq!(seen(&s, at)?, before);
+    Ok(())
+}
+#[test]
+fn a_typed_note_is_saved_once_and_a_failure_is_told() -> Result<()> {
+    let mut s = sample();
+    s.edit("note studio brief");
+    assert!(matches!(&s.rows[0].target, Target::Note(t) if t == "studio brief"));
+    assert_eq!(s.actions()[0].0, "Add note");
+    assert!(!s.activate(0, true), "a preview saves nothing");
+    let dir = std::env::temp_dir().join(format!("glass-note-row-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("Quick Notes.txt");
+    assert!(s.save_note(Some(&file)));
+    let text = std::fs::read_to_string(&file)?;
+    assert!(text.ends_with("  studio brief\r\n") && text.lines().count() == 1);
+    std::fs::remove_dir_all(&dir)?;
+    assert!(!s.save_note(None));
+    assert!(s.rows[0].stale && s.rows[0].note == "Not saved");
+    // The words of a note are never sent to the dictionary or read as a sum.
+    s.selected = true;
+    s.edit("note meaning");
+    assert!(s.wanted_define().is_none());
+    s.selected = true;
+    s.edit("notepad");
+    assert!(!matches!(s.rows[0].target, Target::Note(_)));
+    s.note_on = false;
+    s.selected = true;
+    s.edit("note studio brief");
+    assert!(!s.rows.iter().any(|r| matches!(r.target, Target::Note(_))));
+    Ok(())
+}
+#[test]
+fn focus_and_a_time_starts_the_session() {
+    let mut s = sample();
+    s.edit("focus 25");
+    assert!(s.rows[0].target == Target::Focus(1500));
+    assert_eq!(s.actions()[0].0, "Start");
+    assert!(!s.activate(0, true));
+    s.selected = true;
+    s.edit("focus");
+    assert!(matches!(
+        s.rows[0].target,
+        Target::Local(shell::Hit::Page("Focus", GLASS_PAGE))
+    ));
+}
+#[test]
+fn convert_finds_a_file_and_opens_its_tools() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.edit("convert studio");
+    assert_eq!(s.file_query(), "studio");
+    s.accept(Found::Hits(s.revision, shell::find("studio", 2, true)));
+    let file = |r: &Row| {
+        matches!(
+            r.target,
+            Target::Local(shell::Hit::Item { folder: false, .. })
+        )
+    };
+    s.pick = s.rows.iter().position(file).expect("a file");
+    let names: Vec<_> = s.actions().iter().map(|a| a.0).collect();
+    assert_eq!(names[..2], [FILE_TOOLS, REVEAL_FILE]);
+    assert_eq!(names.iter().filter(|n| **n == "Open").count(), 1);
+    // Every button of the pane stays on the glass.
+    let v = draw(&ui, &s, &t)?;
+    assert!(v.areas.iter().all(|(_, [_, y, _, h])| y + h <= H));
+    // A heading, then its tools in the same place, then the tool.
+    let path = PathBuf::from(r"C:\x\a.jpg");
+    s.menu_at = Some([500, 100]);
+    let offered = vec![Tool::Png, Tool::TurnLeft, Tool::TurnRight];
+    s.offer(offered, vec![path.clone()], None);
+    let menu = |s: &State| s.menu.as_ref().map(|m| (m.names.clone(), m.xy));
+    assert_eq!(menu(&s), Some((vec!["Convert to PNG", "Turn"], [500, 100])));
+    draw(&ui, &s, &t)?;
+    assert_eq!(s.tool_row(MENU + 1), Some(None));
+    let turns = vec!["Turn left", "Turn right"];
+    assert_eq!(menu(&s), Some((turns, [500, 100])));
+    assert_eq!(s.tool_row(MENU), Some(Some((Tool::TurnLeft, vec![path]))));
+    assert!(s.menu.is_none() && s.tool_row(MENU).is_none());
+    // Sums, units and other words are untouched; alone it says what to type.
+    for q in ["convert 5 km to m", "converter", "studio"] {
+        s.selected = true;
+        s.edit(q);
+        assert_eq!(s.file_query(), q);
+        assert!(!s.rows.iter().any(|r| matches!(r.target, Target::Say(_))));
+    }
+    s.selected = true;
+    s.edit("convert");
+    assert!(s.rows.iter().any(|r| r.target == Target::Say(0)));
+    // Switched off, nothing of it is left.
+    s.tools_on = false;
+    s.update();
+    assert!(!s.rows.iter().any(|r| matches!(r.target, Target::Say(_))));
+    s.edit(" studio");
+    assert_eq!(s.file_query(), "convert studio");
+    Ok(())
+}
+#[test]
+fn a_trim_shows_both_ends_of_the_part() -> Result<()> {
+    assert_eq!(
+        [0, 47_500, 3_723_000].map(clock),
+        ["0:00", "0:47.5", "1:02:03"]
+    );
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.begin(Tool::Trim, vec![r"C:\none\a.mp4".into()]);
+    let pictures = |s: &State| -> Result<usize> {
+        let mut all = vec![draw(&ui, s, &t)?.tree];
+        let mut n = 0;
+        while let Some(node) = all.pop() {
+            n += usize::from(matches!(node.paint(), Paint::Image { .. }));
+            all.extend(node.children().to_vec());
+        }
+        Ok(n)
+    };
+    let before = pictures(&s)?;
+    let (ask, found) = file_worker(true);
+    // Nothing typed: the whole clip. What cannot be read asks for nothing.
+    ask.send(s.wanted_stills().expect("the clip")).expect("ask");
+    let late = found.recv().expect("stills");
+    s.edit("0:1");
+    assert!(s.wanted_stills().is_none());
+    assert!(!s.accept(late), "older than what is typed");
+    s.selected = true;
+    s.edit("0:12-0:47.5");
+    ask.send(s.wanted_stills().expect("the part")).expect("ask");
+    assert!(s.accept(found.recv().expect("stills")));
+    assert_eq!(pictures(&s)?, before + 2);
+    // While the next text is typed the old ones stay; the next question starts without them.
+    s.edit("5");
+    assert_eq!(pictures(&s)?, before + 2);
+    s.begin(Tool::JoinPdf, vec![]);
+    assert!(s.wanted_stills().is_none() && pictures(&s)? == before);
+    s.park();
+    assert!(s.task.is_none());
+    Ok(())
+}
+#[test]
+fn a_clip_from_the_shelf_asks_for_its_ends_before_the_first_key() {
+    let source = include_str!("search.rs");
+    let live = &source[source.find("\npub fn run(watch").expect("run")..];
+    let open = &live[live.find("let (looks, pictures)").expect("worker")..];
+    let open = &open[..open.find("let mut dirty").expect("loop")];
+    assert!(open.contains("s.wanted_stills()"), "no stills until a key");
+}
+#[test]
+fn the_new_names_never_take_the_pick_from_make_it() {
+    let mut s = sample();
+    s.begin(
+        Tool::Names,
+        vec![r"C:\none\a.jpg".into(), r"C:\none\b.jpg".into()],
+    );
+    s.edit("Trip");
+    assert_eq!(s.rows.len(), 3);
+    s.hovered(Some(TOP + 1), [0.; 2], false);
+    assert_eq!(s.pick, 0, "hover");
+    s.navigate(40, false, false);
+    assert_eq!(s.pick, 0, "Down");
+    s.navigate(38, false, false);
+    assert_eq!(s.pick, 0, "Up");
+    s.context(1, [0., 0.]);
+    assert_eq!(s.pick, 0, "right-click");
+    assert_eq!(s.click_row(1), None);
+    assert_eq!(s.actions(), [("Make it", "Enter")]);
+    assert_eq!(s.click_row(0), Some(0));
+}
+#[test]
+fn the_file_tools_menu_works_by_keyboard() {
+    let mut s = sample();
+    s.edit("studio");
+    let path = PathBuf::from(r"C:\x\a.jpg");
+    let offered = vec![Tool::Png, Tool::TurnLeft, Tool::TurnRight];
+    s.offer(offered, vec![path.clone()], None);
+    let mark = |s: &State| s.menu.as_ref().map(|m| m.hover);
+    assert_eq!(s.menu_key(13), None, "nothing is marked yet");
+    assert_eq!((s.menu_key(40), mark(&s)), (None, Some(Some(0))));
+    assert_eq!((s.menu_key(38), mark(&s)), (None, Some(Some(1))));
+    let turn = s.menu_key(13).expect("the marked row");
+    assert_eq!((turn, s.tool_row(turn)), (MENU + 1, Some(None)));
+    s.menu_key(40);
+    s.menu_key(40);
+    s.menu_key(40);
+    let left = s.menu_key(13).expect("the marked row");
+    assert_eq!(s.tool_row(left), Some(Some((Tool::TurnLeft, vec![path]))));
+    s.context(0, [0., 0.]);
+    assert!(s.menu.is_some());
+    assert_eq!(
+        (s.menu_key(9), mark(&s)),
+        (None, None),
+        "another key closes"
+    );
+}
+#[test]
+fn a_tool_that_asks_shows_only_its_own_rows() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.friday = true;
+    s.edit("studio");
+    let files = |n: usize| -> Vec<PathBuf> {
+        (1..=n)
+            .map(|i| format!(r"C:\none\IMG_{i}.jpg").into())
+            .collect()
+    };
+    s.begin(Tool::Names, files(12));
+    assert!(s.query.is_empty() && s.tall());
+    assert!(matches!(
+        s.rows[..],
+        [Row {
+            target: Target::Say(0),
+            ..
+        }]
+    ));
+    assert!(s.actions().is_empty() && !s.activate(0, true));
+    s.edit("a/b");
+    assert_eq!(s.rows.len(), 1);
+    assert!(s.rows[0].target != Target::Make);
+    s.selected = true;
+    s.edit("define Lab");
+    assert_eq!(s.rows.len(), 7);
+    assert_eq!(s.rows[0].title, "Make 12 named copies");
+    assert_eq!(s.rows[1].title, "IMG_1.jpg → define Lab 01.jpg");
+    assert_eq!(s.rows[6].title, "+7 more");
+    assert_eq!(s.actions(), [("Make it", "Enter")]);
+    assert!(s.wanted_define().is_none());
+    // No filter chips, by key or by click.
+    s.navigate(9, false, false);
+    let v = draw(&ui, &s, &t)?;
+    assert!(s.chip == 0 && !v.targets.iter().any(|id| (10..16).contains(id)));
+    // One with a warning needs a yes, and says why.
+    s.begin(Tool::JoinPdf, files(2));
+    assert!(s.rows.len() == 1 && s.rows[0].target == Target::Make);
+    draw(&ui, &s, &t)?;
+    s.park();
+    assert!(s.task.is_none() && s.query.is_empty());
+    s.edit("studio");
+    assert!(s.rows.len() > 2, "an ordinary search again");
+    Ok(())
+}
+#[test]
+fn the_start_of_a_word_beats_the_middle_of_one() {
+    let mut s = sample();
+    s.index = Arc::new(Index::named_fixture(&[
+        "Debuggable Package Manager",
+        "Studio",
+        "Tablet Notes",
+        "The Black Board",
+    ]));
+    // Used most, and still only a match inside a word.
+    s.usage = vec![40, 0, 0, 0];
+    s.edit("bl");
+    let top = |s: &State| s.rows[0].title.clone();
+    assert_eq!(top(&s), "The Black Board");
+    assert_eq!(ranked(&s.index, "bl", &s.usage), [3, 0, 2]);
+    s.index = Arc::new(Index::named_fixture(&["Debuggable Package Manager"]));
+    s.usage = vec![40];
+    s.selected = true;
+    s.edit("bl");
+    assert_eq!(top(&s), "Bluetooth & devices");
+    assert!(s.rows.iter().any(|r| matches!(r.target, Target::App(0))));
+    // Files that come later leave it there.
+    s.accept(Found::Hits(s.revision, vec![]));
+    assert_eq!(top(&s), "Bluetooth & devices");
+    // A name that starts so stands above one with it in a later word, whatever the use.
+    let names = ["Office Set Tool", "Reset Helper", "Settings"];
+    s.index = Arc::new(Index::named_fixture(&names));
+    s.usage = vec![40, 40, 0];
+    s.selected = true;
+    s.edit("set");
+    assert_eq!(ranked(&s.index, "set", &s.usage), [2, 0, 1]);
+    assert_eq!(top(&s), "Settings");
+    // A later word and the program's file both starting so counts as a start: use decides.
+    // (The fixtures' programs are "Fixture000!App" and on.)
+    s.index = Arc::new(Index::named_fixture(&["Google Fixer", "Fix Map"]));
+    assert_eq!(ranked(&s.index, "fix", &[10, 0]), [0, 1]);
+    // (a word starts behind any sign, not only a space)
+    assert!(holds("Wi-Fi Tool", "fi") == Holds::Word && holds("Tool", "fi") == Holds::No);
+}
+#[test]
+fn a_long_path_shows_the_end_being_typed() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.edit(&format!("C:\\{}", "Long folder name\\".repeat(20)));
+    s.edit("end é");
+    let end = draw(&ui, &s, &t)?;
+    assert!((600..=61 + 662).contains(&end.caret), "{}", end.caret);
+    let from = field_start(&ui, &s.query, s.caret)?;
+    assert!(from > 0 && s.query[from..].ends_with("end é"));
+    let shown = |max| ui.label(&s.query[from..], 23., 400, max, false, 0);
+    assert_eq!(
+        shown(662)?.size().0,
+        shown(8192)?.size().0,
+        "nothing is cut"
+    );
+    // Back at the front the front shows; a short text never moves.
+    s.navigate(36, false, false);
+    assert_eq!(field_start(&ui, &s.query, s.caret)?, 0);
+    assert_eq!(draw(&ui, &s, &t)?.caret, 61);
+    assert_eq!(field_start(&ui, "studio", 6)?, 0);
+    Ok(())
+}
+#[test]
+fn the_actions_answer_the_pointer_and_keep_clear_of_the_rim() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.edit("studio");
+    let v = draw(&ui, &s, &t)?;
+    let rows: Vec<_> = (v.areas.iter())
+        .filter(|(id, _)| (30..40).contains(id))
+        .copied()
+        .collect();
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|(_, [_, y, _, h])| y + h + 28 <= H));
+    // One fill, exactly under the row the pointer is on; it glides with the pointer.
+    let fill = |s: &State| -> Result<_> { Ok(draw(&ui, s, &t)?.tree.rect_of(ROW_PANE + 6)) };
+    assert_eq!(fill(&s)?, None);
+    for (id, _) in &rows[1..3] {
+        assert!(s.hovered(Some(*id), [0.; 2], false) && !s.hovered(Some(*id), [0.; 2], false));
+        let tree = draw(&ui, &s, &t)?.tree;
+        assert!(fill(&s)?.is_some());
+        assert_eq!(fill(&s)?, tree.rect_of(*id));
+    }
+    assert!(s.hovered(Some(11), [0.; 2], false), "a chip takes it over");
+    assert_eq!(fill(&s)?, None);
+    assert!(s.hovered(Some(31), [0.; 2], false) && s.hovered(None, [0.; 2], false));
+    Ok(())
+}
+#[test]
+fn a_menu_leaves_the_preview_and_the_rim_free() {
+    let mut s = sample();
+    s.edit("studio");
+    let all = vec![Tool::Png, Tool::TurnLeft, Tool::TurnRight];
+    s.offer(all, vec![PathBuf::from(r"C:\x\a.jpg")], None);
+    let spot = |s: &State| {
+        s.menu
+            .as_ref()
+            .map(|m| (m.xy, m.names.len() as u32 * 36 + 8))
+    };
+    let ([x, y], tall) = spot(&s).expect("the tools");
+    assert!(x + 202 < 437, "left of the preview");
+    assert_eq!(y + tall + 20, H);
+    for at in [[0., 0.], [W as f32, H as f32]] {
+        s.context(0, at);
+        let ([x, y], tall) = spot(&s).expect("a menu");
+        assert!(x >= 20 && y >= 20 && x + 202 + 20 <= W && y + tall + 20 <= H);
+    }
+}
+/// The next `ms` of a hidden proof window, one picture (100 %, BGRA) per frame; the last one
+/// goes to `GLASS_SHOTS\<name>.png` when that folder is set.
+#[cfg(test)]
+fn film(o: &mut glass_ui::diagnostics::Observer, ms: u64, name: &str) -> Result<Vec<Vec<u8>>> {
+    let (start, mut out) = (std::time::Instant::now(), vec![]);
+    let (mut w, mut h) = (0, 0);
+    while start.elapsed() < Duration::from_millis(ms) {
+        Input::pump(&mut [])?;
+        glass_ui::flush_frame()?;
+        o.inspect_fixture(None, |wide, high, px| {
+            (w, h) = (wide, high);
+            out.push(px.to_vec())
+        })?;
+    }
+    assert!(w == 0 || w == W, "{w}");
+    if let (Some(dir), Some(last)) = (std::env::var_os("GLASS_SHOTS"), out.last()) {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        glass_ui::diagnostics::png(&path, w, h, last.clone())?;
+    }
+    Ok(out)
+}
+#[test]
+fn a_resting_pointer_never_takes_the_top_hit() {
+    let mut s = sample();
+    s.edit("s");
+    let (rest, row) = ([300., 260.], |i: usize| Some(TOP + i));
+    // The list grew under it: the first message only says where it stands.
+    s.hovered(row(2), rest, true);
+    assert_eq!(s.pick, 0);
+    // Typing on, and late results, put other rows under it.
+    s.edit("t");
+    for i in [1, 3] {
+        s.hovered(row(i), rest, true);
+        assert_eq!(s.pick, 0);
+    }
+    // A hand on the mouse picks, also inside the row it already lay on.
+    assert!(s.hovered(row(3), [301., 260.], false));
+    assert_eq!(s.pick, 3);
+    // The next letter is the top hit's again, until the next real move.
+    s.edit("u");
+    assert_eq!(s.pick, 0);
+    s.hovered(row(2), [301., 260.], true);
+    assert_eq!(s.pick, 0);
+    // Gone and back in at another place: seen first, then followed.
+    s.hovered(None, [301., 260.], false);
+    s.hovered(row(2), [200., 260.], false);
+    assert_eq!(s.pick, 0);
+    s.hovered(row(2), [200., 261.], false);
+    assert_eq!(s.pick, 2);
+    // The loop hears every move, not only a change of row.
+    let live = include_str!("search.rs");
+    let live = &live[live.find("\npub fn run(watch").expect("run")..];
+    let live = &live[..live.find("\nfn rounded(").expect("end")];
+    let (fields, moves) = ("input.search_keys();", "input.report_moves(true);");
+    assert_eq!(live.matches(fields).count(), live.matches(moves).count());
+}
+#[test]
+fn the_row_that_opened_a_menu_is_not_left_lit() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    s.edit("studio");
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+    let mut now = |s: &State, name: &str| -> Result<Vec<u8>> {
+        host.animate_tree(draw(&ui, s, &t)?.tree, m)?;
+        film(&mut o, 450, name)?.pop().ok_or("a frame".into())
+    };
+    // The clear middle of the fifth action row.
+    let lit = |px: &[u8]| px[((ACTIONS + 4 * ACTION + 15) * W + 640) as usize * 4..][..4].to_vec();
+    let clear = lit(&now(&s, "menu-0")?);
+    s.hovered(Some(34), [500., 480.], false);
+    assert_ne!(lit(&now(&s, "menu-1")?), clear);
+    s.context(0, [226., 300.]);
+    now(&s, "menu-2")?;
+    s.hovered(Some(MENU + 1), [300., 360.], false);
+    assert_eq!(
+        lit(&now(&s, "menu-3")?),
+        clear,
+        "the pointer is in the menu"
+    );
+    s.menu_key(27);
+    assert_eq!(lit(&now(&s, "menu-4")?), clear, "closed");
+    Ok(())
+}
+/// Another row at the same place, or a heading's height lower: the old picture and words fade
+/// together, then the new ones come together, whatever else moves around them.
+#[test]
+fn a_row_changes_as_one_thing() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let row_area = |v: &View| (v.areas.iter()).find(|a| a.0 == TOP + 2).map(|a| a.1);
+    for heading in [false, true] {
+        let mut s = sample();
+        s.edit("studio");
+        let view = draw(&ui, &s, &t)?;
+        let old = row_area(&view).ok_or("row")?;
+        let mut host = ui.host(Kind::Panel, &view.tree, 100, false)?;
+        let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+        let first = film(&mut o, 300, "row-before")?.pop().ok_or("a frame")?;
+        if heading {
+            // What typing "se" after "s" did: the first Settings page where an app stood.
+            let page = shell::Hit::Page("Sound settings", GLASS_PAGE);
+            s.rows[2] = Row {
+                target: Target::Local(page),
+                title: "Sound settings".into(),
+                note: String::new(),
+                stale: false,
+            };
+        } else {
+            s.rows.swap(2, 3);
+        }
+        let view = draw(&ui, &s, &t)?;
+        let new = row_area(&view).ok_or("row")?;
+        assert_eq!(heading, new != old);
+        host.animate_tree(view.tree.clone(), m)?;
+        follow_bar(&host)?;
+        let way = film(&mut o, 600, "row-after")?;
+        let last = way.last().ok_or("a frame")?;
+        // How much of what rests in `x` of a row is drawn, 0 to 1 (against the empty glass).
+        let ink = |px: &[u8], [left, top, _, _]: [u32; 4], x: &std::ops::Range<u32>| -> f32 {
+            let mut sum = 0u32;
+            for y in top + 4..top + 36 {
+                let at = |x: u32| ((y * W + left + x) * 4) as usize;
+                for x in x.clone() {
+                    let far = px[at(x) + 1].abs_diff(px[at(4) + 1]);
+                    sum += u32::from(far.saturating_sub(6));
+                }
+            }
+            sum as f32
+        };
+        let shares = |px: &[u8], rest: &[u8], area| {
+            [11..38, 48..300].map(|x| ink(px, area, &x) / ink(rest, area, &x))
+        };
+        // The emptiest frame parts the old row from the new one.
+        let sum = |px: &Vec<u8>| shares(px, last, new).iter().sum::<f32>();
+        let gap = (0..way.len())
+            .min_by(|a, b| sum(&way[*a]).total_cmp(&sum(&way[*b])))
+            .ok_or("a frame")?;
+        assert!(
+            sum(&way[gap]) < 0.5,
+            "old and new together: {}",
+            sum(&way[gap])
+        );
+        let mut fading = 0;
+        for (i, px) in way.iter().enumerate() {
+            let [icon, words] = match i < gap {
+                true => shares(px, &first, old),
+                false => shares(px, last, new),
+            };
+            assert!(
+                (icon - words).abs() < 0.3,
+                "{i}: icon {icon}, words {words}"
+            );
+            fading += usize::from((0.1..0.9).contains(&words));
+        }
+        assert!(
+            fading > 1,
+            "{fading} of {} frames, heading {heading}",
+            way.len()
+        );
+    }
+    Ok(())
+}
+/// While an arrow key is held the bar stands on the picked row after every step: it ran several
+/// rows behind the preview and caught up once the key was let go.
+#[test]
+fn the_bar_keeps_up_with_a_held_arrow_key() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    s.edit("studio");
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+    film(&mut o, 300, "held-0")?;
+    let mut shown = s.pick;
+    for step in 1..8 {
+        s.navigate(40, false, false);
+        // A slow test PC must not turn the held key into single steps.
+        s.jump = step > 1;
+        let pace = s.pace(std::mem::replace(&mut shown, s.pick), m);
+        assert_eq!(pace.instant, step > 1);
+        let view = draw(&ui, &s, &t)?;
+        host.animate_tree(view.tree.clone(), pace)?;
+        follow_bar(&host)?;
+        let way = film(&mut o, 50, &format!("held-{step}"))?;
+        let id = TOP + s.slot(s.pick);
+        let [x, y, ..] = (view.areas.iter().find(|a| a.0 == id)).ok_or("row")?.1;
+        let px = way.last().ok_or("a frame")?;
+        // Left of the icon, close to the row's top and bottom.
+        let blue = [4, 36].map(|dy| {
+            let at = (((y + dy) * W + x + 6) * 4) as usize;
+            px[at] > px[at + 2].saturating_add(90)
+        });
+        assert!(step == 1 || blue == [true; 2], "step {step}: {blue:?}");
+    }
+    // Let go: whatever moves the pick next (mouse, wheel, late result) glides.
+    s.navigate(40, false, false);
+    s.jump = true;
+    assert!(s.pace(shown, m).instant);
+    assert!(!s.pace(shown, m).instant);
+    Ok(())
+}
+/// Every line of a row's name is the resting picture without the bar or the one on it.
+#[test]
+fn a_name_turns_white_where_the_bar_is() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    s.edit("studio");
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+    let rows = [0, 3].map(|i| {
+        let v = draw(&ui, &s, &t).expect("view");
+        (v.areas.iter())
+            .find_map(|a| (a.0 == TOP + i).then_some(a.1[1]))
+            .expect("row")
+    });
+    let mut show = |pick: usize, ms: u64, name: &str| -> Result<Vec<Vec<u8>>> {
+        s.pick = pick;
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        follow_bar(&host)?;
+        film(&mut o, ms, name)
+    };
+    let still = |v: Vec<Vec<u8>>| v.into_iter().next_back().ok_or("a frame");
+    let first = still(show(0, 700, "bar-0")?)?;
+    let last = still(show(3, 700, "bar-3")?)?;
+    // Back, then away again before it has landed.
+    let mut way = show(0, 700, "bar-back")?;
+    way.extend(show(3, 60, "bar-way")?);
+    way.extend(show(0, 700, "bar-end")?);
+    let line = |px: &[u8], y: u32| px[((y * W + 62) * 4) as usize..][..160 * 4].to_vec();
+    let same = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < 14);
+    let mut moving = 0;
+    for frame in &way {
+        for top in rows {
+            // Lines like the first resting picture only, the last one only, and neither.
+            let (mut a, mut b, mut odd) = (0, 0, 0);
+            for y in top..top + 40 {
+                let now = line(frame, y);
+                match [&first, &last].map(|still| same(&now, &line(still, y))) {
+                    [true, false] => a += 1,
+                    [false, true] => b += 1,
+                    [false, false] => odd += 1,
+                    _ => {}
+                }
+            }
+            // (the bar's own soft edge)
+            assert!(odd <= 4, "{odd} lines of neither colour");
+            moving += usize::from(a > 4 && b > 4);
+        }
+    }
+    assert!(moving > 0, "seen on its way: {} frames", way.len());
     Ok(())
 }

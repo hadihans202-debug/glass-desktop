@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod picks;
 struct Parser<'a>(&'a str, bool);
 impl Parser<'_> {
     fn take(&mut self, c: char) -> bool {
@@ -120,21 +121,23 @@ pub fn calculate(query: &str) -> Option<f64> {
         }
         text = format!("({left})/100*({b})");
     }
-    if text.contains(',') {
-        for part in text
-            .split(|c: char| !c.is_ascii_digit() && c != ',')
-            .filter(|p| p.contains(','))
-        {
-            let mut groups = part.split(',');
-            if !(1..=3).contains(&groups.next()?.len()) || groups.any(|g| g.len() != 3) {
-                return None;
-            }
-        }
-        text = text.replace(',', "");
-    }
+    text = ungroup(&text)?;
     let mut p = Parser(&text, false);
     let value = p.expr(0)?;
     p.0.trim().is_empty().then_some(value)
+}
+/// Thousands commas removed; None if a comma is anywhere else ("1,2").
+fn ungroup(text: &str) -> Option<String> {
+    for part in text
+        .split(|c: char| !c.is_ascii_digit() && c != ',')
+        .filter(|p| p.contains(','))
+    {
+        let mut groups = part.split(',');
+        if !(1..=3).contains(&groups.next()?.len()) || groups.any(|g| g.len() != 3) {
+            return None;
+        }
+    }
+    Some(text.replace(',', ""))
 }
 fn unit(name: &str) -> Option<(u8, f64, f64)> {
     let result = match name.trim().trim_start_matches('\u{b0}') {
@@ -765,14 +768,17 @@ pub fn regional_answer(
     if let Some(n) = calculate(&q) {
         return simple(format_number(n)?, "Calculator");
     }
-    let mut words = q.split_whitespace();
-    if let (Some(raw), Some(from), Some("to" | "in" | "as"), Some(to), None) = (
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-    ) && let Ok(n) = raw.parse()
+    let mut words: Vec<&str> = q.split_whitespace().collect();
+    // "10kg": a number with its unit attached. "1e3" stays a number ("e3" is no unit).
+    if let Some(&first) = words.first()
+        && let Some(at) = first.find(|c: char| !(c.is_ascii_digit() || ".,+-".contains(c)))
+        && at > 0
+        && unit(&first[at..]).is_some()
+    {
+        words.splice(..1, [&first[..at], &first[at..]]);
+    }
+    if let [raw, from, "to" | "in" | "as", to] = words[..]
+        && let Some(n) = ungroup(raw).and_then(|n| n.parse().ok())
         && let Some(v) = convert(n, from, to)
     {
         return simple(format!("{} {to}", format_number(v)?), "Conversion");
@@ -1042,4 +1048,18 @@ fn define_url_and_google() {
         google("a-b_c.d~"),
         "https://www.google.com/search?q=a-b_c.d~"
     );
+}
+
+#[test]
+fn conversions_take_joined_units_and_thousands_commas() {
+    let ask = |q| answer_clock(q, 0, &Rates::default(), |_, _| None, true).map(|a| a.value);
+    assert_eq!(ask("10kg to lb").as_deref(), Some("22.0462262185 lb"));
+    assert_eq!(
+        ask("1,000 km to miles").as_deref(),
+        Some("621.3711922373 miles")
+    );
+    assert_eq!(ask("1,000m to km").as_deref(), Some("1 km"));
+    assert_eq!(ask("32\u{b0}f to c").as_deref(), Some("0 c"));
+    assert_eq!(ask("1e3 m to km").as_deref(), Some("1 km"));
+    assert_eq!(ask("1,2 km to m"), None);
 }

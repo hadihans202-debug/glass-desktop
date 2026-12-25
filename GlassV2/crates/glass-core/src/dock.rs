@@ -60,7 +60,8 @@ pub struct Model {
     pub edge: Edge,
     pub size: u32,
     pub magnify: bool,
-    pub icon_color: bool,
+    /// An app that opens a dragged file lights up and takes it.
+    pub file_drop: bool,
     pub games: Vec<String>,
     pub motion: HashMap<String, String>,
     pub by_date: bool,
@@ -131,7 +132,7 @@ impl Model {
                 _ => Edge::Bottom,
             },
             magnify: enabled("magnify"),
-            icon_color: enabled("icon_color") && enabled("icon_color_dock_download"),
+            file_drop: enabled("dock_file_drop"),
             games: crate::decode(get("games_manual").unwrap_or_default(), 3)
                 .into_iter()
                 .filter_map(|row| row.into_iter().next())
@@ -141,6 +142,17 @@ impl Model {
                 "anim_layout",
                 "anim_layout_speed",
                 "anim_layout_style",
+                "anim_dock_magnify",
+                "anim_dock_launch",
+                "anim_dock_squash",
+                "anim_minimize",
+                "anim_minimize_dive",
+                "anim_bell",
+                "anim_download",
+                "anim_dock_progress",
+                "anim_trash",
+                "anim_glass_colour",
+                "anim_glass_colour_speed",
                 "reduce_motion",
                 "anim_follow_windows",
                 "anim_battery_simple",
@@ -334,10 +346,9 @@ mod tests {
         ));
         let mut settings = Settings::open(&dir, None)?;
         let src = dir.join("fixture");
-        let body = "dock_pins=A|::apps|a|C:\\Test\\Folder|B\nglass_colour=rose\nglass_material=frosted\ndock_size=88\ndock_position=right\nmagnify=0\ndock_fixed_games=0\nicon_color_dock_download=0\nreduce_motion=1\n";
+        let body = "dock_pins=A|::apps|a|C:\\Test\\Folder|B\nglass_colour=rose\nglass_material=frosted\ndock_size=88\ndock_position=right\nmagnify=0\ndock_fixed_games=0\nreduce_motion=1\n";
         fs::write(&src, body)?;
         let mut m = Model::load(&settings, Some(&src))?;
-        assert!(!m.icon_color);
         assert!(m.frosted && m.wash == 0xf05a96);
         assert_eq!(m.motion.get("reduce_motion").map(String::as_str), Some("1"));
         assert!(m.edge == Edge::Right && !m.magnify && m.size == 72 && !m.enabled(Games));

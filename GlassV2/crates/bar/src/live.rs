@@ -43,12 +43,17 @@ impl From<Sample> for Data {
             shuffle: sample.shuffle,
             repeat: sample.repeat,
             duration: sample.duration,
+            stamp: sample.stamp,
+            no_shuffle: !sample.can_shuffle,
+            no_repeat: !sample.can_repeat,
             wifi: present(&status.wifi),
             wifi_enabled: status.wifi_enabled,
             wifi_local_only: matches!(&status.wifi, State::Available(w) if !w.internet),
             bluetooth_connected: sample.bluetooth_connected
                 && matches!(status.bluetooth, State::Available(())),
+            bluetooth_clients: sample.bluetooth_clients,
             bluetooth: present(&status.bluetooth),
+            headphones: sample.headphones,
             mic: sample.mic,
             camera: sample.camera,
             mic_muted: sample.mic_muted,
@@ -94,6 +99,20 @@ pub struct Sources {
     events: glass_sys::desktop::WindowEvents,
     generation: (u64, u64),
     front: glass_ui::Front,
+    /// This pass asked for the name of the window in front: its menus are read again too.
+    pub(crate) renames: bool,
+    /// A window came, went or moved since the last pass.
+    pub(crate) stirred: bool,
+    /// The front window when its name and the screen were last asked (None: ask at every event).
+    look: Option<glass_sys::pilot_data::FrontLook>,
+    /// Nothing held the screen then.
+    free: bool,
+}
+/// Whether the name in the bar and the full-screen state must be asked again. Most window events
+/// are another app's tip, title or hidden helper window: the front window is the same one, in
+/// the same place and style, and nothing it decides can have changed.
+fn asks<T: PartialEq>(before: Option<&T>, now: Option<&T>, free: bool) -> bool {
+    !free || now.is_none() || now != before
 }
 impl Sources {
     pub fn new() -> Result<Option<Self>> {
@@ -109,7 +128,15 @@ impl Sources {
             events: glass_sys::desktop::WindowEvents::watch()?,
             generation: (0, 0),
             front: Default::default(),
+            renames: false,
+            stirred: false,
+            look: None,
+            free: false,
         }))
+    }
+    /// A window came, went or moved since the last [`read`](Self::read).
+    pub(crate) fn news(&self) -> bool {
+        self.generation != (self.events.generation(), self.events.movement())
     }
     /// New status, what holds the screen (on change or a safety recheck), and whether another app
     /// took the front.
@@ -123,18 +150,28 @@ impl Sources {
         bool,
     )> {
         let (event, moved) = self.watch.changed();
-        // Only another app taking the front closes cards and re-reads the app name.
+        // Only another app taking the front closes cards.
         let foreground = event && self.front.switched();
-        if foreground {
-            self.status.request()?;
+        self.stirred = event || moved || self.news();
+        self.generation = (self.events.generation(), self.events.movement());
+        self.renames = false;
+        let mut fullscreen = None;
+        if recheck || self.stirred {
+            let look = glass_sys::pilot_data::front_look();
+            self.stirred |= look != self.look;
+            // (A switch is always asked, even back to the same window.)
+            if recheck || event || asks(self.look.as_ref(), look.as_ref(), self.free) {
+                // The name follows the window in front, not the switch: a minimised window gets
+                // the front first and shows a moment later, which is no switch.
+                self.renames = self.status.follow_front()?;
+                let kind = self.fullscreen.kind(manual);
+                self.free = kind == glass_sys::desktop::FullscreenKind::None;
+                fullscreen = Some(kind);
+            }
+            // A name still on its way (a Store app's window that does not say yet which app it
+            // is) is asked for again at the next event.
+            self.look = look.filter(|_| !self.renames);
         }
-        let generation = (self.events.generation(), self.events.movement());
-        let fullscreen = if recheck || event || moved || generation != self.generation {
-            self.generation = generation;
-            Some(self.fullscreen.kind(manual))
-        } else {
-            None
-        };
         Ok((
             self.status.try_take()?.map(Data::from),
             fullscreen,
@@ -146,6 +183,29 @@ impl Sources {
 mod tests {
     use super::*;
     #[test]
+    fn only_the_front_window_asks_for_its_name_and_the_screen_again() {
+        // (window, minimised)
+        let app = Some((7, false));
+        assert!(!asks(app.as_ref(), app.as_ref(), true), "another app's tip");
+        assert!(asks(app.as_ref(), Some(&(8, false)), true), "a switch");
+        assert!(
+            asks(app.as_ref(), Some(&(7, true)), true),
+            "moved or restored"
+        );
+        assert!(
+            asks(app.as_ref(), app.as_ref(), false),
+            "a game may be ending"
+        );
+        assert!(
+            asks::<(i32, bool)>(None, None, true),
+            "no plain app in front"
+        );
+        assert!(
+            asks(None, app.as_ref(), true),
+            "its name was still on its way"
+        );
+    }
+    #[test]
     fn boundary() {
         assert_eq!(due(0, 0, false), Duration::from_secs(60));
         assert_eq!(due(58, 750, false), Duration::from_millis(1250));
@@ -154,6 +214,12 @@ mod tests {
     }
     #[test]
     fn known_off_and_missing() {
+        let player = Data::from(Sample {
+            stamp: 7,
+            can_repeat: true,
+            ..Default::default()
+        });
+        assert!(player.stamp == 7 && player.no_shuffle && !player.no_repeat);
         let mut fixture = Sample::default();
         fixture.status.bluetooth = State::Offline;
         fixture.status.audio = State::Available(glass_sys::pilot::Volume {

@@ -9,6 +9,7 @@ games = { path = "../games" }
 glass-ui = { path = "../glass-ui" }
 glass-core = { path = "../glass-core" }
 glass-sys = { path = "../glass-sys" }
+spotlight = { path = "../spotlight" }
 windows-numerics = "=0.3.1"
 serde_json = "1"
 windows-core = "=0.62.2"

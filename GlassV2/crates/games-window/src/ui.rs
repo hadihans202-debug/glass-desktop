@@ -3,6 +3,7 @@
 use crate::{
     art::Bitmap,
     model::{Filter, Sort, Title, ago, duration},
+    moments::Moment,
 };
 use glass_ui::{Appear, Material, Node, Paint, Ui};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -24,6 +25,8 @@ pub const VIEW_H: u32 = H - TOP;
 
 pub const ROOT: usize = 1;
 pub const CLOSE: usize = 2;
+/// The big banner: a right click only.
+pub const BANNER: usize = 30;
 pub const ADD: usize = 4;
 pub const GEAR: usize = 5;
 pub const SORT: usize = 6; // 6..=8
@@ -33,12 +36,27 @@ pub const LIST_ROW: u32 = 60;
 pub const PIN: usize = S + 70;
 pub const EMPTY_ADD: usize = 16;
 /// "Continue playing" pills, 24..=26 (27: its label).
+/// The "Recently played" label is `RECENT + 3`.
 pub const RECENT: usize = 24;
+/// A "Recently played" pill. Its id comes from the game, not the place, so a rescan that
+/// adds or reorders pills never turns one game's layer into another's in flight.
+pub const PILL: usize = 1 << 36;
+pub fn pill(game: &str) -> usize {
+    PILL + (hash(game) & 0xffff_ffff) as usize
+}
+fn hash(game: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    game.hash(&mut h);
+    h.finish()
+}
 pub const HERO_PLAY: usize = 36;
 pub const HERO_PLAN: usize = 37;
 pub const HERO_W: u32 = W - 64;
 pub const HERO_H: u32 = 196;
 const HERO_GAP: u32 = 20;
+/// A banner chooser tile: the banner's own shape.
+pub const BANNER_TILE: (u32, u32) = (328, 66);
 pub const VIEW: usize = 20;
 pub const ROWS: usize = 21;
 /// Cards have their own id range, far above every control and sheet id (each card uses 16).
@@ -49,6 +67,37 @@ pub const SHADE: usize = 11;
 pub const PLAY: usize = 6;
 pub const SCRIM: usize = 40_000;
 pub const PANEL: usize = 40_001;
+/// Everything under a sheet: it steps back as one layer (the glass plate stays).
+pub const PAGE: usize = 28;
+/// On the page, not targets, and still no empty space: the search field, a problem's words,
+/// the sort switch's rim and the places of games that are still loading.
+pub const SOLID: [usize; 10] = [
+    40,
+    22,
+    SORT | DECOR | 1 << 38,
+    SOON,
+    SOON + 1,
+    SOON + 2,
+    SOON + 3,
+    SOON + 4,
+    SOON + 5,
+    SOON + 6,
+];
+/// The cover in flight; every flight takes the other one of two ids (`FLY`, `FLY + 1`).
+pub const FLY: usize = 40_002;
+/// The two layers that take turns showing a game's colour, behind the page.
+pub const WASH: usize = 40_004; // ..+1
+/// The pictures in a game's "From this game" row.
+pub const MOMENT: usize = S + 180; // ..+5
+pub const MOMENT_SIZE: [u32; 2] = [66, 44];
+/// The pictures' top in that row: 8 below its title.
+const MOMENT_TOP: u32 = 24;
+/// The empty place a flying cover fills in a game's sheet.
+pub const SHEET_COVER: usize = S + 120;
+/// The places of the banner and the first covers while the library is not known.
+pub const SOON: usize = 50; // ..=56
+/// "Clear" under a search that found nothing.
+pub const CLEAR: usize = 3;
 pub const S: usize = 40_010;
 pub const CANCEL: usize = S;
 pub const OK: usize = S + 1;
@@ -56,6 +105,7 @@ pub const RESET: usize = S + 2;
 pub const CHOOSE_FILE: usize = S + 3;
 pub const CHOOSE_COVER: usize = S + 4;
 pub const PLAY_NOW: usize = S + 5;
+pub const CHOOSE_BANNER: usize = S + 6;
 pub const OPTION: usize = S + 10; // ..+8
 pub const FIELD: usize = S + 20; // ..+2
 pub const SET_SORT: usize = S + 30; // ..+2
@@ -78,9 +128,13 @@ pub const HIDE: usize = S + 61;
 pub const ARGS: usize = S + 62;
 pub const PLAN: usize = S + 63; // None + up to five modes: ..+5
 pub const REMOVE: usize = S + 69;
+pub const EDIT: usize = S + 71;
+pub const OPEN_FOLDER: usize = S + 72;
 const DECOR: usize = 1 << 40;
-pub fn card(i: usize) -> usize {
-    CARD + STRIDE * i
+/// A game's card, from the game and not its place: a search or another order moves the cover it
+/// has instead of turning one game's card into another's.
+pub fn card(game: &str) -> usize {
+    CARD + STRIDE * (hash(game) & 0x7fff_ffff) as usize
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +155,14 @@ pub struct Theme {
     pub scrim: u32,
     pub danger: u32,
 }
+/// A card or field on the window's glass: thinner as the glass clears.
+pub fn thin(argb: u32) -> u32 {
+    glass_ui::inner(argb, (glass_ui::optical_mix() * 100.).round() as u8)
+}
+/// A dialog or menu laid over the window's own text: thinner too, but it keeps a body.
+fn modal(argb: u32) -> u32 {
+    argb & 0xffffff | (thin(argb) >> 24).max(160) << 24
+}
 impl Theme {
     /// `tone` is the wallpaper's average colour (Review 12: bright wallpaper, light glass, dark ink).
     pub fn new(tone: u32, wash: u32, frosted: bool) -> Self {
@@ -112,14 +174,14 @@ impl Theme {
                 wash,
                 frosted,
                 ink: 0xff1b1d24,
-                muted: 0xff545a66,
+                muted: 0xff2b303b,
                 faint: 0x1c18203a,
                 control: 0x1a1c2a44,
                 selected: 0xf2ffffff,
                 accent: 0xff0a6cd8,
-                sheet: 0xf5f6f7fa,
-                group: 0xb0ffffff,
-                field: 0xd9ffffff,
+                sheet: modal(0xf5f6f7fa),
+                group: thin(0xb0ffffff),
+                field: thin(0xd9ffffff),
                 scrim: 0x40101828,
                 danger: 0xffcf2232,
             }
@@ -130,14 +192,14 @@ impl Theme {
                 wash,
                 frosted,
                 ink: 0xfffafbff,
-                muted: 0xffbfc4cf,
+                muted: 0xffdfe3ea,
                 faint: 0x22ffffff,
                 control: 0x1fffffff,
                 selected: 0x47ffffff,
                 accent: 0xff2a7de1,
-                sheet: 0xf7222630,
-                group: 0x14ffffff,
-                field: 0x1fffffff,
+                sheet: modal(0xf7222630),
+                group: thin(0x14ffffff),
+                field: thin(0x1fffffff),
                 scrim: 0x73000000,
                 danger: 0xffff6961,
             }
@@ -150,6 +212,10 @@ impl Theme {
             frosted: self.frosted,
             active: true,
         }
+    }
+    /// The native edit box's one opaque colour.
+    pub fn edit_box(&self) -> u32 {
+        glass_ui::over(self.field, self.sheet)
     }
     /// Same table as the bar, Dock and Notification Center.
     pub fn tint(&self) -> u32 {
@@ -199,7 +265,6 @@ fn glass(t: &Theme, w: u32, h: u32, key: usize, radius: f32, tint: u32) -> Resul
         radius,
     )?
     .keyed(key)
-    .readable_tint()
     .material(t.material())
     .transparent())
 }
@@ -214,7 +279,8 @@ fn button(ui: &Ui, t: &Theme, id: usize, s: &str, w: u32, h: u32, kind: Kind) ->
     let (fill, ink) = match kind {
         Kind::Primary => (t.accent, 0xffffffff),
         Kind::Secondary => (t.control, t.ink),
-        Kind::Plain => (0, t.accent),
+        // Blue words on dark glass need a lighter blue to read.
+        Kind::Plain => (0, if t.light { t.accent } else { 0xff6aaeff }),
         Kind::Danger => (0, t.danger),
     };
     let label = text(ui, s, 13., 600, w - 16, ink)?.keyed(id | DECOR);
@@ -328,12 +394,16 @@ fn field(
             rect(2, 18, t.accent, 1.)?.keyed(id | DECOR | 1 << 39),
         ));
     }
-    Ok(
-        outline(w, h, t.field, if focus { t.accent } else { t.faint }, 10.)?
-            .keyed(id)
-            .accessible(hint, glass_ui::Role::Button)
-            .with_children(parts)?,
-    )
+    Ok(outline(
+        w,
+        h,
+        if focus { t.edit_box() } else { t.field },
+        if focus { t.accent } else { t.faint },
+        10.,
+    )?
+    .keyed(id)
+    .accessible(hint, glass_ui::Role::Button)
+    .with_children(parts)?)
 }
 fn image(b: &Bitmap, w: u32, h: u32, key: usize) -> Result<Node> {
     Ok(Node::leaf(
@@ -347,7 +417,16 @@ fn image(b: &Bitmap, w: u32, h: u32, key: usize) -> Result<Node> {
     )?
     .keyed(key))
 }
-/// Cover or, without art, a calm placeholder with the controller glyph and the name.
+/// The faint plate where a picture is still to come. It fades out as the picture fades in.
+fn place(t: &Theme, w: u32, h: u32, radius: f32, key: usize) -> Result<Node> {
+    Ok(rect(w, h, t.faint, radius)?.keyed(key).leaving(Appear {
+        ms: 200.,
+        scale: 1.,
+        ..Appear::EXIT
+    }))
+}
+/// Cover or, without art, a calm placeholder with the controller glyph and the name. While its
+/// picture is read (`loading`) only its place shows.
 #[allow(clippy::too_many_arguments)]
 fn art(
     ui: &Ui,
@@ -358,8 +437,12 @@ fn art(
     h: u32,
     key: usize,
     caption: bool,
+    loading: bool,
 ) -> Result<Node> {
     let Some(b) = b else {
+        if loading {
+            return place(t, w, h, 12., key | DECOR | 1 << 38);
+        }
         let glyph = ui
             .symbol('\u{e7fc}', (w / 4) as f32, t.muted)?
             .keyed(key | DECOR);
@@ -390,6 +473,10 @@ pub struct Grid<'a> {
     pub filter: Filter,
     pub now: u64,
     pub cover: &'a dyn Fn(&Title) -> Option<&'a Bitmap>,
+    /// Is the picture of this key ("hero:" and the game for the banner) still being read?
+    pub loading: &'a dyn Fn(&str) -> bool,
+    /// The library is not known yet.
+    pub looking: bool,
     /// Live windows build every play button and fade it on hover; pictures show only the hovered one.
     pub play: &'a dyn Fn(usize) -> bool,
     /// Rows that get cards (on screen, plus one); the content keeps its full height.
@@ -397,6 +484,20 @@ pub struct Grid<'a> {
     /// "Continue playing": the games played last (`model::recent`).
     pub recent: &'a [&'a Title],
     pub banner: Option<&'a Bitmap>,
+    /// The last failure, shown at the bottom of the grid.
+    pub problem: &'a str,
+    /// What was typed to find a game; `titles` holds only the matches.
+    pub query: &'a str,
+    pub flying: Option<Flyer<'a>>,
+}
+/// A cover between its card and its game's sheet. The tree only gives it its card's place;
+/// the window moves the layer.
+pub struct Flyer<'a> {
+    pub id: usize,
+    pub at: [u32; 2],
+    pub art: &'a Bitmap,
+    /// On its way back: it is gone the moment its card shows again.
+    pub home: bool,
 }
 /// Latest played game in this filter. Steam uses the Unix epoch for "never".
 pub fn hero<'a>(titles: &[&'a Title]) -> Option<&'a Title> {
@@ -428,8 +529,10 @@ fn banner(ui: &Ui, t: &Theme, g: &Grid, title: &Title, keys: &mut Vec<usize>) ->
                 ..Appear::ENTER
             }),
         ));
-    } else if let Some(cover) = (g.cover)(title) {
-        // Preserve the poster ratio and the play target while wide artwork loads.
+    } else if let Some(cover) = (g.cover)(title)
+        && !(g.loading)(&format!("hero:{}", title.key))
+    {
+        // No wide artwork: preserve the poster ratio and the play target.
         let h = HERO_H - 24;
         let w = (h * 2 / 3).min(HERO_W / 4);
         parts.push((
@@ -479,6 +582,7 @@ fn banner(ui: &Ui, t: &Theme, g: &Grid, title: &Title, keys: &mut Vec<usize>) ->
             text(ui, label, size, 600, HERO_W * 62 / 100, color)?.keyed(32 + i),
         ));
     }
+    keys.push(BANNER);
     parts.push((
         32,
         127,
@@ -502,13 +606,13 @@ fn banner(ui: &Ui, t: &Theme, g: &Grid, title: &Title, keys: &mut Vec<usize>) ->
         keys.push(HERO_PLAN);
     }
     Ok(rect(HERO_W, HERO_H, 0xff262939, 18.)?
-        .keyed(30)
+        .keyed(BANNER)
         .with_children(parts)?)
 }
 /// A full-width hit target, with the same activation and context actions as the grid.
 /// Only the poster lifts. Scaling a whole row would push its edges outside the viewport.
-fn list_node(ui: &Ui, t: &Theme, g: &Grid, i: usize, title: &Title) -> Result<Node> {
-    let base = card(i);
+fn list_node(ui: &Ui, t: &Theme, g: &Grid, title: &Title) -> Result<Node> {
+    let base = card(&title.key);
     let w = HERO_W;
     // The spring owns a local offset about zero. Keep the row inset on
     // its parent so entering/leaving a compact poster never shifts it left.
@@ -521,6 +625,7 @@ fn list_node(ui: &Ui, t: &Theme, g: &Grid, i: usize, title: &Title) -> Result<No
         42,
         base + 2,
         false,
+        (g.loading)(&title.key),
     )?;
     let mut parts = vec![
         (12, 8, rect(28, 42, 0, 5.)?.keyed(base + SHADE)),
@@ -584,13 +689,23 @@ fn list_node(ui: &Ui, t: &Theme, g: &Grid, i: usize, title: &Title) -> Result<No
         .with_children(parts)?)
 }
 fn card_node(ui: &Ui, t: &Theme, g: &Grid, i: usize, title: &Title) -> Result<Node> {
-    let base = card(i);
+    let base = card(&title.key);
     let [cw, ch] = COVER;
     let cover = (g.cover)(title);
     let mut lift: Parts = vec![(
         0,
         0,
-        art(ui, t, cover, &title.name, cw, ch, base + 2, true)?,
+        art(
+            ui,
+            t,
+            cover,
+            &title.name,
+            cw,
+            ch,
+            base + 2,
+            true,
+            (g.loading)(&title.key),
+        )?,
     )];
     if title.hidden {
         let veil = if t.light { 0x99f4f5f8 } else { 0x99101218 };
@@ -608,7 +723,15 @@ fn card_node(ui: &Ui, t: &Theme, g: &Grid, i: usize, title: &Title) -> Result<No
         lift.push((
             cw - 32,
             8,
-            round_icon(ui, base + 5, '\u{e735}', 24, 0x8c000000, 0xffffd60a, 12.)?,
+            round_icon(
+                ui,
+                base + 5,
+                '\u{e735}',
+                24,
+                0x8c000000,
+                glass_sys::tint::hue(0xffffd60a, 0xffffffff),
+                12.,
+            )?,
         ));
     }
     if (g.play)(i) {
@@ -635,6 +758,40 @@ fn card_node(ui: &Ui, t: &Theme, g: &Grid, i: usize, title: &Title) -> Result<No
             (0, ch + 29, sub),
         ])?)
 }
+/// The search pill. Typing anywhere in the window fills it, so it is no click target.
+fn search(ui: &Ui, t: &Theme, query: &str) -> Result<Node> {
+    const PW: u32 = 260;
+    const PH: u32 = 32;
+    const ROOM: u32 = PW - 34 - 14;
+    let icon = ui.symbol('\u{e721}', 13., t.muted)?.keyed(41);
+    let (iw, ih) = icon.size();
+    let mut parts: Parts = vec![(mid(34, iw), mid(PH, ih), icon)];
+    if query.is_empty() {
+        let hint = text(ui, "Search games", 13., 400, ROOM, t.muted)?.keyed(42);
+        parts.push((34, mid(PH, hint.size().1), hint));
+    } else {
+        // A long search shows its end: the letters just typed.
+        let (mut from, mut end) = (0, query.chars().count());
+        let tail = |n: usize| query.chars().skip(n).collect::<String>();
+        while from < end {
+            let half = usize::midpoint(from, end);
+            if text(ui, &tail(half), 13., 400, 8192, t.ink)?.size().0 <= ROOM {
+                end = half;
+            } else {
+                from = half + 1;
+            }
+        }
+        // No keys: a letter and the caret are there at once, nothing glides behind the typing.
+        let typed = text(ui, &tail(from), 13., 400, ROOM, t.ink)?;
+        let (lw, lh) = typed.size();
+        parts.push((34, mid(PH, lh), typed));
+        parts.push((34 + lw + 1, mid(PH, 18), rect(2, 18, t.accent, 1.)?));
+    }
+    let line = if query.is_empty() { t.faint } else { t.accent };
+    Ok(outline(PW, PH, t.field, line, 10.)?
+        .keyed(40)
+        .with_children(parts)?)
+}
 /// The whole window. With a sheet, only the sheet's controls are targets.
 pub fn window(
     ui: &Ui,
@@ -657,15 +814,13 @@ pub fn window(
         .accessible("Close", glass_ui::Role::Button);
     let title = text(ui, "Games", 26., 600, 200, t.ink)?.keyed(13);
     let (tw, th) = title.size();
-    let count = text(
-        ui,
-        &format!("{} games", g.counts[0]),
-        13.,
-        400,
-        160,
-        t.muted,
-    )?
-    .keyed(14);
+    // What the grid shows: a search or a chip changes it too.
+    let count = match g.titles.len() {
+        _ if g.looking => String::new(),
+        1 => "1 game".into(),
+        n => format!("{n} games"),
+    };
+    let count = text(ui, &count, 13., 400, 160, t.muted)?.keyed(14);
     let ty = 40 - th / 2;
     let mut parts: Parts = vec![
         (32, 26, close),
@@ -704,6 +859,7 @@ pub fn window(
             glass_ui::Role::Button,
         ),
     ));
+    parts.push((250, 24, search(ui, t, g.query)?));
     let labels: Vec<_> = Sort::ALL.iter().map(|s| s.label()).collect();
     let sel = Sort::ALL.iter().position(|s| *s == g.sort).unwrap_or(0);
     parts.push((
@@ -752,8 +908,8 @@ pub fn window(
     // "Continue playing" (V1): the games played last, right of the chips. A pill starts its
     // game; the oldest go first when the row would reach the chips.
     let mut pills: Vec<(u32, Node)> = vec![];
-    for (i, game) in g.recent.iter().enumerate() {
-        let id = RECENT + i;
+    for game in g.recent {
+        let id = pill(&game.key);
         let icon = ui.symbol('\u{e768}', 11., t.ink)?.keyed(id | DECOR);
         let name = text(ui, &game.name, 13., 600, 120, t.ink)?.keyed(id | DECOR | 1 << 39);
         let ((iw, ih), (nw, nh)) = (icon.size(), name.size());
@@ -782,10 +938,10 @@ pub fn window(
         let ly = 72 + mid(28, label.size().1);
         px += label.size().0;
         parts.push((px - label.size().0, ly, label));
-        for (i, (w, pill)) in pills.into_iter().take(n).enumerate() {
+        for (game, (w, node)) in g.recent.iter().zip(pills).take(n) {
             px += 8;
-            parts.push((px, 72, pill));
-            keys.push(RECENT + i);
+            parts.push((px, 72, node));
+            keys.push(pill(&game.key));
             px += w;
         }
     }
@@ -799,6 +955,7 @@ pub fn window(
     let mut cards: Parts = vec![];
     let mut top = 8;
     if !g.compact
+        && g.query.is_empty()
         && let Some(game) = hero_for(g.titles, g.pinned)
     {
         if g.rows.start == 0 {
@@ -816,16 +973,32 @@ pub fn window(
             8 + c * (COVER[0] + GAP),
             top + r * stride,
             if g.compact {
-                list_node(ui, t, g, i, title)?
+                list_node(ui, t, g, title)?
             } else {
                 card_node(ui, t, g, i, title)?
             },
         ));
-        keys.push(card(i));
+        keys.push(card(&title.key));
     }
-    if g.titles.is_empty() {
+    if g.looking {
+        let head = text(ui, "Looking for your games\u{2026}", 13., 400, 400, t.muted)?.keyed(43);
+        let mut y = view_h / 2 - 56;
+        // The banner's place and a row of covers', so the games come in where they already are.
+        // shortcut: the compact list has only the words, add its rows if that open is ever seen.
+        if !g.compact {
+            cards.push((8, 8, place(t, HERO_W, HERO_H, 18., SOON)?));
+            for i in 0..COLS {
+                let x = 8 + i as u32 * (COVER[0] + GAP);
+                let cell = place(t, COVER[0], COVER[1], 12., SOON + 1 + i)?;
+                cards.push((x, 8 + HERO_H + HERO_GAP, cell));
+            }
+            y = 8 + mid(HERO_H, head.size().1);
+        }
+        cards.push((mid(W - 48, head.size().0), y, head));
+    } else if g.titles.is_empty() {
         let glyph = ui.symbol('\u{e7fc}', 40., t.muted)?.keyed(17);
         let (head, body) = match g.filter {
+            _ if !g.query.is_empty() => ("No games match your search", "Esc clears it too."),
             Filter::All => (
                 "No games yet",
                 "Add a game, or rescan your Steam and Epic libraries.",
@@ -843,7 +1016,14 @@ pub fn window(
         cards.push((mid(cw, glyph.size().0), top, glyph));
         cards.push((mid(cw, head.size().0), top + 64, head));
         cards.push((mid(cw, body.size().0), top + 96, body));
-        if g.filter == Filter::All {
+        if !g.query.is_empty() {
+            cards.push((
+                mid(cw, 96),
+                top + 136,
+                button(ui, t, CLEAR, "Clear", 96, 32, Kind::Secondary)?,
+            ));
+            keys.push(CLEAR);
+        } else if g.filter == Filter::All {
             cards.push((
                 mid(cw, 132),
                 top + 136,
@@ -861,16 +1041,64 @@ pub fn window(
             .viewport(view_h)?
             .keyed(VIEW),
     ));
+    if !g.problem.is_empty() {
+        let l = text(ui, g.problem, 12., 500, 480, t.danger)?.keyed(23);
+        let ((lw, lh), h) = (l.size(), 28);
+        parts.push((
+            mid(W, lw + 28),
+            H - 44,
+            rect(lw + 28, h, t.sheet, 14.)?
+                .keyed(22)
+                .with_children(vec![(14, mid(h, lh), l)])?,
+        ));
+    }
+    // Clear until a cover's colour comes (`Window::wash`).
+    let wash = |id| {
+        Ok::<_, Box<dyn std::error::Error>>(rect(W, H, 0, RADIUS)?.keyed(id).entering(Appear::NONE))
+    };
+    // Last, so Tab comes to it after every control.
+    keys.push(PAGE);
+    let mut parts: Parts = vec![
+        (0, 0, wash(WASH)?),
+        (0, 0, wash(WASH + 1)?),
+        (0, 0, empty(W, H)?.keyed(PAGE).with_children(parts)?),
+    ];
     if let Some((panel, sheet_keys)) = sheet {
         let (pw, ph) = panel.size();
         parts.push((
             0,
             0,
-            rect(W, H, t.scrim, RADIUS)?.keyed(SCRIM).leaving(SHEET_OUT),
+            // The window fades both in itself; after a default entrance that would start at full.
+            rect(W, H, t.scrim, RADIUS)?
+                .keyed(SCRIM)
+                .entering(Appear::NONE)
+                .leaving(SHEET_OUT),
         ));
         parts.push((mid(W, pw), mid(H, ph), panel));
         keys = sheet_keys;
-        keys.push(SCRIM);
+        // The panel too, or a click on its blank space would be the scrim's and close it.
+        keys.extend([SCRIM, PANEL]);
+    }
+    if let Some(f) = &g.flying {
+        let [w, h] = COVER;
+        // It fades in over its card, which may be leaning toward the pointer.
+        let arrive = Appear {
+            ms: 80.,
+            scale: 1.,
+            ..Appear::ENTER
+        };
+        let leave = if f.home {
+            Appear::NONE
+        } else {
+            // With the sheet it lies on, at the size it has there.
+            Appear {
+                offset: [0., 16.],
+                scale: 0.5,
+                ..SHEET_OUT
+            }
+        };
+        let cover = image(f.art, w, h, f.id)?.entering(arrive).leaving(leave);
+        parts.push((f.at[0], f.at[1], cover));
     }
     Ok((
         glass(t, W, H, ROOT, RADIUS, t.tint())?.with_children(parts)?,
@@ -884,8 +1112,10 @@ const SHEET_OUT: Appear = Appear {
     ..Appear::EXIT
 };
 fn sheet(t: &Theme, w: u32, h: u32, parts: Parts) -> Result<Node> {
-    Ok(glass(t, w, h, PANEL, 20., t.sheet)?
-        .with_children(parts)?
+    let body = rect(w, h, t.sheet, 20.)?.keyed(PANEL | DECOR);
+    Ok(glass(t, w, h, PANEL, 20., t.tint())?
+        .with_children([vec![(0, 0, body)], parts].concat())?
+        .entering(Appear::NONE)
         .leaving(Appear {
             offset: [0., 16.],
             ..SHEET_OUT
@@ -906,50 +1136,83 @@ fn heading(ui: &Ui, t: &Theme, title: &str, sub: &str, w: u32) -> Result<Parts> 
     }
     Ok(p)
 }
-/// Cover chooser: up to 8 portrait candidates, the picked one ringed and ticked.
+#[test]
+fn chooser_subtitle_names_no_source_and_counts_right() {
+    assert_eq!(subtitle("Game", 1, "banner"), "Game  ·  1 banner");
+    assert_eq!(subtitle("Game", 3, "cover"), "Game  ·  3 covers");
+    assert_eq!(subtitle("Game", 0, "cover"), "Game");
+}
+fn subtitle(name: &str, n: usize, what: &str) -> String {
+    if n == 0 {
+        name.to_owned()
+    } else {
+        format!("{name}  ·  {n} {what}{}", if n == 1 { "" } else { "s" })
+    }
+}
+/// Artwork chooser: up to 8 candidates, the picked one ringed and ticked. Covers are portraits
+/// four across; banners (`wide`) two across. `note` says why there are none.
+#[allow(clippy::too_many_arguments)]
 pub fn covers(
     ui: &Ui,
     t: &Theme,
     name: &str,
     options: &[Bitmap],
     pick: usize,
+    wide: bool,
+    note: (&str, &str),
+    problem: &str,
 ) -> Result<(Node, Vec<usize>)> {
-    const SW: u32 = 480;
-    let n = options.len().min(8);
-    let sub = if n == 0 {
-        name.to_owned()
+    let (sw, cols, (tw, th), what) = if wide {
+        (720, 2, BANNER_TILE, "banner")
     } else {
-        format!("{name}  ·  {n} covers from SteamGridDB")
+        (480, 4, (96, 144), "cover")
     };
-    let mut p = heading(ui, t, "Choose a cover", &sub, SW)?;
+    let n = options.len().min(8);
+    let sub = subtitle(name, n, what);
+    let mut p = heading(ui, t, &format!("Choose a {what}"), &sub, sw)?;
     let mut keys = vec![CANCEL, OK, RESET, CHOOSE_FILE];
     for (i, b) in options.iter().take(8).enumerate() {
         let id = OPTION + i;
-        let mut cell: Parts = vec![(0, 0, image(b, 96, 144, id | DECOR)?)];
+        let mut cell: Parts = vec![(0, 0, image(b, tw, th, id | DECOR)?)];
         if i == pick {
             for (d, r) in [(0u32, 12.), (1, 11.), (2, 10.)] {
                 cell.push((
                     d,
                     d,
-                    outline(96 - 2 * d, 144 - 2 * d, 0, t.accent, r)?
+                    outline(tw - 2 * d, th - 2 * d, 0, t.accent, r)?
                         .keyed(id | DECOR | (d as usize + 1) << 36),
                 ));
             }
             cell.push((
-                66,
-                114,
+                tw - 30,
+                th - 30,
                 round_icon(ui, id | 1 << 41, '\u{e73e}', 22, t.accent, 0xffffffff, 11.)?,
             ));
         }
-        let (c, r) = ((i % 4) as u32, (i / 4) as u32);
+        let (c, r) = ((i % cols) as u32, (i / cols) as u32);
         p.push((
-            24 + c * 112,
-            80 + r * 160,
-            empty(96, 144)?.keyed(id).with_children(cell)?,
+            24 + c * (tw + 16),
+            80 + r * if wide { th + 12 } else { th + 16 },
+            empty(tw, th)?.keyed(id).with_children(cell)?,
         ));
         keys.push(id);
     }
-    let y = 80 + 2 * 160 + 8;
+    // The buttons sit 24 below the last tile row, with or without tiles.
+    let grid = if wide { 4 * th + 3 * 12 } else { 2 * th + 16 };
+    let y = 80 + grid + 24;
+    if n == 0 {
+        for (i, line) in [note.0, note.1].into_iter().enumerate() {
+            if !line.is_empty() {
+                let l = text(ui, line, 13., 400, sw - 48, t.muted)?.keyed(S + 84 + i);
+                let top = 80 + grid / 2 - 20 + 22 * i as u32;
+                p.push((mid(sw, l.size().0), top, l));
+            }
+        }
+    }
+    if !problem.is_empty() {
+        let l = text(ui, problem, 12., 500, sw - 48, t.danger)?.keyed(S + 82);
+        p.push((mid(sw, l.size().0), y - 20, l));
+    }
     p.push((16, y, button(ui, t, RESET, "Reset", 80, 32, Kind::Plain)?));
     p.push((
         104,
@@ -965,22 +1228,35 @@ pub fn covers(
         )?,
     ));
     p.push((
-        SW - 24 - 112 - 8 - 96,
+        sw - 24 - 112 - 8 - 96,
         y,
         button(ui, t, CANCEL, "Cancel", 96, 32, Kind::Secondary)?,
     ));
     p.push((
-        SW - 24 - 112,
+        sw - 24 - 112,
         y,
-        button(ui, t, OK, "Use cover", 112, 32, Kind::Primary)?,
+        button(ui, t, OK, &format!("Use {what}"), 112, 32, Kind::Primary)?,
     ));
-    Ok((sheet(t, SW, y + 56, p)?, keys))
+    Ok((sheet(t, sw, y + 56, p)?, keys))
+}
+/// The Add sheet's two cover lines: none yet, or the picture chosen from this PC.
+pub fn cover_note(chosen: Option<&str>) -> (&'static str, &str) {
+    match chosen {
+        None => ("No cover yet", "One is looked up when the game is added."),
+        Some(p) => (
+            "Cover picture chosen",
+            p.rsplit(['\\', '/']).next().unwrap_or(p),
+        ),
+    }
 }
 pub struct AddView<'a> {
     pub fields: [&'a str; 3],
     pub focus: Option<usize>,
     pub cover: Option<&'a Bitmap>,
-    pub found: usize,
+    /// The picture file chosen for the cover.
+    pub chosen: Option<&'a str>,
+    /// Editing an added game, not adding one.
+    pub editing: bool,
     pub error: &'a str,
 }
 pub fn add_game(ui: &Ui, t: &Theme, v: &AddView) -> Result<(Node, Vec<usize>)> {
@@ -988,7 +1264,7 @@ pub fn add_game(ui: &Ui, t: &Theme, v: &AddView) -> Result<(Node, Vec<usize>)> {
     let mut p = heading(
         ui,
         t,
-        "Add a game",
+        if v.editing { "Edit game" } else { "Add a game" },
         "Anything you can start: a program, a shortcut or a link.",
         SW,
     )?;
@@ -1031,18 +1307,18 @@ pub fn add_game(ui: &Ui, t: &Theme, v: &AddView) -> Result<(Node, Vec<usize>)> {
         310,
         text(ui, "Cover", 12., 500, 300, t.muted)?.keyed(S + 95),
     ));
-    p.push((24, 332, art(ui, t, v.cover, "", 48, 72, S + 96, false)?));
-    let (a, b) = match v.found {
-        0 => (
-            "No cover yet".to_owned(),
-            "One is looked up when the game is added.",
-        ),
-        n => (
-            format!("{n} covers found on SteamGridDB"),
-            "Pick one now, or later from the game's menu.",
-        ),
+    p.push((
+        24,
+        332,
+        art(ui, t, v.cover, "", 48, 72, S + 96, false, false)?,
+    ));
+    let (a, b) = match cover_note(v.chosen) {
+        (_, _) if v.editing && v.chosen.is_none() => {
+            ("No picture chosen", "Its artwork stays as it is.")
+        }
+        note => note,
     };
-    p.push((88, 344, text(ui, &a, 13., 600, 260, t.ink)?.keyed(S + 97)));
+    p.push((88, 344, text(ui, a, 13., 600, 260, t.ink)?.keyed(S + 97)));
     p.push((88, 364, text(ui, b, 12., 400, 260, t.muted)?.keyed(S + 98)));
     p.push((
         SW - 24 - 96,
@@ -1064,7 +1340,15 @@ pub fn add_game(ui: &Ui, t: &Theme, v: &AddView) -> Result<(Node, Vec<usize>)> {
     p.push((
         SW - 24 - 120,
         432,
-        button(ui, t, OK, "Add game", 120, 32, Kind::Primary)?,
+        button(
+            ui,
+            t,
+            OK,
+            if v.editing { "Save" } else { "Add game" },
+            120,
+            32,
+            Kind::Primary,
+        )?,
     ));
     let keys = vec![
         FIELD,
@@ -1357,12 +1641,85 @@ pub struct GameView<'a> {
     pub plans: &'a [(u8, &'a str)],
     pub plan: Option<u8>,
     pub now: u64,
+    /// The flying cover lies here: the sheet leaves its place empty.
+    pub flown: bool,
+    /// The "From this game" row: none, still looking, or what was found.
+    pub moments: Option<Option<&'a [Moment]>>,
+}
+/// Whose captures the row can know.
+fn moments_note(steam: bool) -> &'static str {
+    if steam {
+        "Steam screenshots, and captures from times you played from Games"
+    } else {
+        "Only times you played from Games"
+    }
+}
+/// "From this game": a picture opens on a click and is dragged out as a copy.
+fn moments_row(
+    ui: &Ui,
+    t: &Theme,
+    w: u32,
+    v: &GameView,
+    found: Option<&[Moment]>,
+    keys: &mut Vec<usize>,
+) -> Result<Node> {
+    let [mw, mh] = MOMENT_SIZE;
+    let title = text(ui, "From this game", 12., 600, 120, t.muted)?.keyed(S + 170);
+    let room = w - title.size().0 - 8;
+    let note = moments_note(v.title.key.starts_with("steam:"));
+    let note = text(ui, note, 10., 400, room, t.muted)?.keyed(S + 171);
+    let mut parts: Parts = vec![(0, 0, title), (w - note.size().0, 2, note)];
+    let empty_text = match found {
+        None => Some("Looking\u{2026}"),
+        Some([]) => Some("Nothing from your play times yet"),
+        Some(_) => None,
+    };
+    if let Some(s) = empty_text {
+        let s = text(ui, s, 12., 400, w, t.muted)?.keyed(S + 172 + usize::from(found.is_some()));
+        parts.push((0, MOMENT_TOP + mid(mh, s.size().1), s));
+    }
+    for (i, m) in found
+        .unwrap_or_default()
+        .iter()
+        .take(crate::moments::MOST)
+        .enumerate()
+    {
+        let id = MOMENT + i;
+        let mut inside: Parts = vec![(
+            0,
+            0,
+            art(ui, t, Some(&m.thumb), "", mw, mh, id, false, false)?,
+        )];
+        if m.clip {
+            let mark = round_icon(ui, S + 190 + i, '\u{e768}', 20, 0x8c000000, 0xffffffff, 9.)?;
+            inside.push((mid(mw, 20), mid(mh, 20), mark));
+        }
+        // Never the file's name.
+        let kind = if m.clip { "Clip" } else { "Screenshot" };
+        let name = match ago(m.at, v.now) {
+            Some(when) => format!("{kind}, {}", when.to_lowercase()),
+            None => kind.into(),
+        };
+        parts.push((
+            i as u32 * (mw + 7),
+            MOMENT_TOP,
+            empty(mw, mh)?
+                .keyed(id)
+                .accessible(&name, glass_ui::Role::Button)
+                .with_children(inside)?,
+        ));
+        keys.push(id);
+    }
+    Ok(empty(w, MOMENT_TOP + mh)?
+        .keyed(S + 174)
+        .with_children(parts)?)
 }
 // Wrap at a directory boundary when possible. Measure the actual glyphs
 // (including non-Latin paths), not UTF-8 bytes or a fixed character count.
-fn launch_path<'a>(ui: &Ui, mut path: &'a str) -> Result<Vec<&'a str>> {
+// At most `most` lines; the last one takes the rest.
+fn launch_path<'a>(ui: &Ui, mut path: &'a str, most: usize) -> Result<Vec<&'a str>> {
     let mut lines = Vec::new();
-    while !path.is_empty() && lines.len() < 7 {
+    while !path.is_empty() && lines.len() + 1 < most {
         let mut end = path.floor_char_boundary(path.len().min(384));
         if text(ui, &path[..end], 12., 400, 8192, 0xffffffff)?.size().0 > 398 {
             let mut lo = 0;
@@ -1399,7 +1756,11 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
     let mut p: Parts = vec![(
         24,
         24,
-        art(ui, t, v.cover, &g.name, 72, 108, S + 120, false)?,
+        if v.flown {
+            empty(72, 108)?.keyed(SHEET_COVER)
+        } else {
+            art(ui, t, v.cover, &g.name, 72, 108, SHEET_COVER, false, false)?
+        },
     )];
     p.push((
         112,
@@ -1457,7 +1818,7 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
             Kind::Secondary,
         )?,
     ));
-    let mut keys = vec![PLAY_NOW, PIN, OK, FAV, HIDE, CHOOSE_COVER];
+    let mut keys = vec![PLAY_NOW, PIN, OK, FAV, HIDE, CHOOSE_COVER, CHOOSE_BANNER];
     let options = if v.takes_options {
         keys.push(ARGS);
         right(
@@ -1495,18 +1856,30 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
             options,
         ],
         vec![
-            row_label(ui, t, "Cover", S + 129, RH, 200)?,
+            row_label(ui, t, "Artwork", S + 129, RH, 200)?,
             right(
                 GW,
-                button(ui, t, CHOOSE_COVER, "Choose…", 88, 28, Kind::Secondary)?,
+                empty(184, 28)?.keyed(S + 86).with_children(vec![
+                    (
+                        0,
+                        0,
+                        button(ui, t, CHOOSE_COVER, "Cover…", 88, 28, Kind::Secondary)?,
+                    ),
+                    (
+                        96,
+                        0,
+                        button(ui, t, CHOOSE_BANNER, "Banner…", 88, 28, Kind::Secondary)?,
+                    ),
+                ])?,
                 RH,
             ),
         ],
     ];
     let (source, file, path) = g.launch_info();
-    let lines = launch_path(ui, path)?;
+    // Two lines beside the row: a taller sheet has no room for the cover's flight.
+    let lines = launch_path(ui, path, if v.moments.is_some() { 2 } else { 8 })?;
     let height = 48 + lines.len() as u32 * 18;
-    let extra = height + 12;
+    let extra = height + 12 + if v.moments.is_some() { 76 } else { 0 };
     let mut info = vec![
         (16, 12, text(ui, file, 13., 600, 252, t.ink)?.keyed(S + 151)),
         right(
@@ -1529,6 +1902,14 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
             .keyed(S + 150)
             .with_children(info)?,
     ));
+    if let Some(found) = v.moments {
+        p.push((
+            24,
+            // 10 above and below the row.
+            162 + height,
+            moments_row(ui, t, GW, v, found, &mut keys)?,
+        ));
+    }
     p.push((24, 152 + extra, group(t, GW, rows, S + 130, RH)?));
     p.push((
         40,
@@ -1561,6 +1942,20 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
             button(ui, t, REMOVE, "Remove game", 120, 32, Kind::Danger)?,
         ));
         keys.push(REMOVE);
+        p.push((
+            144,
+            424 + extra,
+            button(ui, t, EDIT, "Edit\u{2026}", 72, 32, Kind::Secondary)?,
+        ));
+        keys.push(EDIT);
+        if g.program_folder().is_some() {
+            p.push((
+                224,
+                424 + extra,
+                button(ui, t, OPEN_FOLDER, "Open folder", 104, 32, Kind::Secondary)?,
+            ));
+            keys.push(OPEN_FOLDER);
+        }
     }
     p.push((
         SW - 24 - 88,
@@ -1580,7 +1975,7 @@ fn launch_details_at_double_scale() -> Result<()> {
         ..Default::default()
     };
     for path in [&g.location, &"游戏".repeat(120)] {
-        let lines = launch_path(&ui, path)?;
+        let lines = launch_path(&ui, path, 8)?;
         assert_eq!(lines.concat(), *path);
         assert!(lines.len() > 1);
     }
@@ -1604,6 +1999,8 @@ fn launch_details_at_double_scale() -> Result<()> {
                 ],
                 plan: None,
                 now: 0,
+                flown: false,
+                moments: None,
             },
         )?;
         assert!(keys.contains(&PLAY_NOW) && keys.contains(&OK) && keys.contains(&REMOVE));
@@ -1634,7 +2031,7 @@ fn owner_launch_info() -> Result<()> {
             direct += 1;
             assert!(path == crate::model::launch_target(g, "").0);
         }
-        let lines = launch_path(&ui, path)?;
+        let lines = launch_path(&ui, path, 8)?;
         assert!(lines.concat() == path);
         for line in lines {
             assert!(text(&ui, line, 12., 400, 8192, 0xffffffff)?.size().0 <= 400);
@@ -1652,6 +2049,8 @@ fn owner_launch_info() -> Result<()> {
                 plans: &[],
                 plan: None,
                 now: 0,
+                flown: false,
+                moments: None,
             },
         )?;
         assert!(sheet.size().1 <= H);
@@ -1722,4 +2121,287 @@ pub fn learn_prompt(ui: &Ui, t: &Theme, name: &str, minutes: u32) -> Result<(Nod
         glass(t, PW, 136, ROOT, 20., t.tint())?.with_children(parts)?,
         vec![LEARN_ADD, LEARN_LATER, LEARN_NEVER],
     ))
+}
+
+#[test]
+fn mono_favourite_star_is_white() -> Result<()> {
+    use glass_sys::tint;
+    fn inks(n: &Node, out: &mut Vec<u32>) {
+        if let Paint::Text { argb, .. } = n.paint() {
+            out.push(*argb);
+        }
+        n.children().iter().for_each(|c| inks(c, out));
+    }
+    let ui = Ui::new_proof()?;
+    let title = Title {
+        key: "manual:example".into(),
+        name: "Example game".into(),
+        fav: true,
+        ..Default::default()
+    };
+    let g = Grid {
+        compact: false,
+        pinned: "",
+        titles: &[&title],
+        counts: [1, 1, 0],
+        sort: Sort::default(),
+        filter: Filter::default(),
+        now: 0,
+        cover: &|_| None,
+        loading: &|_| false,
+        looking: false,
+        play: &|_| false,
+        rows: 0..1,
+        recent: &[],
+        banner: None,
+        problem: "",
+        query: "",
+        flying: None,
+    };
+    let gold = || -> Result<bool> {
+        let mut all = vec![];
+        inks(
+            &card_node(&ui, &Theme::new(0xff101010, 0, false), &g, 0, &title)?,
+            &mut all,
+        );
+        Ok(all.contains(&0xffffd60a))
+    };
+    assert!(gold()?);
+    tint::force_switches(Some(tint::MONO));
+    let left = gold()?;
+    tint::force_switches(None);
+    assert!(!left);
+    Ok(())
+}
+
+#[test]
+fn chooser_and_game_sheet_fit_at_double_scale() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let _com = glass_sys::status::Worker::new();
+    let t = Theme::new(0xff101010, 0, false);
+    let note = (
+        "Couldn't load artwork from SteamGridDB.",
+        "Check your connection or key, or choose a file.",
+    );
+    let tiles: Vec<Bitmap> = (0..8).map(|i| crate::art::cover(i, 328, 66, 12.)).collect();
+    for (wide, options) in [(true, &tiles[..]), (true, &[]), (false, &[])] {
+        let note = if options.is_empty() { note } else { ("", "") };
+        let (sheet, keys) = covers(&ui, &t, "Example game", options, 1, wide, note, "")?;
+        let (w, h) = sheet.size();
+        assert_eq!(w, if wide { 720 } else { 480 });
+        assert!(w <= W && h <= H);
+        assert_eq!(crate::pictures::check(&sheet, ""), None);
+        proof(&ui, &sheet, &format!("chooser-{wide}-{}", options.len()))?;
+        let mut texts = 0;
+        let mut sizes = vec![];
+        walk(&sheet, &mut |n| {
+            if matches!(n.paint(), Paint::Text { .. }) {
+                texts += 1;
+            }
+            if matches!(n.paint(), Paint::Image { .. }) {
+                sizes.push(n.size());
+            }
+        });
+        // Title, subtitle and four buttons; then the tick, or the two note lines.
+        assert_eq!(texts, if options.is_empty() { 8 } else { 7 });
+        assert_eq!(sizes, vec![(328, 66); options.len()]);
+        assert_eq!(
+            keys.iter()
+                .filter(|k| (OPTION..OPTION + 8).contains(k))
+                .count(),
+            options.len()
+        );
+    }
+    let g = Title {
+        key: "manual:example".into(),
+        name: "Example game".into(),
+        location: r"C:\Games\Example.exe".into(),
+        ..Default::default()
+    };
+    let (sheet, keys) = game(
+        &ui,
+        &t,
+        &GameView {
+            title: &g,
+            cover: None,
+            pinned: false,
+            args: "",
+            focus: false,
+            takes_options: true,
+            plans: &[],
+            plan: None,
+            now: 0,
+            flown: false,
+            moments: None,
+        },
+    )?;
+    assert!(keys.contains(&CHOOSE_COVER) && keys.contains(&CHOOSE_BANNER));
+    assert_eq!(crate::pictures::check(&sheet, ""), None);
+    proof(&ui, &sheet, "game-artwork-row")?;
+    Ok(())
+}
+#[test]
+fn a_games_page_shows_its_captures_and_still_fits() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let shot = |i: usize| Moment {
+        path: format!(r"C:\Private\secret-{i}.png").into(),
+        at: 1_000_000 - 90_000 * i as u64,
+        clip: i == 1,
+        thumb: crate::art::cover(i, MOMENT_SIZE[0] * 2, MOMENT_SIZE[1] * 2, 16.),
+    };
+    let list: Vec<Moment> = (0..6).map(shot).collect();
+    for (key, path) in [
+        ("steam:7", String::new()),
+        (
+            "manual:a",
+            format!(r"C:\Games\{}\a.exe", "long name ".repeat(60)),
+        ),
+    ] {
+        let g = Title {
+            key: key.into(),
+            name: "Example game".into(),
+            location: path,
+            ..Default::default()
+        };
+        let note = moments_note(key == "steam:7");
+        let whole = text(&ui, note, 10., 400, 8192, 0xffffffff)?.size().0;
+        let title = text(&ui, "From this game", 12., 600, 120, 0xffffffff)?
+            .size()
+            .0;
+        assert!(whole + title + 8 <= 432, "the note is cut: {whole}");
+        for (name, moments) in [
+            ("looking", None),
+            ("none", Some(&list[..0])),
+            ("full", Some(&list[..])),
+        ] {
+            for tone in [0xfffafafa, 0xff101010] {
+                let view = GameView {
+                    title: &g,
+                    cover: None,
+                    pinned: false,
+                    args: "",
+                    focus: false,
+                    takes_options: true,
+                    plans: &[],
+                    plan: None,
+                    now: 1_000_000,
+                    flown: false,
+                    moments: Some(moments),
+                };
+                let (sheet, keys) = game(&ui, &Theme::new(tone, 0, false), &view)?;
+                // Or the cover has no room to fly in (`plan_flight`).
+                assert!(sheet.size().1 <= 652, "{}", sheet.size().1);
+                // The long path's last line is cut on purpose; its file name is above it.
+                if key == "steam:7" {
+                    assert_eq!(crate::pictures::check(&sheet, ""), None);
+                }
+                let shown = (MOMENT..MOMENT + 6)
+                    .filter(|k| keys.contains(k) && sheet.rect_of(*k).is_some());
+                assert_eq!(shown.count(), moments.map_or(0, <[_]>::len));
+                proof(
+                    &ui,
+                    &sheet,
+                    &format!("game-moments-{name}-{}-{tone:x}", &key[..5]),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Draws offscreen at 200 %; with `GAME_SOURCE_PROOF` set, also saves the flat picture there.
+#[cfg(test)]
+fn proof(ui: &Ui, sheet: &Node, name: &str) -> Result<()> {
+    let px = ui.offscreen(sheet, 200)?;
+    if let Some(dir) = std::env::var_os("GAME_SOURCE_PROOF") {
+        let (w, h) = sheet.size();
+        let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+        glass_ui::diagnostics::png(&path, w * 2, h * 2, px)?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+fn walk(n: &Node, f: &mut dyn FnMut(&Node)) {
+    f(n);
+    n.children().iter().for_each(|c| walk(c, f));
+}
+#[test]
+fn cards_and_dialogs_thin_with_the_glass() {
+    use glass_sys::tint;
+    for (tone, designed) in [
+        (0xfffafafa, [0xb0ffffff, 0xd9ffffff, 0xf5f6f7fa]),
+        (0xff101010, [0x14ffffff, 0x1fffffff, 0xf7222630]),
+    ] {
+        let at = |g| {
+            tint::force_liquid(Some(g));
+            let t = Theme::new(tone, 0, false);
+            tint::force_liquid(None);
+            [t.group, t.field, t.sheet]
+        };
+        assert_eq!(at(0), designed, "as designed when frosted");
+        for g in [50, 100] {
+            let thin = designed.map(|c| glass_ui::inner(c, g));
+            let [group, field, sheet] = at(g);
+            assert_eq!([group, field], [thin[0], thin[1]], "{g}");
+            // A dialog over text keeps a body.
+            assert_eq!(sheet >> 24, (thin[2] >> 24).max(160), "{g}");
+        }
+        assert!(at(100)[1] >> 24 < designed[1] >> 24);
+    }
+}
+/// The native box is one opaque colour: the field round it is the same while it is up.
+#[test]
+fn a_field_being_edited_is_the_box_s_own_colour() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    glass_sys::tint::force_liquid(Some(100));
+    let t = Theme::new(0xffffffff, 0, false);
+    let fill = |focus| match field(&ui, &t, FIELD, "", "Name", 200, 36, focus)?.paint() {
+        Paint::Rect { argb, .. } => Ok::<u32, Box<dyn std::error::Error>>(*argb),
+        _ => Ok(0),
+    };
+    let (still, edited) = (fill(false)?, fill(true)?);
+    glass_sys::tint::force_liquid(None);
+    assert_eq!((still, edited), (t.field, t.edit_box()));
+    assert_eq!(edited >> 24, 0xff);
+    Ok(())
+}
+#[test]
+fn a_dialog_lays_its_body_on_the_glass() -> Result<()> {
+    let t = Theme::new(0xff101010, 0, false);
+    let n = sheet(&t, 300, 200, vec![])?;
+    let Paint::Rect { argb, .. } = n.children()[0].paint() else {
+        panic!("body")
+    };
+    assert_eq!((*argb, n.children()[0].size()), (t.sheet, (300, 200)));
+    Ok(())
+}
+/// Words on the plate and its cards, over a black and a white window, at every glass value.
+#[test]
+fn words_read_on_clear_glass() {
+    use glass_sys::tint;
+    use glass_ui::over;
+    let light = |c| glass_core::luminance(c) + 0.05;
+    for tone in [0xfffafafa, 0xff101010] {
+        for g in [0, 40, 50, 100] {
+            let strength = u32::from(glass_ui::plate_alpha(g, false));
+            tint::force_liquid(Some(g));
+            let t = Theme::new(tone, 0, false);
+            let fill = glass_core::glass_fill(t.wash, t.tone, t.frosted) & 0xffffff;
+            // The halo glass-ui bakes round words on glass, opposite to the ink.
+            let halo = if t.light { 0xffffff } else { 0 } | u32::from(glass_ui::halo_shade()) << 24;
+            for window in [0xff000000, 0xffffffff] {
+                let plate = over(fill | strength << 24, window);
+                for surface in [plate, over(t.group, plate), over(t.field, plate)] {
+                    let back = light(over(halo, surface));
+                    for ink in [t.ink, t.muted] {
+                        let ink = light(ink);
+                        assert!(
+                            ink.max(back) / ink.min(back) >= 4.5,
+                            "{tone:x} {g} {window:x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    tint::force_liquid(None);
 }

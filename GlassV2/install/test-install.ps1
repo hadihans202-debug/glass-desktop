@@ -26,6 +26,34 @@ function Check([bool]$Ok, [string]$What) {
     $acl = "D:(A;ID;FA;;;SY)(A;;FR;;;$($sid.Value))"
     $next = Get-GlassTaskDacl $def $exe $acl $sid
     Check ($next -ne $acl -and (Get-GlassTaskDacl $def $exe $next $sid) -eq $next) 'limited sign-in grant is idempotent'
+    function Mine([string]$Sddl) { @([Security.AccessControl.RawSecurityDescriptor]::new($Sddl).DiscretionaryAcl | Where-Object { $_.AceFlags -eq 'None' -and $_.SecurityIdentifier -eq $sid }) }
+    $system = '(A;ID;FA;;;SY)'
+    $read = (Mine $acl)[0].AccessMask
+    $mask = (Mine $next)[0].AccessMask
+    $added = Get-GlassTaskDacl $def $exe "D:$system" $sid
+    Check ($next.StartsWith("D:$system") -and $mask -eq ($read -bor 0x12019f) -and ($mask -band 0xD0000) -eq 0 -and $added.Contains($system) -and @(Mine $added).Count -eq 1 -and (Mine $added)[0].AccessMask -eq 0x12019f -and (Get-GlassTaskDacl $def $exe $added $sid) -eq $added) 'sign-in grant adds only toggle rights and keeps other entries'
+    function Refused($d, [string]$Sddl) { try { Get-GlassTaskDacl $d $exe $Sddl $sid | Out-Null; $false } catch { $true } }
+    $bad = @(
+        { $actions.First.Path = 'C:\other.exe' }, { $actions.First.Arguments = '--helper' }, { $actions.Count = 2 },
+        { $def.Principal.LogonType = 5 }, { $def.Principal.UserId = 'S-1-5-18' }
+    )
+    $all = Refused $def ''
+    foreach ($break in $bad) {
+        . $break
+        $all = (Refused $def $acl) -and $all
+        $actions.First.Path = $exe; $actions.First.Arguments = '--shell'; $actions.Count = 1; $def.Principal.LogonType = 3; $def.Principal.UserId = $sid.Value
+    }
+    Check ($all -and -not (Refused $def $acl)) 'sign-in grant refuses anything but the limited V2 shell task'
+    # A task the grant cannot handle must not fail the install or roll back an update.
+    & {
+        $Ctx.Fake = $false
+        function Get-Task { $true }
+        function Invoke-Change { throw 'Unexpected Glass task principal or actions' }
+        $warned = @()
+        $threw = $false
+        try { Grant-GlassTaskToggle -WarningVariable warned -WarningAction SilentlyContinue } catch { $threw = $true }
+        Check (-not $threw -and $warned.Count -eq 1) 'a refused sign-in grant only warns'
+    }
     $def.Principal.RunLevel = 1
     $blocked = $false
     try { Get-GlassTaskDacl $def $exe $acl $sid | Out-Null } catch { $blocked = $true }

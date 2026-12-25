@@ -141,8 +141,6 @@ pub trait Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     Manual,
-    Game,
-    Restore,
     /// The plan last picked for this power source, after a plug or unplug.
     Power,
 }
@@ -364,9 +362,6 @@ pub enum Event {
     Resume,
     /// G-Helper rewrote its config.
     ConfigChanged,
-    /// Glass's Games "Gaming" button.
-    GameStart,
-    GameStop,
     /// Windows session ending or the app quitting.
     Exit,
 }
@@ -399,8 +394,6 @@ pub struct SessionStats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Selected,
-    Game,
-    Restored,
     External,
     Power,
 }
@@ -410,6 +403,8 @@ pub struct Change {
     pub mode: i32,
     pub reason: Reason,
     pub at_ms: u64,
+    /// The power source then: it decides the slot's name.
+    pub ac: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,6 +419,8 @@ pub struct State {
     path: Option<PathBuf>,
     values: BTreeMap<String, String>,
     read_only: bool,
+    /// The file could not be read, or was damaged, at open (preview's read_only is not this).
+    broken: bool,
 }
 
 const TICKS_AT_UNIX: i64 = 621_355_968_000_000_000;
@@ -435,6 +432,7 @@ impl State {
             path: None,
             values: BTreeMap::new(),
             read_only: false,
+            broken: false,
         }
     }
     /// `dir\state.txt`; read_only never writes (preview).
@@ -451,26 +449,60 @@ impl State {
         } else {
             &path
         };
-        let (text, read_only) = match std::fs::read_to_string(from) {
-            Ok(t) => (t, read_only),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), read_only),
+        let (bytes, mut read_only, mut broken) = match std::fs::read(from) {
+            Ok(b) => (b, read_only, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), read_only, false),
             // shortcut: unreadable now = read-only for this run (never saved over); V1 merged later.
-            Err(_) => (String::new(), true),
+            Err(_) => (Vec::new(), true, true),
         };
+        // Zero bytes are what a power cut leaves, other bytes what another text format does: keep
+        // the lines that read, set the file aside once and keep saving.
+        let mut damaged = false;
+        let lines: Vec<&str> = bytes
+            .split(|&b| b == b'\n')
+            .filter_map(|l| match std::str::from_utf8(l) {
+                Ok(l) if !l.contains('\0') => Some(l.strip_suffix('\r').unwrap_or(l)),
+                _ => {
+                    damaged = true;
+                    None
+                }
+            })
+            .collect();
+        let mut set_aside = false;
+        if damaged {
+            broken = true;
+            if !read_only {
+                set_aside = std::fs::rename(from, path.with_extension("txt.bad")).is_ok();
+                read_only = !set_aside;
+            }
+        }
         if !read_only {
             let _ = std::fs::create_dir_all(dir);
         }
-        let values = text
-            .lines()
+        let values = lines
+            .into_iter()
             .filter_map(|l| l.split_once('='))
             .filter(|(k, _)| !k.is_empty())
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        Self {
+        let state = Self {
             path: Some(path),
             values,
             read_only,
+            broken,
+        };
+        if set_aside {
+            state.save(); // the lines that could be read
         }
+        state
+    }
+    /// The line to tell the owner when the file could not be read at start.
+    pub fn problem(&self) -> Option<&'static str> {
+        self.broken.then_some(if self.read_only {
+            "Settings unreadable · changes not saved"
+        } else {
+            "Settings were damaged · check them"
+        })
     }
     pub fn values(&self) -> &BTreeMap<String, String> {
         &self.values
@@ -560,22 +592,6 @@ pub fn charge_eta(full_mwh: f64, now_mwh: f64, limit: i32, rate_mw: f64) -> Opti
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GameRecord {
-    before_mode: i32,
-    before_gpu: i32,
-    set_mode: i32,
-    /// The request this record last queued (the game switch, then the way back).
-    id: u64,
-    /// GameStop came: the way back is retried every tick until G-Helper confirms it.
-    ended: bool,
-    /// Left by the last run (no GameStop will come): ticks in a row with no game seen.
-    misses: Option<u8>,
-}
-
-/// Ticks in a row with no game before a record left by the last run is restored.
-const CRASH_MISSES: u8 = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     ChargeSoon,
     ChargeLate,
@@ -591,7 +607,6 @@ pub struct Picker<B: Backend> {
     ac: Option<bool>,
     known: Option<i32>,
     history: VecDeque<Change>,
-    game: Option<GameRecord>,
     jobs: Vec<(u64, Job)>,
     /// The last request [`Picker::work`] took; a newer one is still queued.
     taken: u64,
@@ -602,7 +617,7 @@ pub struct Picker<B: Backend> {
 }
 
 impl<B: Backend> Picker<B> {
-    /// Reads G-Helper and the battery, picks up a game restore left by a crash.
+    /// Reads G-Helper and the battery.
     pub fn new(backend: B, state: State, queue: Arc<Requests>, now: u64) -> Self {
         let mut p = Self {
             backend,
@@ -612,7 +627,6 @@ impl<B: Backend> Picker<B> {
             ac: None,
             known: None,
             history: VecDeque::new(),
-            game: None,
             jobs: Vec::new(),
             taken: 0,
             reasserted: now,
@@ -632,20 +646,6 @@ impl<B: Backend> Picker<B> {
         if p.charge_target().is_some() {
             p.schedule(Job::ChargeSoon, now + 30 * SEC);
             p.schedule(Job::ChargeLate, now + 90 * SEC);
-        }
-        let record: Option<Vec<i32>> = p
-            .state
-            .get("game_restore")
-            .map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect());
-        if let Some([before_mode, before_gpu, set_mode]) = record.as_deref() {
-            p.game = Some(GameRecord {
-                before_mode: *before_mode,
-                before_gpu: *before_gpu,
-                set_mode: *set_mode,
-                id: p.queue.latest(),
-                ended: false,
-                misses: Some(0),
-            });
         }
         p
     }
@@ -669,9 +669,6 @@ impl<B: Backend> Picker<B> {
     /// Up to five confirmed changes this session, newest first.
     pub fn history(&self) -> &VecDeque<Change> {
         &self.history
-    }
-    pub fn game_active(&self) -> bool {
-        self.game.is_some()
     }
     /// When [`Picker::tick`] next has a job due.
     pub fn next_job(&self) -> Option<u64> {
@@ -711,6 +708,7 @@ impl<B: Backend> Picker<B> {
                 mode: m,
                 reason,
                 at_ms: now,
+                ac: self.backend.battery().ac.unwrap_or(true),
             });
             self.history.truncate(5);
         }
@@ -726,13 +724,6 @@ impl<B: Backend> Picker<B> {
         let (id, r) = self.queue.take(wait)?;
         self.taken = id;
         Some(self.run(id, r, now))
-    }
-
-    /// A manual choice that reached G-Helper is never undone by automation.
-    fn took(&mut self, origin: Origin) {
-        if origin == Origin::Manual {
-            self.drop_game();
-        }
     }
 
     fn run(&mut self, id: u64, r: Request, now: u64) -> Done {
@@ -771,17 +762,13 @@ impl<B: Backend> Picker<B> {
             return done(Outcome::Blocked, before.mode);
         }
         if mode.is_none() && gpu.is_none() {
-            if r.origin != Origin::Game {
-                self.drop_game(); // already where the user or the way back wanted it
-            }
             return done(Outcome::Already, before.mode);
         }
-        if let Some(m) = mode {
-            if let Err(f) = self.backend.send_mode(m) {
-                self.state.log("send_mode", f as i64);
-                return done(Outcome::Failed(f), before.mode);
-            }
-            self.took(r.origin);
+        if let Some(m) = mode
+            && let Err(f) = self.backend.send_mode(m)
+        {
+            self.state.log("send_mode", f as i64);
+            return done(Outcome::Failed(f), before.mode);
         }
         if let Some(g) = gpu {
             if mode.is_some() {
@@ -794,7 +781,6 @@ impl<B: Backend> Picker<B> {
                 self.state.log("send_gpu", f as i64);
                 return done(Outcome::Failed(f), before.mode);
             }
-            self.took(r.origin);
             if mux {
                 return done(Outcome::RestartNeeded, before.mode);
             }
@@ -821,13 +807,8 @@ impl<B: Backend> Picker<B> {
             if ok {
                 let reason = match r.origin {
                     Origin::Manual => Reason::Selected,
-                    Origin::Game => Reason::Game,
-                    Origin::Restore => Reason::Restored,
                     Origin::Power => Reason::Power,
                 };
-                if r.origin == Origin::Restore {
-                    self.drop_game();
-                }
                 self.see(actual, reason, now);
                 return done(Outcome::Confirmed, actual);
             }
@@ -870,7 +851,7 @@ impl<B: Backend> Picker<B> {
         let Some(plan) = self.state.get(pick_key(ac)).and_then(plan_named) else {
             return;
         };
-        if self.game.is_some() || self.calib_step() > 0 || self.backend.game_running() {
+        if self.calib_step() > 0 || self.backend.game_running() {
             return;
         }
         self.refresh(now);
@@ -943,13 +924,7 @@ impl<B: Backend> Picker<B> {
                 }
             }
             Event::ConfigChanged => self.refresh(now),
-            Event::GameStart => self.game_start(),
-            Event::GameStop => self.game_stop(),
             Event::Exit => {
-                // A game still running keeps its record: the next start restores once it ends.
-                if !self.backend.game_running() {
-                    self.game_stop();
-                }
                 while self.work(Duration::ZERO, now).is_some() {}
                 let _ = self.reapply();
             }
@@ -957,8 +932,7 @@ impl<B: Backend> Picker<B> {
         Vec::new()
     }
 
-    /// Every 30 s: due jobs, the way back from a game, the 5-minute charge re-apply, trip and
-    /// calibration.
+    /// Every 30 s: due jobs, the 5-minute charge re-apply, trip and calibration.
     pub fn tick(&mut self, now: u64) -> Vec<Notice> {
         let due: Vec<Job> = self
             .jobs
@@ -972,23 +946,6 @@ impl<B: Backend> Picker<B> {
         }
         if due.contains(&Job::AutoPlan) {
             self.auto_plan(now);
-        }
-        if let Some(mut g) = self.game {
-            if g.ended {
-                self.restore();
-            } else if let Some(n) = g.misses {
-                // Only a record left by the last run guesses the end (this run's games wait for
-                // GameStop), and only after several ticks in a row with none: alt-tab is one.
-                g.misses = Some(if self.backend.game_running() {
-                    0
-                } else {
-                    n + 1
-                });
-                self.game = Some(g);
-                if g.misses >= Some(CRASH_MISSES) {
-                    self.game_stop();
-                }
-            }
         }
         // G-Helper puts its own limit back now and then
         if now.saturating_sub(self.reasserted) >= 5 * MIN {
@@ -1005,94 +962,6 @@ impl<B: Backend> Picker<B> {
             let _ = self.end_trip();
         }
         self.calib_advance(now).into_iter().collect()
-    }
-
-    fn game_start(&mut self) {
-        let gaming = Request {
-            origin: Origin::Game,
-            ..Request::manual(Some(BALANCED), Some(STANDARD))
-        };
-        if let Some(g) = self.game {
-            if !g.ended && g.misses.is_none() {
-                return; // the same game reported twice
-            }
-            // The last game's way back hasn't landed: its record holds the true pre-game state.
-            self.state.set(
-                "game_restore",
-                format!("{},{},{BALANCED}", g.before_mode, g.before_gpu),
-            );
-            let id = self.queue.push(gaming);
-            self.game = Some(GameRecord {
-                set_mode: BALANCED,
-                id,
-                ended: false,
-                misses: None,
-                ..g
-            });
-            return;
-        }
-        let Ok(r) = self.backend.read() else {
-            self.queue.push(gaming); // nothing known to restore to
-            return;
-        };
-        let Some(before_mode) = r.mode else {
-            self.queue.push(gaming);
-            return;
-        };
-        self.state.set(
-            "game_restore",
-            format!("{before_mode},{},{BALANCED}", r.gpu),
-        );
-        let id = self.queue.push(gaming);
-        self.game = Some(GameRecord {
-            before_mode,
-            before_gpu: r.gpu,
-            set_mode: BALANCED,
-            id,
-            ended: false,
-            misses: None,
-        });
-    }
-
-    fn drop_game(&mut self) {
-        self.state.remove("game_restore");
-        self.game = None;
-    }
-
-    fn game_stop(&mut self) {
-        let Some(g) = self.game.as_mut() else { return };
-        g.ended = true;
-        self.restore();
-    }
-
-    /// Queues the way back to the pre-game mode. The record stays (and this is retried every tick)
-    /// until G-Helper confirms it, so a crash or a failed send can't lose it.
-    fn restore(&mut self) {
-        let Some(g) = self.game else { return };
-        let latest = self.queue.latest();
-        let queued = latest != self.taken;
-        if queued && latest != g.id {
-            return; // the user's pick is queued: it decides
-        }
-        let Ok(r) = self.backend.read() else {
-            return; // G-Helper unreadable: next tick
-        };
-        // Changed by G-Helper or a power change during the game: theirs now. Unless our own
-        // request hasn't run yet (the way back simply replaces it).
-        if r.mode != Some(g.set_mode) && !queued {
-            self.drop_game();
-            return;
-        }
-        let gpu = match g.before_gpu {
-            ECO if self.auto_gpu(SILENT).0 == Some(ECO) => Some(ECO),
-            STANDARD => Some(STANDARD),
-            _ => None,
-        };
-        let id = self.queue.push(Request {
-            origin: Origin::Restore,
-            ..Request::manual(Some(g.before_mode), gpu)
-        });
-        self.game = Some(GameRecord { id, ..g });
     }
 
     fn on_ac(&mut self, ac: bool, now: u64) -> Vec<Notice> {
@@ -1806,158 +1675,6 @@ mod tests {
     }
 
     #[test]
-    fn game_restores_exact_mode_once() {
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        p.on(Event::GameStart, T0);
-        assert_eq!(work(&mut p).outcome, Outcome::Confirmed);
-        assert_eq!((p.mode(), p.gpu()), (Some(BALANCED), STANDARD));
-        p.backend.game = true;
-        p.tick(T0);
-        p.backend.game = false;
-        p.tick(T0 + 30 * SEC);
-        p.on(Event::GameStop, T0);
-        let d = work(&mut p);
-        assert_eq!(
-            (d.outcome, d.request.origin),
-            (Outcome::Confirmed, Origin::Restore)
-        );
-        assert_eq!((p.mode(), p.gpu()), (Some(SILENT), ECO));
-        assert!(p.work(Duration::ZERO, T0).is_none());
-        assert_eq!(p.backend.modes_sent, [BALANCED, SILENT]);
-        assert!(p.state.get("game_restore").is_none());
-    }
-
-    #[test]
-    fn manual_choice_beats_automation() {
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        work(&mut p);
-        p.choose(Plan::Turbo, None);
-        work(&mut p);
-        p.on(Event::GameStop, T0);
-        assert!(p.work(Duration::ZERO, T0).is_none());
-        assert_eq!(p.mode(), Some(TURBO));
-
-        // changed by G-Helper itself (e.g. its own AC rule) during the game
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        work(&mut p);
-        p.backend.config.as_mut().expect("config").mode = Some(TURBO);
-        p.on(Event::GameStop, T0);
-        assert!(p.work(Duration::ZERO, T0).is_none());
-    }
-
-    #[test]
-    fn crash_recovery_and_exit_restore_once() {
-        let mut state = State::memory();
-        state.set("game_restore", "2,0,0");
-        let mut p = Picker::new(Fake::new(BALANCED, STANDARD), state, Arc::default(), T0);
-        assert!(p.game_active());
-        // alt-tabbed across a tick: the misses start again
-        for game in [false, false, true, false, false] {
-            p.backend.game = game;
-            p.tick(T0);
-        }
-        assert!(p.work(Duration::ZERO, T0).is_none() && p.game_active());
-        p.tick(T0);
-        assert_eq!(work(&mut p).request.mode, Some(SILENT));
-        assert!(p.work(Duration::ZERO, T0).is_none() && !p.game_active());
-
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        work(&mut p);
-        p.backend.game = true;
-        p.on(Event::Exit, T0);
-        assert!(
-            p.game_active(),
-            "kept for the next start while the game runs"
-        );
-        p.backend.game = false;
-        p.on(Event::Exit, T0);
-        p.on(Event::Exit, T0);
-        assert_eq!(p.backend.modes_sent, [BALANCED, SILENT]);
-    }
-
-    #[test]
-    fn game_end_waits_for_game_stop() {
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        work(&mut p);
-        for _ in 0..5 {
-            p.tick(T0); // alt-tabbed: no game in front
-        }
-        assert!(p.work(Duration::ZERO, T0).is_none() && p.game_active());
-    }
-
-    #[test]
-    fn failed_restore_is_retried_and_survives_a_crash() {
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        work(&mut p);
-        p.on(Event::GameStop, T0);
-        let config = p.backend.config.take();
-        assert_eq!(work(&mut p).outcome, Outcome::Failed(Fault::Unavailable));
-        assert!(p.state.get("game_restore").is_some());
-        p.backend.config = config;
-        p.tick(T0);
-        let d = work(&mut p);
-        assert_eq!(
-            (d.outcome, d.request.origin),
-            (Outcome::Confirmed, Origin::Restore)
-        );
-        assert!(!p.game_active() && p.state.get("game_restore").is_none());
-
-        // crash between the stop and the way back: the next start restores
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        work(&mut p);
-        p.backend.write_fault = Some(Fault::Unavailable);
-        p.on(Event::GameStop, T0);
-        work(&mut p);
-        let state = std::mem::replace(&mut p.state, State::memory());
-        let mut p = Picker::new(Fake::new(BALANCED, STANDARD), state, Arc::default(), T0);
-        for _ in 0..CRASH_MISSES {
-            p.tick(T0);
-        }
-        assert_eq!(work(&mut p).outcome, Outcome::Confirmed);
-        assert_eq!((p.mode(), p.gpu()), (Some(SILENT), ECO));
-        assert!(!p.game_active());
-    }
-
-    #[test]
-    fn manual_pick_that_never_ran_keeps_the_game() {
-        let mut p = picker(Fake::new(SILENT, ECO));
-        p.on(Event::GameStart, T0);
-        work(&mut p);
-        p.queue().push(Request {
-            ac: Some(false),
-            ..Request::manual(Some(TURBO), None)
-        });
-        assert_eq!(work(&mut p).outcome, Outcome::Skipped);
-        assert!(p.game_active());
-        p.on(Event::GameStop, T0);
-        assert_eq!(work(&mut p).request.origin, Origin::Restore);
-        assert_eq!(p.mode(), Some(SILENT));
-    }
-
-    #[test]
-    fn game_start_takes_over_a_waiting_record() {
-        let mut state = State::memory();
-        state.set("game_restore", "2,0,0");
-        let mut p = Picker::new(Fake::new(BALANCED, STANDARD), state, Arc::default(), T0);
-        p.on(Event::GameStart, T0);
-        assert_eq!(work(&mut p).request.origin, Origin::Game);
-        for _ in 0..CRASH_MISSES + 1 {
-            p.tick(T0); // a live game now: only GameStop ends it
-        }
-        assert!(p.game_active() && p.work(Duration::ZERO, T0).is_none());
-        p.on(Event::GameStop, T0);
-        assert_eq!(work(&mut p).outcome, Outcome::Confirmed);
-        assert_eq!((p.mode(), p.gpu()), (Some(SILENT), ECO));
-    }
-
-    #[test]
     fn eco_blocked_while_a_screen_is_on_the_rtx() {
         let mut p = picker(Fake::new(BALANCED, STANDARD));
         p.backend.screen_on_rtx = true;
@@ -2071,6 +1788,63 @@ mod tests {
         let mut ro = State::open(&dir, true);
         ro.set("x", 1);
         assert!(!dir.join("state.txt").exists(), "read-only never writes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_that_are_not_utf8_keep_what_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("modepicker-ansi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let bytes = b"kept=1\r\nname=Caf\xe9\r\nalso=2\r\n";
+        std::fs::write(dir.join("state.txt"), bytes).expect("write");
+        let mut preview = State::open(&dir, true);
+        preview.set("x", 1);
+        assert_eq!(std::fs::read(dir.join("state.txt")).expect("kept"), bytes);
+        let mut s = State::open(&dir, false);
+        assert_eq!(s.problem(), Some("Settings were damaged · check them"));
+        assert_eq!(
+            (s.long("kept"), s.long("also"), s.get("name")),
+            (1, 2, None)
+        );
+        assert_eq!(
+            std::fs::read(dir.join("state.txt.bad")).expect("copy"),
+            bytes
+        );
+        s.set("x", 3);
+        let next = State::open(&dir, false);
+        assert_eq!((next.long("x"), next.long("kept")), (3, 1));
+        assert_eq!(next.problem(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept_and_said() {
+        let dir = std::env::temp_dir().join(format!("modepicker-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state.txt")).expect("a folder cannot be read");
+        let mut s = State::open(&dir, false);
+        assert_eq!(s.problem(), Some("Settings unreadable · changes not saved"));
+        s.set("limit_chosen", 70);
+        assert!(!dir.join("state.txt.tmp").exists(), "never written over");
+
+        // Zeros after a power cut: set aside once, then saving works again.
+        std::fs::remove_dir(dir.join("state.txt")).expect("remove");
+        std::fs::write(dir.join("state.txt"), b"\0\0\0").expect("write");
+        let mut preview = State::open(&dir, true);
+        preview.set("limit_chosen", 70);
+        assert_eq!(std::fs::read(dir.join("state.txt")).expect("kept"), [0; 3]);
+        std::fs::write(dir.join("state.txt"), b"kept=1\r\n\0\0\0").expect("write");
+        let mut s = State::open(&dir, false);
+        assert_eq!(s.problem(), Some("Settings were damaged · check them"));
+        assert_eq!(
+            std::fs::read(dir.join("state.txt.bad")).expect("set aside"),
+            b"kept=1\r\n\0\0\0"
+        );
+        s.set("limit_chosen", 70);
+        let next = State::open(&dir, false);
+        assert_eq!((next.long("kept"), next.long("limit_chosen")), (1, 70));
+        assert_eq!(next.problem(), None, "said once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

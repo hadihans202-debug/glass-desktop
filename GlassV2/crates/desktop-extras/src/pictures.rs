@@ -149,7 +149,7 @@ pub fn run(dir: &Path) -> Result<usize> {
                 "menu",
                 menu::render(&ui, look, &items, menu::DESKTOP_WIDTH, hover)?.tree,
             )?;
-            let logo_items = menu::logo(&specs);
+            let logo_items = menu::logo(&specs, "12 downloads · call · 12 file copies · recording");
             let logo = menu::render(&ui, look, &logo_items, menu::LOGO_WIDTH, None)?;
             let hover = key_of(&logo, Act::Lock);
             shot(
@@ -177,10 +177,10 @@ pub fn run(dir: &Path) -> Result<usize> {
             };
             shot(
                 "logo-menu-update",
-                menu::render(&ui, look, &menu::logo(&pending), menu::LOGO_WIDTH, None)?.tree,
+                menu::render(&ui, look, &menu::logo(&pending, ""), menu::LOGO_WIDTH, None)?.tree,
             )?;
             // Right-click on a fanned file, hovering the only way to trash it.
-            let file = menu::file();
+            let file = menu::file(true);
             let first = menu::render(&ui, look, &file, menu::DESKTOP_WIDTH, None)?;
             let hover = key_of(&first, Act::Recycle);
             shot(
@@ -201,7 +201,12 @@ pub fn run(dir: &Path) -> Result<usize> {
                 )?
                 .tree,
             )?;
-            shot("about", sheets::about(&ui, look, &specs, None)?.tree)?;
+            shot("about", sheets::about(&ui, look, &specs, None, None)?.tree)?;
+            let laptop = crate::laptop::Laptop::new(2., sheets::accent(), true);
+            for (name, hover) in [("about-laptop", None), ("about-chip", Some(120))] {
+                let frame = sheets::about(&ui, look, &specs, hover, Some(&laptop))?;
+                shot(name, frame.tree)?;
+            }
             shot("whats-new", sheets::whats_new(&ui, look, None)?.tree)?;
             shot(
                 "stacks",

@@ -13,40 +13,13 @@ use windows::Win32::{
     System::{Com::*, LibraryLoader::*, Power::*, Threading::*},
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, s, w};
+use windows::core::{GUID, HSTRING, PCWSTR, s, w};
 
 // ---- Sound ----
 
-/// Makes an output the default for every role (Windows' own "set as default", IPolicyConfig).
-/// Call on a thread.
+/// Makes an output the default for every role (glass-sys does it). Call on a thread.
 pub fn set_default_output(gate: Gate, id: &str) -> bool {
-    const CLSID: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
-    const IID: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
-    if !gate.allow() {
-        return false;
-    }
-    let id = HSTRING::from(id);
-    // SAFETY: COM for this thread; IPolicyConfig's vtable has SetDefaultEndpoint at slot 13 and
-    // Release at 2 (stable since Vista); the pointer is released once.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(unk) = CoCreateInstance::<_, windows::core::IUnknown>(&CLSID, None, CLSCTX_ALL)
-        else {
-            return false;
-        };
-        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
-        if unk.query(&IID, &mut p).is_err() || p.is_null() {
-            return false;
-        }
-        let vt = *(p as *const *const usize);
-        let set: extern "system" fn(*mut std::ffi::c_void, PCWSTR, i32) -> windows::core::HRESULT =
-            std::mem::transmute(*vt.add(13));
-        let release: extern "system" fn(*mut std::ffi::c_void) -> u32 =
-            std::mem::transmute(*vt.add(2));
-        let ok = (0..3).all(|role| set(p, PCWSTR(id.as_ptr()), role).is_ok());
-        release(p);
-        ok
-    }
+    gate.allow() && glass_sys::panel_data::set_default_output(id)
 }
 
 /// Equalizer APO's config folder, if it is installed.
@@ -221,7 +194,15 @@ fn browser_dirs() -> Vec<PathBuf> {
 /// What a cleanup would free now (a walk of the folders: call on a thread).
 pub fn clean_size(c: Clean) -> u64 {
     match c {
-        Clean::Temp => super::folder_size(&super::temp_targets(&std::env::temp_dir())),
+        // Windows\Temp (the admin helper's) is not counted: the card says "at least".
+        Clean::Temp => {
+            let ago = |days| SystemTime::now() - Duration::from_millis(days * DAY);
+            super::temp_size(
+                &std::env::temp_dir(),
+                ago(super::TEMP_DAYS),
+                ago(super::CLIP_DAYS),
+            )
+        }
         Clean::Shaders => super::folder_size(&os::shader_dirs()),
         Clean::Browsers => super::folder_size(&browser_dirs()),
         Clean::RecycleBin => recycled_old().iter().map(|x| x.2).sum(),
@@ -243,7 +224,7 @@ fn to_recycle_bin(paths: &[PathBuf]) -> bool {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fFlags: crate::advisor::os::RECYCLE_FLAGS,
         ..Default::default()
     };
     // SAFETY: the list outlives the synchronous call.
@@ -338,14 +319,63 @@ pub fn parents() -> Vec<(u32, u32)> {
     }
     out
 }
-/// Pauses or resumes every process of an app (ntdll's NtSuspendProcess), never a protected one,
-/// this app or the one in front.
+fn may_pause(name: &str, on: bool, front: &str) -> bool {
+    !(crate::stats::is_protected(name)
+        || on && name.eq_ignore_ascii_case(front)
+        || name.eq_ignore_ascii_case("ModePickerV2"))
+}
+/// The app in front can't be paused, but a paused one can be resumed while in front.
+#[test]
+fn a_front_app_can_still_be_resumed() {
+    assert!(!may_pause("notepad", true, "Notepad"));
+    assert!(may_pause("notepad", false, "Notepad"));
+    assert!(may_pause("notepad", true, "explorer2"));
+    assert!(!may_pause("ModePickerV2", false, ""));
+}
+
+fn each(pids: &[u32], on: bool, mut set: impl FnMut(u32, bool) -> bool) -> bool {
+    // Nothing to pause is a failure; nothing to resume (the app has exited) is not.
+    let mut ok = !on || !pids.is_empty();
+    let mut done = Vec::new();
+    for &pid in pids {
+        if set(pid, on) {
+            done.push(pid);
+        } else {
+            ok = false;
+        }
+    }
+    // A half-paused app would stay frozen with no Resume button.
+    if on && !ok {
+        for pid in done {
+            set(pid, false);
+        }
+    }
+    ok
+}
+#[test]
+fn a_pause_that_partly_fails_is_undone() {
+    let mut frozen = Vec::new();
+    let refuse_2 = |pid: u32, on: bool| {
+        if pid == 2 {
+            return false;
+        }
+        if on {
+            frozen.push(pid);
+        } else {
+            frozen.retain(|&p| p != pid);
+        }
+        true
+    };
+    assert!(!each(&[1, 2, 3], true, refuse_2));
+    assert!(frozen.is_empty(), "left frozen: {frozen:?}");
+    // Nothing left to resume (the app has exited) is a resume that worked.
+    assert!(each(&[], false, |_, _| true));
+    assert!(!each(&[], true, |_, _| true));
+}
+/// Pauses or resumes every process of an app (ntdll's NtSuspendProcess), never a protected one or
+/// this app; the one in front is never paused.
 pub fn pause(gate: Gate, name: &str, on: bool, front: &str) -> bool {
-    if !gate.allow()
-        || crate::stats::is_protected(name)
-        || name.eq_ignore_ascii_case(front)
-        || name.eq_ignore_ascii_case("ModePickerV2")
-    {
+    if !gate.allow() || !may_pause(name, on, front) {
         return false;
     }
     let pids = os::pids_named(name);
@@ -354,24 +384,23 @@ pub fn pause(gate: Gate, name: &str, on: bool, front: &str) -> bool {
         let Ok(nt) = GetModuleHandleW(w!("ntdll.dll")) else {
             return false;
         };
-        let f = if on {
-            GetProcAddress(nt, s!("NtSuspendProcess"))
-        } else {
-            GetProcAddress(nt, s!("NtResumeProcess"))
+        let (Some(suspend), Some(resume)) = (
+            GetProcAddress(nt, s!("NtSuspendProcess")),
+            GetProcAddress(nt, s!("NtResumeProcess")),
+        ) else {
+            return false;
         };
-        let Some(f) = f else { return false };
-        let f: unsafe extern "system" fn(HANDLE) -> i32 = std::mem::transmute(f);
-        let mut ok = !pids.is_empty();
-        for pid in pids {
-            match OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) {
-                Ok(h) => {
-                    ok &= f(h) >= 0;
-                    let _ = CloseHandle(h);
-                }
-                Err(_) => ok = false,
-            }
-        }
-        ok
+        type Nt = unsafe extern "system" fn(HANDLE) -> i32;
+        let suspend: Nt = std::mem::transmute(suspend);
+        let resume: Nt = std::mem::transmute(resume);
+        each(&pids, on, |pid, on| {
+            let Ok(h) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else {
+                return false;
+            };
+            let ok = if on { suspend(h) } else { resume(h) } >= 0;
+            let _ = CloseHandle(h);
+            ok
+        })
     }
 }
 /// Ends an app and everything it started (children first), same rules as `end_task`.
@@ -383,7 +412,7 @@ pub fn end_tree(gate: Gate, name: &str, front: &str) -> bool {
     let mut ok = true;
     let mut any = false;
     for root in os::pids_named(name) {
-        for pid in v2::tree(&all, root) {
+        for pid in v2::tree(&all, root, started) {
             any = true;
             let n = exe_of(pid);
             if pid == root || !n.is_empty() && !crate::stats::is_protected(&n) {
@@ -393,6 +422,18 @@ pub fn end_tree(gate: Gate, name: &str, front: &str) -> bool {
         }
     }
     any && ok
+}
+/// When a process started (100 ns ticks).
+fn started(pid: u32) -> Option<u64> {
+    // SAFETY: a limited query handle, closed before returning; four writable FILETIMEs.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut t = [FILETIME::default(); 4];
+        let [made, exit, kernel, user] = &mut t;
+        let ok = GetProcessTimes(h, made, exit, kernel, user).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
+    }
 }
 fn exe_of(pid: u32) -> String {
     // SAFETY: a limited query handle, closed before returning; the buffer is sized for the call.
@@ -591,10 +632,6 @@ pub fn keys_down() -> Option<(u32, u32)> {
         .chain(0x70..=0x87)
         .find(|v| down(*v))?;
     Some((mods, u32::from(vk)))
-}
-pub fn escape_down() -> bool {
-    // SAFETY: a key state read.
-    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 }
 }
 
 // ---- Game clips (Game Bar keeps the last 30 s; Win+Alt+G saves them) ----

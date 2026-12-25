@@ -1,5 +1,5 @@
 use super::*;
-use crate::listening::{Page::*, now_ms};
+use crate::listening::{Page::*, canonical, now_ms};
 pub(super) fn render(
     ui: &Ui,
     plate: &mut Scene,
@@ -10,6 +10,8 @@ pub(super) fn render(
     let v = &local.listening;
     let tint = |a: u32| (ink & 0xffffff) | (a << 24);
     let page = v.page;
+    // What a page says is its own layer: the last page's words fade out under it.
+    let own = |id: usize, n: usize| face(page as usize * 10_000 + id, n);
     let heading = match page {
         Tools => "Listening tools",
         Queue => "Up next",
@@ -24,7 +26,8 @@ pub(super) fn render(
         plate.place(
             68,
             26,
-            ui.label(heading, 16., 600, 196, false, ink)?.keyed(909),
+            ui.label(heading, 16., 600, 196, false, ink)?
+                .keyed(own(909, 0)),
         )?;
         let detail = match page {
             Account if v.connected => "Spotify connected",
@@ -38,7 +41,8 @@ pub(super) fn render(
         if !detail.is_empty() {
             plate.centered(
                 rect(26, 82, 288, 38),
-                ui.label(detail, 14., 500, 282, false, ink)?,
+                ui.label(detail, 14., 500, 282, false, ink)?
+                    .keyed(own(910, 0)),
             )?
         }
         let hint = if !v.status.is_empty() {
@@ -46,7 +50,7 @@ pub(super) fn render(
         } else {
             match page {
                 History => format!("{} min ago  ·  Tap a song to queue", v.minutes),
-                Queue => "Tap a song to queue it again".into(),
+                Queue => "Tap a song to play it".into(),
                 Devices => "Select a device to transfer playback".into(),
                 Snapshot => "Private playlist  ·  Tap the name to edit".into(),
                 _ => String::new(),
@@ -55,7 +59,8 @@ pub(super) fn render(
         if !hint.is_empty() {
             plate.centered(
                 rect(26, h - 26, 288, 24),
-                ui.label(&hint, 12., 400, 286, false, tint(210))?,
+                ui.label(&hint, 12., 400, 286, false, tint(210))?
+                    .keyed(own(911, 0)),
             )?
         }
     }
@@ -66,7 +71,7 @@ pub(super) fn render(
         let r = rect(x, y, w, height);
         let mut tile = Scene::new(r);
         let mut symbol = None;
-        let text: String = match id {
+        let text: String = match canonical(id) {
             880 if page == Player => {
                 let next = v.queue.first().map(|t| t.name.as_str()).unwrap_or("Queue");
                 let line = if v.status.is_empty() {
@@ -74,16 +79,21 @@ pub(super) fn render(
                 } else {
                     v.status
                 };
-                tile.centered(rect(x + 4, y + 2, 32, 32), glyph(ui, '\u{e8fd}', 16., ink)?)?;
+                tile.centered(
+                    rect(x + 4, y + 2, 32, 32),
+                    glyph(ui, '\u{e8fd}', 16., ink)?.keyed(own(id, 2)),
+                )?;
                 tile.place(
                     x + 40,
                     y + 1,
-                    ui.label(line, 11., 400, w - 52, false, tint(215))?,
+                    ui.label(line, 11., 400, w - 52, false, tint(215))?
+                        .keyed(own(id, 3)),
                 )?;
                 tile.place(
                     x + 40,
                     y + 14,
-                    ui.label(next, 13., 600, w - 52, false, ink)?,
+                    ui.label(next, 13., 600, w - 52, false, ink)?
+                        .keyed(own(id, 4)),
                 )?;
                 "Up next".into()
             }
@@ -117,10 +127,6 @@ pub(super) fn render(
                 "Connect Spotify"
             }
             .into(),
-            889 => {
-                symbol = Some('\u{eb51}');
-                "Like song".into()
-            }
             890 | 891 => {
                 symbol = Some(if id == 890 { '\u{e76b}' } else { '\u{e76c}' });
                 if id == 890 { "Previous" } else { "Next" }.into()
@@ -188,20 +194,20 @@ pub(super) fn render(
             _ => continue,
         };
         if let Some(c) = symbol {
-            tile.centered(r, glyph(ui, c, 16., ink)?)?
+            tile.centered(r, glyph(ui, c, 16., ink)?.keyed(face(id, 0)))?
         } else if page != Player {
-            tile.centered(r, ui.label(&text, 13., 500, w - 24, false, ink)?)?
+            tile.centered(
+                r,
+                ui.label(&text, 13., 500, w - 24, false, ink)?
+                    .keyed(own(id, 1)),
+            )?
         }
         let active = (page == Snapshot
             && (id == 895 && v.top || id == 894 && !v.top || id == 896 && v.editing))
             || id == 897 && !v.saved && !v.uncertain;
-        let bg = if active {
-            tint(60)
-        } else if id == 889 {
-            0
-        } else {
-            tint(23)
-        };
+        // The chosen one keeps 35% on clear glass.
+        let chosen = 60 + (0x59 - 60) * u32::from(glass()) / 100;
+        let bg = tint(if active { chosen } else { 23 });
         plate.place(
             x,
             y,

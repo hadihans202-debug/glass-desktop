@@ -412,6 +412,11 @@ pub fn battery_line(plugged: bool, charging: bool, left: Option<u32>) -> String 
         Some(s) => format!("{} min left", (s / 60).max(1)),
     }
 }
+/// The laptop's model name in the BIOS keys, like "ROG Zephyrus G14 GA403UI_GA403UI".
+pub(crate) fn product() -> Option<String> {
+    let bios = w!(r"HARDWARE\DESCRIPTION\System\BIOS");
+    text(HKEY_LOCAL_MACHINE, bios, w!("SystemProductName"))
+}
 fn gb(bytes: u64) -> String {
     let gb = bytes as f64 / f64::from(1u32 << 30);
     if gb >= 100. {
@@ -576,6 +581,7 @@ fn recent_items(n: usize) -> Vec<Recent> {
         // SAFETY: a drive root string.
         (unsafe { GetDriveTypeW(&root) }) != 4 // DRIVE_REMOTE
     };
+    let h24 = crate::preview::clock_24h();
     // Recency is the Shell link's last-use time, not the document edit time.
     let mut stamps = std::collections::HashMap::new();
     let picked = pick_recent(
@@ -599,10 +605,13 @@ fn recent_items(n: usize) -> Vec<Recent> {
                 stamps
                     .get(path.trim_end_matches('\\'))
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| {
-                        crate::widget_data::local_time(
+                    .and_then(|d| {
+                        let text = crate::widget_data::local_time(
                             (d.as_nanos() / 100) as i64 + 116444736000000000,
-                        )
+                        );
+                        let (hour, minute) = text.split_once(':')?;
+                        let (hour, minute) = (hour.parse().ok()?, minute.parse().ok()?);
+                        Some(crate::widget_data::clock_text(hour, minute, h24))
                     })
                     .unwrap_or_default()
             },
@@ -664,9 +673,21 @@ fn saved(key: &str) -> Option<String> {
     text.lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(str::to_owned))
 }
-fn save(key: &str, value: &str) {
-    let Some(path) = state_file() else { return };
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+fn save(key: &str, value: &str) -> windows::core::Result<()> {
+    let path = state_file().ok_or(E_FAIL)?;
+    save_in(&path, key, value).map_err(|_| E_FAIL.into())
+}
+fn save_in(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    // Airplane and battery saver write from different workers.
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| !l.starts_with(&format!("{key}=")))
@@ -675,8 +696,46 @@ fn save(key: &str, value: &str) {
     if !value.is_empty() {
         lines.push(format!("{key}={value}"));
     }
-    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
-    let _ = std::fs::write(&path, lines.join("\r\n"));
+    std::fs::create_dir_all(path.parent().unwrap_or(path))?;
+    // Whole or not at all: this is the only copy of the old values.
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, lines.join("\r\n"))?;
+    std::fs::rename(&temp, path)
+}
+/// The radios to turn back on: those on now, plus, after a failed attempt, those it already
+/// turned off.
+fn restore_list(were: &[String], saved: Option<&str>, failed: bool) -> String {
+    let mut list = were.to_vec();
+    if failed {
+        for kind in saved.unwrap_or_default().split('|') {
+            if !kind.is_empty() && !list.iter().any(|k| k == kind) {
+                list.push(kind.to_owned());
+            }
+        }
+    }
+    list.join("|")
+}
+#[test]
+fn a_retried_airplane_mode_still_remembers_wifi() {
+    let on = ["3".to_string()];
+    assert_eq!(restore_list(&on, Some("1|3"), true), "3|1");
+    assert_eq!(restore_list(&on, Some("1|3"), false), "3");
+    assert_eq!(restore_list(&on, None, true), "3");
+}
+#[test]
+fn the_restore_record_survives_a_failed_read() {
+    let dir = std::env::temp_dir().join(format!("glass-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("system-state.txt");
+    save_in(&path, "a", "1").expect("first");
+    save_in(&path, "b", "2").expect("second");
+    save_in(&path, "a", "").expect("clear");
+    assert_eq!(std::fs::read_to_string(&path).expect("record"), "b=2");
+    // Not readable as text: never rewritten from nothing.
+    std::fs::write(&path, [b'b', b'=', 0xff]).expect("damage");
+    assert!(save_in(&path, "a", "1").is_err());
+    assert_eq!(std::fs::read(&path).expect("kept"), [b'b', b'=', 0xff]);
+    std::fs::remove_dir_all(&dir).expect("own temp folder");
 }
 
 // ---- the switches (controls workers) ----
@@ -843,12 +902,17 @@ fn airplane(on: bool, permit: &Permit) -> windows::core::Result<()> {
             .filter(|r| r.1 == RadioState::On)
             .map(|r| r.0.0.to_string())
             .collect();
-        save("airplane_restore", &were.join("|"));
+        let failed = saved("airplane_partial").is_some();
+        let list = restore_list(&were, saved("airplane_restore").as_deref(), failed);
+        save("airplane_restore", &list)?;
+        // Cleared only when every radio went off.
+        save("airplane_partial", "1")?;
         for (kind, state) in &radios {
             if *state == RadioState::On {
                 super::radio(*kind, false, permit)?;
             }
         }
+        save("airplane_partial", "")?;
     } else {
         let kinds = saved("airplane_restore")
             .filter(|k| !k.is_empty())
@@ -858,6 +922,7 @@ fn airplane(on: bool, permit: &Permit) -> windows::core::Result<()> {
                 super::radio(RadioKind(k), true, permit)?;
             }
         }
+        save("airplane_partial", "")?;
     }
     Ok(())
 }
@@ -991,19 +1056,21 @@ fn saver(on: bool, permit: &Permit) -> windows::core::Result<()> {
             let old = restore.ok_or(E_FAIL)?;
             let still_active =
                 power.ac == Some(false) && power.percent.is_some_and(|p| u32::from(p) <= old);
-            set_saver_threshold(scheme, level, if still_active { 0 } else { old })?;
+            // Old values are recorded before Windows is changed, and cleared after.
             if still_active {
-                save("saver_paused", &old.to_string());
+                save("saver_paused", &old.to_string())?;
             }
-            save("saver_restore", "");
+            set_saver_threshold(scheme, level, if still_active { 0 } else { old })?;
+            save("saver_restore", "")?;
         }
         SaverPlan::Pause => {
-            set_saver_threshold(scheme, level, 0)?;
             if level != 100 && level != 0 {
-                save("saver_paused", &level.to_string());
-            } else if level == 100 {
-                save("saver_paused", "");
-                save("saver_restore", "");
+                save("saver_paused", &level.to_string())?;
+            }
+            set_saver_threshold(scheme, level, 0)?;
+            if level == 100 {
+                save("saver_paused", "")?;
+                save("saver_restore", "")?;
             }
         }
         SaverPlan::Force => {
@@ -1011,9 +1078,9 @@ fn saver(on: bool, permit: &Permit) -> windows::core::Result<()> {
                 .and_then(|v| v.parse::<u32>().ok())
                 .filter(|v| level == 0 && *v < 100)
                 .unwrap_or(level);
+            save("saver_restore", &old.to_string())?;
             set_saver_threshold(scheme, level, 100)?;
-            save("saver_restore", &old.to_string());
-            save("saver_paused", "");
+            save("saver_paused", "")?;
         }
     }
     Ok(())
@@ -1029,7 +1096,8 @@ pub(super) fn resume_saver() {
         && let Some(scheme) = active_scheme()
         && set_saver_threshold(scheme, 0, level).is_ok()
     {
-        save("saver_paused", "");
+        // A record left behind is retried and changes nothing.
+        let _ = save("saver_paused", "");
     }
 }
 /// One SendInput batch (all down, then all up), so typed keys can't land inside the chord.

@@ -89,6 +89,14 @@ impl Profile {
             store: Some(store),
         })
     }
+    /// A kept-ready Apps reads the settings again; an unreadable file keeps these.
+    pub fn reload(&mut self) {
+        if let Ok(fresh) = Self::live()
+            && fresh.store.is_some()
+        {
+            *self = fresh;
+        }
+    }
     fn set(&mut self, key: &str, v: String) -> Result<()> {
         if v.contains(['\n', '\r', '\0']) {
             return Err("Invalid Apps value".into());
@@ -116,7 +124,9 @@ pub(super) struct Library {
     folders: Vec<Folder>,
     pub member: HashMap<usize, usize>,
     pub opened: Option<usize>,
+    /// The grid under the open folder: its page, the first page of its band and its items.
     pub parent_page: usize,
+    pub parent_base: usize,
     pub background: Vec<usize>,
     pub rename: Option<Vec<u16>>,
     pub revealing: bool,
@@ -311,6 +321,7 @@ enum Command {
     Reveal,
     Admin,
     NoAdmin,
+    Keep,
     Shortcut,
     Properties,
     Settings,
@@ -320,6 +331,7 @@ impl Command {
     fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
+            Self::Keep => "Keep in Dock",
             Self::Hide => "Hide from Apps",
             Self::Show => "Show hidden apps",
             Self::Remove => "Remove from folder",
@@ -339,6 +351,8 @@ pub(super) struct Menu {
     target: usize,
     xy: [u32; 2],
     rows: Vec<Command>,
+    /// The row under the pointer.
+    hover: Option<usize>,
 }
 impl Menu {
     pub fn regions(&self, g: Geometry) -> Areas {
@@ -349,21 +363,40 @@ impl Menu {
         areas.push((BACK, [0, 0, g.width(), g.height()]));
         areas
     }
+    /// Lights the row under the pointer; true when that changed.
+    pub fn light(&mut self, target: Option<usize>) -> bool {
+        let row = target
+            .and_then(|id| id.checked_sub(MENU))
+            .filter(|&n| n < self.rows.len());
+        std::mem::replace(&mut self.hover, row) != row
+    }
     pub fn view(&self, ui: &Ui, t: Theme) -> Result<(u32, u32, Node)> {
         let labels: Vec<_> = self.rows.iter().map(|c| c.label()).collect();
         Ok((
             self.xy[0],
             self.xy[1],
-            crate::search::sheet(ui, t, &labels, MENU, None)?,
+            crate::search::sheet(ui, t, &labels, MENU, self.hover, |_| false)?,
         ))
     }
 }
 impl Grid {
     pub fn group(&mut self, prefs: &Options) {
+        // A hide, a folder action or a catalog refresh stays on its page (a folder's: the
+        // page it was opened from).
+        let page = if self.lib.opened.is_some() {
+            self.lib.parent_page
+        } else {
+            self.page
+        };
         self.lib = Library::build(&self.index, &self.tools, prefs);
         self.lib.dots = first_seen(value(prefs, "apps_first"), self.index.apps(), today()).0;
         self.tiles.clear();
-        self.filter()
+        self.filter();
+        self.page = page.min(self.count() - 1);
+        self.base = self
+            .page
+            .saturating_sub(1)
+            .min(self.count().saturating_sub(3));
     }
     pub fn mark_seen(&mut self, profile: &mut Profile) -> Result<()> {
         let (dots, save) = first_seen(
@@ -459,8 +492,9 @@ impl Grid {
         }
         let at = self.page_at(self.page).iter().position(|&i| i == key)?;
         let [x, y, w, h] = self.geo.slot(at);
-        self.lib.background = self.page_at(self.page).to_vec();
+        self.lib.background = self.items.clone();
         self.lib.parent_page = self.page;
+        self.lib.parent_base = self.base;
         self.lib.opened = Some(key);
         self.filter();
         Some([(24 + x + w / 2) as f32, (TOP + y + h / 2) as f32])
@@ -472,7 +506,7 @@ impl Grid {
         self.lib.opened = None;
         self.filter();
         self.page = self.lib.parent_page.min(self.count() - 1);
-        self.base = self.page.saturating_sub(1);
+        self.base = self.lib.parent_base.min(self.page);
     }
     pub fn context(&mut self, k: usize, [x, y]: [f32; 2]) {
         let mut rows = vec![];
@@ -497,6 +531,9 @@ impl Grid {
                 );
                 if fixture || crate::search::app_file(app).is_some() {
                     rows.push(Command::Reveal);
+                }
+                if fixture || crate::search::dock_id(&app.launch, app.identity()).is_some() {
+                    rows.push(Command::Keep);
                 }
                 rows.push(Command::Shortcut);
                 if fixture || crate::search::app_file(app).is_some() {
@@ -532,6 +569,7 @@ impl Grid {
                 ),
             ],
             rows,
+            hover: None,
         });
     }
     pub fn choose(&mut self, k: usize, profile: &mut Profile) -> Result<Option<Event>> {
@@ -566,6 +604,16 @@ impl Grid {
             Command::Rename => {
                 self.enter(i);
                 self.lib.rename = Some(Vec::new());
+                return Ok(None);
+            }
+            Command::Keep => {
+                let app = &apps[i];
+                let done = self.fixture
+                    || crate::search::dock_id(&app.launch, app.identity())
+                        .is_some_and(|id| dock::pin_app(&id));
+                if !done {
+                    eprintln!("Apps action unavailable");
+                }
                 return Ok(None);
             }
             Command::Shortcut | Command::Properties | Command::Settings => {
@@ -639,31 +687,63 @@ impl Grid {
         self.group(&profile.values);
         Ok(None)
     }
-    pub fn icon(&self, ui: &Ui, i: usize, d: u32) -> Result<Node> {
+    /// `glyph`: the key of the sign on a placeholder.
+    pub fn icon(&self, ui: &Ui, i: usize, d: u32, glyph: usize) -> Result<Node> {
         if i >= FOLDER {
             let mini = d * 3 / 8;
             let gap = (d - 2 * mini) / 3;
+            // Its small icons wear the folder's key set, not their own.
+            let set = self.on(i) - i;
             let mut parts = vec![];
             for (n, &child) in self.lib.members(i).iter().take(4).enumerate() {
+                let key = if self.icons.contains_key(&child) {
+                    MINI
+                } else {
+                    MINI_WAIT
+                };
                 parts.push((
                     gap + n as u32 % 2 * (gap + mini),
                     gap + n as u32 / 2 * (gap + mini),
-                    self.icon(ui, child, mini)?,
+                    self.icon(ui, child, mini, set + MINI_GLYPH + child)?
+                        .keyed(set + key + child),
                 ))
             }
             return Ok(rect(d, d, self.theme.field, d as f32 * 0.235)?.with_children(parts)?);
         }
         if let Some(p) = self.icons.get(&i) {
-            return Ok(Node::leaf(d, d, p.clone())?);
+            // An icon as light (or dark) as the plate gets its own contact shadow. Done as the
+            // tile is built, so another tone does it again.
+            let mut paint = p.clone();
+            let on = if self.theme.light {
+                glass_ui::Tone::Light
+            } else {
+                glass_ui::Tone::Dark
+            };
+            if let Paint::Image {
+                width,
+                height,
+                bgra,
+            } = &mut paint
+                && let Some(lifted) =
+                    glass_ui::lift_icon(bgra, *width as usize, *height as usize, on)
+            {
+                *bgra = lifted.into();
+            }
+            return Ok(Node::leaf(d, d, paint)?);
         }
         if self.fixture {
-            return placeholder(ui, i, d);
+            return placeholder(ui, i, d, glyph);
+        }
+        // Still being read: the place stays clear and the icon fades in there.
+        if !self.bare.contains(&i) {
+            return Ok(Node::leaf(d, d, Paint::Empty)?);
         }
         Ok(
             rect(d, d, self.theme.control, d as f32 * 0.235)?.with_children(vec![center(
                 d,
                 d,
-                ui.symbol('\u{E71D}', d as f32 * 0.5, self.theme.muted)?,
+                ui.symbol('\u{E71D}', d as f32 * 0.5, self.theme.muted)?
+                    .keyed(glyph),
             )])?,
         )
     }
@@ -717,6 +797,26 @@ mod tests {
         );
     }
     #[test]
+    fn an_open_folder_keeps_a_body_over_the_apps_behind_it() -> Result<()> {
+        fn find(n: &Node, key: usize) -> Option<&Node> {
+            (n.key() == Some(key))
+                .then_some(n)
+                .or_else(|| n.children().iter().find_map(|c| find(c, key)))
+        }
+        let ui = Ui::new_proof()?;
+        glass_sys::tint::force_liquid(Some(100));
+        let mut g = fixture(0)?;
+        g.enter(FOLDER).ok_or("folder")?;
+        let tree = g.tree(&ui, true)?;
+        glass_sys::tint::force_liquid(None);
+        let panel = find(&tree, 15).ok_or("panel")?;
+        let glass_ui::Paint::Rect { argb, .. } = panel.paint() else {
+            panic!("panel")
+        };
+        assert!(argb >> 24 >= 160, "names behind show through: {argb:x}");
+        Ok(())
+    }
+    #[test]
     fn merge_remove_hide_restore_and_ungroup() -> Result<()> {
         let mut g = fixture(0)?;
         let mut prefs = Profile::default();
@@ -757,6 +857,7 @@ mod tests {
                 "Open",
                 "Run as administrator",
                 "Open file location",
+                "Keep in Dock",
                 "Create Desktop shortcut",
                 "Properties",
                 "Uninstall…",
@@ -820,4 +921,34 @@ mod tests {
         assert_eq!(prefs.values.len(), SLOTS);
         Ok(())
     }
+}
+#[test]
+fn regrouping_keeps_the_page() -> Result<()> {
+    let mut g = fixture(0)?;
+    g.page = 3;
+    g.base = 2;
+    g.group(&Options::new());
+    assert_eq!((g.page, g.base), (3, 2), "a hide or a catalog refresh");
+    g.page = 2;
+    assert!(g.enter(FOLDER).is_none(), "no folder on page 3");
+    g.page = 0;
+    assert!(g.enter(FOLDER).is_some());
+    g.group(&Options::new());
+    assert_eq!(g.page, 0, "out of a folder: its parent page");
+    Ok(())
+}
+#[test]
+fn a_menu_row_lights_under_the_pointer_and_presses() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut g = fixture(0)?;
+    g.context(TILE, [40., 40.]);
+    let menu = g.lib.menu.as_mut().expect("menu");
+    assert!(menu.light(Some(MENU + 1)) && menu.hover == Some(1));
+    assert!(!menu.light(Some(MENU + 1)), "no new frame");
+    assert!(menu.light(Some(BACK)) && menu.hover.is_none());
+    let tree = g.tree(&ui, false)?;
+    let targets: Vec<_> = g.regions().into_iter().map(|(k, _)| k).collect();
+    let gaps = glass_ui::diagnostics::press_gaps(&ui, &tree, &targets, &[])?;
+    assert_eq!(gaps, [BACK], "the engine presses every row");
+    Ok(())
 }

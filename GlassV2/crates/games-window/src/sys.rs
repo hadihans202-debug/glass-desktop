@@ -191,6 +191,19 @@ pub fn decode(path: &std::path::Path, width: u32, height: u32, radius: f32) -> O
             )
             .ok()?;
         let frame = d.GetFrame(0).ok()?;
+        cropped(&f, &frame, width, height, radius)
+    }
+}
+/// `decode`'s picture from any WIC source.
+fn cropped(
+    f: &IWICImagingFactory,
+    frame: &IWICBitmapSource,
+    width: u32,
+    height: u32,
+    radius: f32,
+) -> Option<Bitmap> {
+    // SAFETY: WIC objects are local; CopyPixels writes exactly width*height*4 bytes.
+    unsafe {
         let (mut sw, mut sh) = (0, 0);
         frame.GetSize(&mut sw, &mut sh).ok()?;
         if sw == 0 || sh == 0 || sw > 8192 || sh > 8192 {
@@ -209,7 +222,7 @@ pub fn decode(path: &std::path::Path, width: u32, height: u32, radius: f32) -> O
             Width: cw as i32,
             Height: ch as i32,
         };
-        clip.Initialize(&frame, &r).ok()?;
+        clip.Initialize(frame, &r).ok()?;
         let scaler = f.CreateBitmapScaler().ok()?;
         scaler
             .Initialize(
@@ -233,8 +246,126 @@ pub fn decode(path: &std::path::Path, width: u32, height: u32, radius: f32) -> O
     }
 }
 
+/// Windows' own thumbnail of a picture or clip, cropped as `decode` does. On an STA thread:
+/// many thumbnail handlers want one.
+fn thumbnail(path: &std::path::Path, width: u32, height: u32, radius: f32) -> Option<Bitmap> {
+    use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
+    // SAFETY: local shell and WIC objects; the shell's bitmap is ours and deleted on every path.
+    unsafe {
+        let f: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let item: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let bitmap = item
+            .GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_THUMBNAILONLY)
+            .ok()?;
+        let out = f
+            .CreateBitmapFromHBITMAP(bitmap, HPALETTE::default(), WICBitmapIgnoreAlpha)
+            .ok()
+            .and_then(|b| cropped(&f, &b, width, height, radius));
+        let _ = DeleteObject(bitmap.into());
+        out
+    }
+}
+/// What was taken while the game `key` ran, newest first, with thumbnails for `scale`.
+/// Blocks: call on a worker of its own. `still` is asked before each picture.
+pub fn moments(
+    key: &str,
+    name: &str,
+    sessions: &[(u64, u32)],
+    scale: f32,
+    still: impl Fn() -> bool,
+) -> Vec<crate::moments::Moment> {
+    let found = crate::moments::find(&capture_dirs(key, name), sessions, crate::moments::MOST);
+    let [w, h] = crate::ui::MOMENT_SIZE.map(|v| (v as f32 * scale).round() as u32);
+    // SAFETY: this thread's own apartment, left again only if it was entered.
+    let entered = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let out = (found.into_iter())
+        .take_while(|_| still())
+        .filter_map(|f| {
+            let thumb = thumbnail(&f.path, w, h, 8. * scale)?;
+            Some(crate::moments::Moment {
+                path: f.path,
+                at: f.at,
+                clip: f.clip,
+                thumb,
+            })
+        })
+        .collect();
+    if entered {
+        // SAFETY: pairs the call above; no COM object of this thread is left.
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+/// Windows' own thumbnail of a real picture, the right way up and cropped to the place.
+#[test]
+fn a_captures_thumbnail_is_its_picture() -> crate::ui::Result<()> {
+    let file = std::env::temp_dir().join(format!("games-thumb-{}.png", std::process::id()));
+    // Red over blue.
+    let half = |c: [u8; 4]| c.repeat(640 * 180);
+    let px = [half([0, 0, 255, 255]), half([255, 0, 0, 255])].concat();
+    glass_ui::diagnostics::png(&file, 640, 360, px)?;
+    let path = file.clone();
+    let got = std::thread::spawn(move || {
+        // SAFETY: this thread's own apartment; it ends with the thread's work.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+            let b = thumbnail(&path, 132, 88, 0.);
+            CoUninitialize();
+            b
+        }
+    })
+    .join();
+    std::fs::remove_file(&file)?;
+    let b = got.map_err(|_| "worker")?.ok_or("no thumbnail")?;
+    assert_eq!((b.width, b.height), (132, 88));
+    let at = |y: usize| &b.bgra[(y * 132 + 66) * 4..][..4];
+    assert!(at(10)[2] > 200 && at(10)[0] < 60, "{:?}", at(10));
+    assert!(at(78)[0] > 200 && at(78)[2] < 60, "{:?}", at(78));
+    Ok(())
+}
+fn known(id: &windows_core::GUID) -> Option<std::path::PathBuf> {
+    // SAFETY: the returned string is copied and then freed with CoTaskMemFree.
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let out = p.to_string().ok().map(Into::into);
+        CoTaskMemFree(Some(p.0 as _));
+        out
+    }
+}
+/// Where captures of a game land: Game Bar's and Windows' own folders, NVIDIA's folder for it
+/// under Videos, and Steam's (its own per game, so no play time is needed).
+/// shortcut: default folders only, read NVIDIA's gallery setting if he moved it.
+fn capture_dirs(key: &str, name: &str) -> Vec<crate::moments::Place> {
+    let mut v = vec![];
+    let videos = known(&FOLDERID_Videos);
+    v.extend(
+        known(&FOLDERID_AppCaptures)
+            .or_else(|| videos.as_ref().map(|p| p.join("Captures")))
+            .map(|p| (p, true)),
+    );
+    v.extend(known(&FOLDERID_Screenshots).map(|p| (p, true)));
+    if let Some(videos) = videos {
+        v.extend(crate::moments::nvidia(&videos, name));
+    }
+    if let Some(id) = key.strip_prefix("steam:")
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && let Some(root) = steam_root()
+    {
+        let users = std::path::Path::new(&root).join("userdata");
+        for e in std::fs::read_dir(users).into_iter().flatten().flatten() {
+            let shots = e.path().join(r"760\remote").join(id).join("screenshots");
+            v.push((shots, false));
+        }
+    }
+    v
+}
+
 /// A file or folder picker on its own STA thread; the UI keeps running.
-pub fn pick(folder: bool) -> mpsc::Receiver<Option<String>> {
+/// `owner`: the Games window, so the dialog opens in front of it and not behind.
+pub fn pick(folder: bool, owner: isize) -> mpsc::Receiver<Option<String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         // SAFETY: this thread owns the STA and every dialog interface; the shell's path
@@ -269,7 +400,7 @@ pub fn pick(folder: bool) -> mpsc::Receiver<Option<String>> {
                         dialog.SetFileTypes(&filters).ok()?;
                     }
                     dialog.SetOptions(options).ok()?;
-                    dialog.Show(None).ok()?;
+                    dialog.Show(Some(HWND(owner as *mut _))).ok()?;
                     let item = dialog.GetResult().ok()?;
                     let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
                     let s = name.to_string().ok();
@@ -287,6 +418,22 @@ pub fn pick(folder: bool) -> mpsc::Receiver<Option<String>> {
 
 /// Image paths of running processes (query-only access). Never logged.
 pub fn processes() -> Vec<String> {
+    process_list().into_iter().map(|p| p.1).collect()
+}
+/// Sleeps until that process ends. One that can't be waited on (refused) returns at once,
+/// which leaves the caller's 5 s looks as they were.
+pub fn wait_exit(pid: u32) {
+    use windows::Win32::System::Threading::*;
+    // SAFETY: a synchronize-only handle, waited on and closed here.
+    unsafe {
+        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(p, INFINITE);
+            let _ = CloseHandle(p);
+        }
+    }
+}
+/// `processes` with their ids.
+pub fn process_list() -> Vec<(u32, String)> {
     use windows::Win32::System::{Diagnostics::ToolHelp::*, Threading::*};
     let mut out = vec![];
     // SAFETY: an owned snapshot, entries sized before use, each process handle closed.
@@ -311,7 +458,10 @@ pub fn processes() -> Vec<String> {
                 )
                 .is_ok()
                 {
-                    out.push(String::from_utf16_lossy(&name[..len as usize]));
+                    out.push((
+                        e.th32ProcessID,
+                        String::from_utf16_lossy(&name[..len as usize]),
+                    ));
                 }
                 let _ = CloseHandle(p);
             }
@@ -354,6 +504,38 @@ unsafe extern "system" fn on_close(
     // SAFETY: every other message goes on to glass-ui's window procedure.
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
+/// Asks the Games window titled `title`, of any process, to close as its X does.
+pub fn close_window(title: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    // glass-ui's window class too: an Explorer folder can also be titled "Games".
+    // SAFETY: a lookup by constant class and NUL-terminated title; a posted close request.
+    unsafe {
+        FindWindowW(w!("GlassV2.Host"), &HSTRING::from(title))
+            .and_then(|h| PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)))
+            .is_ok()
+    }
+}
+/// Is Enter down as of the message being handled?
+pub fn enter_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_RETURN};
+    // SAFETY: reads this thread's key state.
+    unsafe { GetKeyState(i32::from(VK_RETURN.0)) < 0 }
+}
+/// Whether the Games window titled `title` is the foreground window.
+pub fn is_front(title: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
+    // SAFETY: read-only lookups.
+    unsafe {
+        FindWindowW(w!("GlassV2.Host"), &HSTRING::from(title))
+            .is_ok_and(|h| h == GetForegroundWindow())
+    }
+}
+/// Title our own window so `close_window` finds it.
+pub fn name_window(hwnd: HWND, title: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+    // SAFETY: our own window on this thread.
+    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(title)) };
+}
 /// True once after a WM_CLOSE.
 pub fn close_asked() -> bool {
     CLOSE_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -378,17 +560,6 @@ pub fn foreground_program() -> Option<String> {
 /// V1's built-in places for loose games: itch's apps, Downloads, Desktop, Documents\Games and
 /// every fixed drive's \Games.
 pub fn game_roots() -> Vec<std::path::PathBuf> {
-    use std::path::PathBuf;
-    use windows::Win32::UI::Shell::*;
-    let known = |id: &windows_core::GUID| {
-        // SAFETY: the returned string is copied and then freed with CoTaskMemFree.
-        unsafe {
-            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-            let out = p.to_string().ok().map(PathBuf::from);
-            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
-            out
-        }
-    };
     let mut v = vec![];
     v.extend(known(&FOLDERID_RoamingAppData).map(|p| p.join(r"itch\apps")));
     v.extend(known(&FOLDERID_Downloads));
@@ -488,27 +659,7 @@ pub fn product_name(exe: &std::path::Path) -> Option<String> {
         Some(String::from_utf16_lossy(&text[..end]))
     }
 }
-pub fn steam_root() -> Option<String> {
-    use windows::Win32::System::Registry::*;
-    let mut buf = [0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    // SAFETY: bounded output buffer and size; string value type requested.
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Valve\\Steam"),
-            w!("SteamPath"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
-    }
-    let n = (size as usize / 2).saturating_sub(1);
-    Some(String::from_utf16_lossy(&buf[..n]).replace('/', "\\"))
-}
+pub use glass_sys::live::steam_root;
 /// The active ModePicker / G-Helper slot.
 pub fn mode() -> Option<u8> {
     glass_sys::panel_data::plans()
@@ -522,6 +673,30 @@ pub fn plans() -> Vec<(u8, String)> {
         .map(|v| v.into_iter().map(|p| (p.id, p.name)).collect())
         .unwrap_or_default()
 }
+/// `--mode` answers as soon as ModePicker has the request, so the switch counts only once the
+/// slot shows as active (looked at every 250 ms for 10 s: a GPU switch takes several seconds).
+fn took(id: u8, mut mode: impl FnMut() -> Option<u8>, mut sleep: impl FnMut()) -> bool {
+    for _ in 0..40 {
+        if mode() == Some(id) {
+            return true;
+        }
+        sleep();
+    }
+    false
+}
+#[test]
+fn a_mode_change_counts_only_once_it_shows() {
+    let mut reads = 0;
+    let late = || {
+        reads += 1;
+        Some(if reads < 3 { 0 } else { 2 })
+    };
+    assert!(took(2, late, || {}));
+    let mut waits = 0;
+    assert!(!took(2, || Some(0), || waits += 1), "G-Helper is closed");
+    assert!((32..=60).contains(&waits), "8 to 15 seconds: {waits}");
+    assert!(!took(2, || None, || {}));
+}
 /// Switch through ModePicker V2's `--mode` (glass-sys's one mode path, V1 only as the last
 /// fallback). Refused while a game is in front.
 pub fn set_mode(id: u8) -> bool {
@@ -532,4 +707,7 @@ pub fn set_mode(id: u8) -> bool {
         return false;
     }
     glass_sys::controls::set_power_mode(id)
+        && took(id, mode, || {
+            std::thread::sleep(std::time::Duration::from_millis(250))
+        })
 }

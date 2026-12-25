@@ -55,8 +55,12 @@ impl Ribbon {
     }
     pub fn choose(&mut self, host: &Host, id: usize, fixture: bool) -> bool {
         let index = if id == ADD { self.count } else { id - FIRST };
-        if index > self.count || index == self.current {
+        if index > self.count {
             return false;
+        }
+        if index == self.current {
+            // Clicking the desktop you are on closes the overview.
+            return !fixture;
         }
         if fixture {
             if index == self.count && self.count < 128 {
@@ -186,4 +190,15 @@ fn strip_resets_when_shell_cannot_verify_order() {
     model.sync(None);
     assert!(!model.enabled());
     assert_eq!(model.offset, 0)
+}
+
+#[test]
+fn clicking_the_current_desktop_closes_the_overview() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let tree = rect(64, 64, 0xff000000, 0., None)?;
+    let host = ui.host(glass_ui::Kind::Popup, &tree, 100, false)?;
+    let mut ribbon = Ribbon::fixture();
+    assert!(ribbon.choose(&host, FIRST, false), "desktop 1 is current");
+    assert!(!ribbon.choose(&host, FIRST, true), "the fixture stays open");
+    Ok(())
 }

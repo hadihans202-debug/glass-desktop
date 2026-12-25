@@ -5,6 +5,7 @@
 use super::*;
 use crate::extras::os::{self, Gate};
 use crate::extras::{self as x, Alert, Awake, GpuWatch, Hotkey, Kind, RtxApp, Sense, Watch};
+use crate::lid::Moment;
 use crate::planner::Panel;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,11 +16,14 @@ const GLIDE_MS: f32 = 120.;
 
 /// What a background job found.
 pub(super) enum Done {
+    /// A quick note could only be written to the second file.
+    NoteSpared,
     Tweaks(BTreeMap<&'static str, bool>),
     Sizes(u64, u64),
     Devices(Vec<(String, u8)>, Option<Panel>),
     Rtx(Vec<RtxApp>),
-    Driver(Option<String>),
+    /// The RTX driver's version, and the shader caches' size when it changed.
+    Driver(Option<String>, u64),
     Optimized(u64),
     Shaders(u64),
     Wifi(bool, bool, Option<String>),
@@ -30,7 +34,7 @@ pub(super) enum Done {
     Audio(Option<()>, Option<String>),
     Admin(crate::helper::Action, std::result::Result<String, String>),
     Fans(crate::ui::Fans),
-    FanSet(bool),
+    FanSet(bool, bool),
     /// Dim check: sound playing now.
     Playing(bool),
     /// Headphones pause ran: still loud (muted) or paused.
@@ -44,7 +48,14 @@ pub(super) enum Done {
     V2(super::more2::Got),
     /// Sound page: each new app's name and icon.
     SoundApps(Vec<(u32, Option<String>, Option<glass_sys::pilot_data::Image>)>),
+    /// The volume follow: when it was asked, then (volume, muted, each app's).
+    Levels(Instant, Option<Levels>),
+    FanRpm([Option<u32>; 2]),
+    Lid(super::lid::Got),
 }
+
+type Levels = (u8, bool, Vec<(u32, u8)>);
+const VOLUME_EVERY: Duration = Duration::from_millis(500);
 
 /// A tray icon's look: colour, glyph, dot.
 pub(super) type Look = (u32, char, Option<u32>);
@@ -78,7 +89,6 @@ pub(super) struct More {
     force: Option<(u32, String)>,
     last_full: u64,
     busy: bool,
-    slash_busy: Arc<std::sync::atomic::AtomicBool>,
     dim: Option<os::Dimmer>,
     silent: u32,
     dim_look: Instant,
@@ -95,6 +105,20 @@ pub(super) struct More {
     pub frame: HICON,
     pub tray_motion: Motion,
     pub plan_motion: Motion,
+    /// (page, where it was opened from), for Back.
+    pub trail: Vec<(View, View)>,
+    /// Where each tab was scrolled to, while the panel is open.
+    pub tab_scroll: Vec<(View, f32)>,
+    /// A volume wheel's left-over travel.
+    wheel: i32,
+    /// The volume follow: the next read, one out, and when we last set a level ourselves.
+    audio_at: Instant,
+    audio_busy: bool,
+    level_at: Instant,
+    /// The tray tip last sent with the current picture.
+    pub tray_sent: Option<String>,
+    /// The press that closes the panel (click outside).
+    pub away: glass_sys::click_away::Watcher,
 }
 
 impl More {
@@ -128,7 +152,6 @@ impl More {
             force: None,
             last_full: 0,
             busy: false,
-            slash_busy: Arc::default(),
             dim: None,
             silent: 0,
             dim_look: Instant::now(),
@@ -142,6 +165,14 @@ impl More {
             frame: HICON::default(),
             tray_motion: Motion::resolve(Preset::Default, "tray", |_| None, true, false, false),
             plan_motion: Motion::resolve(Preset::Default, "plan", |_| None, true, false, false),
+            trail: Vec::new(),
+            tab_scroll: Vec::new(),
+            wheel: 0,
+            audio_at: Instant::now(),
+            audio_busy: false,
+            level_at: Instant::now(),
+            tray_sent: None,
+            away: glass_sys::click_away::Watcher::new(move || wake.now()),
         }
     }
 }
@@ -150,7 +181,7 @@ fn snippets_file() -> Option<PathBuf> {
     hw::state_dir().map(|d| d.join(x::SNIPPETS_FILE))
 }
 pub(super) fn notes_file() -> Option<PathBuf> {
-    hw::state_dir().map(|d| d.join(x::NOTES_FILE))
+    glass_core::notes::path()
 }
 /// A query string for a web search.
 fn escape(s: &str) -> String {
@@ -179,13 +210,17 @@ impl App<'_> {
         self.model.more.settings.values = self.more.store.values().clone();
         self.more_motion();
         self.v2_start();
+        self.lid_start();
         self.load_snippets();
         self.job(|| Done::Tweaks(os::read_tweaks()));
         self.job(|| Done::Devices(os::bt_batteries(), os::panel()));
         self.count_sizes();
+        // The panel's first open shows the level at once.
+        self.sound_request();
     }
     pub(super) fn more_stop(&mut self) {
         self.more.dim = None;
+        self.lid_stop();
         self.v2_stop();
         if self.more.awake.take().is_some() {
             os::keep_awake(self.more.gate, false);
@@ -230,20 +265,6 @@ impl App<'_> {
         }
     }
 
-    /// Plays a Slash animation if the switch is on and none is playing (6 s, on a thread).
-    pub(super) fn slash(&self, code: u8) {
-        let busy = self.more.slash_busy.clone();
-        if !self.model.more.settings.feature("slash")
-            || busy.swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        let (gate, ac) = (self.more.gate, self.model.ac());
-        std::thread::spawn(move || {
-            let _ = hw::slash_play(gate, code, ac);
-            busy.store(false, std::sync::atomic::Ordering::Release);
-        });
-    }
     fn keyboard(&self, level: u8) {
         let gate = self.more.gate;
         std::thread::spawn(move || hw::set_keyboard_light(gate, level));
@@ -325,10 +346,10 @@ impl App<'_> {
     }
 
     /// Plug, unplug, finished downloads, heat and memory light the lid (V1 Slash.Play calls).
-    pub(super) fn more_notice(&self, n: &Notice) {
+    pub(super) fn more_notice(&mut self, n: &Notice) {
         match n {
-            Notice::Plugged { .. } => self.slash(hw::SLASH_LOADING),
-            Notice::Unplugged => self.slash(hw::SLASH_FLUX),
+            Notice::Plugged { .. } => self.lid_flash(Moment::Plugged),
+            Notice::Unplugged => self.lid_flash(Moment::Unplugged),
             _ => {}
         }
     }
@@ -363,7 +384,7 @@ impl App<'_> {
         });
     }
 
-    fn count_sizes(&self) {
+    pub(super) fn count_sizes(&self) {
         self.job(|| {
             let clips = x::clips_dir(&std::env::temp_dir());
             Done::Sizes(x::folder_size(&os::shader_dirs()), x::folder_size(&[clips]))
@@ -386,35 +407,96 @@ impl App<'_> {
         self.model.more.v2.snippets = list;
     }
 
-    /// A popup from the extras: logged, dropped while snoozed or in quiet hours, held while a game
-    /// holds the screen, never taking focus.
+    /// A popup from the extras: logged, held while snoozed, in quiet hours (a "sound was muted"
+    /// notice is not) or while a game holds the screen, never taking focus.
+    /// shortcut: held alerts live in memory and are lost on exit.
     pub(super) fn alert(&mut self, c: Card) -> Result<()> {
-        if !self.alert_allowed(&c.title) {
-            return Ok(());
-        }
-        if self.in_game() {
-            self.more.held.retain(|h| h.group != c.group);
-            self.more.held.push(c);
+        let quiet = !self.alert_allowed(&c.title);
+        if quiet && !mute_notice(&c) || holds(self.in_game(), self.popup.is_some(), &c) {
+            keep(&mut self.more.held, c);
             return Ok(());
         }
         self.show_card(c)
     }
 
+    /// A line in the panel's footer: until the next plan switch, or 8 s after the panel opens.
+    pub(super) fn footer_note(&mut self, line: &str) -> Result<()> {
+        if self.model.switching.as_ref().is_some_and(|s| !s.done) {
+            return Ok(());
+        }
+        self.clear_switch = None;
+        // The footer only draws a switch line. `ok`, or the hero reads "Not confirmed".
+        self.model.switching = Some(super::Switching {
+            plan: crate::core::Plan::Silent,
+            id: None,
+            line: line.to_owned(),
+            done: true,
+            ok: true,
+        });
+        self.redraw_panel()
+    }
+
+    /// A finished footer line with no timer gets one when the panel opens.
+    pub(super) fn start_note_timer(&mut self) {
+        if self.clear_switch.is_none() && self.model.switching.as_ref().is_some_and(|s| s.done) {
+            self.clear_switch = Some(Instant::now() + Duration::from_secs(8));
+        }
+    }
+
+    /// A volume bar is on screen: it follows the volume keys and other apps' changes.
+    fn follows_volume(&self) -> bool {
+        matches!(self.model.view, View::Home | View::Sound)
+            && self.panel.as_ref().is_some_and(|p| p.closing.is_none())
+            && self.model.more.sound.is_some()
+            && self.more.drag.is_none()
+            && !self.model.status.game
+            && !glass_sys::screen::off()
+    }
+    /// shortcut: read twice a second while shown; an endpoint callback if that ever costs.
+    fn volume_step(&mut self) {
+        let now = Instant::now();
+        if !self.follows_volume() || self.more.audio_busy || now < self.more.audio_at {
+            return;
+        }
+        self.more.audio_busy = true;
+        self.more.audio_at = now + VOLUME_EVERY;
+        self.job(move || {
+            let _com = glass_sys::status::Worker::new();
+            let percent = |v: f32| (v * 100.).round().clamp(0., 100.) as u8;
+            let levels = glass_sys::status::audio().ok().map(|a| {
+                let apps = a.apps.iter().map(|x| (x.0, percent(x.1))).collect();
+                (percent(a.master), a.muted, apps)
+            });
+            Done::Levels(now, levels)
+        });
+    }
+
     /// Every step: sound updates, waiting alerts, count-up, the charging pulse.
     pub(super) fn more_step(&mut self) -> Result<()> {
-        if let Some(u) = self.more.controls.as_ref().and_then(|c| c.try_take())
+        self.volume_step();
+        let update = self.more.controls.as_ref().and_then(|c| c.try_take());
+        // The row was hidden on the click: a fresh read brings it back.
+        if update.as_ref().is_some_and(|u| disconnect_failed(&u.done)) {
+            self.sound_request();
+        }
+        if let Some(u) = update
             && let Some(d) = u.data
         {
             self.v2_snapshot(&d);
-            let sound = Sound {
-                output: d
-                    .outputs
-                    .iter()
-                    .find(|o| o.connected)
-                    .map(|o| o.name.clone())
-                    .unwrap_or_default(),
-                volume: d.volume.unwrap_or(0),
-                muted: d.muted.unwrap_or(false),
+            let output = (d.outputs.iter())
+                .find(|o| o.connected)
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            if output != self.more.output {
+                self.output_changed(&output);
+            }
+            let was = self.model.more.sound.as_ref();
+            // A read without a level keeps the last known one; there is no made-up 0.
+            let level = d.volume.or(was.map(|s| s.volume));
+            let sound = level.map(|volume| Sound {
+                output,
+                volume,
+                muted: d.muted.or(was.map(|s| s.muted)).unwrap_or(false),
                 apps: d
                     .apps
                     .iter()
@@ -423,14 +505,13 @@ impl App<'_> {
                         (a.pid, name.clone(), a.volume)
                     })
                     .collect(),
-            };
-            self.sound_looks(&sound);
-            if sound.output != self.more.output {
-                self.output_changed(&sound.output.clone());
-            }
-            if self.model.more.sound.as_ref() != Some(&sound) {
-                self.model.more.sound = Some(sound);
-                self.redraw_panel()?;
+            });
+            if let Some(sound) = sound {
+                self.sound_looks(&sound);
+                if self.model.more.sound.as_ref() != Some(&sound) {
+                    self.model.more.sound = Some(sound);
+                    self.redraw_panel()?;
+                }
             }
         }
         self.tray_frame();
@@ -459,7 +540,11 @@ impl App<'_> {
             .panel
             .as_ref()
             .filter(|p| {
-                p.closing.is_none() && self.model.view == View::Home && !self.motion.instant
+                p.closing.is_none()
+                    && self.model.view == View::Home
+                    && !self.motion.instant
+                    && !self.motion.fade
+                    && !glass_sys::screen::off()
             })
             .and_then(|p| p.frame.pulse);
         if want != self.more.pulsing {
@@ -497,7 +582,7 @@ impl App<'_> {
                 continue;
             }
             // Fixed-width labels: a new digit repaints the sprite only.
-            let label = panel::count_label(self.ui, t, &text)?;
+            let label = panel::count_label(self.ui, t, i, &text)?;
             stale |= s.host.replace(*key, label).is_err();
             self.more.count_shown[i] = text;
         }
@@ -509,13 +594,18 @@ impl App<'_> {
     }
     /// CPU-driven motion runs: the loop steps once per composed frame (`flush_frame`).
     pub(super) fn cpu_motion(&self) -> bool {
-        self.more.count.is_some() || self.more.morph.is_some() || crate::ui::art::running()
+        self.more.count.is_some()
+            || self.more.morph.is_some()
+            || art_moves(crate::ui::art::running(), glass_sys::screen::off())
     }
     pub(super) fn more_timeout(&self) -> Option<Duration> {
         if self.cpu_motion() {
             return Some(Duration::ZERO);
         }
-        self.v2_recording().then(|| Duration::from_millis(16))
+        if self.v2_recording() {
+            return Some(Duration::from_millis(16));
+        }
+        self.follows_volume().then_some(VOLUME_EVERY)
     }
 
     /// The tray morph (V1 Tray.Morph): 12 frames over 400 ms, each drawn once when it is due,
@@ -542,6 +632,7 @@ impl App<'_> {
         if done {
             self.more.morph = None;
         }
+        self.more.tray_sent = None; // a new picture
         let _ = self.tray(NIM_MODIFY);
         // SAFETY: the frame just replaced on the tray.
         unsafe {
@@ -608,7 +699,7 @@ impl App<'_> {
         let sense = Sense {
             now,
             temp: m.stats.cpu_temp_c.map(|t| t.value),
-            temp_limit: 95,
+            temp_limit: crate::extras::CPU_LIMIT,
             turbo: m.status.mode() == Some(core::TURBO),
             mem_load: m.stats.memory.map(|r| r.value.load_pct),
             pct: m.percent().map(i32::from),
@@ -620,7 +711,18 @@ impl App<'_> {
             uptime_ms: os::uptime_ms(),
         };
         let settings = self.model.more.settings.clone();
-        let alerts = self.more.watch.tick(&sense, |k| settings.feature(k));
+        // Glass' 20-minute eye breaks replace the 2-hour card: never two reminders for one thing.
+        let eyes = || {
+            let text = glass_sys::settings_text();
+            matches!(
+                glass_sys::quick::value(&text, "eye_breaks"),
+                Some("1" | "true" | "on")
+            )
+        };
+        let alerts = self
+            .more
+            .watch
+            .tick(&sense, |k| settings.feature(k) && (k != "break" || !eyes()));
         for a in alerts {
             match a {
                 Alert::Heat(_) | Alert::Memory(_) => {
@@ -635,7 +737,8 @@ impl App<'_> {
                 Alert::Break { minutes } => self.alert(card::break_reminder(minutes))?,
                 Alert::Disk(free) => self.alert(card::disk(free))?,
                 Alert::Restart { days } => {
-                    self.alert(card::restart_reminder(days, os::reboot_required()))?
+                    let card = card::restart_reminder(days, os::reboot_required());
+                    self.alert(card::with_running(card, &glass_sys::cut_off::shared()))?
                 }
             }
         }
@@ -656,7 +759,7 @@ impl App<'_> {
                 self.more.awake = None;
                 self.model.more.awake = None;
                 self.apply_awake();
-                self.slash(hw::SLASH_BITSTREAM);
+                self.lid_flash(Moment::Downloads);
                 let _ = self.tray(NIM_MODIFY);
                 if sense.idle_s >= 300 && !game {
                     self.more.timeout = Some("hibernate");
@@ -673,6 +776,7 @@ impl App<'_> {
             && !game
             && !self.more.busy
             && now.saturating_sub(self.more.last_full) >= 15 * x::MIN
+            && !glass_sys::screen::off()
         {
             self.job(|| Done::Rtx(os::rtx_apps()));
         }
@@ -701,15 +805,24 @@ impl App<'_> {
             self.job(move || Done::Sizes(os::clean_clips(gate), u64::MAX));
         }
         if pulse % 60 == 1 {
-            self.job(|| Done::Driver(os::nv_driver()));
-        }
-        if pulse.is_multiple_of(20) {
-            self.count_sizes();
+            let old = self.more.store.get("nv_driver").map(str::to_owned);
+            // The shader caches are walked only when a new driver will offer to clear them.
+            self.job(move || {
+                let v = os::nv_driver();
+                let size = match (&old, &v) {
+                    (Some(a), Some(b)) if a != b => x::folder_size(&os::shader_dirs()),
+                    _ => 0,
+                };
+                Done::Driver(v, size)
+            });
         }
         self.v2_tick(now, pulse, game)?;
         // Held popups, once the game is gone and nothing else shows.
-        if !game && self.popup.is_none() && !self.more.held.is_empty() {
-            let c = self.more.held.remove(0);
+        if !game
+            && self.popup.is_none()
+            && let Some(i) = next_held(&self.more.held, self.quiet())
+        {
+            let c = self.more.held.remove(i);
             self.show_card(c)?;
         }
         Ok(())
@@ -749,7 +862,7 @@ impl App<'_> {
             }
             _ => return Ok(()),
         };
-        self.slash(hw::SLASH_HAZARD);
+        self.lid_flash(Moment::Warning);
         self.alert(c)
     }
 
@@ -774,6 +887,7 @@ impl App<'_> {
 
     pub(super) fn more_back(&mut self, d: Done) -> Result<()> {
         match d {
+            Done::Lid(g) => return self.lid_back(g),
             Done::Tweaks(t) => self.model.more.settings.tweaks = Some(t),
             Done::Sizes(s, c) if c == u64::MAX => {
                 let _ = s; // a silent weekly or daily cleanup: count again
@@ -795,11 +909,13 @@ impl App<'_> {
                     self.alert(card::rtx_watch(&a))?;
                 }
             }
-            Done::Driver(v) => {
+            Done::Driver(v, size) => {
                 let old = self.more.store.get("nv_driver").map(str::to_owned);
                 if let Some(v) = v.filter(|v| old.as_deref() != Some(v.as_str())) {
                     self.more.store.set("nv_driver", &v);
-                    let size = self.model.more.shaders.unwrap_or(0);
+                    if size > 0 {
+                        self.model.more.shaders = Some(size);
+                    }
                     if old.is_some()
                         && self.model.more.settings.feature("shaders")
                         && !self.more.busy
@@ -818,9 +934,12 @@ impl App<'_> {
                 self.show_card(card::shaders_done(freed))?;
                 self.count_sizes();
             }
+            Done::NoteSpared => self.show_card(card::note_spared())?,
             Done::Wifi(online, wlan, ssid) => {
                 self.show_card(card::wifi_done(online, wlan, ssid.as_deref()))?
             }
+            // A game came forward while the selection was read: no browser over it.
+            Done::Search(_) if self.in_game() => {}
             Done::Search(text) => match text {
                 Some(t) => {
                     let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -830,8 +949,13 @@ impl App<'_> {
                 None => self.show_card(card::search_none())?,
             },
             Done::Report(p) => {
-                if let Some(p) = p {
+                let in_game = p.is_some() && self.in_game();
+                let (open, note) = after_report(p, in_game);
+                if let Some(p) = open {
                     os::open(&p);
+                }
+                if let Some(line) = note {
+                    self.footer_note(line)?;
                 }
             }
             Done::Ended(label, ok) => {
@@ -859,12 +983,30 @@ impl App<'_> {
                     self.helper_view();
                 }
             }
+            Done::Levels(asked, levels) => {
+                self.more.audio_busy = false;
+                // A read from before our own last change would pull the bar back.
+                if self.more.drag.is_none()
+                    && asked > self.more.level_at + Duration::from_millis(300)
+                    && let Some((volume, muted, apps)) = levels
+                    && let Some(s) = self.model.more.sound.as_mut()
+                    && follow(s, volume, muted, &apps)
+                {
+                    self.redraw_panel()?;
+                }
+            }
+            Done::FanRpm(rpm) => {
+                if let Some(f) = self.model.more.fans.as_mut().filter(|f| f.rpm != rpm) {
+                    f.rpm = rpm;
+                    self.redraw_panel()?;
+                }
+            }
             Done::Fans(f) => {
                 self.model.more.fans = Some(f);
                 self.redraw_panel()?;
             }
-            Done::FanSet(ok) => {
-                self.show_card(card::fans_done(ok))?;
+            Done::FanSet(ok, max) => {
+                self.show_card(card::fans_done(ok, max))?;
                 self.more_view(View::Fans);
             }
             Done::Playing(playing) => {
@@ -1006,14 +1148,17 @@ impl App<'_> {
         let Act::Volume(target) = hit.act else {
             return Ok(());
         };
-        let slider = p.frame.marks.sliders.iter().find(|s| s.hit == id).copied();
+        // None while its level is not known yet: a step from there would start at 0.
+        let Some(sl) = p.frame.marks.sliders.iter().find(|s| s.hit == id).copied() else {
+            return Ok(());
+        };
         let s = self.model.more.sound.clone().unwrap_or_default();
         let now = match target {
             None => s.volume,
             Some(pid) => s.apps.iter().find(|a| a.0 == pid).map_or(0, |a| a.2),
         };
         let level = match wheel {
-            Some(d) => (i32::from(now) + i32::from(d) / 120 * 5).clamp(0, 100) as u8,
+            Some(d) => (i32::from(now) + wheel_steps(&mut self.more.wheel, d)).clamp(0, 100) as u8,
             None => {
                 let [r, _, rw, _] = hit.r;
                 let x = p.input.position()[0] - r as f32;
@@ -1038,14 +1183,14 @@ impl App<'_> {
                 }
             }
         }
-        match (wheel, slider) {
-            (None, Some(sl)) => {
+        match wheel {
+            None => {
                 let glide = self.more.drag.is_none();
                 self.more.drag = Some((id, target, level));
                 self.slide_paint(sl, level, glide)
             }
-            (_, sl) => {
-                if let (Some(sl), Some(p)) = (sl, &self.panel) {
+            Some(_) => {
+                if let Some(p) = &self.panel {
                     let _ = p.host.fill_track_to(
                         sl.fill,
                         sl.share(level),
@@ -1059,6 +1204,7 @@ impl App<'_> {
         }
     }
     fn set_level(&mut self, target: Option<u32>, level: u8) {
+        self.more.level_at = Instant::now();
         let sound = self.model.more.sound.get_or_insert_with(Sound::default);
         match target {
             None => {
@@ -1098,12 +1244,11 @@ impl App<'_> {
                 .replace(k, panel::level_label(self.ui, t, level)?)
                 .is_err();
         }
-        if let Some(k) = sl.glyph
-            && (level == 0) != (sl.level == 0)
-        {
+        // The press that sets a level also unmutes (`set_level`).
+        if let Some(k) = sl.glyph.filter(|_| glide) {
             stale |= p
                 .host
-                .replace(k, panel::level_glyph(self.ui, t, level)?)
+                .replace(k, panel::level_glyph(self.ui, t, false)?)
                 .is_err();
         }
         if stale {
@@ -1122,22 +1267,39 @@ impl App<'_> {
         self.sync_panel()
     }
 
+    pub(super) fn read_fan_speeds(&self) {
+        self.job(|| {
+            use crate::helper::Fan;
+            Done::FanRpm([hw::fan_rpm(Fan::Cpu), hw::fan_rpm(Fan::Gpu)])
+        });
+    }
+
     /// A page opens: sound pages ask for levels, System reads Windows' settings again.
     pub(super) fn more_view(&mut self, v: View) {
         self.v2_view(v);
+        if !self.preview {
+            let tweaks = &mut self.model.more.settings.tweaks;
+            helper_known(tweaks.as_mut(), v, crate::helper::win::running);
+        }
         match v {
             View::Sound | View::Home => self.sound_request(),
-            View::System | View::Hardware => self.job(|| Done::Tweaks(os::read_tweaks())),
+            // Settings opens on Alerts: the tabs beside it are fresh by the next click.
+            View::Alerts | View::System | View::Hardware => {
+                self.job(|| Done::Tweaks(os::read_tweaks()))
+            }
             View::Admin => self.helper_view(),
             View::Services | View::Devices | View::Dns => self.read_tools(v),
             View::Fans => {
                 let mode = self.model.status.mode().unwrap_or(0);
+                let gpu = m_gpu(&self.model);
                 self.job(move || {
                     use crate::helper::Fan;
                     Done::Fans(crate::ui::Fans {
                         rpm: [hw::fan_rpm(Fan::Cpu), hw::fan_rpm(Fan::Gpu)],
                         curves: [hw::fan_curve(Fan::Cpu, mode), hw::fan_curve(Fan::Gpu, mode)],
-                        clocks: hw::gpu_clocks(),
+                        clocks: wants_clocks(gpu, || !os::rtx_apps().is_empty())
+                            .then(hw::gpu_clocks)
+                            .flatten(),
                     })
                 });
             }
@@ -1152,13 +1314,23 @@ impl App<'_> {
         }
     }
 
+    fn open_note(&self, path: std::path::PathBuf) {
+        let (back, wake) = (self.back_tx.clone(), self.wake);
+        look::load_glass();
+        super::super::note::open(path, self.theme(), self.more.gate, move || {
+            let _ = back.send(Back::More(Done::NoteSpared));
+            wake.now();
+        });
+    }
+
     /// Ctrl+Alt+N / T / F4 / S (V1 Hotkeys).
     pub(super) fn hotkey(&mut self, id: i32) -> Result<()> {
         let gate = self.more.gate;
         match Hotkey::from_id(id) {
+            Some(h) if held_in_game(h, self.in_game()) => {}
             Some(Hotkey::Note) => {
                 if let Some(path) = notes_file() {
-                    super::super::note::open(path, light(), gate);
+                    self.open_note(path);
                 }
             }
             Some(Hotkey::Pin) => {
@@ -1192,13 +1364,21 @@ impl App<'_> {
             }
             Some(Hotkey::Palette) => self.palette()?,
             Some(Hotkey::Search) => {
-                if !gate.allow() {
-                    return self.show_card(card::search_none());
+                // A terminal searches what is copied; elsewhere Ctrl+C borrows the clipboard,
+                // which only puts text back.
+                let copy_first = || {
+                    if os::front_is_terminal() {
+                        os::clipboard_empty()
+                    } else {
+                        os::clipboard_holds_non_text()
+                    }
+                };
+                match search_key(self.in_game(), gate.allow(), copy_first) {
+                    SearchKey::Ignore => {}
+                    SearchKey::Refuse => return self.show_card(card::search_none()),
+                    SearchKey::CopyFirst => return self.show_card(card::search_copy()),
+                    SearchKey::Run => self.job(move || Done::Search(os::selected_text(gate))),
                 }
-                if os::front_is_terminal() && os::clipboard_empty() {
-                    return self.show_card(card::search_copy());
-                }
-                self.job(move || Done::Search(os::selected_text(gate)));
             }
             None => {}
         }
@@ -1272,7 +1452,7 @@ impl App<'_> {
             Act::Notes => {
                 self.close_panel();
                 if let Some(p) = notes_file() {
-                    super::super::note::open(p, light(), gate);
+                    self.open_note(p);
                 }
             }
             Act::Snippets => {
@@ -1367,7 +1547,8 @@ impl App<'_> {
             }
             Act::RestartNow => {
                 self.more.timeout = Some("restarting");
-                self.show_card(card::restarting())?;
+                let card = card::restarting();
+                self.show_card(card::with_running(card, &glass_sys::cut_off::shared()))?;
             }
             Act::RestartLater => {
                 self.dismiss();
@@ -1393,23 +1574,9 @@ impl App<'_> {
             Act::FixAudio => {
                 self.close_panel();
                 self.show_card(card::audio_fixing())?;
-                self.job(move || {
-                    use crate::helper::{Action, win};
-                    let _com = glass_sys::status::Worker::new();
-                    let back = |secs: u64| {
-                        (0..secs * 2).any(|_| {
-                            std::thread::sleep(Duration::from_millis(500));
-                            glass_sys::status::audio().is_ok()
-                        })
-                    };
-                    if let Err(e) = win::request(gate, &Action::RestartAudio, true) {
-                        return Done::Audio(None, Some(e));
-                    }
-                    if back(10) {
-                        return Done::Audio(Some(()), None);
-                    }
-                    let _ = win::request(gate, &Action::RestartRealtek, true);
-                    Done::Audio(back(15).then_some(()), None)
+                self.job(move || match crate::planner::check::restart_audio(gate) {
+                    Ok(back) => Done::Audio(back.then_some(()), None),
+                    Err(e) => Done::Audio(None, Some(e)),
                 });
             }
             Act::Admin(a) => {
@@ -1458,7 +1625,7 @@ impl App<'_> {
                     let mut ok = true;
                     for (i, f) in [Fan::Cpu, Fan::Gpu].into_iter().enumerate() {
                         let base = want[i].or_else(|| hw::fan_curve(f, mode));
-                        let Some(c) = (if max { Some(x::max_curve(base)) } else { base }) else {
+                        let Some(c) = x::fan_target(max, base) else {
                             ok = false;
                             continue;
                         };
@@ -1470,7 +1637,7 @@ impl App<'_> {
                             Err(_) => false,
                         };
                     }
-                    Done::FanSet(ok && max)
+                    Done::FanSet(ok, max)
                 });
             }
             Act::Unmute => {
@@ -1494,6 +1661,7 @@ impl App<'_> {
                     c.submit(Command::Media(Media::Toggle));
                 }
             }
+            Act::LidOpen(_) | Act::LidSet(..) | Act::LidTry(_) => self.lid_act(a)?,
             _ => return self.v2_act(a),
         }
         Ok(true)
@@ -1553,6 +1721,7 @@ impl App<'_> {
                 }
                 "feature_winaccent" => self.restore_accent(),
                 "feature_dim" if val == "0" => self.more.dim = None,
+                "feature_slash" => self.lid_picks(),
                 _ => {}
             }
         }
@@ -1583,12 +1752,171 @@ fn refresh_loop_on_power_and_motion_boundaries() {
     assert!(!refresh_loop(true, true, false));
 }
 
+/// A finished sleep report: the file to open now, else what the panel's footer says.
+fn after_report(
+    report: Option<std::path::PathBuf>,
+    in_game: bool,
+) -> (Option<std::path::PathBuf>, Option<&'static str>) {
+    if in_game && report.is_some() {
+        return (None, Some("Sleep report saved in Temp"));
+    }
+    (report, None)
+}
+
+/// What Ctrl+Alt+S does.
+#[derive(Debug, PartialEq, Eq)]
+enum SearchKey {
+    Ignore,
+    /// Changes are off (preview).
+    Refuse,
+    /// A terminal with nothing copied.
+    CopyFirst,
+    Run,
+}
+
+/// A newer card of a kind replaces the older one held; every reminder stays.
+pub(super) fn keep(held: &mut Vec<Card>, c: Card) {
+    held.retain(|h| {
+        h.group != c.group
+            || c.group == "info" && h.overline != c.overline
+            || c.overline == "REMINDER" && h.title != c.title
+    });
+    held.push(c);
+}
+/// Held until the game is over (and, for a reminder, until no popup shows).
+fn holds(in_game: bool, popup: bool, c: &Card) -> bool {
+    in_game || popup && c.overline == "REMINDER"
+}
+/// Why the sound went quiet: shown even in quiet hours.
+fn mute_notice(c: &Card) -> bool {
+    c.group == "quiet" || c.overline == "HEADPHONES DISCONNECTED"
+}
+/// The held alert to show next.
+fn next_held(held: &[Card], quiet: bool) -> Option<usize> {
+    held.iter().position(|c| !quiet || mute_notice(c))
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn quiet_alerts_wait_and_reminders_all_stay() {
+        let ui = glass_ui::Ui::new_proof().unwrap();
+        let mut app = super::super::tests::closing_home(&ui);
+        app.panel = None;
+        app.more.store = core::State::memory();
+        app.model.status.game = true;
+        app.model.more.v2.snoozed_until = Some(u64::MAX);
+        app.alert(crate::ui::pages2::reminder("one")).unwrap();
+        app.alert(crate::ui::pages2::reminder("two")).unwrap();
+        assert_eq!(app.more.held.len(), 2, "an alert was thrown away");
+        app.alert(card::headphones_gone(true)).unwrap();
+        assert_eq!(app.more.held.len(), 3);
+        // While quiet, only the "sound was muted" notices come out.
+        assert_eq!(next_held(&app.more.held, true), Some(2));
+        assert_eq!(next_held(&app.more.held[..2], true), None);
+        assert_eq!(next_held(&app.more.held, false), Some(0));
+        let reminder = crate::ui::pages2::reminder("three");
+        assert!(holds(false, true, &reminder), "it would replace the popup");
+        assert!(!holds(false, false, &reminder));
+        assert!(!holds(false, true, &card::headphones_gone(true)));
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn quitting_resumes_paused_apps() {
+        let ui = glass_ui::Ui::new_proof().unwrap();
+        let mut app = super::super::tests::closing_home(&ui);
+        // The preview gate is shut: no real process is touched.
+        app.model.more.v2.paused = vec!["no-such-app".into()];
+        app.v2_stop();
+        assert!(app.model.more.v2.paused.is_empty());
+    }
+}
+
+/// In a game: nothing at all, so no Ctrl+C reaches it and no browser opens.
+/// The shortcuts that would open a window over a game, or pin or end it.
+/// shortcut: the keys stay registered in a game (swallowed, not passed on); unregister on game
+/// start if a game ever needs one of them.
+fn held_in_game(h: Hotkey, in_game: bool) -> bool {
+    in_game && matches!(h, Hotkey::Note | Hotkey::Pin | Hotkey::ForceClose)
+}
+
+fn search_key(in_game: bool, allowed: bool, terminal_empty: impl FnOnce() -> bool) -> SearchKey {
+    if in_game {
+        SearchKey::Ignore
+    } else if !allowed {
+        SearchKey::Refuse
+    } else if terminal_empty() {
+        SearchKey::CopyFirst
+    } else {
+        SearchKey::Run
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sleep_report_never_opens_over_a_game() {
+        let file = Some(std::path::PathBuf::from("report.html"));
+        let (open, note) = super::after_report(file.clone(), true);
+        // The note outlives the game, so it must not say one is on.
+        assert!(open.is_none() && note.is_some_and(|n| n.contains("saved") && !n.contains("game")));
+        assert_eq!(super::after_report(file.clone(), false), (file, None));
+        assert_eq!(super::after_report(None, false), (None, None));
+    }
+
     use super::escape;
 
     #[test]
     fn search_text_is_escaped() {
         assert_eq!(escape("a b&c/é"), "a+b%26c%2F%C3%A9");
     }
+}
+
+#[test]
+fn shortcuts_that_touch_a_window_do_nothing_in_a_game() {
+    for h in [Hotkey::Note, Hotkey::Pin, Hotkey::ForceClose] {
+        assert!(held_in_game(h, true), "{h:?}");
+        assert!(!held_in_game(h, false), "{h:?}");
+    }
+    // Search and the palette say or do their own thing in a game.
+    assert!(!held_in_game(Hotkey::Search, true));
+    // Only the code above the helper: this test's own text holds the string too.
+    let src = include_str!("more.rs");
+    let src = &src[..src.find("fn held_in_game").expect("helper")];
+    assert!(src.contains("Some(h) if held_in_game(h, self.in_game()) => {}"));
+}
+
+#[test]
+fn ctrl_alt_s_does_nothing_in_a_game() {
+    for allowed in [true, false] {
+        let key = search_key(true, allowed, || panic!("read the game's window"));
+        assert_eq!(key, SearchKey::Ignore);
+    }
+    assert_eq!(search_key(false, true, || false), SearchKey::Run);
+    assert_eq!(search_key(false, true, || true), SearchKey::CopyFirst);
+    assert_eq!(search_key(false, false, || false), SearchKey::Refuse);
+}
+
+/// The helper's switch is right before its page is drawn, or it stands off and slides on by
+/// itself. `running` asks for a pipe's name only.
+fn helper_known(
+    tweaks: Option<&mut std::collections::BTreeMap<&'static str, bool>>,
+    v: View,
+    running: impl FnOnce() -> bool,
+) {
+    if let Some(t) = tweaks.filter(|_| v == View::Hardware) {
+        t.insert("helper", running());
+    }
+}
+#[test]
+fn the_helper_switch_is_right_when_its_page_opens() {
+    // Read when the app started, before the helper ran.
+    let mut t = std::collections::BTreeMap::from([("helper", false)]);
+    helper_known(Some(&mut t), View::Home, || unreachable!());
+    helper_known(Some(&mut t), View::Hardware, || true);
+    assert!(t["helper"]);
 }

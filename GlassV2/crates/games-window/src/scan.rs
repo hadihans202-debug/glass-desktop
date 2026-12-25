@@ -1,45 +1,9 @@
 //! Live library scan: every Steam library and Epic's manifests, parsed by `games`.
 //! Unreadable files skip one game, never the scan; nothing here is logged.
 use crate::model::Title;
+use games::{libraries, vdf_values};
 use std::path::{Path, PathBuf};
 
-/// Every `"key" "value"` pair's value for `key` in a Valve KeyValues text.
-pub fn vdf_values(text: &str, key: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| {
-            let (label, rest) = line.trim_start().strip_prefix('"')?.split_once('"')?;
-            if !label.eq_ignore_ascii_case(key) {
-                return None;
-            }
-            let rest = rest.trim_start().strip_prefix('"')?;
-            let mut out = String::new();
-            let mut chars = rest.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '"' => return Some(out),
-                    '\\' => out.push(chars.next()?),
-                    _ => out.push(c),
-                }
-            }
-            None
-        })
-        .collect()
-}
-fn libraries(root: &Path) -> Vec<PathBuf> {
-    let mut libs = vec![root.to_path_buf()];
-    if let Ok(text) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
-        for p in vdf_values(&text, "path") {
-            let p = PathBuf::from(p);
-            if !libs
-                .iter()
-                .any(|l| l.as_os_str().eq_ignore_ascii_case(p.as_os_str()))
-            {
-                libs.push(p);
-            }
-        }
-    }
-    libs
-}
 /// Steam's own portrait art (V1 `FindSteamCover`): `library_600x900.jpg`, else the newer
 /// client's `library_capsule.jpg` (same 600x900 art), each in the app's folder, one of its
 /// hashed subfolders, or the old flat `<id>_<name>` layout.

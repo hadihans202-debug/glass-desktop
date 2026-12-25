@@ -10,15 +10,15 @@ pub const H: u32 = 600;
 const SIDE_X: u32 = 8;
 const SIDE_W: u32 = 220;
 const ROW_X: u32 = 14;
-const ROW_W: u32 = 208;
+pub const ROW_W: u32 = 208;
 pub const CX: u32 = 252;
 pub const CW: u32 = 504;
 pub const TOP: u32 = 64;
 // Fixed keys.
 pub const ROOT: usize = 1;
 pub const PANEL: usize = 2;
-const SIDE: usize = 3;
-const SEL: usize = 4;
+pub const SIDE: usize = 3;
+pub const SEL: usize = 4;
 pub const FIELD: usize = 5;
 pub const CLEAR: usize = 8;
 const TITLE: usize = 9;
@@ -28,6 +28,14 @@ pub const ROWS: usize = 13;
 const RING_SIDE: usize = 15;
 const WARN: usize = 16;
 const RING_CONTENT: usize = 17;
+/// The names in white on the pill's blue, seen only where the gliding pill is (`App::ride_clip`).
+pub const RIDE: usize = 21;
+/// The preview, its hint and the button that folds it away.
+pub const PREVIEW: [usize; 2] = [298_002, 298_001];
+/// The words of the link under it, one layer for each wording.
+const HINT: usize = 298_005;
+/// The card that holds the picture's place until it comes.
+pub(crate) const BLANK: usize = 298_008;
 /// Region ids: the scrolling page and the rest of the panel (window drag).
 pub const CONTENT: usize = 30;
 pub const DRAG: usize = 31;
@@ -36,6 +44,11 @@ pub fn side_id(page: usize) -> usize {
 }
 fn row_base(page: usize, n: usize) -> usize {
     10_000 + page * 4000 + n * 40
+}
+/// Key of a row's further text line: a row has only 40 ids, and an extra page's text may
+/// wrap to any number of lines. A key used twice fails the whole page.
+fn line_key(id: usize, line: usize) -> usize {
+    id + line * 1_000_000
 }
 const RESULT: usize = 300_000;
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -76,7 +89,11 @@ impl Hit {
     }
 }
 pub struct Frame {
+    /// Hover tints of the buttons and segments: hit id, fill layer, rest fill, hover fill.
+    pub tints: Vec<(usize, usize, u32, u32)>,
     pub tiles: Vec<[u32; 4]>,
+    /// The page's cards, filled with `Theme::card`.
+    pub cards: Vec<usize>,
     pub tree: Node,
     pub hits: Vec<Hit>,
     pub height: u32,
@@ -85,6 +102,15 @@ pub struct Frame {
     pub panel_h: u32,
     /// Page rows: hover fill id, top and height (page DIP).
     pub rows: Vec<(usize, u32, u32)>,
+}
+/// The theme of the preview card: the other tone while "Try dark backdrop" is on.
+pub fn scene(t: Theme, s: &Store, v: &View) -> Theme {
+    if v.compare {
+        let ground = if t.light { 0x172034 } else { 0xe5edff };
+        Theme::at(s, ground, ground, t.liquid)
+    } else {
+        t
+    }
 }
 /// The row whose band holds page-DIP `y`.
 pub fn row_at(rows: &[(usize, u32, u32)], y: f32) -> Option<usize> {
@@ -139,14 +165,17 @@ impl Frame {
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub light: bool,
+    /// The Liquid Glass value it was drawn for (100 most liquid, 0 frosted).
+    pub liquid: u8,
     pub tint: u32,
     pub material: Material,
-    pub tone: u32,
+    /// The wallpaper's colour, for the preview.
+    pub wall: u32,
     pub ink: u32,
     pub muted: u32,
-    card: u32,
+    pub(super) card: u32,
     line: u32,
-    side: u32,
+    pub(super) side: u32,
     side_rim: u32,
     field: u32,
     seg: u32,
@@ -154,63 +183,66 @@ pub struct Theme {
     track: u32,
     pub accent: u32,
 }
-// Keep the text-bearing plate readable on the opposite desktop tone,
-// including when the user chooses a saturated wash. The blur supplies hue.
+// The plate's colour, dark or light enough for the text on its own (an opaque plate, the
+// native edit boxes); glass-ui sets how strongly it shows, so its alpha is not used.
 fn readable_plate(fill: u32, light: bool) -> u32 {
-    let a = (fill >> 24).clamp(if light { 155 } else { 175 }, 190);
-    [0, 8, 16].into_iter().fold(a << 24, |color, n| {
+    [0, 8, 16].into_iter().fold(0xff00_0000, |color, n| {
         let v = (fill >> n) & 255;
-        let channel = if light {
-            v.max((155 * 255_u32).div_ceil(a))
-        } else {
-            v.min((a - 160) * 255 / a)
-        };
-        color | (channel << n)
+        color | (if light { v.max(208) } else { v.min(40) } << n)
     })
 }
 
 impl Theme {
+    /// The drawn field's colour over its card and the panel, opaque for the native box.
+    pub fn box_fill(&self) -> u32 {
+        let card = glass_ui::over(self.card, self.tint | 0xff00_0000);
+        glass_ui::over(self.field, card)
+    }
     /// Rings need a brighter blue to read on dark glass.
     fn focus(&self) -> u32 {
         if self.light { 0xe60764c4 } else { 0xff5aa2ff }
     }
-    pub(super) fn menu_level(s: &Store) -> u8 {
-        ["glass_level_menus", "glass_level"]
+    /// The saved Liquid Glass value; an older file's level or material turned round.
+    pub fn saved_liquid(s: &Store) -> u8 {
+        let old: String = [crate::LIQUID, "glass_level", "glass_material"]
             .iter()
-            .find_map(|key| s.get(key)?.parse::<f32>().ok().filter(|n| n.is_finite()))
-            .map(|v| v.clamp(0., 100.).round() as u8)
-            .unwrap_or(if s.get("glass_material") == Some("frosted") {
-                100
-            } else {
-                0
-            })
+            .filter_map(|k| Some(format!("{k}={}\n", s.get(k)?)))
+            .collect();
+        glass_sys::tint::liquid_of(&old)
     }
     pub fn new(s: &Store, tone: u32) -> Self {
-        let tone = tone & 0xffffff;
+        Self::at(s, tone, tone, Self::saved_liquid(s))
+    }
+    /// The look at glass value `liquid` (the live window's can be ahead of the file) over
+    /// `ground`, the colour that stands for what is behind it; `wall` is the wallpaper's.
+    pub fn at(s: &Store, ground: u32, wall: u32, liquid: u8) -> Self {
+        let (tone, wall) = (ground & 0xffffff, wall & 0xffffff);
         let wash = match s.get("glass_colour").unwrap_or("default") {
-            "wallpaper" => tone,
+            "wallpaper" => wall,
             name => glass_core::glass_color(name),
         };
-        let level = Self::menu_level(s);
         let solid = s.on("solid_glass", false);
-        let frosted = level == 100;
-        // The shared Review 12 rule: bright wallpaper gives light glass and dark text.
+        // The shared Review 12 rule: a bright background gives light glass and dark text.
         let light = glass_core::luminance(tone) > 0.32;
         let tint = if solid {
             if light { 0xf4f2f3f7 } else { 0xf41e2029 }
         } else {
-            readable_plate(glass_core::glass_fill_level(wash, tone, level), light)
+            readable_plate(
+                glass_core::glass_fill_level(wash, tone, 100 - liquid),
+                light,
+            )
         };
         let base = Self {
             light,
+            liquid,
             tint,
             material: Material {
                 wash,
-                frosted,
+                frosted: liquid == 0,
                 squircle: s.on("iphone_style", false),
                 active: true,
             },
-            tone,
+            wall,
             accent: 0xff0764c4,
             ink: 0,
             muted: 0,
@@ -223,17 +255,16 @@ impl Theme {
             seg_on: 0,
             track: 0,
         };
+        // Cards and the sidebar thin with the glass; selected states keep their fill.
+        let inner =
+            |argb| glass_ui::inner(argb, inner_level(liquid, solid, glass_ui::effects_on()));
         if light {
             Self {
                 ink: 0xff1d1d1f,
                 muted: 0xff252832,
-                card: if solid {
-                    0xc4ffffff
-                } else {
-                    ((54 + u32::from(level) * 142 / 100) << 24) | 0xffffff
-                },
+                card: inner(0xc4ffffff),
                 line: 0x1c000000,
-                side: 0x68ffffff,
+                side: inner(0x68ffffff),
                 side_rim: 0x18000000,
                 field: 0x14000000,
                 seg: 0x14000000,
@@ -245,9 +276,9 @@ impl Theme {
             Self {
                 ink: 0xfff5f6fa,
                 muted: 0xffeff3ff,
-                card: 0x11ffffff,
+                card: inner(0x11ffffff),
                 line: 0x1fffffff,
-                side: 0x12ffffff,
+                side: inner(0x12ffffff),
                 side_rim: 0x1cffffff,
                 field: 0x1fffffff,
                 seg: 0x1fffffff,
@@ -260,7 +291,11 @@ impl Theme {
 }
 #[derive(Default)]
 pub struct View {
+    /// The native box covers the edited field: draw neither its text nor the drawn caret.
+    pub typing: bool,
     pub page: usize,
+    /// The page could not be built: a plain message stands in its place.
+    pub broken: bool,
     pub collapsed: bool,
     pub compare: bool,
     pub magnified: Option<usize>,
@@ -268,13 +303,19 @@ pub struct View {
     pub awake_open: bool,
     pub velvet_result: Option<(&'static str, &'static str)>,
     pub release_result: Option<&'static str>,
+    /// A button row's feedback: its key and a caption in place of the row's own.
+    pub note: Option<(&'static str, &'static str)>,
+    /// The shell could not register the Control Center / Notification Center shortcut.
+    pub keys_taken: [bool; 2],
+    /// A button or secret asked "sure?" once; the next click (or Enter) on it does it.
+    pub armed: Option<&'static str>,
     pub island_preview: Option<&'static str>,
     pub island_undo: Option<String>,
     pub focus: Option<usize>,
     pub flash: Option<usize>,
     pub field: bool,
-    /// A slider being dragged: id and live value.
-    pub slider: Option<(usize, u32)>,
+    /// A slider being dragged: id, live value and key (its row may be gone at the release).
+    pub slider: Option<(usize, u32, &'static str)>,
     /// Display scale in percent, for previews drawn at the window's density (0 = 100).
     pub percent: u32,
     /// Pictures only: grow the window to show the whole page.
@@ -286,6 +327,13 @@ pub struct View {
     pub edit: Option<(usize, &'static Row, String)>,
     /// The panel control under the pointer (sidebar row, close, clear).
     pub hover: Option<usize>,
+    /// The blue pill is still on its way: the first and last sidebar row it can pass.
+    pub riding: Option<(usize, usize)>,
+    /// The window opens with its words; only the preview picture follows, in the place kept for
+    /// it (`App::furnish`).
+    pub bare: bool,
+    /// Its very first frame: the glass alone, no words and nothing to press.
+    pub plate: bool,
     /// Page change direction for the next build: +1 forward, -1 back, 0 none.
     pub slide: f32,
 }
@@ -308,6 +356,16 @@ pub fn hover_fill(t: &Theme, v: &View, id: usize) -> Option<u32> {
         100..1000 if id.is_multiple_of(10) => 0,
         _ => return None,
     })
+}
+/// A control's fill under the pointer: a clear one gets the sidebar's wash, a translucent one
+/// gets denser, a solid one lets a little of the glass through.
+fn lift(fill: u32, light: bool) -> u32 {
+    match fill >> 24 {
+        0 if light => 0x0f000000,
+        0 => 0x14ffffff,
+        255 => fill & 0xffffff | 0xd9000000,
+        a => fill & 0xffffff | (a + 0x14).min(255) << 24,
+    }
 }
 /// A slider's value label (tabular digits, so a drag can repaint it in place).
 pub fn slider_value(ui: &Ui, value: u32, unit: &str, ink: u32) -> Result<Node> {
@@ -368,7 +426,11 @@ struct B<'a> {
     hits: Vec<Hit>,
     /// Page rows: hover fill id, top and height (page DIP).
     rows: Vec<(usize, u32, u32)>,
+    /// See `Frame::cards`.
+    cards: Vec<usize>,
     scroll: bool,
+    /// See `Frame::tints`.
+    tints: Vec<(usize, usize, u32, u32)>,
 }
 impl B<'_> {
     fn put(&mut self, key: usize, x: u32, y: u32, node: Node) {
@@ -462,6 +524,11 @@ impl B<'_> {
         );
         Ok(())
     }
+    /// The button or segment `hit` lights its layer `layer` (now filled `rest`) under the pointer.
+    fn tint(&mut self, hit: usize, layer: usize, rest: u32) {
+        let hover = lift(rest, self.t.light);
+        self.tints.push((hit, layer, rest, hover));
+    }
     fn hit(&mut self, id: usize, r: [u32; 4], action: Action) {
         self.hits.push(Hit {
             id,
@@ -471,8 +538,10 @@ impl B<'_> {
         })
     }
     fn tile(&mut self, key: usize, x: u32, y: u32, p: &catalog::Page) -> Result<()> {
-        self.put(key, x, y, rect(22, 22, p.color, 6.)?.continuous(true));
-        self.glyph(key + 1, x, y, 22, p.glyph, 13., 0xffffffff)
+        let fill = glass_sys::tint::hue(p.color, self.t.seg);
+        let ink = glass_sys::tint::hue(0xffffffff, self.t.ink);
+        self.put(key, x, y, rect(22, 22, fill, 6.)?.continuous(true));
+        self.glyph(key + 1, x, y, 22, p.glyph, 13., ink)
     }
 }
 fn choice_widths(b: &B, options: &[(&str, &str)]) -> Result<u32> {
@@ -556,9 +625,138 @@ fn field_lines(
         draft.is_some(),
     ))
 }
+/// Rows with nothing behind them right now: an empty calendar slot, an unreadable keyboard,
+/// the key of a Grab that is not installed.
+fn hidden(r: &Row, s: &Store) -> bool {
+    let slot = r
+        .key
+        .strip_prefix("calendar_")
+        .is_some_and(|n| n.parse::<u8>().is_ok());
+    slot && s.get(r.key).is_none_or(str::is_empty)
+        || r.key == "calendar_clear"
+            && (1..=8).all(|n| s.get(&format!("calendar_{n}")).is_none_or(str::is_empty))
+        || r.key == "install_update" && s.get("about_update") != Some(crate::facts::WAITING)
+        || r.key == "keyboard_light" && s.get(r.key).is_none()
+        || r.key == "key_grab" && s.get(crate::store::GRAB).is_none()
+}
+/// A settings row's default, for the rows "Reset this page" may change. Never Focus (live), the
+/// sign-in task, the desktop wallpaper or hardware; never text, lists, keys or list orders.
+fn default_of(r: &Row) -> Option<String> {
+    if matches!(
+        r.key,
+        "focus" | "dnd" | "autostart" | "velvet_wallpaper" | "keyboard_light"
+    ) {
+        return None;
+    }
+    let flag = |on: bool| if on { "1" } else { "0" };
+    let def = match r.ctl {
+        Ctl::Switch(def) | Ctl::Check(def) => flag(def).into(),
+        Ctl::Ordered { switch, .. } => flag(switch?).into(),
+        Ctl::Anim(_) => flag(true).into(),
+        Ctl::Choice(_, def) => def.into(),
+        Ctl::Slider { def, .. } => def.to_string(),
+        Ctl::Colours => "default".into(),
+        _ => return None,
+    };
+    Some(crate::store::profile_default(r.key).unwrap_or(def))
+}
+/// What "Reset this page" writes: only this page's keys whose value differs from the default.
+pub fn page_defaults(s: &Store, page: usize) -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    for r in pages()[page].sections.iter().flat_map(|s| s.rows) {
+        let Some(def) = default_of(r) else { continue };
+        let differs = match r.ctl {
+            Ctl::Switch(_) | Ctl::Check(_) | Ctl::Ordered { .. } | Ctl::Anim(_) => {
+                s.on(r.key, def == "1") != (def == "1")
+            }
+            // An older file has a value without this key.
+            _ if r.key == crate::LIQUID => Theme::saved_liquid(s).to_string() != def,
+            _ => s.get(r.key).is_some_and(|v| v != def),
+        };
+        if differs {
+            out.push((r.key, def));
+        }
+        if let Ctl::Anim(speed) = r.ctl
+            && s.get(speed).is_some_and(|v| v != "1")
+        {
+            out.push((speed, "1".into()));
+        }
+    }
+    out
+}
+const fn reset_row(title: &'static str) -> Row {
+    Row {
+        key: "reset_page",
+        title,
+        caption: "Only the settings on this page",
+        ctl: Ctl::Button("Reset"),
+    }
+}
+static RESET: [Row; 2] = [
+    reset_row("Reset this page to defaults"),
+    reset_row("Reset this page? Click again"),
+];
+/// "Remove all calendars" after its first click.
+static CLEAR_ASKS: Row = Row {
+    key: "calendar_clear",
+    title: "Remove all calendars? Click again",
+    caption: "",
+    ctl: Ctl::Button("Remove"),
+};
+/// A switch's track, knob and hit; the knob is the layer that stretches on press.
+fn switch(
+    b: &mut B,
+    id: usize,
+    x: u32,
+    y: u32,
+    r: &'static Row,
+    on: bool,
+    def: bool,
+) -> Result<()> {
+    let t = b.t;
+    b.put(
+        id,
+        x,
+        y,
+        rect(40, 24, if on { t.accent } else { t.track }, 12.)?.accessible(r.title, Role::CheckBox),
+    );
+    b.put(
+        id + 1,
+        x + if on { 18 } else { 2 },
+        y + 2,
+        Node::leaf(
+            20,
+            20,
+            Paint::Rect {
+                argb: 0xffffffff,
+                radius: 10.,
+                border: Some(0x1f000000),
+            },
+        )?,
+    );
+    b.hit(id, [x, y, 40, 24], Action::Toggle(r.key, def, false));
+    Ok(())
+}
+/// The shell could not register a panel shortcut (`taken`: Control Center, Notification Center).
+fn taken_note(key: &str, on: bool, taken: [bool; 2]) -> Option<&'static str> {
+    match key {
+        "key_control" if on && taken[0] => {
+            Some("Ctrl+Alt+C is held by another app. Tried again every 2 s")
+        }
+        "key_center" if on && taken[1] => {
+            Some("Ctrl+Alt+M is held by another app. Tried again every 2 s")
+        }
+        _ => None,
+    }
+}
 /// A row's parts at local coordinates, its height and its hits.
 fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Result<u32> {
     let t = b.t;
+    let r = if r.key == CLEAR_ASKS.key && v.armed == Some(r.key) {
+        &CLEAR_ASKS
+    } else {
+        r
+    };
     let mut info = Vec::new();
     let (mut ctl_w, ctl_h) = match r.ctl {
         Ctl::Switch(_) => (40, 24),
@@ -581,6 +779,10 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
         Ctl::Text(_) | Ctl::Secret => (240, 28),
         // Below the title, across the row.
         Ctl::List(_) => (0, 28),
+        // Speed segments, a gap, the switch.
+        Ctl::Anim(_) => (3 * choice_widths(b, &catalog::SPEEDS)? + 56, 28),
+        // The up arrow, and the row's switch when it has one.
+        Ctl::Ordered { switch, .. } => (28 + switch.map_or(0, |_| 48), 28),
     };
     let fixed = match r.key {
         "keep_awake" => Some(('\u{e708}', 0xff7155ab)),
@@ -635,7 +837,21 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
             t.ink,
         )?
     } else {
-        let caption = if r.key == "release_panels" {
+        let until = (r.key == "focus")
+            .then(|| crate::facts::focus_until(s, crate::facts::now_ticks()))
+            .flatten();
+        let caption = if let Some((key, note)) = v.note
+            && r.key == key
+        {
+            note
+        } else if let Some(msg) = taken_note(r.key, s.on(r.key, false), v.keys_taken) {
+            msg
+        } else if let Some(until) = &until {
+            until
+        } else if matches!(r.ctl, Ctl::Button(_)) && r.key.starts_with("calendar_") {
+            // A slot's caption is its link's site.
+            s.get(r.key).filter(|v| !v.is_empty()).unwrap_or(r.caption)
+        } else if r.key == "release_panels" {
             v.release_result.unwrap_or(r.caption)
         } else if let Some((key, msg)) = v.velvet_result
             && r.key == key
@@ -646,12 +862,15 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
         };
         b.wrap(caption, 11., 400, max, t.muted)?
     };
-    let text_h = 18 * title.len() as u32
-        + if caption.is_empty() {
-            0
-        } else {
-            1 + 16 * caption.len() as u32
-        };
+    // The note keeps the caption's line count: the click that left the box must not land elsewhere.
+    let lines = caption.len();
+    let caption = if !v.edit_failed && draft_unsaved(s, v, id, r) {
+        b.wrap("Not saved. Press Enter.", 11., 600, max, t.ink)?
+    } else {
+        caption
+    };
+    let lines = lines.max(caption.len()) as u32;
+    let text_h = 18 * title.len() as u32 + if lines == 0 { 0 } else { 1 + 16 * lines };
     let base = if colours {
         68
     } else if !info.is_empty() {
@@ -668,20 +887,26 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
             rect(w, h, t.accent & 0xffffff | 0x2e000000, 12.)?,
         );
     }
-    if let Some((glyph, color)) = fixed {
+    if let Some((glyph, mut color)) = fixed {
+        // The Dock switches mirror its tiles (app icons); the other rows' marks are decorative.
+        let mut ink = 0xffffffff;
+        if !r.key.starts_with("dock_fixed_") {
+            color = glass_sys::tint::hue(color, t.seg);
+            ink = glass_sys::tint::hue(ink, t.ink);
+        }
         b.put(
             id + 36,
             16,
             (base - 24) / 2,
             rect(24, 24, color, 7.)?.continuous(true),
         );
-        b.glyph(id + 37, 16, (base - 24) / 2, 24, glyph, 13., 0xffffffff)?;
+        b.glyph(id + 37, 16, (base - 24) / 2, 24, glyph, 13., ink)?;
     }
     let mut ty = if colours { 20 } else { (base - text_h) / 2 };
     for (i, line) in title.into_iter().enumerate() {
         let lh = line.size().1;
         b.put(
-            [id + 30, id + 35][i.min(1)],
+            if i == 0 { id + 30 } else { line_key(id, i) },
             title_x,
             ty + 18_u32.saturating_sub(lh) / 2,
             line,
@@ -692,7 +917,11 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
     for (i, line) in caption.into_iter().enumerate() {
         let lh = line.size().1;
         b.put(
-            [id + 31, id + 36, id + 37][i.min(2)],
+            if i == 0 {
+                id + 31
+            } else {
+                line_key(id, 100 + i)
+            },
             title_x,
             ty + 16_u32.saturating_sub(lh) / 2,
             line,
@@ -707,30 +936,76 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
         (w - 16 - ctl_w, (base - ctl_h) / 2)
     };
     match r.ctl {
-        Ctl::Switch(def) => {
-            let on = s.on(r.key, def);
+        Ctl::Switch(def) => switch(b, id, x, y, r, s.on(r.key, def), def)?,
+        // Segments laid out as a Choice's: the pill at +4 glides, each hit sits 12 past its label.
+        Ctl::Anim(speed) => {
+            switch(b, id, x + ctl_w - 40, y + 2, r, s.on(r.key, true), true)?;
+            let seg = choice_widths(b, &catalog::SPEEDS)?;
+            let current = s.get(speed).unwrap_or("1");
+            let pick = catalog::SPEEDS
+                .iter()
+                .position(|o| o.1 == current)
+                .unwrap_or(1) as u32;
             b.put(
-                id,
+                id + 3,
                 x,
                 y,
-                rect(40, 24, if on { t.accent } else { t.track }, 12.)?
-                    .accessible(r.title, Role::CheckBox),
+                rect(3 * seg + 4, 28, t.seg, 8.)?.continuous(true),
             );
             b.put(
-                id + 1,
-                x + if on { 18 } else { 2 },
+                id + 4,
+                x + 2 + pick * seg,
                 y + 2,
                 Node::leaf(
-                    20,
-                    20,
+                    seg,
+                    24,
                     Paint::Rect {
-                        argb: 0xffffffff,
-                        radius: 10.,
-                        border: Some(0x1f000000),
+                        argb: t.seg_on,
+                        radius: 6.,
+                        border: t.light.then_some(0x14000000),
                     },
-                )?,
+                )?
+                .continuous(true),
             );
-            b.hit(id, [x, y, 40, 24], Action::Toggle(r.key, def, false));
+            for (i, (label, value)) in catalog::SPEEDS.iter().enumerate() {
+                let sx = x + 2 + i as u32 * seg;
+                let weight = if i as u32 == pick { 500 } else { 400 };
+                let l = b.label(label, 12., weight, seg - 8, t.ink)?;
+                let (lw, lh) = l.size();
+                // A clear plate under the label, for the hover.
+                b.put(
+                    id + 17 + i,
+                    sx,
+                    y + 2,
+                    rect(seg, 24, 0, 6.)?
+                        .accessible(&format!("{} speed: {label}", r.title), Role::Button),
+                );
+                b.put(id + 5 + i, sx + (seg - lw) / 2, y + 2 + (24 - lh) / 2, l);
+                b.tint(id + 17 + i, id + 17 + i, 0);
+                b.hit(id + 17 + i, [sx, y, seg, 28], Action::Set(speed, value));
+            }
+        }
+        Ctl::Ordered { list, switch: own } => {
+            if let Some(def) = own {
+                switch(b, id, x + ctl_w - 40, y + 2, r, s.on(r.key, def), def)?;
+            }
+            let first = catalog::ordered(list, s.get(list)).first().map(|f| f.key);
+            if first != Some(r.key) {
+                let l = b.label("\u{2191}", 13., 400, 24, t.ink)?;
+                let (lw, lh) = l.size();
+                let fill = if t.light { 0x17000000 } else { 0x29ffffff };
+                b.tint(id + 3, id + 3, fill);
+                b.put(
+                    id + 3,
+                    x,
+                    y,
+                    rect(28, 28, fill, 8.)?
+                        .continuous(true)
+                        .accessible(&format!("Move {} up", r.title), Role::Button)
+                        .with_children(vec![((28 - lw) / 2, (28 - lh) / 2, l.keyed(id + 4))])?,
+                );
+                b.hit(id + 3, [x, y, 28, 28], Action::Button(r.key));
+            }
         }
         Ctl::Check(def) => {
             let on = s.on(r.key, def);
@@ -771,6 +1046,7 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                 .unwrap_or(&options[0]);
             let bg = if t.light { 0x17000000 } else { 0x29ffffff };
             let label = b.label(selected.0, 13., 400, ctl_w - 40, t.ink)?;
+            b.tint(id, id, bg);
             b.put(
                 id,
                 x,
@@ -810,6 +1086,7 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                                 label.keyed(id + 14 + i),
                             )])?,
                     );
+                    b.tint(id + 14 + i, id + 2 + i, fill);
                     b.hit(id + 14 + i, [x, sy, ctl_w, 28], Action::Set(r.key, value));
                 }
                 return Ok(h + 8 + options.len() as u32 * 36);
@@ -891,13 +1168,14 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                     t.ink,
                 )?;
                 let (lw, lh) = l.size();
-                b.put(id + 2 + i, sx + (seg - lw) / 2, y + 2 + (24 - lh) / 2, l);
                 b.put(
                     id + 14 + i,
                     sx,
                     y + 2,
-                    Node::leaf(seg, 24, Paint::Empty)?.accessible(label, Role::Button),
+                    rect(seg, 24, 0, 6.)?.accessible(label, Role::Button),
                 );
+                b.put(id + 2 + i, sx + (seg - lw) / 2, y + 2 + (24 - lh) / 2, l);
+                b.tint(id + 14 + i, id + 14 + i, 0);
                 b.hit(id + 14 + i, [sx, y, seg, 28], Action::Set(r.key, value));
                 sx += seg;
             }
@@ -973,11 +1251,15 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                         },
                     )?;
                     let (lw, lh) = label.size();
+                    let fill = if on { t.accent } else { t.seg };
+                    if enabled {
+                        b.tint(id + i, id + i, fill);
+                    }
                     b.put(
                         id + i,
                         left,
                         top + 5,
-                        rect(70, 28, if on { t.accent } else { t.seg }, 9.)?
+                        rect(70, 28, fill, 9.)?
                             .accessible(name, Role::Button)
                             .with_children(vec![(
                                 (70 - lw) / 2,
@@ -998,7 +1280,8 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
             unit,
         } => {
             let value = match v.slider {
-                Some((d, val)) if d == id => val,
+                Some((d, val, _)) if d == id => val,
+                _ if r.key == crate::LIQUID => t.liquid.into(),
                 _ => s.get(r.key).and_then(|v| v.parse().ok()).unwrap_or(def),
             }
             .clamp(min, max);
@@ -1089,19 +1372,16 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
         Ctl::Button(label) => {
             let l = b.label(label, 13., 400, 200, t.ink)?;
             let (lw, lh) = l.size();
+            let fill = if t.light { 0x17000000 } else { 0x29ffffff };
+            b.tint(id, id, fill);
             b.put(
                 id,
                 x,
                 y,
-                rect(
-                    lw + 28,
-                    28,
-                    if t.light { 0x17000000 } else { 0x29ffffff },
-                    8.,
-                )?
-                .continuous(true)
-                .accessible(r.title, Role::Button)
-                .with_children(vec![(14, (28 - lh) / 2, l.keyed(id + 1))])?,
+                rect(lw + 28, 28, fill, 8.)?
+                    .continuous(true)
+                    .accessible(r.title, Role::Button)
+                    .with_children(vec![(14, (28 - lh) / 2, l.keyed(id + 1))])?,
             );
             b.hit(id, [x, y, lw + 28, 28], Action::Button(r.key));
         }
@@ -1109,7 +1389,7 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
             for (i, line) in info.into_iter().enumerate() {
                 let (lw, lh) = line.size();
                 b.put(
-                    id + i,
+                    if i == 0 { id } else { line_key(id, 200 + i) },
                     x + ctl_w - lw,
                     y + i as u32 * 20 + 20_u32.saturating_sub(lh) / 2,
                     line,
@@ -1131,19 +1411,29 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                 b.put(id + 1, x, y, ring(ctl_w, fh, t.focus(), 8.)?);
             }
             let mut caret = (x + 10, y + 6);
-            for (i, line) in lines.into_iter().enumerate() {
+            // Under the native box the lines only keep the row's height.
+            let under_box = editing && v.typing;
+            let shown = if under_box { 0 } else { lines.len() };
+            for (i, line) in lines.into_iter().take(shown).enumerate() {
                 let (lw, lh) = line.size();
                 let ly = y + 5 + 18 * i as u32;
                 caret = (x + 11 + lw, ly + 1);
                 b.put(id + 2 + i, x + 10, ly + 18_u32.saturating_sub(lh) / 2, line);
             }
-            if editing {
+            if editing && !under_box {
                 b.put(id + 12, caret.0, caret.1, rect(2, 16, t.accent, 1.)?);
             }
             b.hit(id, [x, y, ctl_w, fh], Action::Edit(r));
         }
     }
     Ok(h)
+}
+/// The open field holds something the settings don't: only Enter or a click elsewhere saves it.
+pub(crate) fn draft_unsaved(s: &Store, v: &View, id: usize, r: &Row) -> bool {
+    !v.typing
+        && v.edit
+            .as_ref()
+            .is_some_and(|e| e.0 == id && e.2 != crate::extra::draft(s, r))
 }
 /// A grouped card: header, rounded background, rows with inset separators.
 fn card(
@@ -1169,7 +1459,9 @@ fn card(
             nodes: vec![],
             hits: vec![],
             rows: vec![],
+            cards: vec![],
             scroll: b.scroll,
+            tints: vec![],
         };
         let h = build(&mut inner)?;
         // Hover fill behind the row (inset, so the card's corners stay clean).
@@ -1178,6 +1470,7 @@ fn card(
         for (x, ly, node) in inner.nodes {
             b.nodes.push((x, *y + top + ly, node));
         }
+        b.tints.extend(inner.tints);
         for mut hit in inner.hits {
             hit.r[1] += *y + top;
             b.hits.push(hit);
@@ -1188,14 +1481,33 @@ fn card(
         }
     }
     b.nodes[start].2 = rect(CW, top, t.card, 17.)?.continuous(true).keyed(key);
+    b.cards.push(key);
     *y += top + 16;
     Ok(())
 }
+/// A test page's `words`: it fails to build.
+#[cfg(test)]
+pub(crate) const UNBUILDABLE: &str = "unbuildable";
 fn page_body(b: &mut B, s: &Store, v: &View) -> Result<u32> {
     let mut y = 0;
     let query = v.query.trim();
+    if v.broken && query.is_empty() {
+        b.text(
+            299_003,
+            8,
+            40,
+            24,
+            "This page can\u{2019}t be shown.",
+            15.,
+            600,
+            CW - 16,
+            b.t.muted,
+        )?;
+        return Ok(200);
+    }
     if !query.is_empty() {
-        let found = catalog::search(query);
+        let mut found = catalog::search(query);
+        found.retain(|&f| f.section == catalog::PAGE || !hidden(catalog::row(f), s));
         if found.is_empty() {
             let t = b.t;
             b.text(
@@ -1275,14 +1587,43 @@ fn page_body(b: &mut B, s: &Store, v: &View) -> Result<u32> {
         return Ok(y);
     }
     let page = &pages()[v.page];
+    #[cfg(test)]
+    if page.words == UNBUILDABLE {
+        // A key used twice: the engine refuses the whole tree.
+        b.put(1, 0, 0, rect(1, 1, 0, 0.)?);
+        b.put(1, 0, 0, rect(1, 1, 0, 0.)?);
+    }
     let mut n = 0;
     for (si, section) in page.sections.iter().enumerate() {
-        let rows = section
+        // Ids come from the catalogue place, so a moved row keeps its own and glides there.
+        let mut shown: Vec<(usize, &'static Row)> = section
             .rows
             .iter()
             .map(|r| {
-                let id = row_base(v.page, n);
                 n += 1;
+                (row_base(v.page, n - 1), r)
+            })
+            .filter(|(_, r)| !hidden(r, s))
+            .collect();
+        if let Some(list) = shown.iter().find_map(|(_, r)| match r.ctl {
+            Ctl::Ordered { list, .. } => Some(list),
+            _ => None,
+        }) {
+            let order = catalog::ordered(list, s.get(list));
+            // Rows outside the list (your own folder) stay first.
+            shown.sort_by_key(|(_, r)| {
+                order
+                    .iter()
+                    .position(|o| o.key == r.key)
+                    .map_or(0, |i| i + 1)
+            });
+        }
+        if shown.is_empty() {
+            continue;
+        }
+        let rows = shown
+            .into_iter()
+            .map(|(id, r)| {
                 let build: Build = Box::new(move |b: &mut B| row(b, id, r, s, v, CW));
                 (id, build)
             })
@@ -1294,6 +1635,18 @@ fn page_body(b: &mut B, s: &Store, v: &View) -> Result<u32> {
             section.header,
             rows,
         )?;
+    }
+    if page
+        .sections
+        .iter()
+        .flat_map(|s| s.rows)
+        .any(|r| default_of(r).is_some())
+    {
+        let id = row_base(v.page, n);
+        let r = &RESET[usize::from(v.armed == Some("reset_page"))];
+        let build: Build = Box::new(move |b: &mut B| row(b, id, r, s, v, CW));
+        let key = 200_000 + v.page * 100 + page.sections.len() * 2;
+        card(b, key, &mut y, "", vec![(id, build)])?;
     }
     Ok(y)
 }
@@ -1315,9 +1668,15 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
         nodes: vec![],
         hits: vec![],
         rows: vec![],
+        cards: vec![],
         scroll: true,
+        tints: vec![],
     };
-    let height = page_body(&mut body, s, v)?;
+    let height = if v.plate {
+        0
+    } else {
+        page_body(&mut body, s, v)?
+    };
     // Extra pages make the sidebar longer than the usual window: grow to fit it.
     // On a short screen the window stops at the work area and the sidebar rows tighten (26..32).
     let groups = pages().iter().skip(1).filter(|p| p.group).count() as u32;
@@ -1330,12 +1689,9 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
     let side_h = fixed + step * pages().len() as u32;
     // The sidebar at 26 px rows is the floor: below it the window can't shrink further.
     let browsing = v.query.trim().is_empty();
-    let preview = if browsing && !v.collapsed {
-        let scene = if v.compare {
-            Theme::new(s, if t.light { 0x172034 } else { 0xe5edff })
-        } else {
-            t
-        };
+    let pictured = browsing && !v.collapsed && !v.broken;
+    let scene = scene(t, s, v);
+    let preview = if pictured && !v.bare {
         crate::preview::for_page(
             ui,
             &scene,
@@ -1348,7 +1704,14 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
     } else {
         None
     };
-    let top = TOP + preview.as_ref().map_or(0, |n| n.node.size().1 + 16);
+    let tall = match &preview {
+        Some(n) => Some(n.node.size().1),
+        None if pictured && v.bare => {
+            crate::preview::height(ui, &scene, s, pages()[v.page].name, v.island_preview).ok()
+        }
+        None => None,
+    };
+    let top = TOP + tall.map_or(0, |h| h + 16);
     let panel_h = if v.tall { (top + height + 8).max(H) } else { H }
         .min(cap)
         .max(side_h);
@@ -1359,38 +1722,60 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
         nodes: vec![],
         hits: body.hits,
         rows: vec![],
+        cards: vec![],
         scroll: false,
+        tints: body.tints,
     };
     let mut tiles = Vec::new();
+    if let Some(h) = tall.filter(|_| v.bare) {
+        let blank = rect(CW, h, t.card, 17.)?.continuous(true).leaving(Appear {
+            ms: 220.,
+            ..Appear::EXIT
+        });
+        b.put(BLANK, CX, TOP, blank);
+    }
     if let Some(preview) = preview {
         let (w, h) = preview.node.size();
-        let hint = if v.compare {
-            "Restore backdrop"
+        let (n, hint) = if v.compare {
+            (0, "Restore backdrop")
         } else if t.light {
-            "Try dark backdrop"
+            (1, "Try dark backdrop")
         } else {
-            "Try light backdrop"
+            (2, "Try light backdrop")
         };
         let x = CX + (CW - w) / 2;
         tiles = preview.tiles;
         // A desktop-sized image is a region, not a pressable control. Give
         // its caption the button layer so pressing anywhere scales the hint
         // without disturbing the Dock hover springs inside the picture.
-        b.put(298_002, x, TOP, preview.node);
+        let frame = Node::leaf(w, h, Paint::Empty)?.with_children(vec![(0, 0, preview.node)])?;
+        b.put(298_002, x, TOP, frame);
         b.hit(
             298_001,
             [x, TOP, w, h + 16],
             Action::Button("compare_preview"),
         );
         // Put the hint below the preview, clear of the side Dock and the full-width bar.
-        let label = b.label(hint, 11., 500, 142, t.muted)?;
+        // Each wording is a layer of its own: the old one is gone before the new one comes.
+        let label = (b.label(hint, 11., 500, 142, t.muted)?)
+            .keyed(HINT + n)
+            .entering(Appear {
+                ms: 120.,
+                scale: 1.,
+                ..Appear::ENTER
+            })
+            .leaving(Appear {
+                ms: 80.,
+                scale: 1.,
+                curve: glass_ui::Curve::Out,
+                ..Appear::EXIT
+            });
         let (lw, lh) = label.size();
-        b.put(
-            298_001,
-            CX + CW - lw,
-            TOP + h + 16_u32.saturating_sub(lh) / 2,
-            label.accessible(hint, Role::Button),
-        );
+        let link = Node::leaf(142, lh, Paint::Empty)?
+            .accessible(hint, Role::Button)
+            .with_children(vec![(142 - lw, 0, label)])?;
+        let y = TOP + h + 16_u32.saturating_sub(lh) / 2;
+        b.put(298_001, CX + CW - 142, y, link);
     }
     if browsing && !warn {
         let title = if v.collapsed {
@@ -1408,6 +1793,7 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
                 .accessible(title, Role::Button)
                 .with_children(vec![((116 - w) / 2, (30 - h) / 2, label)])?,
         );
+        b.tint(25, 25, t.field);
         b.hit(25, [W - 174, 17, 116, 30], Action::Button("toggle_preview"));
     }
     // Sidebar: an inset glass pane, concentric with the window (22 - 8 = 14).
@@ -1479,21 +1865,32 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
         )?;
         b.hit(CLEAR, [ROW_X + ROW_W - 30, 16, 30, 32], Action::Clear);
     }
-    let mut y = 60;
+    // The pill goes in first: gliding to another row it passes under the names.
+    let row_y = |page: usize| {
+        let groups = pages()[1..=page].iter().filter(|p| p.group).count() as u32;
+        60 + step * page as u32 + 12 * groups
+    };
+    let shown = if v.query.trim().is_empty() {
+        t.accent
+    } else {
+        t.field
+    };
+    b.put(
+        SEL,
+        ROW_X,
+        row_y(v.page),
+        rect(ROW_W, step, shown, 8.)?.continuous(true),
+    );
     for (i, p) in pages().iter().enumerate() {
-        if p.group && i > 0 {
-            y += 12;
-        }
+        let y = row_y(i);
         let id = side_id(i);
         let selected = i == v.page && v.query.trim().is_empty();
-        if i == v.page {
-            b.put(
-                SEL,
-                ROW_X,
-                y,
-                rect(ROW_W, step, if selected { t.accent } else { t.field }, 8.)?.continuous(true),
-            );
-        }
+        // White only reads on the pill: a name keeps its ink until the pill is there.
+        let ink = if selected && v.riding.is_none() {
+            0xffffffff
+        } else {
+            t.ink
+        };
         // Tile and name ride inside the row so hover tints and press scales it whole.
         let start = b.nodes.len();
         b.tile(id + 1, 8, (step - 22) / 2, p)?;
@@ -1506,7 +1903,7 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
             13.,
             if selected { 600 } else { 400 },
             ROW_W - 48,
-            if selected { 0xffffffff } else { t.ink },
+            ink,
         )?;
         let inner = b.nodes.split_off(start);
         b.put(
@@ -1519,7 +1916,30 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
                 .with_children(inner)?,
         );
         b.hit(id, [ROW_X, y, ROW_W, step], Action::Page(i));
-        y += step;
+    }
+    if let Some((first, last)) = v.riding.filter(|_| browsing) {
+        // Always the whole column, so nothing in it moves when the next click comes early.
+        let (top, w) = (row_y(0), ROW_W - 48);
+        // It also covers the light ring around the dark names below.
+        const HALO: u32 = 4;
+        let mut names = vec![];
+        for (i, p) in pages().iter().enumerate().take(last + 1).skip(first) {
+            let weight = if i == v.page { 600 } else { 400 };
+            let name = b.label(p.name, 13., weight, w, 0xffffffff)?;
+            let y = row_y(i) - top + step.saturating_sub(name.size().1) / 2;
+            let name = name.keyed(side_id(i) + 5).entering(Appear::NONE);
+            names.push((HALO, y, name.leaving(Appear::NONE)));
+        }
+        let column = rect(
+            w + HALO,
+            row_y(pages().len() - 1) + step - top,
+            t.accent,
+            0.,
+        )?
+        .entering(Appear::NONE)
+        .leaving(Appear::NONE)
+        .with_children(names)?;
+        b.put(RIDE, ROW_X + 40 - HALO, top, column);
     }
     // Header: the page title on the content's left edge, close on the right.
     let title = if v.query.trim().is_empty() {
@@ -1580,6 +2000,11 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
         .viewport(view)?
         .keyed(VIEW);
     b.nodes.push((CX, top, rows));
+    if v.plate {
+        let glass = [SIDE, FIELD, VIEW].map(Some);
+        b.nodes.retain(|(_, _, n)| glass.contains(&n.key()));
+        b.hits.clear();
+    }
     let glass = Node::leaf(
         W,
         panel_h,
@@ -1591,30 +2016,24 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
     )?
     .keyed(PANEL)
     .continuous(true)
-    .readable_tint()
     .material(t.material)
     .with_children(b.nodes)?;
-    let mut shell = vec![];
-    for (i, spread) in [8u32, 6, 4, 2].into_iter().enumerate() {
-        shell.push((
-            M - spread,
-            M + 3 - spread,
-            rect(
-                W + spread * 2,
-                panel_h + spread * 2,
-                0x07000000 + i as u32 * 0x05000000,
-                22. + spread as f32,
-            )?
-            .keyed(20 + i),
-        ));
-    }
-    shell.push((M, M, glass));
+    let shell = vec![
+        (
+            M - glass_ui::SHADOW_REACH,
+            M - glass_ui::SHADOW_REACH + glass_ui::SHADOW_DROP,
+            Node::shadow(W, panel_h, 22.)?.continuous(true).keyed(20),
+        ),
+        (M, M, glass),
+    ];
     let tree = Node::leaf(W + 2 * M, panel_h + 2 * M, Paint::Empty)?
         .keyed(ROOT)
         .transparent()
         .with_children(shell)?;
     Ok(Frame {
+        tints: b.tints,
         tiles,
+        cards: body.cards,
         tree,
         hits: b.hits,
         height,
@@ -1670,7 +2089,9 @@ fn all_choice_labels_fit_selected_and_unselected() -> Result<()> {
                     nodes: vec![],
                     hits: vec![],
                     rows: vec![],
+                    cards: vec![],
                     scroll: true,
+                    tints: vec![],
                 };
                 let before = CUT.load(Ordering::Relaxed);
                 let dropdown = r.key == "keep_awake";
@@ -1750,53 +2171,169 @@ fn all_choice_labels_fit_selected_and_unselected() -> Result<()> {
     Ok(())
 }
 
+/// Cards stay whole where the plate mounts solid: "Reduce transparency", energy saver, or
+/// Windows' transparency effects off.
+fn inner_level(liquid: u8, solid: bool, effects: bool) -> u8 {
+    if solid || !effects { 0 } else { liquid }
+}
 #[test]
-fn settings_glass_respects_surface_override_and_reduced_transparency() -> Result<()> {
+fn cards_stay_whole_on_a_solid_plate() {
+    assert_eq!(inner_level(100, false, true), 100);
+    assert_eq!(inner_level(100, true, true), 0);
+    assert_eq!(inner_level(100, false, false), 0);
+}
+#[test]
+fn settings_glass_follows_the_one_slider_and_reduced_transparency() -> Result<()> {
+    let _turn = crate::one_glass();
     let root = crate::fixture_root("settings-glass")?;
     let mut store = Store::open(&root, None)?;
+    // Stands for a machine that shows glass, whatever this one does.
+    glass_sys::tint::force_liquid(Some(100));
+    // An older file: the level turned round, and the per-surface one ignored.
     store.show("glass_level", "100".into());
-    store.show("glass_level_menus", "follow".into());
-    let thick = Theme::new(&store, 0xffffff);
-    assert!(thick.material.frosted);
     store.show("glass_level_menus", "0".into());
+    let thick = Theme::new(&store, 0xffffff);
+    assert_eq!((thick.liquid, thick.card >> 24), (0, 196));
+    store.show("glass_liquid", "100".into());
     let clear = Theme::new(&store, 0xffffff);
-    assert!(!clear.material.frosted);
-    assert!(clear.card >> 24 < thick.card >> 24);
+    assert_eq!(
+        (clear.liquid, clear.card >> 24, clear.side >> 24),
+        (
+            100,
+            glass_ui::inner(thick.card, 100) >> 24,
+            glass_ui::inner(thick.side, 100) >> 24
+        )
+    );
+    store.show("glass_liquid", "50".into());
+    let half = Theme::new(&store, 0xffffff);
+    assert!(half.card > clear.card && half.card < thick.card);
+    assert_eq!(
+        half.seg_on, thick.seg_on,
+        "a selected segment keeps its fill"
+    );
+    // Glass-ui sets the plate's strength; only its colour is ours, readable on its own.
+    for dark in [false, true] {
+        for wash in ["default", "mint", "rose", "ocean"] {
+            store.show("glass_colour", wash.into());
+            let t = Theme::new(&store, if dark { 0 } else { 0xffffff });
+            let l = glass_core::luminance(t.tint) + 0.05;
+            for ink in [t.ink, t.muted] {
+                let k = glass_core::luminance(ink) + 0.05;
+                assert!(k.max(l) / k.min(l) >= 4.5, "{dark} {wash}");
+            }
+        }
+    }
+    store.show("glass_colour", "default".into());
     store.show("solid_glass", "1".into());
     let solid = Theme::new(&store, 0xffffff);
-    assert_eq!(solid.card, thick.card);
+    assert_eq!((solid.card, solid.side), (thick.card, thick.side));
+    // The toggle reaches this process's plates in the same frame.
+    use glass_sys::tint;
+    tint::force_liquid(None);
+    store.show("icon_color", "0".into());
+    crate::sync_material(&store);
+    assert!(tint::solid() && !tint::colourful() && !tint::lens_sample());
+    store.show("solid_glass", "0".into());
+    crate::sync_material(&store);
+    assert_eq!((tint::liquid(), tint::lens_strength()), (50, 100));
+    assert!(tint::lens_sample());
+    tint::load_levels("");
+    Ok(())
+}
+#[test]
+fn one_soft_shadow_under_the_panel() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let root = crate::fixture_root("settings-shadow")?;
+    let store = Store::open(&root, None)?;
+    let t = Theme::new(&store, 0x182233);
+    let tree = frame(&ui, t, &store, &View::default(), false)?.tree;
+    let parts = tree.children();
+    assert_eq!(parts.len(), 2, "no stacked rings");
+    assert!(matches!(parts[0].paint(), Paint::Shadow { .. }));
+    let (w, h) = parts[1].size();
+    assert_eq!(parts[0].size(), (w + 16, h + 16));
+    assert_eq!(parts[0].origin(), (M - 8, M - 6));
+    Ok(())
+}
+#[test]
+fn the_preview_card_shows_the_new_value() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let root = crate::fixture_root("settings-card")?;
+    let mut store = Store::open(&root, None)?;
+    let mut picture = |g: &str| -> Result<Vec<u8>> {
+        store.show("glass_liquid", g.into());
+        let t = Theme::new(&store, 0x182233);
+        let node = crate::preview::for_page(&ui, &t, &store, "Appearance", 100, None)?;
+        Ok(ui.offscreen(&node.ok_or("preview")?.node, 100)?)
+    };
+    assert!(picture("100")? != picture("40")?);
     Ok(())
 }
 
 #[test]
-fn settings_plate_contrast_at_worst_backdrop() -> Result<()> {
+fn mono_sidebar_tiles_are_plain() -> Result<()> {
+    use glass_sys::tint;
+    fn fills(n: &Node, out: &mut Vec<u32>) {
+        if let Paint::Rect { argb, .. } = n.paint() {
+            out.push(*argb);
+        }
+        n.children().iter().for_each(|c| fills(c, out));
+    }
+    let root = crate::fixture_root("settings-mono")?;
+    let store = Store::open(&root, None)?;
+    let ui = Ui::new_proof()?;
+    let tile = pages()[0].color;
+    let coloured = || -> Result<bool> {
+        let t = Theme::new(&store, 0x182233);
+        let mut all = vec![];
+        fills(
+            &frame(&ui, t, &store, &View::default(), false)?.tree,
+            &mut all,
+        );
+        Ok(all.contains(&tile))
+    };
+    // This thread's own switches: other tests write the process's in parallel.
+    tint::force_switches(Some(0));
+    assert!(coloured()?);
+    tint::force_switches(Some(tint::MONO));
+    let left = coloured();
+    tint::force_switches(None);
+    assert!(!left?);
+    Ok(())
+}
+
+#[test]
+fn settings_text_contrast_at_worst_backdrop() -> Result<()> {
     let root = crate::fixture_root("settings-contrast")?;
     let mut store = Store::open(&root, None)?;
+    let over = |bg: u32, fg: u32| glass_ui::over(fg, bg | 0xff00_0000);
     for light in [false, true] {
         for wash in ["default", "mint", "rose", "ocean"] {
             store.show("glass_colour", wash.into());
-            for level in ["0", "50", "100"] {
-                store.show("glass_level_menus", level.into());
+            for g in [0u8, 50, 100] {
+                store.show("glass_liquid", g.to_string());
                 let t = Theme::new(&store, if light { 0xffffff } else { 0 });
-                let edge = if light { 155 } else { 95 };
-                let value = if light {
-                    edge
-                } else {
-                    edge + (255 - edge) * (t.card >> 24) / 255
-                };
-                let l = glass_core::luminance(value * 0x10101) + 0.05;
-                for ink in [t.ink, t.muted] {
-                    let k = glass_core::luminance(ink) + 0.05;
-                    assert!(k.max(l) / k.min(l) >= 4.5);
-                }
-                let a = t.tint >> 24;
-                for shift in [0, 8, 16] {
-                    let channel = (t.tint >> shift) & 255;
-                    assert!(if light {
-                        channel * a >= edge * 255
-                    } else {
-                        channel * a + (255 - a) * 255 <= edge * 255
-                    });
+                // The plate's strength and the soft shadow glass-ui bakes round text on glass.
+                let strength = u32::from(glass_ui::plate_alpha(g, false));
+                let halo =
+                    u32::from(glass_ui::halo_shade()) << 24 | if light { 0xffffff } else { 0 };
+                for bg in [0, 0xffffff] {
+                    let plate = over(bg, t.tint & 0xffffff | strength << 24);
+                    let card = over(plate, t.card);
+                    for surface in [
+                        plate,
+                        card,
+                        over(plate, t.side),
+                        over(card, row_fill(&t)),
+                        over(card, t.field),
+                        over(card, t.seg),
+                    ] {
+                        let l = glass_core::luminance(over(surface, halo)) + 0.05;
+                        for ink in [t.ink, t.muted] {
+                            let k = glass_core::luminance(ink) + 0.05;
+                            assert!(k.max(l) / k.min(l) >= 4.5, "{light} {g} {surface:x}");
+                        }
+                    }
                 }
             }
         }
@@ -1842,4 +2379,89 @@ fn preview_interactions_are_bounded_and_read_only() -> Result<()> {
         }
     }
     Ok(())
+}
+#[test]
+fn grabs_key_has_a_row_only_when_installed() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let root = crate::fixture_root("grab-row")?;
+    let mut s = Store::open(&root, None)?;
+    let page = pages().iter().position(|p| p.name == "Keyboard Shortcuts");
+    let page = page.ok_or("page")?;
+    // On its page, and found by a search.
+    let shown = |s: &Store, query: &str| -> Result<(bool, u32)> {
+        let v = View {
+            page,
+            tall: true,
+            query: query.into(),
+            ..Default::default()
+        };
+        let f = frame(&ui, Theme::new(s, 0xc9d6e8), s, &v, false)?;
+        let row = |h: &Hit| match h.action {
+            Action::Toggle(key, ..) => key == "key_grab",
+            Action::Open(f) => f.section != catalog::PAGE && catalog::row(f).key == "key_grab",
+            _ => false,
+        };
+        Ok((f.hits.iter().any(row), f.height))
+    };
+    let (page_row, short) = shown(&s, "")?;
+    assert!(!page_row && !shown(&s, "grab")?.0);
+    s.show(crate::store::GRAB, "1".into());
+    let (page_row, taller) = shown(&s, "")?;
+    assert!(page_row && taller > short && shown(&s, "grab")?.0);
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+#[test]
+fn hidden_calendar_rows_take_no_space() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let root = crate::fixture_root("calendar-rows")?;
+    let mut s = Store::open(&root, None)?;
+    let page = pages()
+        .iter()
+        .position(|p| p.name == "Calendar")
+        .ok_or("page")?;
+    let v = View {
+        page,
+        tall: true,
+        ..Default::default()
+    };
+    let shown = |s: &Store| -> Result<(Vec<&'static str>, u32, usize)> {
+        let f = frame(&ui, Theme::new(s, 0xc9d6e8), s, &v, false)?;
+        let mut keys = vec![];
+        let mut clear = 0;
+        for h in &f.hits {
+            if let Action::Button(k) = h.action {
+                if k == "calendar_clear" {
+                    clear = h.id;
+                } else if k.starts_with("calendar_") {
+                    keys.push(k);
+                }
+            }
+        }
+        Ok((keys, f.height, clear))
+    };
+    let (none, short, clear) = shown(&s)?;
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(clear, 0, "nothing to remove, no Remove all");
+    s.show("calendar_1", "calendar.google.com".into());
+    let (_, _, clear) = shown(&s)?;
+    s.show("calendar_1", "calendar.google.com".into());
+    s.show("calendar_2", "outlook.live.com".into());
+    let (two, taller, same) = shown(&s)?;
+    assert_eq!(two, ["calendar_1", "calendar_2"]);
+    assert!(taller > short);
+    assert_eq!(clear, same, "a later row keeps its id");
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+#[test]
+fn a_refused_shortcut_says_so_on_its_own_row_while_on() {
+    let both = [true, true];
+    assert!(taken_note("key_control", true, both).is_some_and(|n| n.contains("Ctrl+Alt+C")));
+    assert!(taken_note("key_center", true, both).is_some_and(|n| n.contains("Ctrl+Alt+M")));
+    assert_eq!(taken_note("key_control", false, both), None, "switched off");
+    assert_eq!(taken_note("key_control", true, [false, true]), None);
+    assert_eq!(taken_note("key_apps", true, both), None);
 }

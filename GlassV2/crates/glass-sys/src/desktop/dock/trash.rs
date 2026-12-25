@@ -59,6 +59,56 @@ pub fn recycle(files: Vec<PathBuf>) {
     });
 }
 
+/// The `CF_HDROP` block for these files (a 20-byte `DROPFILES`, then the wide list).
+fn hdrop(files: &[PathBuf]) -> Option<Vec<u8>> {
+    let list = from_list(files)?;
+    let mut block = vec![0u8; 20];
+    block[..4].copy_from_slice(&20u32.to_le_bytes()); // pFiles
+    block[16..20].copy_from_slice(&1u32.to_le_bytes()); // fWide
+    block.extend(list.iter().flat_map(|u| u.to_le_bytes()));
+    Some(block)
+}
+/// Puts files on the clipboard, as File Explorer's Copy does. Only on an explicit pick.
+pub fn copy_files(owner: HWND, files: &[PathBuf]) -> Result<()> {
+    use windows::Win32::System::{DataExchange::*, Memory::*, Ole::CF_HDROP};
+    let bytes = hdrop(files).ok_or(E_INVALIDARG)?;
+    // Tests never touch the real clipboard.
+    if cfg!(test) {
+        return Err(E_ACCESSDENIED.into());
+    }
+    // SAFETY: the block is filled within its size while locked; the clipboard owns it only
+    // once SetClipboardData succeeds, else it is freed here.
+    unsafe {
+        let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+        let copied = (|| {
+            let to = GlobalLock(block);
+            if to.is_null() {
+                return Err(E_FAIL.into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), to.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(block);
+            OpenClipboard(Some(owner))?;
+            let set = EmptyClipboard()
+                .and_then(|()| SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(block.0))));
+            let _ = CloseClipboard();
+            set.map(drop)
+        })();
+        if copied.is_err() {
+            let _ = GlobalFree(Some(block));
+        }
+        copied
+    }
+}
+/// Empties the Recycle Bin on its own thread; Windows asks to confirm first (V1).
+pub fn empty_trash() {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(|| {
+        // SAFETY: all drives, no flags: the system's own confirmation and progress.
+        let _ = unsafe { SHEmptyRecycleBinW(None, windows::core::PCWSTR::null(), 0) };
+    });
+}
 /// Files dropped on a Dock window (shell drops, WM_DROPFILES): the window is subclassed
 /// until this is dropped. `on_drop` gets the screen point (physical px) and the paths.
 pub struct Drops {
@@ -189,6 +239,24 @@ pub fn covered(spot: [i32; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copied_files_rules() {
+        let here = std::env::current_dir().expect("cwd");
+        let block = hdrop(std::slice::from_ref(&here)).expect("block");
+        assert_eq!(&block[..4], 20u32.to_le_bytes(), "the list's offset");
+        assert_eq!(&block[16..20], 1u32.to_le_bytes(), "wide");
+        let wide: Vec<u8> = from_list(std::slice::from_ref(&here))
+            .expect("list")
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(&block[20..], wide);
+        assert!(hdrop(&[PathBuf::from("relative")]).is_none());
+        assert!(
+            copy_files(HWND::default(), &[here]).is_err(),
+            "never in tests"
+        );
+    }
     #[test]
     fn trash_list_and_cover_rules() {
         let here = std::env::current_dir().expect("cwd");

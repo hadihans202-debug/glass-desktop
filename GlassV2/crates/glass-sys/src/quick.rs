@@ -4,9 +4,10 @@
 use std::sync::Mutex;
 /// V1 Appearance modes in the CC's chip order, as saved in `appearance` (V1 default: dark).
 pub const APPEARANCE: [&str; 3] = ["dark", "light", "auto"];
-/// One `key=value` of the shared settings text.
+/// One `key=value` of the shared settings text: the key in any case, spaces around either side.
 pub fn value<'a>(settings: &'a str, key: &str) -> Option<&'a str> {
     settings
+        .trim_start_matches('\u{feff}')
         .lines()
         .filter_map(|l| l.split_once('='))
         .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
@@ -86,4 +87,11 @@ fn appearance_reads_the_saved_mode() {
     assert_eq!(appearance("x=1\nAppearance = light"), 1);
     assert_eq!(appearance("appearance=purple"), 0);
     assert_eq!(appearance(""), 0);
+}
+#[test]
+fn a_hand_edited_line_reads_the_same_everywhere() {
+    assert_eq!(
+        value("\u{feff}spotlight_web = 0", "spotlight_web"),
+        Some("0")
+    );
 }

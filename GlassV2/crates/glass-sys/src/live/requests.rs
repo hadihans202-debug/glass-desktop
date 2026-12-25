@@ -23,6 +23,8 @@ const CLASS: PCWSTR = w!("GlassV2.Live");
 const TIMER: usize = 1;
 const STOPWATCH: usize = 2;
 const CONFIRM: usize = 3;
+const EYES: usize = 4;
+const FOCUS: usize = 5;
 /// V1's longest timer.
 pub const MAX_TIMER: u32 = 24 * 3600;
 const MAX_PAYLOAD: u32 = 1 << 20;
@@ -34,6 +36,10 @@ pub enum Request {
     /// Start the stopwatch (or resume it when paused).
     Stopwatch,
     Confirm(Confirm),
+    /// 20 minutes at the screen: a short "look far away" pill, or nothing in a call, a game or Focus.
+    EyeBreak,
+    /// "focus 25": a countdown of this many seconds with notifications quiet.
+    Focus(u32),
 }
 /// V1 `Confirmations.Show`: what just happened, merged with the same kind while it shows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -129,6 +135,8 @@ fn encode(r: &Request) -> (usize, String) {
     match r {
         Request::Timer(s) => (TIMER, s.to_string()),
         Request::Stopwatch => (STOPWATCH, String::new()),
+        Request::EyeBreak => (EYES, String::new()),
+        Request::Focus(s) => (FOCUS, s.to_string()),
         Request::Confirm(c) => {
             let mut t = format!("{}\n{}\n{}", c.what, c.count, c.since);
             for p in &c.undo {
@@ -146,6 +154,11 @@ fn decode(kind: usize, text: &str) -> Option<Request> {
             (1..=MAX_TIMER).contains(&s).then_some(Request::Timer(s))
         }
         STOPWATCH if text.is_empty() => Some(Request::Stopwatch),
+        EYES if text.is_empty() => Some(Request::EyeBreak),
+        FOCUS => {
+            let s: u32 = text.parse().ok()?;
+            (1..=MAX_TIMER).contains(&s).then_some(Request::Focus(s))
+        }
         CONFIRM => {
             let mut lines = text.split('\n');
             let what = lines.next()?;
@@ -211,6 +224,14 @@ pub fn start_timer(seconds: u32) -> bool {
 }
 pub fn start_stopwatch() -> bool {
     send(&Request::Stopwatch)
+}
+/// Spotlight's "focus 25".
+pub fn start_focus(seconds: u32) -> bool {
+    send(&Request::Focus(seconds))
+}
+/// Settings > Notifications "Eye breaks".
+pub fn eye_break() -> bool {
+    send(&Request::EyeBreak)
 }
 /// V1 `Confirmations.Show`: e.g. `confirm("trash", n, paths, since)` after files went to the
 /// Recycle Bin (`since`: [`filetime_now`] taken just before), or ("copied", n, vec![], 0).
@@ -355,6 +376,8 @@ impl Window {
             };
             if format(w!("ExcludeClipboardContentFromMonitorProcessing"))
                 || format(w!("Clipboard Viewer Ignore"))
+                // File tools' "Copy text": its own pill gives the count, never the words.
+                || format(crate::file_tools::PICTURE_TEXT)
             {
                 return None;
             }
@@ -454,6 +477,8 @@ pub fn restore(paths: Vec<PathBuf>, since: i64) {
             return;
         };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // One table a drive's bin.
+        let mut tables = std::collections::HashMap::<PathBuf, Bin>::new();
         for path in paths.into_iter().filter(|p| p.is_absolute()) {
             let Some(root) = path.ancestors().last() else {
                 continue;
@@ -462,7 +487,10 @@ pub fn restore(paths: Vec<PathBuf>, since: i64) {
             let best = loop {
                 let there = path.exists();
                 let best = (!there && bin.is_dir())
-                    .then(|| newest(&bin, &path, since))
+                    .then(|| {
+                        let table = tables.entry(bin.clone()).or_default();
+                        find(table, &path, || index(&bin, since))
+                    })
                     .flatten();
                 if best.is_some() || std::time::Instant::now() > until || (!there && since == 0) {
                     break best;
@@ -496,9 +524,19 @@ pub fn restore_without_replacing(data: &std::path::Path, path: &std::path::Path)
         .is_ok()
     }
 }
-fn newest(bin: &std::path::Path, path: &std::path::Path, since: i64) -> Option<PathBuf> {
-    let mut best: Option<(i64, PathBuf)> = None;
-    for e in std::fs::read_dir(bin).ok()?.flatten() {
+/// The bin's newest record of this action for each original path (lower case).
+type Bin = std::collections::HashMap<String, (i64, PathBuf)>;
+/// `path`'s record, from the table read once; the bin is read again only for a path not in it.
+fn find(table: &mut Bin, path: &std::path::Path, scan: impl FnOnce() -> Bin) -> Option<PathBuf> {
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    if !table.contains_key(&key) {
+        *table = scan();
+    }
+    table.get(&key).map(|r| r.1.clone())
+}
+fn index(bin: &std::path::Path, since: i64) -> Bin {
+    let mut table = Bin::new();
+    for e in std::fs::read_dir(bin).into_iter().flatten().flatten() {
         let name = e.file_name();
         if !name.to_string_lossy().starts_with("$I") {
             continue;
@@ -507,14 +545,15 @@ fn newest(bin: &std::path::Path, path: &std::path::Path, since: i64) -> Option<P
             continue;
         };
         if let Some((original, when)) = record(&bytes)
-            && original.eq_ignore_ascii_case(&path.to_string_lossy())
             && fresh(when, since)
-            && best.as_ref().is_none_or(|b| when > b.0)
         {
-            best = Some((when, e.path()))
+            let key = original.to_ascii_lowercase();
+            if table.get(&key).is_none_or(|b| when > b.0) {
+                table.insert(key, (when, e.path()));
+            }
         }
     }
-    best.map(|b| b.1)
+    table
 }
 /// A record belongs to this trash action when it is no older than its start (2 s of slack).
 fn fresh(when: i64, since: i64) -> bool {
@@ -580,6 +619,24 @@ fn user_sid() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn undo_reads_the_bin_once_for_many_files() {
+        let scans = std::cell::Cell::new(0);
+        let scan = || {
+            scans.set(scans.get() + 1);
+            Bin::from([
+                (r"c:\a.txt".to_string(), (1, PathBuf::from("$IA"))),
+                (r"c:\b.txt".to_string(), (1, PathBuf::from("$IB"))),
+            ])
+        };
+        let mut table = Bin::new();
+        let mut at = |p: &str| find(&mut table, std::path::Path::new(p), scan);
+        assert_eq!(at(r"C:\A.txt"), Some("$IA".into()));
+        assert_eq!(at(r"C:\b.txt"), Some("$IB".into()));
+        assert_eq!(scans.get(), 1);
+        assert_eq!(at(r"C:\late.txt"), None);
+        assert_eq!(scans.get(), 2, "a missing one looks again");
+    }
     #[test]
     fn timer_words_like_v1() {
         assert_eq!(parse_timer("timer 10 min"), Some(600));
@@ -652,13 +709,21 @@ mod tests {
             undo: vec![PathBuf::from(r"C:\a\b.txt"), PathBuf::from(r"D:\c")],
             since: 133_000_000_000_000_000,
         });
-        for r in [Request::Timer(600), Request::Stopwatch, confirm] {
+        for r in [
+            Request::Timer(600),
+            Request::Stopwatch,
+            Request::EyeBreak,
+            Request::Focus(1500),
+            confirm,
+        ] {
             let (kind, text) = encode(&r);
             assert_eq!(decode(kind, &text), Some(r));
         }
         assert_eq!(decode(TIMER, "0"), None);
         assert_eq!(decode(TIMER, &(MAX_TIMER + 1).to_string()), None);
         assert_eq!(decode(STOPWATCH, "x"), None);
+        assert_eq!(decode(EYES, "x"), None);
+        assert_eq!(decode(FOCUS, "0"), None);
         assert_eq!(decode(9, ""), None);
         assert_eq!(decode(CONFIRM, "format\n1\n0"), None, "unknown kind");
         assert_eq!(decode(CONFIRM, "trash\n1\n0\nrelative.txt"), None);

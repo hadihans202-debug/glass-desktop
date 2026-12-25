@@ -7,7 +7,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 pub const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent";
-// Above the gemini crate's 64 KiB: a search answer carries grounding metadata as well.
+// A search answer carries grounding metadata as well as the text.
 pub(crate) const LIMIT: u64 = 256 * 1024;
 const PAUSE: Duration = Duration::from_secs(6 * 3600);
 
@@ -21,8 +21,11 @@ pub enum Fail {
     Status(u16),
 }
 
-/// The swappable network: the gemini crate's transport plus what V1's call needs around it.
-pub trait Net: gemini::Transport<Error = Fail> {
+/// The swappable network. `post` is a fixed-origin authenticated POST; what comes back is
+/// untrusted text, and nothing is executed here.
+pub trait Net {
+    type Body: std::io::Read;
+    fn post(&mut self, endpoint: &str, json: &str) -> Result<Self::Body, Fail>;
     fn has_key(&self) -> bool;
     fn set_timeout(&mut self, _ms: u32) {}
 }
@@ -291,6 +294,84 @@ pub fn clean_text(v: &Value, max: usize) -> Option<String> {
     }
 }
 
+/// `clean_text` for a sentence a person reads: a model sometimes copies the facts' field names
+/// into it. "(can_turn_off true)" goes, a bare "charge_limit" becomes "charge limit".
+pub fn plain_text(v: &Value, max: usize) -> Option<String> {
+    const ENDS: [char; 14] = [
+        ' ', '(', ')', '[', ']', '"', '\'', '`', '.', ',', ';', ':', '=', '?',
+    ];
+    // Not a path's or a file's name: those keep a slash or a dot inside.
+    let field = |w: &str| {
+        let w = w.trim_matches(ENDS);
+        w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    };
+    let mut rest = v.as_str()?;
+    let mut s = String::new();
+    while let Some((head, after)) = rest.split_once(')') {
+        match head.rsplit_once('(') {
+            // A yes or no says nothing without its name; a number stays.
+            Some((before, inside))
+                if inside.split([' ', ':', '=']).any(field)
+                    && (inside.contains("true") || inside.contains("false")) =>
+            {
+                s.push_str(before.trim_end())
+            }
+            _ => {
+                s.push_str(head);
+                s.push(')');
+            }
+        }
+        rest = after;
+    }
+    s.push_str(rest);
+    let words: String = s
+        .split_inclusive([' ', ':', '='])
+        .map(|w| {
+            if field(w) {
+                w.replace('_', " ")
+            } else {
+                w.into()
+            }
+        })
+        .collect();
+    clean_text(&Value::from(words), max)
+}
+#[test]
+fn a_sentence_carries_no_field_names() {
+    for (raw, want) in [
+        (
+            "Teams is set to start with Windows (can_turn_off true).",
+            "Teams is set to start with Windows.",
+        ),
+        (
+            "The charge_limit is 80 (high).",
+            "The charge limit is 80 (high).",
+        ),
+        (
+            "Uses 2 GB (can_close: true) (in total",
+            "Uses 2 GB (in total",
+        ),
+        (
+            "Snake_Game.exe uses my_app.exe",
+            "Snake_Game.exe uses my_app.exe",
+        ),
+        (
+            "Two apps (wallpaper_engine.exe, Discord) wait (idle (can_close=true) now)",
+            "Two apps (wallpaper_engine.exe, Discord) wait (idle now)",
+        ),
+        (
+            "Memory is full (ram_percent: 91), can_close=true",
+            "Memory is full (ram percent: 91), can close=true",
+        ),
+        (
+            r"Old files in D:\my_saves and C:/my_games",
+            r"Old files in D:\my_saves and C:/my_games",
+        ),
+    ] {
+        assert_eq!(plain_text(&raw.into(), 160).as_deref(), Some(want));
+    }
+}
+
 /// The real transport and key store. Never used by tests.
 pub use super::sys::{Live, key_saved, set_key};
 
@@ -312,8 +393,7 @@ pub(crate) mod fake {
             }
         }
     }
-    impl gemini::Transport for Fake {
-        type Error = Fail;
+    impl Net for Fake {
         type Body = std::io::Cursor<Vec<u8>>;
         fn post(&mut self, endpoint: &str, json: &str) -> Result<Self::Body, Fail> {
             assert_eq!(endpoint, ENDPOINT);
@@ -325,8 +405,6 @@ pub(crate) mod fake {
                 .remove(0)
                 .map(|s| std::io::Cursor::new(s.into_bytes()))
         }
-    }
-    impl Net for Fake {
         fn has_key(&self) -> bool {
             self.key
         }

@@ -349,6 +349,68 @@ impl Watch {
         (foreground, MOVED.replace(false))
     }
 }
+/// After a wait woke: no signal is set, no message waits (a [`wake`] is one) and no window took
+/// the front or moved there. All that came was a hook's callback, for the pointer mostly: it runs
+/// in here, so compare the counters it keeps afterwards.
+pub fn only_hooks_woke(signals: &[HANDLE]) -> bool {
+    let mut msg = MSG::default();
+    // SAFETY: borrowed live handles, no wait; the message is left where it is.
+    let (signal, message) = unsafe {
+        (
+            WaitForMultipleObjects(signals, false, 0) != WAIT_TIMEOUT,
+            PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE).as_bool(),
+        )
+    };
+    !signal && !message && !FOREGROUND.get() && !MOVED.get()
+}
+#[test]
+fn a_hook_callback_alone_is_no_wake_for_the_loop() -> Result<()> {
+    // SAFETY: this test thread's own queue, event and message-only window.
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {}
+        let signal = CreateEventW(None, true, false, None)?;
+        FOREGROUND.set(false);
+        MOVED.set(false);
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("Static"),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )?;
+        // (event 0x7001: private to this test)
+        let pid = std::process::id();
+        let hook = SetWinEventHook(0x7001, 0x7001, None, Some(changed), pid, 0, 0);
+        NotifyWinEvent(0x7001, h, 0, 0);
+        let wait = |ms| MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        assert_eq!(wait(1000), WAIT_OBJECT_0, "the callback wakes the wait");
+        assert!(only_hooks_woke(&[signal]), "and nothing else is there");
+        assert_eq!(wait(0), WAIT_TIMEOUT, "used up: the next wait sleeps");
+        PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0))?;
+        assert!(!only_hooks_woke(&[signal]), "a wake from another thread");
+        assert!(
+            PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool(),
+            "kept"
+        );
+        SetEvent(signal)?;
+        assert!(!only_hooks_woke(&[signal]));
+        ResetEvent(signal)?;
+        MOVED.set(true);
+        assert!(!only_hooks_woke(&[signal]), "the front window moved");
+        MOVED.set(false);
+        let _ = UnhookWinEvent(hook);
+        DestroyWindow(h)?;
+        CloseHandle(signal)
+    }
+}
 pub fn wake() -> impl Fn() + Send + Sync + 'static {
     // The receiving STA marks itself gone (under the same lock) before its
     // thread ID can be reused, so a late sender never posts to a stranger.
@@ -490,6 +552,20 @@ fn isolated_exit() -> Result<()> {
     }
 }
 
+/// On a fixed drive of this PC: a network one may sleep and asking it stalls, and a watch on a
+/// removable one could keep it from being ejected.
+pub fn on_fixed_drive(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(p)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = p.kind() else {
+        return false;
+    };
+    let root = windows::core::HSTRING::from(format!(r"{}:\", letter as char));
+    // SAFETY: a drive root string. 3 is DRIVE_FIXED.
+    unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) == 3 }
+}
 /// Wake once for each coalesced V2 profile change. No polling or UI disk I/O.
 pub struct Changes {
     stop: std::sync::Arc<std::os::windows::io::OwnedHandle>,
@@ -931,6 +1007,8 @@ fn window_args(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "settings" => &["--settings"],
         "force-quit" => &["--force-quit"],
+        // Ctrl+Alt+Esc (keys.rs), never a Dock or menu launch.
+        "force-quit-key" => &["--force-quit", "--over-game"],
         "games" => &["--games", "--live"],
         "about" => &["--about"],
         _ => return None,
@@ -940,6 +1018,11 @@ fn window_args(name: &str) -> Option<&'static [&'static str]> {
 fn windows_open_their_own_process() {
     assert_eq!(window_args("games"), Some(&["--games", "--live"][..]));
     assert_eq!(window_args("force-quit"), Some(&["--force-quit"][..]));
+    // Only the owner's hotkey asks for this one.
+    assert_eq!(
+        window_args("force-quit-key"),
+        Some(&["--force-quit", "--over-game"][..])
+    );
     assert!(window_args("spotlight").is_none() && window_args("x").is_none());
 }
 /// Used by the live Dock, bar, hotkeys and desktop menu: a resident screen ("spotlight",
@@ -951,6 +1034,13 @@ pub fn launch_surface(name: &str) -> Result<()> {
         None if trigger_live(name)? => return Ok(()),
         None => vec![format!("--{name}")],
     };
+    // The running shell has About itself, and the empty glass Settings and Games start on,
+    // ready at once (glass windows.rs, which drops the ask while Games is open).
+    let shell = matches!(name, "about" | "settings" | "games")
+        && ask(&format!("window-{name}")).unwrap_or(false);
+    if name == "about" && shell {
+        return Ok(());
+    }
     let exe = std::env::current_exe().map_err(|_| E_FAIL)?;
     std::process::Command::new(exe)
         .args(args)

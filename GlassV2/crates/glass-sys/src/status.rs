@@ -212,7 +212,8 @@ fn endpoint() -> Result<(IMMDevice, IAudioEndpointVolume)> {
         Ok((device, output))
     }
 }
-pub(crate) fn master_volume() -> Result<(f32, bool)> {
+/// The default output's level (0 to 1) and mute, without the apps' own (a few ms).
+pub fn master_volume() -> Result<(f32, bool)> {
     let (_device, output) = endpoint()?;
     // SAFETY: read the default endpoint only. No session enumeration.
     unsafe {

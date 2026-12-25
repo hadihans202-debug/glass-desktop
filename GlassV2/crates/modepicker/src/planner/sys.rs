@@ -1,16 +1,15 @@
 //! The Windows calls the planner needs: tools, registry, Credential Manager, the Gemini HTTPS
 //! transport. Errors carry no paths, names or keys.
-use super::ai::{ENDPOINT, Fail, LIMIT, Net};
+use super::ai::{ENDPOINT, Fail, Net};
 use super::scrub::looks_like_key;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::time::{Duration, Instant, SystemTime};
 use windows::{
     Win32::{
         Foundation::*,
-        Networking::WinHttp::*,
         Security::Authentication::Identity::{GetUserNameExW, NameDisplay},
         Security::Credentials::*,
         System::{
@@ -592,16 +591,13 @@ impl Default for Live {
     }
 }
 impl Net for Live {
+    type Body = Cursor<Vec<u8>>;
     fn has_key(&self) -> bool {
         key_saved()
     }
     fn set_timeout(&mut self, ms: u32) {
         self.timeout_ms = ms;
     }
-}
-impl gemini::Transport for Live {
-    type Error = Fail;
-    type Body = Cursor<Vec<u8>>;
     fn post(&mut self, endpoint: &str, json: &str) -> Result<Self::Body, Fail> {
         if endpoint != ENDPOINT {
             return Err(Fail::Offline);
@@ -624,102 +620,22 @@ impl gemini::Transport for Live {
     }
 }
 
-struct Handle(*mut core::ffi::c_void);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: owned WinHTTP handle, closed once.
-        unsafe {
-            let _ = WinHttpCloseHandle(self.0);
-        }
-    }
-}
-fn handle(h: *mut core::ffi::c_void) -> Result<Handle, Fail> {
-    if h.is_null() {
-        Err(Fail::Offline)
-    } else {
-        Ok(Handle(h))
-    }
-}
-
+/// The shared AI layer's POST, to Gemini's own host and model.
 fn send(header: &[u16], body: &[u8], ms: u32) -> Result<Cursor<Vec<u8>>, Fail> {
-    let begun = Instant::now();
-    let t = ms as i32;
-    let off = |_| Fail::Offline;
-    // SAFETY: strings and buffers stay alive through synchronous calls; handles drop in reverse
-    // order; reads are bounded by the buffer and LIMIT.
-    unsafe {
-        let session = handle(WinHttpOpen(
-            w!("ModePicker"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, t, t, t, t).map_err(off)?;
-        let connection = handle(WinHttpConnect(
-            session.0,
-            w!("generativelanguage.googleapis.com"),
-            443,
-            0,
-        ))?;
-        let request = handle(WinHttpOpenRequest(
-            connection.0,
-            w!("POST"),
-            w!("/v1beta/models/gemini-flash-lite-latest:generateContent"),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        // No cookies and no redirects: every byte comes from Google's endpoint.
-        let flags = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
-        WinHttpSetOption(
-            Some(request.0),
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&flags.to_ne_bytes()),
-        )
-        .map_err(off)?;
-        let len = body.len() as u32;
-        WinHttpSendRequest(
-            request.0,
-            Some(header),
-            Some(body.as_ptr().cast()),
-            len,
-            len,
-            0,
-        )
-        .map_err(off)?;
-        WinHttpReceiveResponse(request.0, null_mut()).map_err(off)?;
-        let (mut status, mut size) = (0u32, 4u32);
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut status).cast()),
-            &mut size,
-            null_mut(),
-        )
-        .map_err(off)?;
-        if status != 200 {
-            return Err(Fail::Status(status.min(u16::MAX as u32) as u16));
-        }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 16384];
-        // One overall deadline: a server trickling bytes can't hold the worker.
-        while out.len() as u64 <= LIMIT {
-            if begun.elapsed() > Duration::from_millis(ms as u64) {
-                return Err(Fail::Offline);
-            }
-            let mut n = 0;
-            WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n)
-                .map_err(off)?;
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n as usize]);
-        }
-        Ok(Cursor::new(out))
-    }
+    ::ai::https_post(
+        "ModePicker",
+        "generativelanguage.googleapis.com",
+        "/v1beta/models/gemini-flash-lite-latest:generateContent",
+        header,
+        body,
+        Duration::from_millis(u64::from(ms)),
+    )
+    .map(Cursor::new)
+    .map_err(|e| match e {
+        ::ai::Fail::NoKey => Fail::NoKey,
+        ::ai::Fail::Offline | ::ai::Fail::Late => Fail::Offline,
+        ::ai::Fail::Status(s) => Fail::Status(s),
+    })
 }
 
 #[cfg(test)]

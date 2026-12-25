@@ -5,12 +5,26 @@ const BLUE: u32 = 0xff399bff;
 const GREEN: u32 = 0xff23d762;
 const INK: u32 = 0xffebedf5;
 pub const EQ: usize = 600;
+/// Drifting colour layers inside the bars: two per bar.
+pub const EQ_FLOW: usize = 640;
 pub const CHARGE: usize = 700;
 
 pub const STATUS: usize = 51;
 /// Island activity ids start here (glyph +2, words +3).
+/// The compositor ring of a pill or bubble (activity_draw strokes it at base + 1).
+pub(crate) fn ring_key(r: Route) -> usize {
+    activity_draw::base(r.key()) + 1
+}
 pub(crate) fn island_base() -> usize {
     activity_draw::base(Route::Song.key())
+}
+/// The stroke of ring `key`: her three turning ones are thinner.
+pub(crate) fn ring_width(key: usize) -> f32 {
+    if GYRO.contains(&((key - 1200) % 32)) {
+        GYRO_W
+    } else {
+        RING_W
+    }
 }
 /// Rasterised bitmaps by their inputs, so a render that changes nothing else
 /// does not rebuild them pixel by pixel.
@@ -36,6 +50,68 @@ fn shrink_out(scale: f32) -> glass_ui::Appear {
 }
 pub const LEFT: usize = 52;
 
+/// Each bar's own colour, inside its dark or light edge.
+pub(crate) const EQ_CORE: usize = EQ_FLOW + 20;
+/// The open card's cover shine: the clip in the cover's shape, and the gleam that moves in it.
+pub(crate) const SHINE_CLIP: usize = 1848;
+pub(crate) const SHINE: usize = 1849;
+/// The glass value for the fills this crate thins itself (0, as designed, with "Reduce
+/// transparency").
+pub(crate) fn glass() -> u8 {
+    (glass_ui::optical_mix() * 100.).round() as u8
+}
+/// Secondary words on glass: never fainter than reads over a white or black window; the halo
+/// glass-ui bakes round them does the rest.
+fn quiet(ink: u32, a: u32) -> u32 {
+    let a = if glass_sys::tint::solid() {
+        a
+    } else {
+        a.max(0xd9)
+    };
+    (ink & 0xffffff) | a << 24
+}
+/// What sits right behind a mark that is not text (a battery, a ring, a track), as the halo
+/// does behind words: the tone opposite to `ink`. Nothing on the solid plates of "Reduce
+/// transparency".
+pub(crate) fn behind(ink: u32) -> u32 {
+    if glass_sys::tint::solid() {
+        0
+    } else {
+        opposite(ink)
+    }
+}
+fn opposite(ink: u32) -> u32 {
+    if config::luminance(ink) > 0.18 {
+        0x94000000
+    } else {
+        0x94ffffff
+    }
+}
+/// Lyric words still to be sung: the faintest that still reads over any window.
+const UNSUNG: u32 = 0xc4;
+/// The key of a mark inside its own edge, from the edge's key.
+const INSIDE: usize = 5000;
+/// A progress track (`w` x `h`) with that edge 1 DIP round it: place it 1 DIP up and left.
+pub(crate) fn rail(id: usize, w: u32, h: u32, ink: u32) -> Result<Node> {
+    track(id, w, h, ink, 0x66)
+}
+/// `rail` with its line at `alpha` of the ink: fainter under a fill that is not the ink.
+fn track(id: usize, w: u32, h: u32, ink: u32, alpha: u32) -> Result<Node> {
+    let line = shape(
+        rect(0, 0, w, h),
+        (ink & 0xffffff) | if glass_sys::tint::solid() { 55 } else { alpha } << 24,
+        h as f32 / 2.,
+        None,
+    )?;
+    Ok(shape(
+        rect(0, 0, w + 2, h + 2),
+        behind(ink),
+        h as f32 / 2. + 1.,
+        None,
+    )?
+    .keyed(id)
+    .with_children(vec![(1, 1, line.keyed(id + INSIDE))])?)
+}
 struct Scene {
     bounds: Rect,
     children: Vec<(u32, u32, Node)>,
@@ -67,8 +143,38 @@ impl Scene {
     fn add(&mut self, r: Rect, id: usize, argb: u32, radius: f32) -> Result<()> {
         self.place(r.x, r.y, shape(r, argb, radius, None)?.keyed(id))
     }
+    /// `mark`'s edge in the tone behind it, 1 DIP round (`tone` 0: none).
+    fn edge(&mut self, mark: Rect, id: usize, tone: u32) -> Result<()> {
+        if tone == 0 {
+            return Ok(());
+        }
+        let near = rect(mark.x - 1, mark.y - 1, mark.w + 2, mark.h + 2);
+        self.add(near, id, tone, 3.5)
+    }
     fn finish(self, n: Node) -> Result<Node> {
         Ok(n.with_children(self.children)?)
+    }
+    /// [`Self::finish`] for a glass plate whose content changes while it is up. A plate that
+    /// takes a new size or tint is mounted anew, and that drops the parts still fading out on
+    /// it at once: an empty plate until the new ones are in. In a frame of their own (`key`,
+    /// in from the plate by left, top, right, bottom) they cross over. A part that reaches past
+    /// the frame lies on the plate itself, under the rest.
+    fn steady(self, n: Node, key: usize, [l, t, r, b]: [u32; 4]) -> Result<Node> {
+        let (w, h) = n.size();
+        if w <= l + r || h <= t + b {
+            return self.finish(n);
+        }
+        let inside = |(x, y, n): &(u32, u32, Node)| {
+            let (nw, nh) = n.size();
+            *x >= l && *y >= t && x + nw <= w - r && y + nh <= h - b
+        };
+        let (mut parts, mut all): (Vec<_>, Vec<_>) = self.children.into_iter().partition(inside);
+        for part in &mut parts {
+            (part.0, part.1) = (part.0 - l, part.1 - t);
+        }
+        let frame = Node::leaf(w - l - r, h - t - b, Paint::Empty)?;
+        all.push((l, t, frame.keyed(key).transparent().with_children(parts)?));
+        Ok(n.with_children(all)?)
     }
 }
 fn shape(r: Rect, argb: u32, radius: f32, border: Option<u32>) -> Result<Node> {
@@ -99,7 +205,7 @@ pub fn clock_pill(ui: &Ui, s: &Settings, t: Time) -> Result<Node> {
     Ok(pill.with_children(vec![(12, (24 - h.min(24)) / 2, text)])?)
 }
 pub(crate) fn auto_tone(s: &Settings) -> Option<(u32, u32)> {
-    if s.wallpaper == 0
+    if (s.wallpaper == 0 && s.tone.is_none())
         || s.enabled(BARE)
         || s.enabled(LIGHT)
         || matches!(
@@ -109,77 +215,121 @@ pub(crate) fn auto_tone(s: &Settings) -> Option<(u32, u32)> {
     {
         return None;
     }
-    let ink = if config::luminance(s.wallpaper) > 0.32 {
-        0xff16181e
-    } else {
-        0xffffffff
-    };
+    // Fixtures give a wallpaper colour only: the same decision, from that colour.
+    let tone = s.tone.unwrap_or_else(|| {
+        let [b, g, r, _] = s.wallpaper.to_le_bytes().map(f32::from);
+        let seen = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.;
+        glass_ui::tone(glass_ui::Behind::Picture(seen), glass_ui::Tone::Dark)
+    });
     Some((
-        glass_core::glass_fill(s.bar_wash(), s.wallpaper, s.frosted),
-        ink,
+        glass_core::glass_fill(s.bar_wash(), tone.ground(), s.frosted),
+        tone.ink(),
     ))
+}
+/// Dark words lie on the bar (its tone, or the owner's light pills).
+fn bright(s: &Settings) -> bool {
+    match auto_tone(s) {
+        Some((_, ink)) => config::luminance(ink) < 0.18,
+        None if s.enabled(BARE) => s.tone == Some(glass_ui::Tone::Light),
+        None => s.enabled(LIGHT),
+    }
+}
+/// The tone of an open card after Windows' look changed: from its own picture, from Windows
+/// with none to be had ("Reduce transparency"), else as it was.
+pub(crate) fn still_tone(host: &glass_ui::Host, was: glass_ui::Tone) -> glass_ui::Tone {
+    let windows = glass_sys::tint::solid().then(glass_ui::Tone::windows);
+    host.tone().or(windows).unwrap_or(was)
+}
+/// A coloured mark moved toward the ink until it reads as words do, over any window or, on the
+/// `black` bar, over that.
+pub(crate) fn legible(black: bool, argb: u32, ink: u32) -> u32 {
+    if glass_sys::tint::solid() {
+        return argb;
+    }
+    let fill = if config::luminance(ink) > 0.18 {
+        0x0c1016
+    } else {
+        0xffffff
+    };
+    let windows: &[u32] = if black { &[0] } else { &[0, 0xffffff] };
+    (0..10)
+        .map(|part| mix(argb, ink, part * 10))
+        .find(|&c| {
+            windows
+                .iter()
+                .all(|&w| glass_edge(c, fill, glass(), false, w) >= 4.5)
+        })
+        .unwrap_or(ink)
+}
+/// Contrast of `ink` beside a glyph: a black or white window under the plate's fill at its
+/// strength for `g` (glass-ui `look`), with the halo glass-ui bakes round the words (three of
+/// its eight 25% copies meet at a stroke).
+pub(crate) fn glass_edge(ink: u32, fill: u32, g: u8, song: bool, window: u32) -> f64 {
+    let plate = (fill & 0xffffff) | u32::from(glass_ui::plate_alpha(g, song)) << 24;
+    let tint = if config::luminance(ink) > 0.18 {
+        0
+    } else {
+        0xffffff
+    };
+    let halo = tint | u32::from(glass_ui::halo_shade()) << 24;
+    let under = glass_ui::over(halo, glass_ui::over(plate, window | 0xff000000));
+    let (a, b) = (
+        config::luminance(glass_ui::over(ink, under)) + 0.05,
+        config::luminance(under) + 0.05,
+    );
+    a.max(b) / a.min(b)
 }
 #[test]
 fn contrast_on_extreme_backdrops() {
-    for rgb in [0x101010, 0x689ad5, 0xffffff] {
-        let mut s = Settings {
-            wallpaper: rgb,
-            ..Default::default()
-        };
-        s.looks = 0;
-        s.options.insert("bar_colour".into(), "glass".into());
-        for name in [
-            "clear", "frost", "graphite", "ocean", "teal", "mint", "lavender", "rose", "sunset",
-            "ruby",
-        ] {
-            s.wash = config::color(name);
-            let (fill, ink) = auto_tone(&s).expect("auto");
-            for bg in [0, 0xffffff] {
-                let surface = mix(bg, fill, (fill >> 24) * 100 / 255);
-                let a = config::luminance(surface) + 0.05;
-                let b = config::luminance(ink) + 0.05;
-                assert!(a.max(b) / a.min(b) >= 4.5);
+    for g in [0, 25, 50, 75, 100] {
+        glass_sys::tint::force_liquid(Some(g));
+        for rgb in [0x101010, 0x689ad5, 0xffffff] {
+            let mut s = Settings {
+                wallpaper: rgb,
+                ..Default::default()
+            };
+            s.looks = 0;
+            s.options.insert("bar_colour".into(), "glass".into());
+            for name in [
+                "clear", "frost", "graphite", "ocean", "teal", "mint", "lavender", "rose",
+                "sunset", "ruby",
+            ] {
+                s.wash = config::color(name);
+                let (fill, ink) = auto_tone(&s).expect("auto");
+                for window in [0, 0xffffff] {
+                    let seen = glass_edge(ink, fill, g, false, window);
+                    assert!(
+                        seen >= 4.5,
+                        "{name} {g} {rgb:06x} on {window:06x}: {seen:.2}"
+                    );
+                }
             }
-        }
-        s.looks = BARE;
-        assert!(auto_tone(&s).is_none());
-    }
-    // At the liquid glass level the plate keeps the floor that the check above assumes.
-    let was = glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Bar));
-    glass_sys::tint::set_glass_level(Some(glass_sys::tint::Surface::Bar), Some(0));
-    for rgb in [0x101010, 0x689ad5, 0xffffff] {
-        let mut s = Settings {
-            wallpaper: rgb,
-            ..Default::default()
-        };
-        s.looks = 0;
-        s.options.insert("bar_colour".into(), "glass".into());
-        s.wash = config::color("clear");
-        let (fill, ink) = auto_tone(&s).expect("auto");
-        let fill = legible(fill);
-        for bg in [0, 0xffffff] {
-            let surface = mix(bg, fill, (fill >> 24) * 100 / 255);
-            let a = config::luminance(surface) + 0.05;
-            let b = config::luminance(ink) + 0.05;
-            assert!(a.max(b) / a.min(b) >= 4.5, "liquid {rgb:06x} on {bg:06x}");
+            s.looks = BARE;
+            assert!(auto_tone(&s).is_none());
         }
     }
-    glass_sys::tint::set_glass_level(Some(glass_sys::tint::Surface::Bar), None);
-    glass_sys::tint::draw_as(was);
+    glass_sys::tint::force_liquid(None);
 }
-/// Pills whose ink was picked against their own fill keep that fill opaque enough to read on
-/// any wallpaper, whatever the bar's glass level.
-fn legible(fill: u32) -> u32 {
-    (fill & 0xffffff) | ((fill >> 24).max(140) << 24)
+/// The owner picked this bar colour by name (not the dark default, the wallpaper's or an
+/// app's): it keeps enough strength to read as that colour on clear glass.
+fn picked(s: &Settings) -> bool {
+    let is = |key: &str| s.options.get(key).map(String::as_str);
+    is("bar_colour") == Some("glass")
+        && !matches!(is("glass_colour"), Some("wallpaper" | "perapp" | "permenu"))
+        && s.bar_wash() != 0
+}
+/// A bar plate: its colour, at the engine's strength for the one glass value.
+fn bar_plate(n: Node, s: &Settings) -> Node {
+    let n = n.material(glass_ui::Material {
+        wash: s.bar_wash(),
+        frosted: s.frosted,
+        ..Default::default()
+    });
+    if picked(s) { n.colour_fill() } else { n }
 }
 fn capsule(r: Rect, s: &Settings, palette: u32, id: usize, blur: bool) -> Result<Node> {
     let bare = s.enabled(BARE) && id != Route::Song.key();
-    let readable = blur && !bare;
-    let color = match () {
-        _ if bare => 0,
-        _ if readable => legible(palette),
-        _ => palette,
-    };
+    let color = if bare { 0 } else { palette };
     let edge = s
         .enabled(OUTLINE)
         .then_some(if s.enabled(LIGHT) && !s.enabled(BARE) {
@@ -188,18 +338,10 @@ fn capsule(r: Rect, s: &Settings, palette: u32, id: usize, blur: bool) -> Result
             0x75ffffff
         });
     let n = shape(r, color, r.h as f32 / 2., edge)?.keyed(id);
-    Ok(if blur && !bare {
-        let n = n.readable_tint();
-        n.material(glass_ui::Material {
-            wash: s.bar_wash(),
-            frosted: s.frosted,
-            squircle: false,
-            active: false,
-        })
-    } else {
-        n
-    })
+    Ok(if blur && !bare { bar_plate(n, s) } else { n })
 }
+/// The dim over a paused cover.
+const DIM: u32 = 0x50000000;
 fn mix(a: u32, b: u32, part: u32) -> u32 {
     let channel = |shift: u32| {
         ((((a >> shift) & 255) * (100 - part) + ((b >> shift) & 255) * part) / 100) << shift
@@ -318,21 +460,29 @@ fn label(ui: &Ui, s: &str, em: bool, max: u32, color: u32) -> Result<Node> {
 fn glyph(ui: &Ui, c: char, size: f32, color: u32) -> Result<Node> {
     Ok(ui.symbol(c, size, color)?)
 }
-/// Node keys of the inline tray icons (images, then their hover washes).
+/// A tray icon being dragged is drawn faint.
+pub(crate) fn dimmed(pixels: &[u8]) -> Vec<u8> {
+    // Premultiplied BGRA: every channel fades together.
+    pixels
+        .iter()
+        .map(|&v| (u16::from(v) * 2 / 5) as u8)
+        .collect()
+}
+/// Node keys of the inline tray icons' images.
 const TRAY_NODE: usize = 2700;
 fn over(ui: &Interaction, r: Route, light: bool) -> u32 {
-    if ui.hover == Some(r) || ui.pressed == Some(r) {
+    // The app name stays lit while its menu's rows are being read (`panels::MenuWait`).
+    let waiting = r == Route::App && ui.card == Some(Route::App);
+    if ui.hover == Some(r) || ui.pressed == Some(r) || waiting {
         if light { 0x26000000 } else { 0x29ffffff }
     } else {
         0
     }
 }
 fn target(r: Rect, route: Route, h: &Interaction, s: &Settings) -> Result<Node> {
-    Ok(
-        shape(r, over(h, route, s.enabled(LIGHT)), r.h as f32 / 2., None)?
-            .keyed(route.key())
-            .accessible(route.title(), Role::Button),
-    )
+    Ok(shape(r, over(h, route, bright(s)), r.h as f32 / 2., None)?
+        .keyed(route.key())
+        .accessible(route.title(), Role::Button))
 }
 // Four samples per DIP. Keep one cached mask per band like the battery contour.
 // The lightning is independent of charge animations, including Reduced Motion.
@@ -377,12 +527,29 @@ fn battery_image(
         Level::Low if s.low => 0xffff464f,
         Level::Warning if s.low => 0xffff922d,
         Level::Unknown => 0xff9297a3,
-        Level::Normal if dark_ink => 0xff08783b,
-        Level::Normal => GREEN,
+        Level::Normal if dark_ink => glass_sys::tint::hue(0xff08783b, ink),
+        Level::Normal => glass_sys::tint::hue(GREEN, ink),
         _ => ink,
     };
     let text = d.battery.map_or_else(|| "–".into(), |n| format!("{n}%"));
     let slot = bolt_slot(d);
+    if !s.enabled(BARE) && !glass_sys::tint::solid() {
+        let w = slot
+            + 1
+            + if s.battery_style == BatteryStyle::Slim {
+                21
+            } else {
+                26
+            }
+            + 1;
+        let h = if s.battery_style == BatteryStyle::Slim {
+            8
+        } else {
+            14
+        };
+        let near = rect(r.x + 3, r.y + (r.h - h) / 2, w.min(r.w - 3), h);
+        scene.add(near, CHARGE + 9, behind(ink), 4.5)?;
+    }
     if slot != 0 {
         scene.place(r.x + 4, r.y + (r.h - 12) / 2, plug_bolt(color)?)?;
     }
@@ -418,7 +585,7 @@ fn battery_image(
         Level::Unknown => 18,
     };
     let crossfade = glass_ui::Appear {
-        ms: 250.,
+        ms: band_fade(s, d),
         scale: 1.,
         ..glass_ui::Appear::ENTER
     };
@@ -444,7 +611,7 @@ fn battery_image(
             .keyed(CHARGE + band)
             .entering(crossfade)
             .leaving(glass_ui::Appear {
-                ms: 250.,
+                ms: band_fade(s, d),
                 ..glass_ui::Appear::EXIT
             }),
     )?;
@@ -453,7 +620,7 @@ fn battery_image(
     }
     let static_charge = d.charging
         && (matches!(s.charge, Charge::None)
-            || !crate::animations::resolve(s, d, glass_ui::Preset::Default, "charging").live);
+            || !crate::animations::resolve(s, d, glass_ui::Preset::Default, "battery_charge").live);
     for i in 0..5 {
         let alpha = if i < segments {
             if static_charge {
@@ -505,32 +672,208 @@ fn battery_image(
     Ok(())
 }
 
-fn put_eq(scene: &mut Scene, x: u32, y: u32, h: u32, accent: u32, playing: bool) -> Result<()> {
-    eq_bars(scene, x, y, h, accent, playing, false)
+const GREY_HUE: f32 = 141.;
+/// Hue (degrees), saturation and lightness of an opaque colour.
+fn hsl(argb: u32) -> (f32, f32, f32) {
+    let [_, r, g, b] = argb.to_be_bytes().map(|v| f32::from(v) / 255.);
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    let (l, c) = ((hi + lo) / 2., hi - lo);
+    if c < 0.001 {
+        return (0., 0., l);
+    }
+    let h = if hi == r {
+        ((g - b) / c).rem_euclid(6.)
+    } else if hi == g {
+        (b - r) / c + 2.
+    } else {
+        (r - g) / c + 4.
+    };
+    (h * 60., c / (1. - (2. * l - 1.).abs()).max(0.001), l)
 }
+fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
+    let c = (1. - (2. * l - 1.).abs()) * s.min(1.);
+    let h = h.rem_euclid(360.) / 60.;
+    let x = c * (1. - (h % 2. - 1.).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.),
+        1 => (x, c, 0.),
+        2 => (0., c, x),
+        3 => (0., x, c),
+        4 => (x, 0., c),
+        _ => (c, 0., x),
+    };
+    let v = |v: f32| ((v + l - c / 2.).clamp(0., 1.) * 255.).round() as u32;
+    0xff000000 | v(r) << 16 | v(g) << 8 | v(b)
+}
+/// Dull covers still pop: a saturation floor and a lightness window.
+fn vivid(argb: u32) -> u32 {
+    let (h, s, l) = hsl(argb);
+    let (h, s) = if s < 0.12 { (GREY_HUE, 0.) } else { (h, s) };
+    from_hsl(h, s.max(0.8), l.clamp(0.52, 0.66))
+}
+fn apart(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.);
+    d.min(360. - d)
+}
+/// Three cover colours: the track's accent, then the thumbnail's other strongest hues; a cover
+/// with fewer derives the rest.
+// shortcut: a second small pass over the thumbnail beside glass-sys `accent`; move both there
+// when that crate is next open.
+fn palette(art: Option<&Image>, accent: u32) -> [u32; 3] {
+    let mut buckets = [[0u64; 4]; 12];
+    for &[b, g, r, a] in art
+        .iter()
+        .flat_map(|v| v.pixels.as_chunks::<4>().0)
+        .filter(|p| p[3] >= 128)
+    {
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        if chroma < 24 {
+            continue;
+        }
+        let hue = hsl(u32::from_be_bytes([a, r, g, b])).0;
+        let bucket = &mut buckets[(hue / 30.) as usize % 12];
+        for (sum, value) in bucket.iter_mut().zip([r, g, b, chroma]) {
+            *sum += u64::from(value);
+        }
+    }
+    let total: u64 = buckets.iter().map(|v| v[3]).sum();
+    let mut found: Vec<(u64, u32)> = buckets
+        .iter()
+        .filter(|v| v[3] > 0 && v[3] * 20 >= total)
+        .map(|&[r, g, b, c]| {
+            // The channel sums keep their ratios: the hue of the bucket's average.
+            let top = r.max(g).max(b).max(1);
+            let v = |x: u64| (x * 220 / top) as u32;
+            (c, 0xff000000 | v(r) << 16 | v(g) << 8 | v(b))
+        })
+        .collect();
+    found.sort_by_key(|v| std::cmp::Reverse(v.0));
+    let (_, saturation, _) = hsl(accent);
+    let first = if saturation < 0.12 {
+        found.first().map_or(accent, |v| v.1)
+    } else {
+        accent
+    };
+    let mut out = vec![vivid(first)];
+    for (_, colour) in found {
+        let c = vivid(colour);
+        if out.len() < 3 && out.iter().all(|&o| apart(hsl(o).0, hsl(c).0) >= 35.) {
+            out.push(c);
+        }
+    }
+    let (h, s, l) = hsl(out[0]);
+    for turn in [45., -45., 90.] {
+        if out.len() < 3 && out.iter().all(|&o| apart(hsl(o).0, h + turn) >= 30.) {
+            out.push(from_hsl(h + turn, s, l));
+        }
+    }
+    [out[0], out[out.len().min(2) - 1], out[out.len() - 1]]
+}
+/// [`palette`] of the song on show, kept for the last cover.
+pub(crate) fn cover_colours(d: &Data) -> [u32; 3] {
+    type Seen = Option<(Option<std::sync::Arc<[u8]>>, u32, [u32; 3])>;
+    thread_local! {static LAST: std::cell::RefCell<Seen> = const {std::cell::RefCell::new(None)};}
+    let accent = d
+        .accent
+        .unwrap_or_else(|| glass_sys::tint::hue(GREEN, 0xff8e8e93));
+    let pixels = d.artwork.as_ref().map(|a| a.pixels.clone());
+    LAST.with_borrow_mut(|last| {
+        if let Some((p, a, out)) = last
+            && *a == accent
+            && p.as_ref().map(std::sync::Arc::as_ptr) == pixels.as_ref().map(std::sync::Arc::as_ptr)
+        {
+            return *out;
+        }
+        let out = palette(d.artwork.as_ref(), accent);
+        *last = Some((pixels, accent, out));
+        out
+    })
+}
+/// Lighter (on a dark surface) or darker, same hue, until it stands 3:1 off both surfaces.
+pub(crate) fn readable_on(argb: u32, ink: u32, surfaces: [u32; 2]) -> u32 {
+    let step = if config::luminance(ink) > 0.5 {
+        0.03
+    } else {
+        -0.03
+    };
+    let (h, s, mut l) = hsl(argb);
+    let mut out = argb;
+    for _ in 0..24 {
+        let y = config::luminance(out) + 0.05;
+        if surfaces.iter().all(|&under| {
+            let u = config::luminance(under) + 0.05;
+            y.max(u) / y.min(u) >= 3.
+        }) {
+            break;
+        }
+        l = (l + step).clamp(0., 1.);
+        out = from_hsl(h, s, l);
+    }
+    out
+}
+/// The bars drift only while music plays with their motion on.
+pub(crate) fn flows(s: &Settings, d: &Data, playing: bool) -> bool {
+    playing && crate::animations::resolve(s, d, glass_ui::Preset::Default, "now_bars").live
+}
+#[allow(clippy::too_many_arguments)]
 fn eq_bars(
     scene: &mut Scene,
     x: u32,
     y: u32,
     h: u32,
-    accent: u32,
+    (colours, ink): ([u32; 3], u32),
     playing: bool,
     expanded: bool,
+    flow: bool,
 ) -> Result<()> {
+    // On clear glass anything may be behind the bars: each has an edge of the tone opposite
+    // to the ink, and its colour is made to stand off that edge.
+    let edge = opposite(ink) & 0xffffff | 0xb8000000;
+    let colours = colours.map(|c| {
+        readable_on(
+            c,
+            ink,
+            [0xff000000, 0xffffffff].map(|w| glass_ui::over(edge, w)),
+        )
+    });
+    let edge = if glass_sys::tint::solid() { 0 } else { edge };
     let heights: [u32; crate::animations::BAR_PERIODS.len()] =
         if playing { [9, 12, 14, 10, 8] } else { [2; 5] };
+    // Across the five bars: first, second, third colour, blended between.
+    let across: [u32; 5] = std::array::from_fn(|i| {
+        let from = (i / 2).min(1);
+        mix(colours[from], colours[from + 1], (i - from * 2) as u32 * 50)
+    });
     for (i, height) in heights.into_iter().enumerate() {
-        scene.add(
-            if expanded {
-                let size = if playing { height * 3 / 2 } else { 3 };
-                rect(x + i as u32 * 6, y + (h + 22) / 2 - size, 4, size)
-            } else {
-                rect(x + i as u32 * 4, y + (h + 14) / 2 - height, 2, height)
-            },
-            EQ + i,
-            accent,
-            if expanded { 2. } else { 1. },
-        )?;
+        let r = if expanded {
+            let size = if playing { height * 3 / 2 } else { 3 };
+            rect(x + i as u32 * 6, y + (h + 22) / 2 - size, 4, size)
+        } else {
+            rect(x + i as u32 * 4, y + (h + 14) / 2 - height, 2, height)
+        };
+        let radius = if expanded { 2. } else { 1. };
+        let local = rect(0, 0, r.w, r.h);
+        let mut layers = vec![(
+            1,
+            1,
+            shape(local, across[i], radius, None)?.keyed(EQ_CORE + i),
+        )];
+        if flow {
+            // Two more colours over it; their opacity loops drift the blend (animations::bar).
+            let layer = |n: usize, argb: u32| -> Result<(u32, u32, Node)> {
+                Ok((
+                    1,
+                    1,
+                    shape(local, argb, radius, None)?
+                        .keyed(EQ_FLOW + n * 10 + i)
+                        .entering(glass_ui::Appear::NONE),
+                ))
+            };
+            layers.push(layer(0, across[(i + 2) % 5])?);
+            layers.push(layer(1, (across[(i + 4) % 5] & 0xffffff) | 0xa0000000)?);
+        }
+        let bar = shape(rect(0, 0, r.w + 2, r.h + 2), edge, radius + 1., None)?;
+        scene.place(r.x - 1, r.y - 1, bar.with_children(layers)?.keyed(EQ + i))?;
     }
     Ok(())
 }
@@ -538,7 +881,8 @@ fn eq_bars(
 #[test]
 fn radio_colours_follow_link_not_power_alone() {
     let mut d = Data::fixture(false);
-    let s = Settings::default();
+    let mut s = Settings::default();
+    s.options.insert("oled_protection".into(), "1".into());
     let wifi = |d: &Data| status_symbol(Route::Wifi, d, &s, INK).1;
     let bt = |d: &Data| status_symbol(Route::Bluetooth, d, &s, INK).1;
     assert_eq!(wifi(&d), INK);
@@ -546,6 +890,9 @@ fn radio_colours_follow_link_not_power_alone() {
     assert_eq!(wifi(&d), 0xffff9f0a);
     d.wifi = Some(false);
     assert_eq!(wifi(&d), 0xffff453a);
+    d.linking[0] = true;
+    assert_eq!(wifi(&d), INK, "on its way is no warning");
+    assert_eq!(status_symbol(Route::Wifi, &d, &s, INK).0, '\u{e701}');
     d.wifi_enabled = Some(false);
     assert_eq!(wifi(&d), 0xff929298);
     assert_ne!(bt(&d), INK);
@@ -555,33 +902,137 @@ fn radio_colours_follow_link_not_power_alone() {
     assert_eq!(bt(&d), 0xff929298);
 }
 
+#[test]
+fn mono_status_symbols_keep_only_warnings() {
+    use glass_sys::tint;
+    let mut d = Data::fixture(false);
+    let mut s = Settings::default();
+    s.options.insert("oled_protection".into(), "1".into());
+    tint::force_switches(Some(tint::MONO));
+    assert!(d.bluetooth_connected);
+    assert_eq!(status_symbol(Route::Bluetooth, &d, &s, INK).1, INK);
+    d.wifi_local_only = true;
+    assert_eq!(status_symbol(Route::Wifi, &d, &s, INK).1, 0xffff9f0a);
+    tint::force_switches(None);
+    assert_eq!(status_symbol(Route::Bluetooth, &d, &s, INK).1, BLUE);
+}
+
+/// The mode's own icon, the same as on the Control Center's Focus page.
+fn focus_glyph(mode: Option<usize>) -> char {
+    match mode {
+        Some(1) => '\u{e821}',
+        Some(2) => '\u{e7fc}',
+        Some(3) => '\u{e7e8}',
+        _ => '\u{e708}',
+    }
+}
+#[test]
+fn each_focus_mode_draws_its_own_icon_and_off_draws_none() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let modes = control_center::ui::FOCUS_MODES.map(|m| m.0);
+    assert_eq!(
+        modes,
+        ["dnd", "work", "gaming", "sleep"],
+        "focus_glyph's order"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for ink in [INK, 0xff000000] {
+        for (i, mode) in control_center::ui::FOCUS_MODES.iter().enumerate() {
+            let d = Data {
+                focus: Some(i),
+                ..Data::fixture(false)
+            };
+            let (glyph, colour) = status_symbol(Route::Focus, &d, &Settings::default(), ink);
+            assert_eq!(colour, ink, "the bar's own ink");
+            assert_eq!(d.tooltip(Route::Focus), mode.1);
+            seen.insert(glyph);
+        }
+    }
+    assert_eq!(seen.len(), 4);
+    let key = Route::Focus.key() + 1000;
+    for (focus, there) in [(None, false), (Some(0), true), (Some(2), true)] {
+        let d = Data {
+            focus,
+            ..Data::fixture(false)
+        };
+        let (_, n) = render(
+            &ui,
+            1440,
+            &Settings::default(),
+            &d,
+            Time::SAMPLE,
+            &Interaction::default(),
+            0,
+        )?;
+        assert_eq!(n.rect_of(key).is_some(), there);
+    }
+    Ok(())
+}
+#[test]
+fn grab_is_drawn_like_its_neighbours_and_only_when_installed() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    for grab in [false, true] {
+        let d = Data {
+            focus: Some(1),
+            grab,
+            ..Data::fixture(false)
+        };
+        let s = Settings {
+            search: true,
+            ..Settings::default()
+        };
+        let (p, n) = render(&ui, 1440, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
+        // On the left beside Search, the same cell, never among the status icons.
+        let size = |r: Route| p.rect(r).map(|b| (b.w, b.h));
+        assert!(size(Route::Search).is_some());
+        assert_eq!(size(Route::Grab), size(Route::Search).filter(|_| grab));
+        assert!(p.icons.iter().all(|i| i.0 != Route::Grab));
+        assert_eq!(n.rect_of(Route::Grab.key() + 1000).is_some(), grab);
+    }
+    Ok(())
+}
 pub(crate) fn status_symbol(route: Route, d: &Data, s: &Settings, ink: u32) -> (char, u32) {
     match route {
         Route::Wifi => (
-            if d.wifi == Some(true) && d.wifi_enabled != Some(false) {
-                '\u{e701}'
+            if (d.wifi == Some(true) || d.linking[0]) && d.wifi_enabled != Some(false) {
+                // Just connected: the arcs light one by one (alive 16).
+                match d.wifi_step {
+                    1 => '\u{e872}',
+                    2 => '\u{e873}',
+                    _ => '\u{e701}',
+                }
             } else {
                 '\u{eb52}'
             },
             match (d.wifi_enabled, d.wifi) {
-                (Some(false), _) | (_, None) => 0xff929298,
-                (_, Some(false)) => 0xffff453a,
-                (_, Some(true)) if d.wifi_local_only => 0xffff9f0a,
+                (Some(false), _) => legible(config::black(&s.options), 0xff929298, ink),
+                // On its way: no warning, the glyph breathes instead.
+                _ if d.linking[0] => ink,
+                (_, None) => legible(config::black(&s.options), 0xff929298, ink),
+                (_, Some(false)) => legible(config::black(&s.options), 0xffff453a, ink),
+                (_, Some(true)) if d.wifi_local_only => {
+                    legible(config::black(&s.options), 0xffff9f0a, ink)
+                }
                 _ => ink,
             },
         ),
         Route::Bluetooth => (
             '\u{e702}',
             if d.bluetooth != Some(true) {
-                0xff929298
+                legible(config::black(&s.options), 0xff929298, ink)
             } else if d.bluetooth_connected {
-                if s.enabled(BARE) {
+                let blue = if s.enabled(BARE) {
                     0xffb7ecff
-                } else if s.enabled(LIGHT) && ink != INK {
+                } else if bright(s) {
                     0xff125abc
                 } else {
                     BLUE
-                }
+                };
+                legible(
+                    config::black(&s.options),
+                    glass_sys::tint::hue(blue, ink),
+                    ink,
+                )
             } else {
                 ink
             },
@@ -591,6 +1042,7 @@ pub(crate) fn status_symbol(route: Route, d: &Data, s: &Settings, ink: u32) -> (
             match d.volume {
                 _ if d.muted => '\u{e74f}',
                 Some(0) => '\u{e74f}',
+                _ if d.headphones => HEADPHONES,
                 Some(1..=33) => '\u{e993}',
                 Some(34..=66) => '\u{e994}',
                 _ => '\u{e995}',
@@ -599,7 +1051,7 @@ pub(crate) fn status_symbol(route: Route, d: &Data, s: &Settings, ink: u32) -> (
         ),
         // Closed it points down at the More icons page; open it turns up (animations.rs).
         Route::Tray => ('\u{e70d}', ink),
-        Route::Focus => ('\u{e708}', ink),
+        Route::Focus => (focus_glyph(d.focus), ink),
         _ => ('\u{e713}', ink),
     }
 }
@@ -608,6 +1060,7 @@ pub(crate) fn status_symbol(route: Route, d: &Data, s: &Settings, ink: u32) -> (
 fn layout_symbol(route: Route, d: &Data, s: &Settings) -> char {
     match status_symbol(route, d, s, INK).0 {
         '\u{e993}' | '\u{e994}' => '\u{e995}',
+        '\u{e872}' | '\u{e873}' => '\u{e701}',
         c => c,
     }
 }
@@ -683,8 +1136,15 @@ fn drawn(route: Route, s: &Settings) -> bool {
         _ => false,
     }
 }
+/// The stroke drawn across the speaker as it is muted (alive 16).
+pub(crate) const MUTE_LINE: usize = 946;
 /// The bare speaker glyph the sound bars stand beside.
 const SPEAKER: char = '\u{e992}';
+/// The sound icon while headphones are the output (alive 18).
+const HEADPHONES: char = '\u{e7f6}';
+fn speaker(d: &Data) -> char {
+    if d.headphones { HEADPHONES } else { SPEAKER }
+}
 fn symbol_size(r: Route) -> f32 {
     match r {
         Route::Bluetooth => 12.6,
@@ -702,7 +1162,7 @@ fn metrics(ui: &Ui, s: &Settings, d: &Data) -> Result<[u32; 6]> {
             Route::Wifi if s.wifi_bars => 16,
             Route::Bluetooth if s.bt_badge => 14,
             Route::Sound if s.sound_bars => {
-                let (l, r) = icon_ink(ui, SPEAKER, symbol_size(route))?[0];
+                let (l, r) = icon_ink(ui, speaker(d), symbol_size(route))?[0];
                 r - l + 10
             }
             _ => r - l,
@@ -720,7 +1180,13 @@ fn status(
     fill: u32,
 ) -> Result<Node> {
     let r = p.right;
-    let mut scene = Scene::new(r);
+    let bubbles = s.enabled(BUBBLES) && !p.full;
+    // The group starts at the bar's left edge, so it never moves as it grows: what is new in
+    // it (the tray's bubble on hover) would ride along from over the status icons.
+    let mut scene = Scene::new(rect(0, r.y, r.end(), r.h));
+    if !(p.full || bubbles) {
+        scene.place(r.x, r.y, capsule(r, s, fill, STATUS, true)?)?;
+    }
     if let Some(area) = p.rect(Route::Privacy) {
         scene.place(
             area.x,
@@ -765,10 +1231,8 @@ fn status(
             )?;
         }
     }
-    // Full-width OLED plates use pale ink even when the island theme is light.
     // Ask the tray for artwork appropriate for the plate actually beneath it.
-    let light = s.enabled(LIGHT) && ink != INK;
-    let bubbles = s.enabled(BUBBLES) && !p.full;
+    let light = bright(s);
     let shared = !s.separate && !p.icons.iter().any(|(r, _)| *r == Route::Center);
     let mut group = Scene::new(p.status);
     let shared_root = if shared {
@@ -805,13 +1269,18 @@ fn status(
     if let (Some(a), Some(z)) = (first, last) {
         let pad = crate::TRAY_PAD;
         let bounds = rect(a.x - pad, a.y, z.end() + pad - (a.x - pad), a.h);
-        scene.place(
-            bounds.x,
-            bounds.y,
-            capsule(bounds, s, mix(fill, ink, 10), TRAY_NODE + 40, true)?,
-        )?;
+        // Inside the status pill it is a wash like the status icons' own: a second glass plate
+        // there drew a second rim.
+        let bubble = if bubbles {
+            capsule(bounds, s, mix(fill, ink, 10), TRAY_NODE + 40, true)?
+        } else {
+            let wash = if light { 0x0f000000 } else { 0x0fffffff };
+            shape(bounds, wash, bounds.h as f32 / 2., None)?.keyed(TRAY_NODE + 40)
+        };
+        scene.place(bounds.x, bounds.y, bubble)?;
     }
     let correction = corrections(ui, p, s, d)?;
+    let near = if s.enabled(BARE) { 0 } else { behind(ink) };
     for &(route, b) in &p.icons {
         // "Status bubbles": an icon of its own sits in a bubble with room at both ends.
         let frame = if bubbles && route != Route::Tray && !(shared && route.status()) {
@@ -825,12 +1294,18 @@ fn status(
         } else {
             let (symbol, color) = status_symbol(route, d, s, ink);
             if route == Route::Wifi && s.wifi_bars {
+                let all = rect(b.x + (b.w - 16) / 2, b.y + (b.h + 14) / 2 - 13, 15, 13);
+                cell.edge(all, 924, near)?;
                 for i in 0..4 {
                     let h = 4 + 3 * i;
                     cell.add(
                         rect(b.x + (b.w - 16) / 2 + i * 4, b.y + (b.h + 14) / 2 - h, 3, h),
                         920 + i as usize,
-                        color,
+                        if d.wifi_step == 0 || i <= u32::from(d.wifi_step) {
+                            color
+                        } else {
+                            mix(color, fill, 68)
+                        },
                         1.,
                     )?;
                 }
@@ -843,9 +1318,9 @@ fn status(
             } else if route == Route::Sound && s.sound_bars {
                 // V1 BarIcons sound bars: a speaker and three bars lit by the volume.
                 let size = symbol_size(route);
-                let (l, r) = icon_ink(ui, SPEAKER, size)?[0];
+                let (l, r) = icon_ink(ui, speaker(d), size)?[0];
                 let x = b.x + (b.w - (r - l + 10)) / 2;
-                let speaker = glyph(ui, SPEAKER, size, ink)?.keyed(route.key() + 1000);
+                let speaker = glyph(ui, speaker(d), size, ink)?.keyed(route.key() + 1000);
                 let top = b.y + (b.h - speaker.size().1) / 2;
                 cell.place(x.saturating_sub(l), top, speaker)?;
                 let level = if d.muted {
@@ -853,6 +1328,7 @@ fn status(
                 } else {
                     u32::from(d.volume.unwrap_or(0))
                 };
+                cell.edge(rect(x + r - l + 2, b.y + (b.h - 10) / 2, 8, 10), 942, near)?;
                 for i in 0..3u32 {
                     let h = 4 + 3 * i;
                     let lit = level > 0 && level * 3 > i * 100;
@@ -864,6 +1340,8 @@ fn status(
                     )?;
                 }
             } else if route == Route::Center {
+                let both = rect(b.x + (b.w - 16) / 2, b.y + (b.h - 12) / 2, 16, 12);
+                cell.edge(both, 734, near)?;
                 for i in [0u32, 1] {
                     let x = b.x + (b.w - 16) / 2;
                     let y = b.y + (b.h - 12) / 2 + i * 7;
@@ -875,7 +1353,13 @@ fn status(
                 let size = symbol_size(route);
                 let node = glyph(ui, symbol, size, color)?.keyed(route.key() + 1000);
                 if matches!(route, Route::Sound | Route::Wifi | Route::Bluetooth) {
-                    let (left, _) = icon_ink(ui, symbol, size)?[0];
+                    // A half-lit Wi-Fi keeps the full icon's place.
+                    let resting = if matches!(symbol, '\u{e872}' | '\u{e873}') {
+                        layout_symbol(route, d, s)
+                    } else {
+                        symbol
+                    };
+                    let (left, _) = icon_ink(ui, resting, size)?[0];
                     let node = node.align_ink(correction[route as usize]);
                     cell.place(
                         b.x + 4u32.saturating_sub(left),
@@ -886,6 +1370,18 @@ fn status(
                     cell.centered(b, node)?;
                 }
             }
+        }
+        if route == Route::Sound && d.mute_line {
+            let still = glass_ui::Appear::NONE;
+            let line = shape(rect(0, 0, 18, 2), ink, 1., None)?.entering(still);
+            let line = if s.enabled(BARE) {
+                line
+            } else {
+                shape(rect(0, 0, 20, 4), behind(ink), 2., None)?
+                    .entering(still)
+                    .with_children(vec![(1, 1, line.keyed(MUTE_LINE + INSIDE))])?
+            };
+            cell.centered(b, line.keyed(MUTE_LINE))?;
         }
         if shared && route.status() {
             group.place(
@@ -931,7 +1427,11 @@ fn status(
                 Paint::Image {
                     width: img.width,
                     height: img.height,
-                    bgra: img.pixels.clone(),
+                    bgra: if h.tray_drag.is_some_and(|t| t.0 == crate::TRAY_ID + i) {
+                        dimmed(&img.pixels).into()
+                    } else {
+                        img.pixels.clone()
+                    },
                 },
             )?
             .keyed(TRAY_NODE + i);
@@ -943,7 +1443,8 @@ fn status(
             icon.tip.as_str()
         };
         let n = shape(*b, wash, b.h as f32 / 2., None)?
-            .keyed(TRAY_NODE + 10 + i)
+            // (keyed as its hit target, so the press moves this layer)
+            .keyed(crate::TRAY_ID + i)
             .accessible(tip, Role::Button);
         scene.place(b.x, b.y, cell.finish(n)?)?;
     }
@@ -959,7 +1460,18 @@ fn status(
     }
     for route in [Route::Clock, Route::Notifications] {
         if let Some(area) = p.rect(route) {
-            let b = rect(area.x, r.y, area.w, r.h);
+            // The highlight keeps the same space on both sides of its words; the whole area
+            // still takes the click.
+            let words = p.clock.iter().map(|c| c.2).filter(|c| {
+                let middle = c.x + c.w / 2;
+                (area.x..area.end()).contains(&middle)
+            });
+            let (from, to) = words.fold((u32::MAX, 0), |(l, r), c| (l.min(c.x), r.max(c.end())));
+            let b = if to > from {
+                rect(from - 5, r.y, to - from + 10, r.h)
+            } else {
+                rect(area.x, r.y, area.w, r.h)
+            };
             row.place(b.x, b.y, target(b, route, h, s)?)?;
         }
     }
@@ -969,17 +1481,26 @@ fn status(
         Node::leaf(clock.w, clock.h, Paint::Empty)?.keyed(333)
     };
     scene.place(clock.x, clock.y, row.finish(shell)?)?;
-    let root = if p.full || bubbles {
-        Node::leaf(r.w, r.h, Paint::Empty)?.keyed(STATUS)
-    } else {
-        capsule(r, s, fill, STATUS, true)?
-    };
-    scene.finish(root)
+    scene.finish(Node::leaf(r.end(), r.h, Paint::Empty)?.keyed(TRAY_NODE + 41))
 }
 
 #[path = "activity_draw.rs"]
 mod activity_draw;
 pub(crate) use activity_draw::dots_room;
+pub(crate) use activity_draw::{PAGE, halo_key, trashed};
+#[path = "mic_card.rs"]
+mod mic_card;
+pub(crate) use mic_card::{MIC_BUTTON, mic_card};
+#[path = "shelf_tools.rs"]
+mod shelf_tools;
+pub use shelf_tools::ShelfTools;
+pub(crate) use shelf_tools::{JOB_BUTTON, SHELF_MORE, SHELF_TOOLS, TOOL_BACK, TOOL_ROW};
+#[cfg(test)]
+pub(crate) use shelf_tools::{job, tools_sample};
+/// The event toast's own symbol (the bolt of "Plugged in").
+pub(crate) fn toast_glyph() -> usize {
+    activity_draw::base(139) + 2
+}
 /// FRIDAY's island or bubble: its layer base and whether it is a bubble.
 pub(crate) fn friday_at(p: &Placement) -> Option<(usize, &activities::Item, bool)> {
     let is = |i: &&activities::Item| i.kind == activities::Kind::Friday;
@@ -994,26 +1515,29 @@ pub(crate) fn friday_at(p: &Placement) -> Option<(usize, &activities::Item, bool
     })
 }
 pub(crate) use activity_draw::{
-    BUTTON, RING_W, ROW, SHELF_CLEAR, SHELF_ROW, SHELF_ROWS, SHELF_X, friday_card, shelf_card,
+    BUTTON, CLOCK_BUTTON, GYRO, GYRO_W, RING_W, ROW, SHELF_CLEAR, SHELF_ROW, SHELF_STEP, SHELF_X,
+    clock_card, friday_card, shelf_card,
 };
-/// The shelf card, while it is open and the shelf is the island's front pill.
+/// The shelf card, while it is open and the shelf holds something or a file tool works, in front
+/// or not.
 pub(crate) fn shelf_panel(p: &Placement, open: bool) -> Option<(Panel, Rect)> {
-    p.alternate()
-        .filter(|i| open && i.kind == activities::Kind::Shelf)
-        .map(|_| (Panel::Shelf, p.music))
+    use activities::Kind::{Job, Shelf};
+    let any = p.items.iter().any(|i| matches!(i.kind, Shelf | Job));
+    (open && p.music.w > 0 && any).then_some((Panel::Shelf, p.music))
 }
 /// FRIDAY's card when one shows: the open answer card, or the Ask card (2nd
 /// pick). Anchored on her island or bubble, as painted.
 pub(crate) fn friday_panel(
     p: &Placement,
-    deck: &activities::Deck,
+    h: &Interaction,
     look: &activities::FridayLook,
 ) -> Option<(Panel, Rect)> {
     use crate::friday::Phase;
-    let f = deck.friday_now()?;
+    // Others see the screen: her words and the ask's text stay away.
+    let f = h.activities.friday_now().filter(|_| !h.presenting)?;
     let ask = match f.phase {
         Phase::Answer if f.open => false,
-        Phase::Ask if look.ask_card => true,
+        Phase::Ask if look.ask_card || f.wordy_ask() => true,
         _ => return None,
     };
     let (base, _, bubble) = friday_at(p)?;
@@ -1032,10 +1556,31 @@ pub(crate) fn agenda_pill(
 ) -> Result<Node> {
     activity_draw::pill(ui, rect(0, 0, 228, 32), item, options, 82)
 }
-// A 190/255 plate still admits the backdrop. Limit the accent's contribution
-// so white cover art on white wallpaper also leaves room for secondary ink.
+/// The plate under a cover's colour, before the colour.
+fn album_base(light: bool) -> u32 {
+    if light { 0xfffdfbff } else { 0xff0b0911 }
+}
+/// The open card's fill: 16% of the cover's colour when frosted, 60% on clear glass, where the
+/// fill itself is faint (`Node::song_fill`). Less where the cover is as dark as the card's dark
+/// words, or as light as its white ones: over a mixed background the engine makes this fill
+/// stronger until the words read, which no strength of such a colour would do.
+fn song_card(accent: u32, light: bool, g: u8) -> u32 {
+    let base = album_base(light);
+    let ink = config::luminance(album_plate(accent, light, true).1) + 0.05;
+    let reads = |fill: &u32| {
+        let fill = config::luminance(*fill) + 0.05;
+        fill.max(ink) / fill.min(ink) >= 6.5
+    };
+    (0..=16 + 44 * u32::from(g) / 100)
+        .rev()
+        .map(|part| mix(base, accent, part))
+        .find(reads)
+        .unwrap_or(base)
+}
+// Limit the accent's contribution so white cover art also leaves room for secondary ink
+// when "Reduce transparency" makes the plate solid.
 fn album_plate(accent: u32, light: bool, strong: bool) -> (u32, u32, u32) {
-    let base = if light { 0xfffdfbff } else { 0xff0b0911 };
+    let base = album_base(light);
     let ink = if light { 0xff11131a } else { 0xffffffff };
     let amount = if strong && !light {
         if config::luminance(accent) < 0.32 {
@@ -1051,9 +1596,9 @@ fn album_plate(accent: u32, light: bool, strong: bool) -> (u32, u32, u32) {
     let fill = mix(base, accent, amount);
     (fill, ink, mix(ink, base, 6))
 }
-fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data) -> Result<Node> {
+fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data, local: &Player, now: u64) -> Result<Node> {
     let r = p.music;
-    let light = s.enabled(LIGHT) && !s.enabled(BARE);
+    let light = bright(s);
     let charcoal = s
         .options
         .get("island_song_colour")
@@ -1061,25 +1606,51 @@ fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data) -> Result<Node> {
     let accent = if charcoal {
         0xff29292f
     } else {
-        d.accent.unwrap_or(GREEN)
+        d.accent
+            .unwrap_or_else(|| glass_sys::tint::hue(GREEN, 0xff8e8e93))
     };
     let (background, ink, secondary) = album_plate(accent, light, s.enabled(ALBUM));
     let mut scene = Scene::new(r);
+    if let Some(old) = local.pour.as_ref().filter(|p| now < p.until && !charcoal) {
+        let (was, ..) = album_plate(old.accent, light, s.enabled(ALBUM));
+        // As strong as the pill's own fill, or the wipe would flash.
+        let was = if glass_sys::tint::solid() {
+            was
+        } else {
+            was & 0xffffff | u32::from(glass_ui::plate_alpha(glass(), false)) << 24
+        };
+        let was = shape(r, was, r.h as f32 / 2., None)?.keyed(616);
+        scene.place(r.x, r.y, passing(was))?;
+    }
     let cover = if s.compact { 16 } else { 18 };
     let x = r.x + ART;
-    let mode = s.options.get("island_song_icon").map(String::as_str);
+    let mode = if d.presenting {
+        // Others see the screen: the bars alone, no cover, title or artist.
+        Some("eq")
+    } else {
+        s.options.get("island_song_icon").map(String::as_str)
+    };
     let full = s
         .options
         .get("island_song_details")
         .is_some_and(|v| v == "full");
     let note = mode == Some("note") || d.artwork.is_none() && !d.fixture;
     if mode != Some("eq") {
+        // Alive 4: paused, the cover sits back a little and dims.
+        let paused = !note
+            && !local.playing(d.playing)
+            && crate::animations::lively(s, d, glass_ui::Preset::Default, "art_flip").is_some();
+        let size = if paused { cover * 5 / 6 } else { cover };
         let song = if note {
-            glyph(ui, '\u{e8d6}', 15., GREEN)?
+            glyph(ui, '\u{e8d6}', 15., glass_sys::tint::hue(GREEN, ink))?
         } else {
-            image(d.artwork.as_ref(), cover, true, false)?
+            image(d.artwork.as_ref(), size, true, false)?
         };
         scene.centered(rect(x, r.y, cover, r.h), song.keyed(610))?;
+        if paused {
+            let dim = shape(rect(0, 0, size, size), DIM, 3., None)?.keyed(614);
+            scene.centered(rect(x, r.y, cover, r.h), dim)?;
+        }
     }
     if full && d.duration > 0 {
         let progress = ((r.w - 2 * ART) as f64
@@ -1094,7 +1665,7 @@ fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data) -> Result<Node> {
     let gap = x + cover + 6;
     let end = if eq_only { r.end() - END } else { ex };
     let budget = end.saturating_sub(gap + 6);
-    if budget >= 18 {
+    if budget >= 18 && !d.presenting {
         let artist = if d.artist.is_empty() {
             0
         } else {
@@ -1113,33 +1684,50 @@ fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data) -> Result<Node> {
             ink,
         )?;
         let x2 = gap + title.size().0 + 6;
-        scene.centered(rect(gap, r.y, title.size().0, r.h), title.keyed(611))?;
+        // A shrinking pill carries its bars over the words: they are gone first.
+        let gone = glass_ui::Appear {
+            ms: 100.,
+            scale: 1.,
+            curve: glass_ui::Curve::Out,
+            ..glass_ui::Appear::EXIT
+        };
+        let words = title.keyed(611).leaving(gone);
+        scene.centered(rect(gap, r.y, words.size().0, r.h), words)?;
+        // Alive 14: the old words, where they were, until they have left.
+        if let Some(old) = local.slide.as_ref().filter(|o| now < o.until) {
+            let was = label(ui, &old.title, true, title_width.max(72), ink)?;
+            let after = gap + was.size().0 + 14;
+            scene.centered(rect(gap, r.y, was.size().0, r.h), passing(was.keyed(617)))?;
+            if end > after + 16 && !old.artist.is_empty() {
+                let w = end - after - 4;
+                let artist = label(ui, &old.artist, false, w, secondary)?;
+                scene.centered(rect(after, r.y, w, r.h), passing(artist.keyed(619)))?;
+            }
+        }
         if end > x2 + 24 && !d.artist.is_empty() {
             scene.centered(
                 rect(x2, r.y, 6, r.h),
-                label(ui, "\u{b7}", false, 6, ink)?.keyed(613),
+                label(ui, "\u{b7}", false, 6, ink)?.keyed(613).leaving(gone),
             )?;
             let x2 = x2 + 8;
             let w = end - x2 - 4;
             scene.centered(
                 rect(x2, r.y, w, r.h),
-                label(ui, &d.artist, false, w, secondary)?.keyed(612),
+                label(ui, &d.artist, false, w, secondary)?
+                    .keyed(612)
+                    .leaving(gone),
             )?;
         }
     }
-    put_eq(
+    eq_bars(
         &mut scene,
         ex,
         r.y,
         r.h,
-        if note {
-            GREEN
-        } else if light {
-            mix(0xff451b39, accent, 38)
-        } else {
-            mix(0xffffba81, accent, 40)
-        },
+        (cover_colours(d), ink),
         d.playing,
+        false,
+        flows(s, d, d.playing && !d.quiet),
     )?;
     let n = capsule(r, s, background, Route::Song.key(), true)?
         .material(glass_ui::Material {
@@ -1148,7 +1736,8 @@ fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data) -> Result<Node> {
             ..Default::default()
         })
         .accessible("Now playing", Role::Button);
-    scene.finish(n)
+    let key = activity_draw::base(Route::Song.key()) + activity_draw::INNER;
+    scene.steady(n, key, activity_draw::PILL_INSET)
 }
 fn left(
     ui: &Ui,
@@ -1161,13 +1750,18 @@ fn left(
 ) -> Result<Node> {
     let r = p.left;
     let mut scene = Scene::new(r);
-    for (route, c) in [(Route::Logo, '\u{e782}'), (Route::Search, '\u{e721}')] {
+    // (Grab's glyph: crop corners.)
+    for (route, c) in [
+        (Route::Logo, '\u{e782}'),
+        (Route::Search, '\u{e721}'),
+        (Route::Grab, '\u{e7a8}'),
+    ] {
         if let Some(b) = p.rect(route) {
             let b = rect(b.x, r.y, b.w, r.h);
             let mut icon = Scene::new(b);
             if route == Route::Logo {
                 let mark = rect(b.x + (b.w - 16) / 2, b.y + (b.h - 16) / 2, 16, 16);
-                icon.add(mark, 912, 0xff237efa, 5.)?;
+                icon.add(mark, 912, glass_sys::tint::hue(0xff237efa, 0xff8e8e93), 5.)?;
                 icon.add(mark.inset(3, 5), 913, 0xffffffff, 2.)?;
             } else {
                 icon.centered(b, glyph(ui, c, 14., ink)?.keyed(route.key() + 1000))?;
@@ -1205,7 +1799,8 @@ fn left(
         scene.place(b.x, b.y, content.finish(target(b, Route::App, h, s)?)?)?;
     }
     let n = if p.full {
-        Node::leaf(r.w, r.h, Paint::Empty)?.keyed(LEFT)
+        // Clear, but still a plate: its width keeps following the name while nothing shows it.
+        shape(r, 0, r.h as f32 / 2., None)?.keyed(LEFT)
     } else {
         capsule(r, s, fill, LEFT, true)?
     };
@@ -1232,8 +1827,16 @@ pub fn render(
     h: &Interaction,
     now: u64,
 ) -> Result<(Placement, Node)> {
-    let auto = auto_tone(s);
-    let (fill, ink) = auto.unwrap_or_else(|| {
+    // The solid black bar wears white, whatever the light look or the wallpaper asks for.
+    let oled = config::black(&s.options);
+    let toned;
+    let s = if oled {
+        toned = s.toned(glass_ui::Tone::Dark);
+        &toned
+    } else {
+        s
+    };
+    let (fill, ink) = auto_tone(s).unwrap_or_else(|| {
         let light = s.enabled(LIGHT) && !s.enabled(BARE);
         let fill = if light { 0xbeefeff6 } else { 0xb816161c };
         let fill = if s.bar_wash() == 0 {
@@ -1241,7 +1844,9 @@ pub fn render(
         } else {
             mix(fill, s.bar_wash(), 14)
         };
-        let ink = if s.enabled(BARE) {
+        let ink = if s.enabled(BARE) && bright(s) {
+            glass_ui::Tone::Light.ink()
+        } else if s.enabled(BARE) {
             0xfffafaff
         } else if light {
             0xff24242b
@@ -1263,12 +1868,7 @@ pub fn render(
     )?;
     let bounds = rect(0, 0, p.width, p.height);
     let mut scene = Scene::new(bounds);
-    let oled = s
-        .options
-        .get("oled_protection")
-        .is_some_and(|v| !matches!(v.as_str(), "0" | "off" | "false"));
     let drift = orbit(now, oled && s.animations && !s.reduce);
-    let ink = if oled && p.full { INK } else { ink };
     if oled {
         scene.place(
             0,
@@ -1276,18 +1876,7 @@ pub fn render(
             shape(bounds, 0xff000000, 0., None)?.keyed(31).transparent(),
         )?;
     } else if p.full && !s.enabled(BARE) {
-        scene.place(
-            0,
-            0,
-            shape(bounds, fill, 0., None)?
-                .readable_tint()
-                .keyed(31)
-                .material(glass_ui::Material {
-                    wash: s.bar_wash(),
-                    frosted: s.frosted,
-                    ..Default::default()
-                }),
-        )?;
+        scene.place(0, 0, bar_plate(shape(bounds, fill, 0., None)?.keyed(31), s))?;
     }
     if p.left.w >= 44 {
         scene.place(
@@ -1314,16 +1903,27 @@ pub fn render(
             activity_draw::halo(&mut scene, p.music, item, &s.live, key)?;
             activity_draw::pill(ui, p.music, item, &s.live, key)?
         } else {
-            music(ui, &p, s, d)?
+            music(ui, &p, s, d, &h.player, now)?
         };
         scene.place(p.music.x, p.music.y, node)?;
+        // Alive 2: the rim in the event's colour; animations.rs fades it once.
+        if let Some((color, _)) = h.activities.rim(now)
+            && crate::animations::lively(s, d, glass_ui::Preset::Default, "island").is_some()
+        {
+            let m = p.music;
+            let ring = shape(rect(0, 0, m.w, m.h), 0, m.h as f32 / 2., Some(color))?.keyed(618);
+            scene.place(m.x, m.y, passing(ring))?;
+        }
     }
     for (i, r) in p.bubbles.iter().copied().enumerate().rev() {
         let key = Route::SIDE[i].key();
         scene.place(
             r.x,
             r.y,
-            if p.items[i + 1].kind == activities::Kind::Music && d.artwork.is_some() {
+            if p.items[i + 1].kind == activities::Kind::Music
+                && d.artwork.is_some()
+                && !d.presenting
+            {
                 let mut cover = Scene::new(r);
                 cover.centered(
                     r,
@@ -1367,7 +1967,7 @@ pub fn render(
         )?;
     }
     scene.place(
-        p.right.x,
+        0,
         p.right.y.saturating_add_signed(drift),
         status(ui, &p, s, d, h, ink, fill)?,
     )?;
@@ -1596,11 +2196,13 @@ pub enum Panel {
     Friday(Route, bool),
     /// The file shelf's card under the island.
     Shelf,
+    /// The timer's or stopwatch's card under the island.
+    Clock(activities::Kind),
 }
 impl Panel {
     pub fn route(self) -> Route {
         match self {
-            Self::Player | Self::Song | Self::Shelf | Self::Call(_) => Route::Song,
+            Self::Player | Self::Song | Self::Shelf | Self::Clock(_) | Self::Call(_) => Route::Song,
             Self::Menu(r) | Self::Tip(r) | Self::Friday(r, _) => r,
         }
     }
@@ -1641,7 +2243,7 @@ fn call_body(
 ) -> Result<()> {
     let off = mute == Some(true);
     let ink = if light { 0xff151d26 } else { INK };
-    let detail = if light { 0xff42515c } else { 0xffc1cbd7 };
+    let detail = if light { 0xff333842 } else { 0xffdededf };
     let (badge, accent, button, text) = if off {
         (0xff42282a, 0xffffd2b7, 0xffffcfba, 0xff532612)
     } else {
@@ -1745,9 +2347,13 @@ pub(super) fn panel_content(
     let fill = if light { 0xeef5f6fa } else { 0xed191c24 };
     let album = panel.route() == Route::Song && !matches!(panel, Panel::Call(_));
     let (fill, ink, muted) = if album {
-        album_plate(d.accent.unwrap_or(0xff634769), light, true)
+        let accent = d
+            .accent
+            .unwrap_or_else(|| glass_sys::tint::hue(0xff634769, 0xff55565c));
+        let (_, ink, muted) = album_plate(accent, light, true);
+        (song_card(accent, light, glass()), ink, muted)
     } else {
-        (fill, ink, mix(ink, fill, 23))
+        (fill, ink, mix(ink, fill, 5))
     };
     let (w, h, radius) = match panel {
         Panel::Tip(r) => (
@@ -1767,7 +2373,7 @@ pub(super) fn panel_content(
         ),
         Panel::Song | Panel::Player => (320, if s.lyrics.enabled { 296 } else { 236 }, 26.),
         Panel::Friday(..) => return Err("FRIDAY's card draws with friday_card".into()),
-        Panel::Shelf => return Err("the shelf's card draws with shelf_card".into()),
+        Panel::Shelf | Panel::Clock(_) => return Err("this card draws itself".into()),
     };
     let b = rect(10, 10, w, h);
     let mut plate = Scene::new(b);
@@ -1792,52 +2398,63 @@ pub(super) fn panel_content(
             let (heading, elapsed, mute, app_muted) = call.ok_or("missing call status")?;
             call_body(ui, &mut plate, heading, elapsed, mute, app_muted, light)?;
         }
-        Panel::Friday(..) | Panel::Shelf => {}
+        Panel::Friday(..) | Panel::Shelf | Panel::Clock(_) => {}
         Panel::Song | Panel::Player
             if crate::listening::spotify(&d.media_id)
                 && local.listening.page != crate::listening::Page::Player =>
         {
             listening_view::render(ui, &mut plate, local, h, ink)?;
+            let playing = local.playing(d.playing);
             eq_bars(
                 &mut plate,
                 280,
                 27,
                 26,
-                d.accent.unwrap_or(GREEN),
-                local.playing(d.playing),
+                (cover_colours(d), ink),
+                playing,
                 true,
+                flows(s, d, playing),
             )?;
         }
         Panel::Song | Panel::Player => {
             let spotify = crate::listening::spotify(&d.media_id);
-            let secondary = |a: u32| (ink & 0xffffff) | (a << 24);
+            let secondary = |a: u32| quiet(ink, a);
             if d.artwork.is_none() && !d.fixture {
                 let art = rect(30, 30, 64, 64);
                 plate.add(art, 855, 0x2030d158, 14.)?;
-                plate.centered(art, glyph(ui, '\u{e8d6}', 34., GREEN)?.keyed(854))?;
+                plate.centered(
+                    art,
+                    glyph(ui, '\u{e8d6}', 34., glass_sys::tint::hue(GREEN, ink))?.keyed(854),
+                )?;
             } else {
                 // Only the cover is raised. Leave playback controls and their hit areas flat.
-                plate.add(rect(31, 34, 64, 64), 847, 0x85000000, 14.)?;
+                let paused = !local.playing(d.playing)
+                    && crate::animations::lively(s, d, glass_ui::Preset::Default, "art_flip")
+                        .is_some();
+                let size = if paused { 58 } else { 64 };
+                let at = 30 + (64 - size) / 2;
+                plate.add(rect(at + 1, at + 4, size, size), 847, 0x85000000, 14.)?;
                 plate.place(
-                    30,
-                    30,
-                    image(d.artwork.as_ref(), 64, true, false)?.keyed(855),
+                    at,
+                    at,
+                    image(d.artwork.as_ref(), size, true, false)?.keyed(855),
                 )?;
+                if paused {
+                    plate.add(rect(at, at, size, size), 846, DIM, 12.)?;
+                }
 
-                plate.place(30, 30, glass_ui::face_light(64, false)?.keyed(848))?;
+                plate.place(at, at, glass_ui::face_edge(size)?.keyed(848))?;
+                let radius = 14. * size as f32 / 64.;
+                plate.place(
+                    at,
+                    at,
+                    glass_ui::face_gleam(size, radius, SHINE)?.keyed(SHINE_CLIP),
+                )?;
             }
             plate.place(
                 108,
                 30,
-                ui.label(
-                    &d.title,
-                    17.,
-                    600,
-                    if spotify { 122 } else { 164 },
-                    false,
-                    ink,
-                )?
-                .keyed(851),
+                ui.label(&d.title, 17., 600, 164, false, ink)?.keyed(851),
             )?;
             let byline = [d.artist.as_str(), d.album.as_str()]
                 .into_iter()
@@ -1850,6 +2467,17 @@ pub(super) fn panel_content(
                 ui.label(&byline, 13., 400, 202, false, secondary(179))?
                     .keyed(852),
             )?;
+            if let Some(old) = &local.slide {
+                let was = ui.label(&old.title, 17., 600, 164, false, ink)?;
+                plate.place(108, 30, passing(was.keyed(1190)))?;
+                let by = [old.artist.as_str(), old.album.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let by = ui.label(&by, 13., 400, 202, false, secondary(179))?;
+                plate.place(108, 55, passing(by.keyed(1191)))?;
+            }
             let source = d
                 .media_id
                 .strip_suffix(".exe")
@@ -1866,7 +2494,7 @@ pub(super) fn panel_content(
             } else {
                 &d.output
             };
-            let status = if spotify && local.notice.is_empty() {
+            let status = if spotify {
                 format!("Devices · {output}  ›")
             } else {
                 match local.notice {
@@ -1881,26 +2509,45 @@ pub(super) fn panel_content(
             plate.place(
                 108,
                 75,
-                ui.label(&status, 12., 400, 202, false, secondary(128))?
-                    .keyed(if spotify { 885 } else { 853 })
-                    .accessible(
-                        if spotify { "Devices" } else { "Open player" },
-                        Role::Button,
-                    ),
+                ui.label(
+                    &status,
+                    12.,
+                    400,
+                    if spotify && local.sleep_minutes != 0 {
+                        146
+                    } else {
+                        202
+                    },
+                    false,
+                    secondary(128),
+                )?
+                .keyed(if spotify { 885 } else { 853 })
+                .accessible(
+                    if spotify { "Devices" } else { "Open player" },
+                    Role::Button,
+                ),
             )?;
+            let playing = local.playing(d.playing);
             eq_bars(
                 &mut plate,
                 280,
                 27,
                 26,
-                d.accent.unwrap_or(GREEN),
-                local.playing(d.playing),
+                (cover_colours(d), ink),
+                playing,
                 true,
+                flows(s, d, playing),
             )?;
+            // The cover's vivid colour: the word being sung and the time gone by.
+            let word = readable_on(
+                cover_colours(d)[0],
+                ink,
+                [0xff000000, 0xffffffff].map(|w| glass_ui::over(opposite(ink), w)),
+            );
             let position = local.position_ms(d) / 1000;
             let time = |n: u64| format!("{}:{:02}", n / 60, n % 60);
             if let Some(duration) = std::num::NonZeroU64::new(d.duration) {
-                let track = rect(30, 110, 280, 4);
+                let bar = rect(30, 110, 280, 4);
                 plate.place(
                     30,
                     100,
@@ -1908,12 +2555,13 @@ pub(super) fn panel_content(
                         .keyed(866)
                         .accessible("Seek", Role::Slider),
                 )?;
-                plate.add(track, 856, secondary(55), 2.)?;
+                plate.place(29, 109, track(856, 280, 4, ink, 0x40)?)?;
                 plate.place(
                     30,
                     110,
-                    shape(track, ink, 2., None)?
+                    shape(bar, word, 2., None)?
                         .keyed(857)
+                        .tint_duration(450)
                         .filled(position as f32 / duration.get() as f32)?,
                 )?;
                 plate.place(
@@ -1936,12 +2584,31 @@ pub(super) fn panel_content(
             } else {
                 plate.place(30, 110, label(ui, "Live", false, 200, muted)?.keyed(858))?;
             }
-            controls(ui, &mut plate, local, d.playing, ink)?;
+            controls(
+                ui,
+                &mut plate,
+                local,
+                d.playing,
+                ink,
+                [d.no_shuffle, d.no_repeat],
+            )?;
             if s.lyrics.enabled {
-                lyric_line(ui, &mut plate, d, local, ink, secondary(115))?
+                // Words still to be sung stay fainter than the sung ones.
+                let unsung = (ink & 0xffffff) | UNSUNG << 24;
+                lyric_line(ui, &mut plate, d, local, ink, unsung, word)?
             }
             if spotify {
-                listening_view::render(ui, &mut plate, local, h, ink)?
+                listening_view::render(ui, &mut plate, local, h, ink)?;
+                if local.sleep_minutes != 0 {
+                    let moon = glyph(ui, '\u{e708}', 12., ink)?.keyed(869);
+                    plate.place(258, 75, moon)?;
+                    let left = format!("{} min", local.sleep_minutes);
+                    plate.place(
+                        274,
+                        75,
+                        ui.label(&left, 12., 500, 46, false, ink)?.keyed(868),
+                    )?;
+                }
             } else {
                 let y = h - 26;
                 plate.place(
@@ -1997,31 +2664,30 @@ pub(super) fn panel_content(
             active: false,
         })
         .keyed(849);
-    let shell = shell.readable_tint();
+    // A new song's colour flows in over the old one, on the same plate.
+    let shell = if album {
+        shell.song_fill().tint_duration(450)
+    } else {
+        shell
+    };
     let bounds = rect(0, 0, w + 20, h + 20);
     let mut scene = Scene::new(bounds);
-    for (i, spread) in [8, 6, 4, 2].into_iter().enumerate() {
-        let shadow = rect(10 - spread, 12 - spread, w + spread * 2, h + spread * 2);
-        let continuous = panel.route() == Route::Song || s.squircle;
-        let expansion = spread as f32 / if continuous { 1.25 } else { 1. };
-        scene.place(
-            shadow.x,
-            shadow.y,
-            shape(
-                shadow,
-                0x09000000 + (i as u32) * 0x05000000,
-                radius + expansion,
-                None,
-            )?
-            .continuous(continuous)
-            .keyed(840 + i),
-        )?;
-    }
+    let continuous = panel.route() == Route::Song || s.squircle;
+    shadow(&mut scene, b, radius, continuous)?;
     scene.place(b.x, b.y, plate.finish(shell)?)?;
     scene.finish(
         Node::leaf(bounds.w, bounds.h, Paint::Empty)?
             .transparent()
             .keyed(800),
+    )
+}
+/// The engine's one soft shadow under a card's plate `b`.
+fn shadow(scene: &mut Scene, b: Rect, radius: f32, continuous: bool) -> Result<()> {
+    use glass_ui::{SHADOW_DROP, SHADOW_REACH};
+    scene.place(
+        b.x - SHADOW_REACH,
+        b.y - SHADOW_REACH + SHADOW_DROP,
+        Node::shadow(b.w, b.h, radius)?.continuous(continuous),
     )
 }
 #[derive(Clone, Default)]
@@ -2038,6 +2704,69 @@ pub struct Player {
     pub toggle: bool,
     pub notice: &'static str,
     pub seek: Option<u64>,
+    /// A paste that failed or was only guessed, shown in the lyric area until then.
+    pub lyric_note: Option<(&'static str, u64)>,
+    /// The card button under the pointer (tinted on its own layer).
+    pub hovered: Option<usize>,
+    pub slide: Option<Slide>,
+    pub pour: Option<Pour>,
+}
+/// A new song on show (alive 14): the old words leave until `until`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slide {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Next: the old words leave left and the new come from the right. Previous: the reverse.
+    pub forward: bool,
+    pub until: u64,
+    pub seq: u32,
+}
+/// A new cover colour (alive 9): the old one is wiped off the island until `until`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pour {
+    pub accent: u32,
+    pub until: u64,
+    pub seq: u32,
+}
+const SWAP_MS: u64 = 600;
+/// The same player before and after: its first song has nothing to leave from.
+fn same_player(old: &Data, new: &Data) -> bool {
+    old.media_id == new.media_id && !old.title.is_empty() && !new.title.is_empty()
+}
+/// A layer painted only while a moment plays: it comes and goes without the engine's fade.
+/// Key of what is drawn on button `id`. Unkeyed, the engine takes it for whatever sat at the
+/// same place in the last tree and flies it across the card.
+fn face(id: usize, n: usize) -> usize {
+    1_000_000 + id * 10 + n
+}
+fn passing(node: Node) -> Node {
+    node.entering(glass_ui::Appear::NONE)
+        .leaving(glass_ui::Appear::NONE)
+}
+impl Slide {
+    pub fn between(old: &Data, new: &Data, forward: bool, now: u64, seq: u32) -> Option<Self> {
+        (same_player(old, new) && (old.title != new.title || old.artist != new.artist)).then(|| {
+            Self {
+                title: old.title.clone(),
+                artist: old.artist.clone(),
+                album: old.album.clone(),
+                forward,
+                until: now.saturating_add(SWAP_MS),
+                seq,
+            }
+        })
+    }
+}
+impl Pour {
+    pub fn between(old: &Data, new: &Data, now: u64, seq: u32) -> Option<Self> {
+        let accent = old.accent?;
+        (same_player(old, new) && new.accent.is_some_and(|a| a != accent)).then(|| Self {
+            accent,
+            until: now.saturating_add(SWAP_MS),
+            seq,
+        })
+    }
 }
 pub const ACTIONS: [(usize, u32, &str); 5] = [
     (860, 30, "Shuffle"),
@@ -2050,11 +2779,19 @@ impl Player {
     pub fn playing(&self, session: bool) -> bool {
         session ^ self.toggle
     }
+    /// The old song's words or colour are still leaving.
+    pub(crate) fn moving(&self) -> bool {
+        self.slide.is_some() || self.pour.is_some()
+    }
     pub(crate) fn position_ms(&self, d: &Data) -> u64 {
         self.seek
             .map(|s| s.saturating_mul(1000))
             .unwrap_or_else(|| d.position_ms.saturating_add(self.elapsed_ms))
             .min(d.duration.saturating_mul(1000))
+    }
+    /// Where the lyrics are: a little ahead, so a word lights as it is sung.
+    pub(crate) fn lyric_ms(&self, d: &Data) -> u64 {
+        (self.position_ms(d) + 200).min(d.duration.saturating_mul(1000))
     }
     pub fn action(&mut self, id: usize) {
         self.notice = match id {
@@ -2083,13 +2820,95 @@ impl Player {
         self.seek = Some((f64::from(ratio.clamp(0., 1.)) * duration as f64).round() as u64)
     }
 }
-pub const LYRIC_BUTTONS: [(usize, u32, u32, &str); 5] = [
-    (870, 24, 55, "−0.25 s"),
-    (871, 83, 55, "+0.25 s"),
-    (872, 142, 56, "Search"),
-    (873, 202, 40, "Add"),
-    (874, 246, 64, "Latin"),
+/// The top of the card's play row; its buttons are 44 high.
+pub(crate) const TRANSPORT_Y: u32 = 142;
+/// The lyric line and the next one under it.
+pub(crate) const LYRIC_LINES: [u32; 4] = [22, 196, 296, 52];
+/// The box of one lyric line, and where the line being sung is: a little higher over the
+/// lyric options, whose buttons start at `LYRIC_TOOLS`.
+pub(crate) const LYRIC_W: u32 = 296;
+const LYRIC_H: u32 = 26;
+const LYRIC_Y: u32 = 198;
+const LYRIC_NEXT_Y: u32 = 226;
+const LYRIC_TOOLS_Y: u32 = 188;
+pub(crate) const LYRIC_TOOLS: u32 = 214;
+/// The words of the line being sung. Everything that measures them must use this too.
+pub(crate) fn lyric_words(ui: &Ui, text: &str, max: u32, argb: u32) -> Result<Node> {
+    Ok(ui.label(text, 17., 700, max, false, argb)?)
+}
+/// The page of the lyric line on show (`lyrics::fit`).
+pub(crate) fn lyric_page(ui: &Ui, d: &Data, ms: u64) -> Option<(String, String, usize)> {
+    lyrics::fit(d, ms, |t| {
+        lyric_words(ui, t, 512, 0).map_or(512, |n| n.size().0)
+    })
+}
+/// The card's hit areas as this player and lyric state show them: no hidden mode buttons, and
+/// with the lyric options closed only the line itself opens them.
+pub(crate) fn card_hits(hits: &mut Vec<(usize, [u32; 4])>, d: &Data, menu: bool) {
+    hits.retain(|h| !(h.0 == 860 && d.no_shuffle || h.0 == 864 && d.no_repeat));
+    if !menu && hits.iter().any(|h| h.0 == 870) {
+        hits.retain(|h| !LYRIC_BUTTONS.iter().any(|b| b.0 == h.0));
+        hits.push((875, LYRIC_LINES));
+    }
+    hits.retain(|h| h.0 != 879);
+    // 866, the seek bar: only the player page has it, so only there is the pill drawn.
+    if menu && d.lyrics.adjustment() != 0 && hits.iter().any(|h| h.0 == 866) {
+        for h in hits.iter_mut() {
+            if LYRIC_BUTTONS.iter().any(|b| b.0 == h.0) {
+                h.1[3] = TIMING_RESET[1] - h.1[1];
+            }
+        }
+        hits.push((879, TIMING_RESET));
+    }
+}
+/// M9: the timing fix in force, and the button that drops it (V1 "Reset timing").
+fn timing_label(ms: i64) -> String {
+    let way = if ms > 0 { "sooner" } else { "later" };
+    format!("{:.2} s {way} · Reset", ms.abs() as f32 / 1000.)
+}
+/// What a timing button adds to the fix, ms: more of it lights the words sooner. 0 resets.
+pub(crate) fn lyric_step(id: usize) -> i64 {
+    match id {
+        870 => 250,
+        871 => -250,
+        _ => 0,
+    }
+}
+// Between the lyric buttons and the card's bottom row at y 260.
+const TIMING_RESET: [u32; 4] = [90, 242, 160, 16];
+pub const LYRIC_BUTTONS: [(usize, u32, u32, &str); 6] = [
+    (878, 24, 30, "Back to lyrics"),
+    (870, 56, 52, "Sooner"),
+    (871, 110, 52, "Later"),
+    (872, 164, 50, "Search"),
+    (873, 216, 36, "Add"),
+    (874, 254, 60, "Latin"),
 ];
+/// Lyric line `i` draws in box 940 + k, with its dim, white and coloured copies at 944, 948 and
+/// 952 + k (k = i % 4), so the next line keeps its nodes and only glides up.
+pub(crate) fn line_keys(i: usize) -> [usize; 4] {
+    [940, 944, 948, 952].map(|base| base + i % 4)
+}
+fn line_box(parts: Vec<(u32, u32, Node)>, i: usize) -> Result<Node> {
+    Ok(Node::leaf(LYRIC_W, LYRIC_H, Paint::Empty)?
+        .transparent()
+        .with_children(parts)?
+        .keyed(line_keys(i)[0])
+        .entering(glass_ui::Appear {
+            offset: [0., 8.],
+            scale: 1.,
+            ms: 220.,
+            curve: glass_ui::Curve::Enter,
+            ..glass_ui::Appear::ENTER
+        })
+        .leaving(glass_ui::Appear {
+            offset: [0., -12.],
+            scale: 1.,
+            ms: 150.,
+            curve: glass_ui::Curve::Leave,
+            ..glass_ui::Appear::EXIT
+        }))
+}
 fn lyric_line(
     ui: &Ui,
     plate: &mut Scene,
@@ -2097,56 +2916,83 @@ fn lyric_line(
     p: &Player,
     ink: u32,
     muted: u32,
+    word: u32,
 ) -> Result<()> {
+    let at = if p.lyric_menu { LYRIC_TOOLS_Y } else { LYRIC_Y };
     if p.lyric_menu {
+        // Under the line, so a timing fix is seen at once; the timing pill fits below.
+        let (top, height) = (LYRIC_TOOLS, 26);
         for (id, x, w, text) in LYRIC_BUTTONS {
-            let text = if id == 874 && p.latin {
+            let title = if id == 874 && p.latin {
                 "Original"
             } else {
                 text
             };
-            let r = rect(x, 212, w, 36);
+            let r = rect(x, top, w, height);
             let mut g = Scene::new(r);
             // The button owns the hit key. Keying its decorative label at
             // id + 10 collides with Spotify's 880–884 controls on the same card.
-            g.centered(r, ui.label(text, 12., 500, w - 4, false, ink)?)?;
+            let label = if id == 878 {
+                glyph(ui, '\u{e72b}', 14., ink)?
+            } else {
+                ui.label(title, 12., 500, w - 4, false, ink)?
+            };
+            g.centered(r, label.keyed(self::face(id, 0)))?;
             plate.place(
                 x,
-                212,
+                top,
                 g.finish(
                     shape(r, (ink & 0xffffff) | 0x16000000, 14., None)?
                         .keyed(id)
-                        .accessible(text, Role::Button),
+                        .accessible(title, Role::Button),
                 )?,
             )?;
         }
-        return Ok(());
-    }
-    let ms = p.position_ms(d);
-    if let Some((text, lit)) = lyrics::fit(d, ms, |t| {
-        ui.label(t, 15., 600, 512, false, ink)
-            .map_or(512, |n| n.size().0)
-    }) {
-        let all = ui
-            .label(&text, 15., 600, 280, false, muted)?
-            .keyed(875)
-            .accessible("Lyrics and script options", Role::Button);
-        let width = all.size().0;
-        let x = 170 - width / 2;
-        plate.place(x, 208, all)?;
-        if lyrics::rtl(&text) {
-            if !lit.is_empty() {
-                let prefix = ui.label(&lit, 15., 600, 280, false, ink)?.keyed(876);
-                plate.place(x + width.saturating_sub(prefix.size().0), 208, prefix)?;
-            }
-        } else {
-            // Karaoke: a bright copy of the whole line, revealed left to right by a
-            // compositor clip that glides to each next word (preview.rs `karaoke`).
-            let bright = ui.label(&text, 15., 600, 280, false, ink)?.keyed(876);
-            plate.place(x, 208, bright.entering(glass_ui::Appear::NONE))?;
+        if d.lyrics.adjustment() != 0 {
+            let [x, y, w, h] = TIMING_RESET;
+            let r = rect(x, y, w, h);
+            let mut g = Scene::new(r);
+            let title = timing_label(d.lyrics.adjustment());
+            g.centered(
+                r,
+                ui.label(&title, 11., 500, w - 4, false, ink)?
+                    .keyed(face(879, 0)),
+            )?;
+            plate.place(
+                x,
+                y,
+                g.finish(
+                    shape(r, (ink & 0xffffff) | 0x16000000, 10., None)?
+                        .keyed(879)
+                        .accessible(&title, Role::Button),
+                )?,
+            )?;
         }
+    }
+    let ms = p.lyric_ms(d);
+    let index = d.lyrics.index(ms);
+    let fitted = lyric_page(ui, d, ms);
+    if let (None, Some(i), Some((text, _, _))) = (p.lyric_note, index, &fitted) {
+        let [_, dim_key, white_key, word_key] = line_keys(i);
+        // Three whole copies: to come, being sung (in the cover's colour) and sung. The upper
+        // two are revealed along the line by `Popup::karaoke`.
+        let mut parts = vec![];
+        for (key, argb) in [(dim_key, muted), (word_key, word), (white_key, ink)] {
+            let node = lyric_words(ui, text, LYRIC_W, argb)?
+                .fixed_width(LYRIC_W, glass_ui::Align::Center)?
+                .keyed(key);
+            let node = if key == dim_key {
+                node
+            } else {
+                node.entering(glass_ui::Appear::NONE)
+            };
+            parts.push((0, 0, node));
+        }
+        plate.place(LYRIC_LINES[0], at, line_box(parts, i)?)?;
     } else {
-        let msg = if p.searching {
+        let msg = if let Some((note, _)) = p.lyric_note {
+            note
+        } else if p.searching {
             "Searching…"
         } else if d.lyrics.script_blocked {
             "Run Glass without admin for lyrics"
@@ -2156,16 +3002,34 @@ fn lyric_line(
             "Search or add lyrics"
         };
         plate.centered(
-            rect(30, 208, 280, 22),
-            label(ui, msg, true, 280, ink)?
-                .keyed(875)
-                .accessible("Lyrics and script options", Role::Button),
+            rect(30, at, 280, 22),
+            label(ui, msg, true, 280, ink)?.keyed(956),
         )?;
     }
-    if let Some(line) = d.lyrics.next_line(ms) {
-        plate.centered(
-            rect(30, 232, 280, 20),
-            ui.label(line, 13., 400, 280, false, muted)?.keyed(877),
+    if p.lyric_menu {
+        return Ok(());
+    }
+    // A still, clear target over the line: a click on it opens the lyric options.
+    let [x, y, w, h] = LYRIC_LINES;
+    plate.place(
+        x,
+        y,
+        shape(rect(x, y, w, h), 0, 11., None)?
+            .keyed(875)
+            .accessible("Lyrics and script options", Role::Button),
+    )?;
+    if p.lyric_note.is_none()
+        && let Some(text) = d.lyrics.next_line(ms)
+    {
+        let next = index.map_or(0, |i| i + 1);
+        let dim = ui
+            .label(text, 14., 600, LYRIC_W, false, muted)?
+            .fixed_width(LYRIC_W, glass_ui::Align::Center)?
+            .keyed(line_keys(next)[1]);
+        plate.place(
+            LYRIC_LINES[0],
+            LYRIC_NEXT_Y,
+            line_box(vec![(0, 0, dim)], next)?,
         )?;
     }
     Ok(())
@@ -2173,35 +3037,69 @@ fn lyric_line(
 fn transport_icon(id: usize, playing: bool, ink: u32) -> Result<Node> {
     let size = if id == 862 { 32 } else { 22 };
     let edge = size * 4;
-    let mut bgra = Vec::with_capacity((edge * edge * 4) as usize);
-    for y in 0..edge {
-        for x in 0..edge {
-            let mut u = (x as f32 + 0.5) / edge as f32;
-            let v = ((y as f32 + 0.5) / edge as f32 - 0.5).abs();
-            if id == 861 {
-                u = 1. - u;
-            }
-            let on = if id == 862 && playing {
-                (0.11..0.36).contains(&(u - 0.5).abs()) && v < 0.45
-            } else if id == 862 {
-                u >= 0.17 && v < (0.94 - u) * 0.58
-            } else {
-                ((0.79..0.93).contains(&u) && v < 0.42) || (u >= 0.08 && v < (0.79 - u) * 0.59)
-            };
-            bgra.extend(if on { ink.to_le_bytes() } else { [0; 4] });
+    let on = |x: i32, y: i32| {
+        let mut u = (x as f32 + 0.5) / edge as f32;
+        let v = ((y as f32 + 0.5) / edge as f32 - 0.5).abs();
+        if id == 861 {
+            u = 1. - u;
         }
-    }
+        if id == 862 && playing {
+            (0.11..0.36).contains(&(u - 0.5).abs()) && v < 0.45
+        } else if id == 862 {
+            u >= 0.17 && v < (0.94 - u) * 0.58
+        } else {
+            ((0.79..0.93).contains(&u) && v < 0.42) || (u >= 0.08 && v < (0.79 - u) * 0.59)
+        }
+    };
+    // A picture gets no halo from glass-ui: the same edge, 1 DIP (4 samples) round the shape.
+    let [b, g, r, a] = behind(ink).to_le_bytes();
+    let near = [b.min(a), g.min(a), r.min(a), a];
+    let key = [3, id as u32, playing.into(), ink, a.into(), 0, 0];
+    let bgra = cached(key, || {
+        let mut bgra = Vec::with_capacity((edge * edge * 4) as usize);
+        for y in 0..edge as i32 {
+            for x in 0..edge as i32 {
+                bgra.extend(if on(x, y) {
+                    ink.to_le_bytes()
+                } else if [
+                    (-4, 0),
+                    (4, 0),
+                    (0, -4),
+                    (0, 4),
+                    (-3, -3),
+                    (3, -3),
+                    (-3, 3),
+                    (3, 3),
+                ]
+                .iter()
+                .any(|(dx, dy)| on(x + dx, y + dy))
+                {
+                    near
+                } else {
+                    [0; 4]
+                });
+            }
+        }
+        bgra
+    });
     Ok(Node::leaf(
         size,
         size,
         Paint::Image {
             width: edge,
             height: edge,
-            bgra: bgra.into(),
+            bgra,
         },
     )?)
 }
-fn controls(ui: &Ui, plate: &mut Scene, local: &Player, playing: bool, ink: u32) -> Result<()> {
+fn controls(
+    ui: &Ui,
+    plate: &mut Scene,
+    local: &Player,
+    playing: bool,
+    ink: u32,
+    hidden: [bool; 2],
+) -> Result<()> {
     let icons = [
         '\u{e8b1}',
         '\u{e892}',
@@ -2214,20 +3112,23 @@ fn controls(ui: &Ui, plate: &mut Scene, local: &Player, playing: bool, ink: u32)
         '\u{e8ee}',
     ];
     for ((id, x, title), icon) in ACTIONS.into_iter().zip(icons) {
+        if id == 860 && hidden[0] || id == 864 && hidden[1] {
+            continue;
+        }
         let title = match id {
             864 => local.repeat.label(),
             860 if local.shuffle => "Shuffle on",
             860 => "Shuffle off",
             _ => title,
         };
-        let r = rect(x, 148, 44, 44);
+        let r = rect(x, TRANSPORT_Y, 44, 44);
         let mut group = Scene::new(r);
         let color = if id == 864 && local.repeat != glass_sys::controls::RepeatMode::Off
             || id == 860 && local.shuffle
         {
-            0xffff829e
+            legible(false, 0xffff829e, ink)
         } else if matches!(id, 860 | 864) {
-            (ink & 0xffffff) | 0x99000000
+            quiet(ink, 0x99)
         } else {
             ink
         };
@@ -2236,11 +3137,21 @@ fn controls(ui: &Ui, plate: &mut Scene, local: &Player, playing: bool, ink: u32)
         } else {
             glyph(ui, icon, 16., color)?
         };
-        group.centered(r, symbol.keyed(id + 100))?;
+        // Play and pause are different nodes, so the old one fades out as the new one fades in.
+        let key = if id == 862 && local.playing(playing) {
+            966
+        } else {
+            id + 100
+        };
+        group.centered(r, symbol.keyed(key))?;
         if id == 864 && local.repeat == glass_sys::controls::RepeatMode::One {
             let badge = rect(r.x + 26, r.y + 1, 17, 17);
             let mut one = Scene::new(badge);
-            one.centered(badge, ui.label("1", 11., 700, 13, false, 0xff21101b)?)?;
+            one.centered(
+                badge,
+                ui.label("1", 11., 700, 13, false, 0xff21101b)?
+                    .keyed(face(id, 0)),
+            )?;
             group.place(
                 badge.x,
                 badge.y,
@@ -2332,7 +3243,7 @@ fn hover_and_pin_share_the_full_continuous_card() -> Result<()> {
         let card = panel(&ui, panel_kind, &Settings::default(), &d, &player)?;
         assert_eq!(card.size(), (340, 316));
         let host = ui.host(glass_ui::Kind::Bar, &card, 200, false)?;
-        for key in [840, 841, 842, 843, 849, 860, 862, 866] {
+        for key in [glass_ui::SHADOW, 849, 860, 862, 866] {
             host.layer(key)?;
         }
         for scale in [100, 150, 200] {
@@ -2449,11 +3360,13 @@ fn paused_equalizer_is_flat() -> Result<()> {
     for playing in [true, false] {
         let b = rect(0, 0, 24, 22);
         let mut scene = Scene::new(b);
-        put_eq(&mut scene, 0, 0, 22, 0xffffffff, playing)?;
+        let look = ([0xffffffff; 3], 0xffffffff);
+        eq_bars(&mut scene, 1, 0, 22, look, playing, false, false)?;
         assert_eq!(scene.children.len(), 5);
         for (_, y, n) in scene.children {
-            assert_eq!(n.size().1 > 2, playing);
-            assert_eq!(y + n.size().1, 18);
+            // Each bar with its 1 DIP edge: a dot at rest.
+            assert_eq!(n.size().1 > 4, playing);
+            assert_eq!(y + n.size().1, 19);
         }
     }
     Ok(())
@@ -2481,6 +3394,8 @@ fn activity_styles_and_hit_bounds() -> Result<()> {
             "hotspot",
             "copied",
             "shelf",
+            "port",
+            "job",
         ] {
             let h = Interaction {
                 activities: activities::Deck::preview(name, 0),
@@ -2832,6 +3747,58 @@ fn song_pictures() -> Result<()> {
 }
 
 #[test]
+fn presenting_leaves_only_the_bars_on_the_song_pill() -> Result<()> {
+    let ui = Ui::new()?;
+    let s = config::settings([("bar_detail".into(), "1".into())].into());
+    let mut d = Data::fixture(true);
+    let mut h = Interaction {
+        hover: Some(Route::Song),
+        pinned: true,
+        ..Default::default()
+    };
+    let (open, _) = render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 5000)?;
+    d.presenting = true;
+    h.present(true);
+    let (shut, n) = render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 5000)?;
+    let host = ui.host(glass_ui::Kind::Bar, &n, 150, false)?;
+    for key in [610, 611, 612, 613, 614, 617, 619] {
+        assert!(host.layer(key).is_err(), "{key}");
+    }
+    host.layer(EQ)?;
+    // No empty room as wide as the hidden title.
+    assert!(shut.music.w + 40 < open.music.w && shut.music.w > 0);
+    // Nor the cover where the song waits in a side bubble.
+    for presenting in [false, true] {
+        d.presenting = presenting;
+        d.artwork = Some(Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4].into(),
+        });
+        let side = Interaction {
+            activities: activities::Deck::fixture(
+                &[activities::Kind::Timer, activities::Kind::Music],
+                0,
+            ),
+            ..Default::default()
+        };
+        let (p, n) = render(&ui, 1280, &s, &d, Time::SAMPLE, &side, 5000)?;
+        let at = (p.items.iter().skip(1))
+            .position(|i| i.kind == activities::Kind::Music)
+            .expect("the song's bubble");
+        let host = ui.host(glass_ui::Kind::Bar, &n, 150, false)?;
+        assert_eq!(host.layer(1700 + at).is_err(), presenting);
+    }
+    // A click meanwhile opens nothing, then or once the mode ends.
+    h.pinned = true;
+    assert!(!h.song_card(5000));
+    h.present(true);
+    h.present(false);
+    h.hover = None;
+    assert!(!h.song_card(6000));
+    Ok(())
+}
+#[test]
 fn music_options_change_rendered_pill() -> Result<()> {
     let ui = Ui::new()?;
     let mut d = Data::fixture(true);
@@ -2998,10 +3965,7 @@ fn friday_states_fit_and_animate() -> Result<()> {
                     );
                 }
                 if name == "friday_ask" {
-                    assert_eq!(
-                        friday_panel(&p, &h.activities, &s.live.friday).is_some(),
-                        !inline
-                    );
+                    assert_eq!(friday_panel(&p, &h, &s.live.friday).is_some(), !inline);
                 }
                 if !bubble {
                     assert!(p.music.w <= 340, "{look} {name} {}", p.music.w);
@@ -3099,8 +4063,7 @@ fn friday_cards_fit_the_screen() -> Result<()> {
         }
         for width in [720, 1440] {
             let (p, bar) = render(&ui, width, &s, &d, Time::SAMPLE, &h, 0)?;
-            let (kind, anchor) =
-                friday_panel(&p, &h.activities, &s.live.friday).ok_or("FRIDAY's card")?;
+            let (kind, anchor) = friday_panel(&p, &h, &s.live.friday).ok_or("FRIDAY's card")?;
             let f = h.activities.friday_now().ok_or("FRIDAY")?;
             let (card, hits) = friday_card(&ui, &s, f, ask)?;
             let (cw, ch) = card.size();
@@ -3261,7 +4224,7 @@ fn live_activity_pictures() -> Result<()> {
     // The "connected" moment outranks nothing else here; show it alone.
     shots.push(("bluetooth-connected".into(), connected));
     let mut meeting = activities::Deck::default();
-    meeting.meetings(vec![(now + 240_000, "Design review".into())]);
+    meeting.meetings(vec![(now + 240_000, "Design review".into(), None)]);
     shots.push(("meeting".into(), meeting));
     let mut n = 0;
     for (name, deck) in shots {
@@ -3457,7 +4420,7 @@ fn shelf_shots(dir: Option<&std::path::Path>) -> Result<usize> {
         let (p, bar) = render(&ui, 1440, &s, &Data::fixture(false), Time::SAMPLE, &h, 0)?;
         assert_eq!(p.alternate().map(|i| i.label.as_str()), Some("3 files"));
         assert!(shelf_panel(&p, true).is_some() && shelf_panel(&p, false).is_none());
-        let (card, hits) = shelf_card(&ui, &s, &h.activities.shelf(0))?;
+        let (card, hits) = shelf_card(&ui, &s, &h.activities.shelf_rows(0), None, &h.tools)?;
         let (cw, ch) = card.size();
         assert_eq!(hits.len(), 1 + 2 * files.len());
         for (_, [x, y, w, h]) in &hits {
@@ -3465,6 +4428,7 @@ fn shelf_shots(dir: Option<&std::path::Path>) -> Result<usize> {
         }
         for (i, pair) in hits[1..].chunks(2).enumerate() {
             let ([xx, ..], [rx, _, rw, _]) = (pair[0].1, pair[1].1);
+            let i = SHELF_STEP * i;
             assert!(pair[0].0 == SHELF_X + i && pair[1].0 == SHELF_ROW + i && rx + rw < xx);
         }
         if let Some(dir) = dir {
@@ -3985,5 +4949,1018 @@ fn oled_keeps_the_island_and_hit_regions_still_at_200_percent() -> Result<()> {
         [0, 600_000, 1_200_000, 1_800_000].map(|t| orbit(t, true)),
         [0, 1, 0, -1]
     );
+    Ok(())
+}
+/// "Battery colour" off: a new band swaps in at once.
+fn band_fade(s: &Settings, d: &Data) -> f32 {
+    let row = crate::animations::resolve(s, d, glass_ui::Preset::Default, "battery_color");
+    if row.instant { 0. } else { 250. }
+}
+#[test]
+fn battery_colour_row_stops_the_band_crossfade() {
+    let mut s = Settings::default();
+    let d = Data::fixture(true);
+    assert_eq!(band_fade(&s, &d), 250.);
+    s.options.insert("anim_battery_color".into(), "0".into());
+    assert_eq!(band_fade(&s, &d), 0.);
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+    pub(super) fn find(n: &Node, key: usize) -> Option<&Node> {
+        (n.key() == Some(key))
+            .then_some(n)
+            .or_else(|| n.children().iter().find_map(|c| find(c, key)))
+    }
+    /// Where a keyed node sits in the tree.
+    fn at(n: &Node, key: usize) -> Option<(u32, u32)> {
+        if n.key() == Some(key) {
+            return Some((0, 0));
+        }
+        n.children().iter().find_map(|c| {
+            let (x, y) = at(c, key)?;
+            Some((x + c.origin().0, y + c.origin().1))
+        })
+    }
+    fn colour(n: &Node, key: usize) -> u32 {
+        match find(n, key).map(Node::paint) {
+            Some(Paint::Rect { argb, .. }) => *argb,
+            _ => 0,
+        }
+    }
+    /// Thirds of red, green and blue (BGRA).
+    fn cover(colours: [[u8; 3]; 3]) -> Image {
+        let pixels: Vec<u8> = (0..48 * 48)
+            .flat_map(|i| {
+                let [r, g, b] = colours[i % 48 / 16];
+                [b, g, r, 255]
+            })
+            .collect();
+        Image {
+            width: 48,
+            height: 48,
+            pixels: pixels.into(),
+        }
+    }
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (a, b) = (config::luminance(a) + 0.05, config::luminance(b) + 0.05);
+        a.max(b) / a.min(b)
+    }
+    #[test]
+    fn a_paused_cover_shrinks_and_dims_on_the_pill_and_the_card() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = Data::fixture(true);
+        d.artwork = Some(cover([[128, 32, 32], [32, 128, 32], [32, 32, 128]]));
+        let sizes = |d: &Data| -> Result<_> {
+            let h = Interaction::default();
+            let (_, pill) = render(&ui, 1280, &s, d, Time::SAMPLE, &h, 0)?;
+            let card = panel(&ui, Panel::Song, &s, d, &h.player)?;
+            let size = |n: &Node, key| find(n, key).map(|n| n.size().0);
+            Ok((
+                [size(&pill, 610), size(&pill, 614)],
+                [size(&card, 855), size(&card, 846)],
+            ))
+        };
+        let (pill, card) = sizes(&d)?;
+        assert_eq!((pill, card), ([Some(18), None], [Some(64), None]));
+        d.playing = false;
+        let (pill, card) = sizes(&d)?;
+        assert_eq!((pill, card), ([Some(15), Some(15)], [Some(58), Some(58)]));
+        Ok(())
+    }
+    #[test]
+    fn a_new_song_and_colour_leave_one_old_layer_each() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut old = Data::fixture(true);
+        old.accent = Some(0xff802020);
+        let mut new = old.clone();
+        (new.title, new.accent) = ("Another".into(), Some(0xff203080));
+        let slide = Slide::between(&old, &new, false, 100, 7).expect("new words");
+        assert_eq!(
+            (&slide.title, slide.forward, slide.seq),
+            (&old.title, false, 7)
+        );
+        let pour = Pour::between(&old, &new, 100, 8).expect("new colour");
+        assert_eq!((pour.accent, pour.seq), (0xff802020, 8));
+        assert!(Slide::between(&old, &old, true, 0, 1).is_none());
+        assert!(Pour::between(&old, &old, 0, 1).is_none());
+        // Another player, or the first song: nothing to leave from.
+        let mut other = new.clone();
+        other.media_id = "Other".into();
+        assert!(Slide::between(&old, &other, true, 0, 1).is_none());
+        assert!(Slide::between(&Data::default(), &new, true, 0, 1).is_none());
+        let mut h = Interaction::default();
+        (h.player.slide, h.player.pour) = (Some(slide), Some(pour));
+        // The words show while the island peeks at the new song.
+        h.peek_until = 10_000;
+        let (_, n) = render(&ui, 1280, &s, &new, Time::SAMPLE, &h, 100)?;
+        assert!([611, 616, 617].iter().all(|&k| find(&n, k).is_some()));
+        let card = panel(&ui, Panel::Song, &s, &new, &h.player)?;
+        assert!(find(&card, 1190).is_some());
+        // The real layers take every one-off moment (a hidden host; nothing is shown).
+        let was = Data {
+            battery: Some(50),
+            ..old.clone()
+        };
+        let plugged = Data {
+            ac: !was.ac,
+            ..was.clone()
+        };
+        h.activities.update(&was, &plugged, 100);
+        let (_, lit) = render(&ui, 1280, &s, &new, Time::SAMPLE, &h, 100)?;
+        assert!(find(&lit, 618).is_some(), "the rim");
+        let motion = glass_ui::Motion {
+            preset: glass_ui::Preset::Default,
+            live: true,
+            fade: false,
+            instant: false,
+            speed: 1.,
+        };
+        for tree in [lit, card] {
+            let host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+            crate::animations::slide(&host, true, motion)?;
+            crate::animations::pour(&host, motion)?;
+            crate::animations::rim(&host, motion)?;
+        }
+        let (_, n) = render(&ui, 1280, &s, &new, Time::SAMPLE, &h, 2000)?;
+        assert!(
+            [616, 617].iter().all(|&k| find(&n, k).is_none()),
+            "gone after"
+        );
+        Ok(())
+    }
+    #[test]
+    fn pill_bars_take_three_colours_from_each_cover() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut seen = Vec::new();
+        for (accent, art) in [
+            (0xff802020, [[128, 32, 32], [32, 128, 32], [32, 32, 128]]),
+            (0xff303060, [[48, 48, 96], [96, 90, 40], [70, 40, 80]]),
+        ] {
+            let mut d = Data::fixture(true);
+            (d.artwork, d.accent) = (Some(cover(art)), Some(accent));
+            let (_, n) = render(&ui, 1280, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
+            let bars = [0, 2, 4].map(|i| colour(&n, EQ_CORE + i));
+            assert!(bars[0] != bars[1] && bars[1] != bars[2] && bars[0] != bars[2]);
+            for bar in bars {
+                for window in [0xff000000, 0xffffffff] {
+                    let under = glass_ui::over(colour(&n, EQ), window);
+                    assert!(contrast(bar, under) >= 2.9, "{bar:08x}");
+                }
+                let [_, r, g, b] = bar.to_be_bytes();
+                assert!(r.max(g).max(b) - r.min(g).min(b) >= 60, "dull {bar:08x}");
+            }
+            // Playing with motion on: the drifting layers sit inside each bar.
+            assert!(find(&n, EQ_FLOW).is_some() && find(&n, EQ_FLOW + 14).is_some());
+            seen.push(bars);
+            d.playing = false;
+            let (_, n) = render(&ui, 1280, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
+            assert!(find(&n, EQ_FLOW).is_none());
+        }
+        assert_ne!(seen[0], seen[1]);
+        Ok(())
+    }
+    fn spotify() -> Data {
+        let mut d = Data::fixture(true);
+        d.media_id = "Spotify.exe".into();
+        d
+    }
+    #[test]
+    fn lyric_options_have_a_way_back_and_closed_lines_catch_only_their_own_row() {
+        assert!(LYRIC_BUTTONS.iter().any(|b| b.0 == 878));
+        let mut d = spotify();
+        d.no_shuffle = true;
+        let player = Player::default();
+        let all = player.listening.hits(296, true);
+        assert!(all.iter().all(|h| h.0 != 889), "the heart is gone");
+        let mut closed = all.clone();
+        card_hits(&mut closed, &d, false);
+        assert!(
+            closed
+                .iter()
+                .all(|h| !(870..=874).contains(&h.0) && h.0 != 878)
+        );
+        // The line that comes next is drawn under the current one, and is as good to click.
+        assert!(closed.contains(&(875, LYRIC_LINES)));
+        assert!(closed.iter().all(|h| h.0 != 860) && closed.iter().any(|h| h.0 == 864));
+        let mut open = all;
+        card_hits(&mut open, &d, true);
+        assert!(open.iter().any(|h| h.0 == 878) && open.iter().all(|h| h.0 != 875));
+    }
+    #[test]
+    fn a_lyric_timing_fix_can_be_read_and_reset() {
+        let mut d = spotify();
+        let mut hits = vec![];
+        card_hits(&mut hits, &d, true);
+        assert!(hits.iter().all(|h| h.0 != 879), "nothing to reset");
+        d.lyrics.nudge(250);
+        d.lyrics.nudge(250);
+        card_hits(&mut hits, &d, true);
+        assert!(hits.iter().all(|h| h.0 != 879), "not on a sub-page");
+        hits.push((866, [30, 100, 280, 24]));
+        hits.push((870, [56, LYRIC_TOOLS - 2, 52, 44]));
+        card_hits(&mut hits, &d, true);
+        assert!(hits.iter().any(|h| h.0 == 879));
+        // Clear of the lyric buttons above and the card's bottom row (y 260) below.
+        let bottom = |id| hits.iter().find(|h| h.0 == id).map(|h| h.1[1] + h.1[3]);
+        assert!(bottom(879) <= Some(260) && bottom(870) <= Some(TIMING_RESET[1]));
+        assert_eq!(timing_label(d.lyrics.adjustment()), "0.50 s sooner · Reset");
+        assert_eq!(timing_label(-1250), "1.25 s later · Reset");
+        // The left button makes late words come sooner; the saved sign is the widget's too.
+        assert_eq!([870, 871, 879].map(lyric_step), [250, -250, 0]);
+        d.lyrics.nudge(0);
+        assert_eq!(d.lyrics.adjustment(), 0);
+    }
+    #[test]
+    fn hidden_modes_draw_nothing_and_the_playing_icon_has_its_own_layer() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = spotify();
+        (d.no_shuffle, d.no_repeat) = (true, true);
+        let tree = panel(&ui, Panel::Player, &s, &d, &Player::default())?;
+        assert!(find(&tree, 860).is_none() && find(&tree, 864).is_none());
+        assert!(find(&tree, 889).is_none());
+        // Play and pause are different nodes, so the old one fades out.
+        assert!(find(&tree, 966).is_some() && find(&tree, 962).is_none());
+        d.playing = false;
+        let tree = panel(&ui, Panel::Player, &s, &d, &Player::default())?;
+        assert!(find(&tree, 962).is_some() && find(&tree, 966).is_none());
+        Ok(())
+    }
+    #[test]
+    fn spotify_keeps_devices_and_shows_the_sleep_timer_and_paste_result() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let d = spotify();
+        let shot = |p: &Player| -> Result<Vec<u8>> {
+            Ok(ui.offscreen(&panel(&ui, Panel::Player, &s, &d, p)?, 100)?)
+        };
+        let mut p = Player::default();
+        let plain = shot(&p)?;
+        p.notice = "Next track";
+        // The see-through bar edges can round one step apart between two rasters.
+        let same = |b: Vec<u8>| plain.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+        assert!(same(shot(&p)?), "the Devices line keeps its text");
+        p.sleep_minutes = 15;
+        let tree = panel(&ui, Panel::Player, &s, &d, &p)?;
+        assert!(find(&tree, 868).is_some());
+        p.lyric_note = Some(("No usable text", 3000));
+        let tree = panel(&ui, Panel::Player, &s, &d, &p)?;
+        assert!(find(&tree, 956).is_some());
+        Ok(())
+    }
+    #[test]
+    fn a_lyric_line_keeps_its_box_and_only_moves_up() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = spotify();
+        d.lyrics = Default::default();
+        assert!(d.lyrics.add(
+            "[00:10]<00:10>A <00:11>much longer opening line here\n[00:20]<00:20>short <00:21>one\n[00:30]end",
+            195
+        ));
+        let tree = |ms: u64, d: &mut Data| {
+            d.position_ms = ms;
+            panel(&ui, Panel::Player, &s, d, &Player::default())
+        };
+        let before = tree(12_000, &mut d)?;
+        let after = tree(21_500, &mut d)?;
+        // Line 1 (box 941) is "next", then "current": same x, 28 DIP higher.
+        let (a, b) = (at(&before, 941), at(&after, 941));
+        let (a, b) = (a.expect("next line"), b.expect("current line"));
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1 + 28);
+        for key in [944, 948, 952] {
+            assert_eq!(find(&before, key).expect("label").size().0, LYRIC_W);
+        }
+        assert_eq!(before.size(), after.size());
+        // The current word is in the cover colour, over sung words in white.
+        assert!(find(&after, 953).is_some() && find(&after, 949).is_some());
+        // The lead: the highlight runs 200 ms ahead of the seek bar.
+        d.position_ms = 1000;
+        assert_eq!(Player::default().lyric_ms(&d), 1200);
+        assert_eq!(Player::default().position_ms(&d), 1000);
+        Ok(())
+    }
+    #[test]
+    fn the_play_row_leaves_the_lyrics_room_and_its_clicks_follow_it() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = spotify();
+        d.lyrics = Default::default();
+        // As long as the line of the owner's picture: one page, though not in the old 264.
+        let line = "And I hope you left a key for us all";
+        let wide = lyric_words(&ui, line, 512, 0)?.size().0;
+        assert!((265..=lyrics::PAGE).contains(&wide), "{wide}");
+        assert!(d.lyrics.add(&format!("[00:01]{line}\n[00:09]next"), 195));
+        assert_eq!(
+            lyric_page(&ui, &d, 2000).map(|p| p.0).as_deref(),
+            Some(line)
+        );
+        d.position_ms = 2000;
+        let mut p = Player::default();
+        let tree = |p: &Player| panel(&ui, Panel::Player, &s, &d, p);
+        let closed = tree(&p)?;
+        let mut hits = p.listening.hits(296, true);
+        for (id, [x, y, w, h]) in hits.iter().filter(|h| (860..=864).contains(&h.0)) {
+            assert_eq!(closed.rect_of(*id), Some([*x, *y, *w, *h]), "{id}");
+        }
+        let foot = |n: &Node, id| n.rect_of(id).map(|r| r[1] + r[3]);
+        // Times, play row, the line, the next line, the bottom row: none touches the next.
+        assert!(foot(&closed, 858) <= Some(TRANSPORT_Y));
+        assert!(foot(&closed, 862) <= Some(LYRIC_TOOLS_Y));
+        assert!(foot(&closed, 940) <= closed.rect_of(941).map(|r| r[1]));
+        assert!(foot(&closed, 941) <= Some(260) && LYRIC_LINES[1] + LYRIC_LINES[3] <= 260);
+        // The options open under the line, which stays on show, with room for "Reset".
+        d.lyrics.nudge(250);
+        p.lyric_menu = true;
+        let open = panel(&ui, Panel::Player, &s, &d, &p)?;
+        card_hits(&mut hits, &d, true);
+        for id in [870, 871, 872, 873, 874, 878, 879] {
+            let [x, y, w, h] = open.rect_of(id).ok_or("button")?;
+            let hit = hits.iter().find(|h| h.0 == id).ok_or("hit")?.1;
+            assert!(
+                hit[0] == x && hit[2] == w && hit[1] <= y && hit[1] + hit[3] >= y + h,
+                "{id} {hit:?}"
+            );
+            assert!(foot(&open, 940) <= Some(y) && y + h <= 260);
+        }
+        assert!(open.rect_of(875).is_none() && open.rect_of(941).is_none());
+        assert_eq!(open.size(), closed.size());
+        Ok(())
+    }
+    #[test]
+    fn the_time_gone_by_takes_the_covers_colour() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut seen = vec![];
+        for (looks, ink) in [(0, 0xffffffff), (LIGHT, 0xff000000)] {
+            let s = Settings {
+                looks,
+                ..Default::default()
+            };
+            for accent in [0xffc04020, 0xff2040c0, 0xff303030] {
+                let mut d = Data::fixture(true);
+                d.accent = Some(accent);
+                let card = panel(&ui, Panel::Song, &s, &d, &Player::default())?;
+                let fill = colour(&card, 857);
+                assert_eq!(fill, text(&card, 953), "the sung word's colour");
+                let rail = colour(&card, 856 + INSIDE);
+                assert_eq!(rail & 0xffffff, text(&card, 949) & 0xffffff, "neutral");
+                for window in [0xff000000, 0xffffffff] {
+                    let under = glass_ui::over(opposite(ink), window);
+                    assert!(contrast(fill, under) >= 2.9, "{fill:08x}");
+                    let rest = glass_ui::over(rail, under);
+                    assert!(contrast(fill, rest) >= 1.75, "{fill:08x} on its track");
+                }
+                seen.push(fill);
+            }
+        }
+        assert!(seen[0] != seen[1] && seen[3] != seen[4]);
+        Ok(())
+    }
+    #[test]
+    fn a_long_line_is_shown_in_still_pages() {
+        let mut d = Data::default();
+        assert!(d.lyrics.add(
+            "[00:00]<00:00>one <00:01>two <00:02>three <00:03>four <00:04>five <00:05>six",
+            10
+        ));
+        let measure = |t: &str| t.split_whitespace().count() as u32 * 80;
+        let page = |ms| lyrics::fit(&d, ms, measure).expect("page").0;
+        for ms in [100, 1100, 2100] {
+            assert_eq!(page(ms), "one two three", "{ms}");
+        }
+        for ms in [3100, 4100, 5100] {
+            assert_eq!(page(ms), "four five six", "{ms}");
+        }
+        assert_eq!(
+            lyrics::fit(&d, 4100, measure).expect("page").1.trim_end(),
+            "four five"
+        );
+    }
+    fn text(n: &Node, key: usize) -> u32 {
+        match find(n, key).map(Node::paint) {
+            Some(Paint::Text { argb, .. }) => *argb,
+            _ => 0,
+        }
+    }
+    fn at_glass<T>(g: u8, f: impl FnOnce() -> T) -> T {
+        glass_sys::tint::force_liquid(Some(g));
+        let out = f();
+        glass_sys::tint::force_liquid(None);
+        out
+    }
+    #[test]
+    fn the_open_card_takes_more_of_the_cover_colour_as_the_glass_clears() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut d = Data::fixture(true);
+        d.accent = Some(0xffc04020);
+        for (light, base) in [(true, 0xfffdfbff), (false, 0xff0b0911)] {
+            let s = Settings {
+                looks: if light { LIGHT } else { 0 },
+                ..Default::default()
+            };
+            for (g, share) in [(0, 16), (50, 38), (100, 60)] {
+                let card = at_glass(g, || panel(&ui, Panel::Song, &s, &d, &Player::default()))?;
+                assert_eq!(
+                    colour(&card, 849),
+                    mix(base, 0xffc04020, share),
+                    "{light} {g}"
+                );
+            }
+        }
+        Ok(())
+    }
+    /// Black on the dark card, white on the light one: any cover leaves a fill that, made strong
+    /// enough, carries the card's words over the wrong half of a mixed background.
+    #[test]
+    fn any_covers_colour_can_carry_the_open_cards_words() {
+        for light in [true, false] {
+            for accent in [0xff000000, 0xffffffff, 0xff301808, 0xffe8d020, 0xff2040c0] {
+                let ink = album_plate(accent, light, true).1;
+                let wrong = if light { 0xff000000 } else { 0xffffffff };
+                for g in [0, 50, 100] {
+                    let fill = song_card(accent, light, g) & 0xffffff | 0xd9 << 24;
+                    let y = |c| config::luminance(c) + 0.05;
+                    let (a, b) = (y(ink), y(glass_ui::over(fill, wrong)));
+                    let seen = a.max(b) / a.min(b);
+                    assert!(seen >= 4.5, "{accent:x} {light} {g}: {seen:.2}");
+                }
+            }
+        }
+    }
+    /// Hidden proof: the open card over a half white, half black window. Its glass carries its
+    /// words over the half they are wrong for. `BAR_CARD_PICTURES` keeps the pictures.
+    #[test]
+    fn the_open_card_reads_over_a_half_dark_window() -> Result<()> {
+        use glass_sys::tint;
+        use std::time::{Duration, Instant};
+        let ui = Ui::new_proof()?;
+        let pictures = std::env::var_os("BAR_CARD_PICTURES").map(std::path::PathBuf::from);
+        if let Some(dir) = &pictures {
+            std::fs::create_dir_all(dir)?;
+        }
+        tint::draw_as(Some(tint::Surface::Menus));
+        tint::force_liquid(Some(100));
+        tint::force_lens(Some((75, true)));
+        let mut d = Data::fixture(true);
+        for (name, looks, accent) in [
+            ("light-dark-cover", LIGHT, 0xff301808),
+            ("dark-yellow-cover", 0, 0xffe8d020),
+        ] {
+            d.accent = Some(accent);
+            let s = Settings {
+                looks,
+                ..Default::default()
+            };
+            let card = panel(&ui, Panel::Song, &s, &d, &Player::default())?;
+            let ink = text(&card, 851);
+            let (w, h) = card.size();
+            let half = |x: u32| if x < w { 255 } else { 20 };
+            let wall: Vec<u8> = (0..w * h * 4)
+                .flat_map(|i| [half(i % (w * 2)), half(i % (w * 2)), half(i % (w * 2)), 255])
+                .collect();
+            let back = Paint::Image {
+                width: w * 2,
+                height: h * 2,
+                bgra: wall.clone().into(),
+            };
+            let scene = Node::leaf(w, h, Paint::Empty)?
+                .transparent()
+                .with_children(vec![(0, 0, Node::leaf(w, h, back)?), (0, 0, card)])?;
+            let host = ui.host(glass_ui::Kind::Bar, &scene, 200, false)?;
+            host.proof_lens(&wall, [w * 2, h * 2])?;
+            let (mut seen, start) = (
+                glass_ui::diagnostics::Observer::proof(&host)?,
+                Instant::now(),
+            );
+            let mut plate = None;
+            let picture = (pictures.as_ref()).map(|dir| dir.join(format!("{name}.png")));
+            while start.elapsed() < Duration::from_secs(5)
+                && (plate.is_none() || start.elapsed() < Duration::from_millis(500))
+            {
+                glass_ui::Input::pump(&mut [])?;
+                glass_ui::Input::wait(&host, Duration::from_millis(12))?;
+                seen.inspect_fixture(picture.as_deref(), |wide, _, px| {
+                    // The glass itself: the middle one of all pixels between the rims.
+                    let xs = if looks == LIGHT {
+                        w + 40..w * 2 - 90
+                    } else {
+                        90..w - 40
+                    };
+                    let mut all: Vec<[u8; 3]> = (h / 4..h * 2 - 100)
+                        .flat_map(|y| xs.clone().map(move |x| ((y * wide + x) * 4) as usize))
+                        .map(|i| [px[i + 2], px[i + 1], px[i]])
+                        .collect();
+                    all.sort_by_key(|p| p[1]);
+                    plate = Some(all[all.len() / 2]);
+                })?;
+            }
+            let [r, g, b] = plate.ok_or("no frame")?;
+            let y = |c| config::luminance(c) + 0.05;
+            let (a, b) = (y(ink), y(u32::from_be_bytes([255, r, g, b])));
+            let ratio = a.max(b) / a.min(b);
+            assert!(ratio >= 4.5, "{name}: {ratio:.2} on {plate:?}");
+        }
+        tint::force_lens(None);
+        tint::force_liquid(None);
+        tint::draw_as(None);
+        Ok(())
+    }
+    #[test]
+    fn a_song_change_retints_the_card_without_a_remount() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = Data::fixture(true);
+        d.accent = Some(0xffc04020);
+        let mut host = ui.host(
+            glass_ui::Kind::Bar,
+            &panel(&ui, Panel::Song, &s, &d, &Player::default())?,
+            200,
+            false,
+        )?;
+        let parts = |host: &glass_ui::Host| -> Result<Vec<_>> {
+            Ok(host.layer(849)?.Children()?.into_iter().collect())
+        };
+        let before = parts(&host)?;
+        d.accent = Some(0xff2040c0);
+        let motion = crate::animations::resolve(&s, &d, glass_ui::Preset::Default, "layout");
+        host.animate_tree(panel(&ui, Panel::Song, &s, &d, &Player::default())?, motion)?;
+        let after = parts(&host)?;
+        assert!(
+            !before.is_empty() && before[0] == after[0],
+            "the plate was mounted again"
+        );
+        Ok(())
+    }
+    #[test]
+    fn pill_and_pour_follow_the_glass_and_no_shadow_rings_are_left() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let d = Data::fixture(true);
+        let mut h = Interaction::default();
+        h.player.pour = Some(Pour {
+            accent: 0xff802020,
+            until: 9_000,
+            seq: 1,
+        });
+        for (g, alpha) in [
+            (0, 0x59),
+            (100, u32::from(glass_ui::plate_alpha(100, false))),
+        ] {
+            let (_, n) = at_glass(g, || render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 100))?;
+            assert_eq!(colour(&n, 616) >> 24, alpha, "{g}");
+        }
+        let card = panel(&ui, Panel::Song, &s, &d, &Player::default())?;
+        let (clock, _) = activity_draw::shelf_card(&ui, &s, &[], None, &ShelfTools::default())?;
+        for n in [card, clock] {
+            assert!(matches!(
+                find(&n, glass_ui::SHADOW).map(Node::paint),
+                Some(Paint::Shadow { .. })
+            ));
+            assert!((841..=843).all(|k| find(&n, k).is_none()));
+        }
+        Ok(())
+    }
+    #[test]
+    fn quiet_words_and_tracks_stay_readable_on_clear_glass() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut d = Data::fixture(true);
+        d.media_id = "Player.exe".into();
+        for looks in [0, LIGHT] {
+            let s = Settings {
+                looks,
+                ..Default::default()
+            };
+            for (g, least) in [(0, 0xd9), (50, 0xd9), (100, 0xd9)] {
+                let card = at_glass(g, || panel(&ui, Panel::Song, &s, &d, &Player::default()))?;
+                for key in [852, 853, 858, 859, 867, 960, 964] {
+                    let argb = text(&card, key);
+                    assert!(argb >> 24 >= least, "{key} at {g}: {argb:08x}");
+                    for window in [0, 0xffffff] {
+                        let seen = glass_edge(argb, colour(&card, 849), g, true, window);
+                        assert!(seen >= 4.5, "{key} g {g} on {window:06x}: {seen:.2}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The pixels of the smallest card words (11, thin), through the real halo and plate.
+    #[test]
+    fn thin_marks_and_chosen_chips_show_on_clear_glass() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = Data::fixture(true);
+        d.media_id = "Player.exe".into();
+        let card = panel(&ui, Panel::Song, &s, &d, &Player::default())?;
+        assert_eq!(colour(&card, 856), 0x94000000, "the seek track's edge");
+        // The stroke over a muted speaker.
+        (d.muted, d.volume, d.mute_line) = (true, Some(50), true);
+        let bar = |looks| -> Result<Node> {
+            let s = Settings { looks, ..s.clone() };
+            Ok(render(&ui, 1440, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?.1)
+        };
+        let n = bar(0)?;
+        assert_eq!(colour(&n, MUTE_LINE), 0x94000000);
+        assert_eq!(colour(&n, MUTE_LINE + INSIDE) >> 24, 0xff);
+        assert_eq!(
+            colour(&bar(BARE)?, MUTE_LINE) >> 24,
+            0xff,
+            "no plate, no edge"
+        );
+        // Drawn marks beside the words: the icons made of shapes, and FRIDAY's bars and ring.
+        let marks = Settings {
+            wifi_bars: true,
+            sound_bars: true,
+            separate: true,
+            ..Settings::default()
+        };
+        let friday = Interaction {
+            activities: activities::Deck::preview("friday_speak", 0),
+            ..Default::default()
+        };
+        let marked = |looks| -> Result<Node> {
+            let s = Settings {
+                looks,
+                ..marks.clone()
+            };
+            Ok(render(&ui, 1440, &s, &d, Time::SAMPLE, &friday, 0)?.1)
+        };
+        let n = marked(0)?;
+        for id in [734, 924, 942] {
+            assert_eq!(colour(&n, id), 0x94000000, "{id}");
+            assert_eq!(colour(&marked(BARE)?, id), 0, "{id}: no plate, no edge");
+        }
+        for id in [28, 29] {
+            assert_eq!(colour(&n, island_base() + id), 0x94000000, "{id}");
+        }
+        // "Reduce transparency": the plate is solid, and nothing wears an edge.
+        glass_sys::tint::force_switches(Some(glass_sys::tint::SOLID));
+        let (n, card) = (
+            marked(0)?,
+            panel(&ui, Panel::Song, &s, &d, &Player::default())?,
+        );
+        glass_sys::tint::force_switches(None);
+        for id in [734, 924, 942, MUTE_LINE, EQ, CHARGE + 9] {
+            assert_eq!(colour(&n, id), 0, "{id} on a solid plate");
+        }
+        assert_eq!((colour(&card, 856), colour(&card, EQ)), (0, 0));
+        assert_eq!(colour(&card, 856 + INSIDE) >> 24, 55, "the track as it was");
+        // The chosen page of the save sheet.
+        let mut p = Player::default();
+        p.listening.page = crate::listening::Page::Snapshot;
+        p.listening.top = true;
+        for (g, chosen) in [(0, 60), (100, 0x59)] {
+            let n = at_glass(g, || panel(&ui, Panel::Player, &s, &spotify(), &p))?;
+            assert_eq!((colour(&n, 895) >> 24, colour(&n, 894) >> 24), (chosen, 23));
+        }
+        Ok(())
+    }
+    /// The bar draws its plates as leaves and the words beside them.
+    #[test]
+    fn the_bar_s_words_and_icons_carry_their_halo() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let d = Data::fixture(true);
+        for (style, looks, wide) in [
+            (Style::Islands, 0, true),
+            (Style::Full, 0, true),
+            (Style::Islands, BARE, false),
+        ] {
+            let s = Settings {
+                style,
+                looks,
+                ..Default::default()
+            };
+            let (p, tree) = render(&ui, 1440, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
+            let host = ui.host(glass_ui::Kind::Bar, &tree, 200, false)?;
+            for id in [p.clock[0].0, Route::Wifi.key() + 1000] {
+                let layer = host.layer(id)?;
+                let drawn = layer.Children()?.First()?.Current()?.Size()?.X;
+                assert_eq!(drawn > layer.Size()?.X, wide, "{style:?} {looks} {id}");
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn small_words_need_no_scrim_of_their_own() -> Result<()> {
+        use glass_ui::{Input, Kind, diagnostics::Observer};
+        use std::time::{Duration, Instant};
+        let ui = Ui::new_proof()?;
+        let small = [
+            (0, 100, 0xffffffff),
+            (0, 50, 0xffffffff),
+            (0, 0, 0xffffffff),
+            (LIGHT, 100, 0xff000000),
+            (LIGHT, 50, 0xff000000),
+            (LIGHT, 0, 0xff000000),
+        ];
+        // A quiet small line and a song card's title.
+        let sizes = [(11., 400, 140), (17., 600, 255)];
+        for ((looks, g, window), (size, weight, alpha)) in
+            small.into_iter().flat_map(|c| sizes.map(|s| (c, s)))
+        {
+            glass_sys::tint::force_liquid(Some(g));
+            let (fill, ink, _) = album_plate(0xff808080, looks == LIGHT, true);
+            let words = ui
+                .label("illicit 1:11", size, weight, 120, true, quiet(ink, alpha))?
+                .keyed(3);
+            let (w, h) = words.size();
+            let plate = shape(rect(0, 0, 160, 60), fill, 20., None)?
+                .material(glass_ui::Material::default())
+                .keyed(2)
+                .with_children(vec![(20, 20, words)])?;
+            let back = shape(rect(0, 0, 200, 100), window, 0., None)?.keyed(4);
+            let tree = Node::leaf(200, 100, Paint::Empty)?
+                .keyed(1)
+                .transparent()
+                .with_children(vec![(0, 0, back), (20, 20, plate)])?;
+            let host = ui.host(Kind::Bar, &tree, 200, false)?;
+            let mut shot = Observer::proof(&host)?;
+            let start = Instant::now();
+            let mut seen = 0f64;
+            while start.elapsed() < Duration::from_millis(400) {
+                Input::pump(&mut [])?;
+                Input::wait(&host, Duration::from_millis(8))?;
+                shot.inspect_fixture(None, |across, _, px| {
+                    let (mut lo, mut hi) = (1f64, 0f64);
+                    for y in 80..(40 + h) * 2 {
+                        for x in 80..(40 + w) * 2 {
+                            let i = ((y * across + x) * 4) as usize;
+                            let v = u32::from_le_bytes([px[i], px[i + 1], px[i + 2], 255]);
+                            let v = config::luminance(v);
+                            (lo, hi) = (lo.min(v), hi.max(v));
+                        }
+                    }
+                    seen = (hi + 0.05) / (lo + 0.05);
+                })?;
+            }
+            glass_sys::tint::force_liquid(None);
+            assert!(seen >= 4.5, "{size} g {g} on {window:08x}: {seen:.2}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn the_equaliser_carries_its_own_edge_on_clear_glass() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        for looks in [0, LIGHT] {
+            let s = Settings {
+                looks,
+                ..Default::default()
+            };
+            for accent in [0xff101010, 0xfff0f0f0, 0xff802020, 0xff2030a0] {
+                let mut d = Data::fixture(true);
+                (d.artwork, d.accent) = (None, Some(accent));
+                let card = panel(&ui, Panel::Song, &s, &d, &Player::default())?;
+                let (_, pill) =
+                    render(&ui, 1280, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
+                for n in [card, pill] {
+                    let (edge, bar) = (colour(&n, EQ), colour(&n, EQ_CORE));
+                    for window in [0xff000000, 0xffffffff] {
+                        let under = glass_ui::over(edge, window);
+                        let seen = contrast(bar, under);
+                        assert!(seen >= 2.9, "{looks} {accent:08x} {window:08x}: {seen:.2}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn only_a_chosen_glass_colour_keeps_its_strength() {
+        let with = |bar: &str, glass: &str| {
+            let mut s = Settings {
+                wash: config::color("ocean"),
+                wallpaper: 0x101820,
+                ..Default::default()
+            };
+            s.options.insert("bar_colour".into(), bar.into());
+            s.options.insert("glass_colour".into(), glass.into());
+            s
+        };
+        assert!(picked(&with("glass", "ocean")));
+        for (bar, glass) in [
+            ("dark", "ocean"),
+            ("wallpaper", "ocean"),
+            ("glass", "wallpaper"),
+            ("glass", "perapp"),
+        ] {
+            assert!(!picked(&with(bar, glass)), "{bar} {glass}");
+        }
+    }
+    #[test]
+    fn the_cover_shines_on_a_layer_of_its_own() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = Data::fixture(true);
+        for playing in [true, false] {
+            d.playing = playing;
+            let card = panel(&ui, Panel::Song, &s, &d, &Player::default())?;
+            let size = find(&card, 855).ok_or("cover")?.size();
+            assert_eq!(
+                at(&card, SHINE_CLIP),
+                at(&card, 855),
+                "clipped to the cover"
+            );
+            for key in [848, SHINE_CLIP, SHINE] {
+                assert_eq!(find(&card, key).ok_or("shine")?.size(), size);
+            }
+        }
+        (d.artwork, d.fixture) = (None, false);
+        let card = panel(&ui, Panel::Song, &s, &d, &Player::default())?;
+        assert!(find(&card, SHINE).is_none() && find(&card, SHINE_CLIP).is_none());
+        Ok(())
+    }
+}
+#[test]
+fn headphones_wifi_steps_and_the_mute_stroke_keep_the_still_look() -> Result<()> {
+    let ui = Ui::new()?;
+    let s = Settings::default();
+    let mut d = Data::fixture(false);
+    (d.volume, d.wifi, d.wifi_enabled) = (Some(50), Some(true), Some(true));
+    let sound = |d: &Data| status_symbol(Route::Sound, d, &s, INK).0;
+    let wifi = |d: &Data| status_symbol(Route::Wifi, d, &s, INK).0;
+    let (still_wifi, mut plain) = (wifi(&d), d.clone());
+    d.headphones = true;
+    assert_eq!(sound(&d), '\u{e7f6}');
+    assert_eq!(layout_symbol(Route::Sound, &d, &s), '\u{e7f6}');
+    d.muted = true;
+    assert_eq!(sound(&d), '\u{e74f}', "muted reads muted");
+    d.wifi_step = 1;
+    assert_eq!(wifi(&d), '\u{e872}');
+    assert_eq!(
+        layout_symbol(Route::Wifi, &d, &s),
+        still_wifi,
+        "no row shift"
+    );
+    d.wifi_step = 2;
+    assert_eq!(wifi(&d), '\u{e873}');
+    let stroke = |d: &Data| -> Result<bool> {
+        let (_, tree) = render(&ui, 1440, &s, d, Time::SAMPLE, &Interaction::default(), 0)?;
+        let host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+        Ok(host.layer(MUTE_LINE).is_ok())
+    };
+    plain.muted = true;
+    assert!(!stroke(&plain)?);
+    plain.mute_line = true;
+    assert!(stroke(&plain)?);
+    Ok(())
+}
+
+/// The bubble that comes out on hover is new: were its parent to move as it grew, the new
+/// layers would ride along from over the status icons.
+#[test]
+fn the_tray_bubble_does_not_ride_the_right_group() -> Result<()> {
+    fn parent(n: &Node, key: usize) -> Option<&Node> {
+        if n.children().iter().any(|c| c.key() == Some(key)) {
+            return Some(n);
+        }
+        n.children().iter().find_map(|c| parent(c, key))
+    }
+    fn find(n: &Node, key: usize) -> Option<&Node> {
+        if n.key() == Some(key) {
+            return Some(n);
+        }
+        n.children().iter().find_map(|c| find(c, key))
+    }
+    let ui = Ui::new()?;
+    let mut d = Data::fixture(false);
+    d.tray = vec![glass_sys::controls::tray::Icon {
+        key: "a".into(),
+        tip: "App".into(),
+        exe: "a.exe".into(),
+        image: None,
+        inverted: None,
+    }];
+    for bubbles in ["0", "1"] {
+        let s = config::settings(
+            [("bar_tray", "hover"), ("bar_bubbles", bubbles)]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        );
+        let off = render(
+            &ui,
+            1440,
+            &s,
+            &d,
+            Time::SAMPLE,
+            &Interaction::default(),
+            5000,
+        )?
+        .1;
+        let h = Interaction {
+            hover: Some(Route::Sound),
+            ..Default::default()
+        };
+        let on = render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 5000)?.1;
+        let group = parent(&on, TRAY_NODE + 40).ok_or("tray bubble")?;
+        let key = group.key().ok_or("keyed group")?;
+        let was = find(&off, key).ok_or("group")?;
+        assert_eq!(was.origin(), group.origin(), "bubbles {bubbles}");
+        // One pill, one plate: inside it the bubble is only a wash.
+        let Paint::Rect { argb, .. } = find(&on, TRAY_NODE + 40).ok_or("bubble")?.paint() else {
+            return Err("bubble paint".into());
+        };
+        assert_eq!(
+            argb >> 24 <= 0x0f,
+            bubbles == "0",
+            "bubbles {bubbles}: {argb:08x}"
+        );
+    }
+    Ok(())
+}
+
+/// The iPhone way (R13.3, R13.4): the solid black bar is always white on black, any other
+/// takes dark or light from what lies behind it, and its words read at every glass value.
+#[test]
+fn the_bar_wears_the_tone_of_what_lies_behind_it() -> Result<()> {
+    use glass_ui::Tone;
+    let ui = Ui::new_proof()?;
+    let d = Data::fixture(false);
+    for looks in [0, LIGHT, BARE] {
+        for tone in [None, Some(Tone::Dark), Some(Tone::Light)] {
+            let mut s = Settings {
+                looks,
+                tone,
+                ..Default::default()
+            };
+            s.options.insert("oled_protection".into(), "1".into());
+            let (_, n) = render(&ui, 1440, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
+            let ink = words(&n);
+            assert!(!ink.is_empty());
+            assert!(
+                ink.iter().all(|&c| config::luminance(c) > 0.18),
+                "dark words on the black bar: {looks} {tone:?} {ink:08x?}"
+            );
+        }
+    }
+    let mut s = Settings {
+        looks: 0,
+        ..Default::default()
+    };
+    s.options.insert("oled_protection".into(), "0".into());
+    for tone in [Tone::Dark, Tone::Light] {
+        s.tone = Some(tone);
+        let (_, ink) = auto_tone(&s).ok_or("auto")?;
+        assert_eq!(ink, tone.ink());
+        assert_eq!(bright(&s), tone == Tone::Light);
+        for g in [0, 40, 100] {
+            glass_sys::tint::force_liquid(Some(g));
+            for colour in [0xffff453a, 0xffff9f0a, 0xff929298, 0xff3b82f6] {
+                let seen = legible(false, colour, ink);
+                let fill = if ink == 0xffffffff {
+                    0x0c1016
+                } else {
+                    0xffffff
+                };
+                for window in [0, 0xffffff] {
+                    let ratio = glass_edge(seen, fill, g, false, window);
+                    assert!(ratio >= 4.5, "{colour:08x} {tone:?} {g}: {ratio:.2}");
+                }
+            }
+            glass_sys::tint::force_liquid(None);
+        }
+    }
+    Ok(())
+}
+/// The colours of every word under `n`.
+#[cfg(test)]
+fn words(n: &Node) -> Vec<u32> {
+    let mut all: Vec<u32> = match n.paint() {
+        Paint::Text { argb, .. } if argb >> 24 > 0 => vec![*argb],
+        _ => vec![],
+    };
+    all.extend(n.children().iter().flat_map(words));
+    all
+}
+#[test]
+fn the_date_highlight_is_even_on_both_sides() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut s = Settings::default();
+    s.options.insert("bar_bubbles".into(), "0".into());
+    let d = Data::fixture(false);
+    let (p, n) = render(&ui, 1440, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
+    fn at(n: &Node, key: usize, x: u32) -> Option<(u32, u32)> {
+        let x = x + n.origin().0;
+        if n.key() == Some(key) {
+            return Some((x, x + n.size().0));
+        }
+        n.children().iter().find_map(|c| at(c, key, x))
+    }
+    for route in [Route::Clock, Route::Notifications] {
+        let Some(area) = p.rect(route) else { continue };
+        let (from, to) = at(&n, route.key(), 0).ok_or("highlight")?;
+        let words = p.clock.iter().map(|c| c.2);
+        let mine: Vec<_> = words
+            .filter(|c| (area.x..area.end()).contains(&(c.x + c.w / 2)))
+            .collect();
+        let first = mine.iter().map(|c| c.x).min().ok_or("words")?;
+        let last = mine.iter().map(|c| c.end()).max().ok_or("words")?;
+        assert_eq!(first - from, to - last, "{route:?}");
+    }
     Ok(())
 }

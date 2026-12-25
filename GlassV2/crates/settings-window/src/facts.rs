@@ -13,6 +13,8 @@ use windows::{
 /// The calendar links' Credential Manager target: UTF-8, separated by spaces, https only
 /// (V1 Calendar.cs; glass-sys agenda.rs reads it).
 pub const CALENDAR: &str = "Glass/calendar_ics";
+/// The About row's text while a staged build waits.
+pub const WAITING: &str = "A new version is waiting";
 const MAX_CALENDARS: usize = 8;
 
 /// The stored links with the typed ones added (`webcal://` read as https); "" for "off" (removes
@@ -39,10 +41,7 @@ pub fn merged(old: &str, typed: &str) -> Option<String> {
 }
 /// "2 connected: calendar.google.com": the links are secret, so only their sites are shown.
 pub fn summary(links: &str) -> String {
-    let mut hosts: Vec<&str> = links
-        .split_ascii_whitespace()
-        .filter_map(|l| l.strip_prefix("https://")?.split(['/', '?', ':']).next())
-        .collect();
+    let mut hosts: Vec<&str> = links.split_ascii_whitespace().filter_map(host).collect();
     let n = links.split_ascii_whitespace().count();
     hosts.sort_unstable();
     hosts.dedup();
@@ -76,13 +75,7 @@ pub fn add_calendars(typed: &str) -> bool {
     old.into_bytes().fill(0);
     match new {
         None => false,
-        Some(v) if v.is_empty() => crate::extra::save_secret(CALENDAR, ""),
-        Some(v) => {
-            let mut b = v.into_bytes();
-            let ok = crate::extra::save_blob(CALENDAR, &mut b);
-            b.fill(0);
-            ok
-        }
+        Some(v) => save_calendars(v),
     }
 }
 
@@ -90,7 +83,7 @@ pub fn add_calendars(typed: &str) -> bool {
 fn logs() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"GlassV2\Logs"))
 }
-fn error_log() -> Option<PathBuf> {
+pub(crate) fn error_log() -> Option<PathBuf> {
     logs().map(|d| d.join("v2-errors.txt"))
 }
 /// update-v2.ps1 -StageOnly leaves the next build beside this one as GlassV2.exe.new.
@@ -117,6 +110,58 @@ pub fn day(secs: u64) -> String {
     ];
     format!("{d} {} {y}", MONTHS[(m - 1) as usize])
 }
+fn host(link: &str) -> Option<&str> {
+    link.strip_prefix("https://")?.split(['/', '?', ':']).next()
+}
+/// The links without the `i`th one.
+fn without(links: &str, i: usize) -> String {
+    links
+        .split_ascii_whitespace()
+        .enumerate()
+        .filter_map(|(n, l)| (n != i).then_some(l))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn save_calendars(links: String) -> bool {
+    if links.is_empty() {
+        return crate::extra::save_secret(CALENDAR, "");
+    }
+    let mut b = links.into_bytes();
+    let ok = crate::extra::save_blob(CALENDAR, &mut b);
+    b.fill(0);
+    ok
+}
+/// Removes the `i`th calendar link (Settings > Calendar, one row a link).
+fn remove_calendar(i: usize) {
+    let old = read_calendars();
+    save_calendars(without(&old, i));
+    old.into_bytes().fill(0);
+}
+/// Now in .NET ticks, the unit of `focus_until` (control-center/src/focus.rs).
+pub fn now_ticks() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() as i64 + 62_135_596_800) * 10_000_000)
+}
+/// "On until 14:00" while a timed Focus is on.
+pub fn focus_until(s: &Store, now: i64) -> Option<String> {
+    s.get("focus").filter(|f| !f.is_empty())?;
+    let until: i64 = s.get("focus_until")?.parse().ok()?;
+    // control_center::focus::EPOCH: .NET ticks at the start of Windows file time.
+    (until > now).then(|| {
+        format!(
+            "On until {}",
+            glass_sys::widget_data::local_time(until - 504_911_232_000_000_000)
+        )
+    })
+}
+/// Computed rows and their text.
+pub type Facts = Vec<(String, String)>;
+pub fn put(s: &mut Store, facts: Facts) {
+    for (key, value) in facts {
+        s.show(&key, value);
+    }
+}
 /// Fills the computed rows. Fixtures (`live` false) get fixed samples: nothing from this PC.
 pub fn fill(s: &mut Store, live: bool) {
     if !live {
@@ -130,11 +175,17 @@ pub fn fill(s: &mut Store, live: bool) {
         }
         return;
     }
+    put(s, read());
+}
+/// The computed rows of this PC.
+pub fn read() -> Facts {
+    let mut facts = Facts::new();
+    let mut show = |key: &str, value: String| facts.push((key.into(), value));
     let built = std::env::current_exe()
         .and_then(|e| e.metadata()?.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    s.show(
+    show(
         "about_build",
         built.map_or("V2".into(), |t| {
             format!("V2 \u{b7} built {}", day(t.as_secs()))
@@ -156,14 +207,14 @@ pub fn fill(s: &mut Store, live: bool) {
                 (false, true) => "ModePicker only",
                 _ => "Unavailable",
             };
-            s.show(key, label.into());
+            show(key, label.into());
         }
     }
     let resident = glass_sys::sample()
         .ok()
         .map(|sample| glass_sys::memory::combined_resident(sample.resident));
     let hud = glass_sys::memory::HUD_WS.load(std::sync::atomic::Ordering::Relaxed);
-    s.show(
+    show(
         "about_memory",
         match resident {
             Some(bytes) if hud > 0 => format!("{:.1} MB", bytes as f64 / 1e6),
@@ -171,24 +222,34 @@ pub fn fill(s: &mut Store, live: bool) {
         },
     );
     let size = error_log().and_then(|p| p.metadata().ok()).map(|m| m.len());
-    s.show(
+    show(
         "about_log",
         match size {
             Some(n) if n > 0 => format!("{} KB", n / 1024 + 1),
             _ => "Nothing logged".into(),
         },
     );
-    s.show(
+    show(
         "about_update",
         if staged().is_some() {
-            "A new version is waiting".into()
+            WAITING.into()
         } else {
             "No update waiting".into()
         },
     );
     let links = read_calendars();
-    s.show("calendar_links", summary(&links));
+    show("calendar_links", summary(&links));
+    let mut each = links.split_ascii_whitespace();
+    for n in 1..=MAX_CALENDARS {
+        let site = each.next().and_then(host).unwrap_or_default();
+        show(&format!("calendar_{n}"), site.into());
+    }
     links.into_bytes().fill(0);
+    let ac = glass_sys::status::power().is_ok_and(|p| p.ac == Some(true));
+    if let Some(level) = glass_sys::quick::keyboard_light(ac) {
+        show("keyboard_light", level.to_string());
+    }
+    facts
 }
 
 /// A V2 shell (`GlassV2.exe --shell`) runs in this session: its claim marker exists.
@@ -366,6 +427,12 @@ pub fn act(key: &str) {
                 let _ = std::fs::write(f, "");
             }
         }
+        "calendar_1" | "calendar_2" | "calendar_3" | "calendar_4" | "calendar_5" | "calendar_6"
+        | "calendar_7" | "calendar_8" => {
+            if let Ok(n) = key["calendar_".len()..].parse::<usize>() {
+                remove_calendar(n - 1);
+            }
+        }
         "calendar_clear" => {
             crate::extra::save_secret(CALENDAR, "");
         }
@@ -424,4 +491,33 @@ fn calendar_links_merge_and_show_only_sites() {
     assert_eq!(day(0), "1 Jan 1970");
     assert_eq!(day(1_797_638_400), "19 Dec 2026");
     assert_eq!(day(951_782_400), "29 Feb 2000");
+}
+#[test]
+fn removing_one_calendar_keeps_the_rest() {
+    let l = "https://a.test/1 https://b.test/2 https://c.test/3";
+    assert_eq!(without(l, 0), "https://b.test/2 https://c.test/3");
+    assert_eq!(without(l, 1), "https://a.test/1 https://c.test/3");
+    assert_eq!(without(l, 2), "https://a.test/1 https://b.test/2");
+    assert_eq!(without(l, 3), l);
+    assert_eq!(without("https://a.test/1", 0), "");
+    assert_eq!(host("https://a.test:8/x?k=1"), Some("a.test"));
+}
+#[test]
+fn focus_says_until_when() -> Result<(), Box<dyn std::error::Error>> {
+    let root = crate::fixture_root("focus-until")?;
+    let mut s = Store::open(&root, None)?;
+    // 1 Jan 2030 in .NET ticks, and a moment before it.
+    let until = 640_292_256_000_000_000_i64;
+    s.show("focus_until", until.to_string());
+    assert!(focus_until(&s, until - 1).is_none(), "no Focus on");
+    s.show("focus", "work".into());
+    let text = focus_until(&s, until - 1).ok_or("caption")?;
+    assert!(
+        text.starts_with("On until ") && text.contains(':'),
+        "{text}"
+    );
+    assert!(focus_until(&s, until).is_none());
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
 }

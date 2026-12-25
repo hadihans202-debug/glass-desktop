@@ -2,6 +2,8 @@
 //! Pure menu bar layout. Units are logical pixels. Actual text widths come from the renderer.
 pub mod activities;
 pub mod animations;
+#[cfg(test)]
+mod assistant_tour;
 pub mod center;
 pub mod config;
 pub mod draw;
@@ -10,6 +12,8 @@ pub mod friday;
 mod listening;
 pub mod live;
 pub mod lyrics;
+mod moments;
+mod port_feed;
 pub mod preview;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub const LIGHT: u8 = 1;
@@ -59,6 +63,7 @@ pub enum Route {
     Focus,
     Privacy,
     Notifications,
+    Grab,
     Bubble = 30,
     Bubble2,
     Bubble3,
@@ -96,6 +101,7 @@ impl Route {
             Self::Focus => "Focus",
             Self::Privacy => "Privacy",
             Self::Notifications => "Notifications",
+            Self::Grab => "Grab",
             _ => "Live activity",
         }
     }
@@ -243,6 +249,8 @@ pub struct Settings {
     pub sound_bars: bool,
     pub wash: u32,
     pub wallpaper: u32,
+    /// What lies behind the surface being drawn makes it dark or light ([`glass_ui::tone`]).
+    pub tone: Option<glass_ui::Tone>,
     pub frosted: bool,
     pub squircle: bool,
     pub looks: u8,
@@ -283,6 +291,7 @@ impl Default for Settings {
             sound_bars: false,
             wash: 0,
             wallpaper: 0,
+            tone: None,
             frosted: false,
             squircle: false,
             looks: 0,
@@ -412,7 +421,10 @@ pub struct Data {
     pub wifi_enabled: Option<bool>,
     pub wifi_local_only: bool,
     pub bluetooth_connected: bool,
+    pub bluetooth_clients: u32,
     pub bluetooth: Option<bool>,
+    /// Control Center connects a network, a device right now.
+    pub linking: [bool; 2],
     pub mic: bool,
     pub mic_apps: String,
     pub camera: bool,
@@ -427,9 +439,27 @@ pub struct Data {
     pub position_ms: u64,
     pub age_ms: u64,
     pub duration: u64,
+    /// The player's stamp for `position_ms`: the same stamp is the same report.
+    pub stamp: i64,
+    /// The player says it offers no shuffle / repeat (negated so the default keeps them).
+    pub no_shuffle: bool,
+    pub no_repeat: bool,
     /// Other apps' tray icons (glass_sys::controls::tray) and the revision they came from.
     pub tray: Vec<glass_sys::controls::tray::Icon>,
     pub tray_rev: u64,
+    /// The names behind the tooltip on show (network, output, devices or tray icon).
+    pub detail: String,
+    /// The default output is headphones (alive 18).
+    pub headphones: bool,
+    /// Alive 16, both only for a moment: the Wi-Fi arcs lit so far (0: all), the mute stroke.
+    pub wifi_step: u8,
+    pub mute_line: bool,
+    /// The Focus mode in force, schedules too: its index in the Control Center's `FOCUS_MODES`.
+    pub focus: Option<usize>,
+    /// Grab is installed: its button shows.
+    pub grab: bool,
+    /// Presenter mode: the island shows no song, file or meeting name.
+    pub presenting: bool,
 }
 #[derive(Clone)]
 pub struct Image {
@@ -506,12 +536,40 @@ impl Data {
                 }
             }
             Route::Sound => {
-                if self.muted {
+                let level = if self.muted {
                     "Muted".into()
                 } else {
                     self.volume
                         .map_or_else(|| "Volume unavailable".into(), |n| format!("Volume {n}%"))
+                };
+                if self.detail.is_empty() {
+                    level
+                } else {
+                    format!("{} · {level}", self.detail)
                 }
+            }
+            Route::Tray if !self.detail.is_empty() => self.detail.clone(),
+            Route::Tray => "Tray icon".into(),
+            Route::Wifi if self.linking[0] && self.wifi_enabled != Some(false) => {
+                "Wi-Fi connecting…".into()
+            }
+            Route::Bluetooth if self.linking[1] && self.bluetooth == Some(true) => {
+                "Bluetooth connecting…".into()
+            }
+            Route::Wifi
+                if self.wifi == Some(true)
+                    && self.wifi_enabled != Some(false)
+                    && !self.detail.is_empty() =>
+            {
+                let local = if self.wifi_local_only {
+                    ", no internet"
+                } else {
+                    ""
+                };
+                format!("{}{local}", self.detail)
+            }
+            Route::Bluetooth if self.bluetooth == Some(true) && !self.detail.is_empty() => {
+                self.detail.clone()
             }
             Route::Wifi => match self.wifi {
                 _ if self.wifi_enabled == Some(false) => "Wi-Fi off",
@@ -528,6 +586,11 @@ impl Data {
                 None => "Bluetooth unavailable",
             }
             .into(),
+            Route::Focus => self
+                .focus
+                .and_then(|i| control_center::ui::FOCUS_MODES.get(i))
+                .map_or(r.title(), |m| m.1)
+                .into(),
             _ => r.title().into(),
         }
     }
@@ -594,16 +657,34 @@ pub struct Interaction {
     pub over_card: bool,
     pub entered: u64,
     pub returning: bool,
+    /// Another activity or its card is or was in front: the pointer that rested on that one
+    /// opens no song card until it comes to the island again ([`Self::song_behind`]).
+    pub behind: bool,
     pub leave_until: u64,
     pub peek_until: u64,
+    /// Presenter mode: no song card, however it is asked for ([`Self::present`]).
+    pub presenting: bool,
     /// A press on FRIDAY's island, for the loop to send to her process.
     pub friday_out: Option<friday::Command>,
     /// "Tray icons: On hover" (V1 TrayPill): shown until then (the right pill hovered + 600 ms).
     pub tray_until: u64,
     /// A tray icon just clicked (its key, when): its menu or flyout may be coming up.
     pub tray_menu: Option<(String, u64)>,
+    /// The window that had the front at that click (item 120).
+    pub tray_before: isize,
     /// The inline tray icon under the pointer.
     pub tray_hover: Option<usize>,
+    /// When the pointer reached that tray icon (its name shows after the tip delay).
+    pub tray_since: u64,
+    /// The app under the pointer draws its own tip (item 50): the bar shows none.
+    pub tray_own: bool,
+    /// Shown over a game for the Windows key: only the menus work.
+    pub peek: bool,
+    /// Grab was asked for: it opens once the bar's tip and hover are off the screen, or they
+    /// would be in its picture.
+    grab: bool,
+    /// A click used the icon under the pointer: no tooltip until it leaves.
+    pub no_tip: bool,
     /// A click on an inline tray icon (its index in `Data::tray`, right button) for the loop.
     pub tray_out: Option<(usize, bool)>,
     /// A tray icon being dragged (its region id, how far in pixels): dropped far enough, it
@@ -617,12 +698,71 @@ pub struct Interaction {
     pub shelf: bool,
     pub shelf_press: bool,
     pub shelf_drag: Option<usize>,
+    pub tools: draw::ShelfTools,
+    /// The timer's or stopwatch's card, open under the island.
+    pub clock_card: Option<activities::Kind>,
+    /// A finished download pulled off the island, for the loop to drag out.
+    pub pill_drag: Option<std::path::PathBuf>,
+    /// The microphone card's button: the mute it offered.
+    pub mic_set: Option<bool>,
+    /// Something outside the bar a click asked for; the shell does it (never in a game).
+    pub open_out: Option<Outside>,
+    pub swipe: Swipe,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outside {
+    /// The meeting's call link (checked again before it opens).
+    Join(String),
+    Clock,
+    Weather,
+    Downloads,
+    Reveal(std::path::PathBuf),
+    /// Windows' clipboard history, after a "Copied" pill.
+    Clipboard,
+    /// Explorer's copy progress window.
+    CopyWindow,
+    /// Steam's own downloads page.
+    Steam,
+    /// The Epic launcher's own window.
+    Epic,
+    /// ShareX, from the recording card.
+    StopRecording,
+    RecordingFolder,
+}
+/// V1 NowBar.Wheel: one touchpad swipe flips one activity (40 of small steps, locked until
+/// 260 ms pass without one); a mouse notch is a gesture of its own.
+#[derive(Default, Clone)]
+pub struct Swipe {
+    sum: i32,
+    used: bool,
+    last: u64,
+}
+impl Swipe {
+    /// The turn to act on, if this step completes one.
+    pub fn step(&mut self, delta: i16, now: u64) -> Option<i16> {
+        if now >= self.last + 260 {
+            (self.sum, self.used) = (0, false);
+        }
+        self.last = now;
+        if delta.unsigned_abs() >= 120 {
+            (self.sum, self.used) = (0, true);
+            return Some(delta);
+        }
+        if self.used {
+            return None;
+        }
+        self.sum += i32::from(delta);
+        self.used = self.sum.abs() >= 40;
+        self.used.then_some(delta)
+    }
 }
 impl Interaction {
     pub fn playback(&mut self, previous: &Data, current: &Data, now: u64) {
         if current.title != previous.title || current.artist != previous.artist {
             let listening = std::mem::take(&mut self.player.listening);
+            let hovered = self.player.hovered;
             self.player = Default::default();
+            self.player.hovered = hovered;
             if listening::spotify(&current.media_id) && previous.media_id == current.media_id {
                 self.player.listening = listening
             }
@@ -659,31 +799,55 @@ impl Interaction {
         }
         self.returning = r == Some(Route::Song) && self.song_card(now);
         self.hover = r;
+        self.behind = false;
+        self.no_tip = false;
         self.entered = if self.returning {
             now.saturating_sub(420)
         } else {
             now
         };
     }
+    /// Presenter mode each pass: the song card and FRIDAY's answer go, and none asked for meanwhile waits to
+    /// open once the mode ends.
+    pub fn present(&mut self, on: bool) {
+        self.presenting = on;
+        if on {
+            (self.pinned, self.over_card, self.returning) = (false, false, false);
+            (self.leave_until, self.peek_until) = (0, 0);
+            // (Its menu names the file.)
+            self.tools = Default::default();
+            self.activities.collapse_answer();
+        }
+    }
+    /// Another activity, or its card, is in front of the song: a hover belongs to it. Without
+    /// this the song card flashed up when that activity ended under the pointer.
+    pub fn song_behind(&mut self) {
+        self.behind = true;
+        (self.over_card, self.returning) = (false, false);
+        self.leave_until = 0;
+    }
     pub fn song_card(&self, now: u64) -> bool {
-        self.pinned
-            || self.over_card
-            || now < self.leave_until
-            || (self.hover == Some(Route::Song)
-                && (self.returning || now.saturating_sub(self.entered) >= 420))
+        !self.presenting
+            && (self.pinned
+                || self.over_card
+                || now < self.leave_until
+                || (self.hover == Some(Route::Song)
+                    && !self.behind
+                    && (self.returning || now.saturating_sub(self.entered) >= 420)))
     }
     pub fn expanded(&self, now: u64) -> bool {
         self.hover == Some(Route::Song) || now < self.peek_until || self.song_card(now)
     }
-    pub fn toggle_hint(&mut self, now: u64) {
-        self.pinned = !self.pinned;
-        if !self.pinned {
-            self.over_card = false;
-            self.leave_until = now.saturating_add(360)
-        }
+    /// Settings > Focus "Open Focus": shows the card, never closes it.
+    pub fn open_focus(&mut self) {
+        self.pinned = false;
+        self.leave_until = 0;
+        self.card = Some(Route::Focus);
     }
     pub fn click(&mut self, s: &Settings, r: Route) {
         let r = s.route(r);
+        // Using another menu puts the island's own cards away.
+        (self.shelf, self.clock_card) = (false, None);
         // "Name only" (bar_left=name) still opens the app's menus under its name, as V1's name
         // click did; only App menus switched off keeps the name a label.
         if r == Route::App
@@ -697,11 +861,15 @@ impl Interaction {
         }
         if r == Route::Song {
             self.pinned = !self.pinned;
-            self.card = None
+            self.card = None;
+            if !self.pinned {
+                // Closed at once: neither the pointer still on the pill nor the leave delay
+                // may bring the hover card back.
+                (self.over_card, self.returning) = (false, false);
+                (self.leave_until, self.hover) = (0, None);
+            }
         } else {
-            self.pinned = false;
-            self.leave_until = 0;
-            self.card = if self.card == Some(r) { None } else { Some(r) }
+            self.own_menu(r)
         }
     }
     /// An icon's own menu or flyout is up (or still coming, 1.5 s): the tray page and the inline
@@ -717,6 +885,36 @@ impl Interaction {
         }
         held
     }
+    /// Item 120: the app's own window came forward, so the panel need not wait for it.
+    pub fn tray_opened(&mut self, other_front: impl FnOnce() -> bool) {
+        if self.tray_menu.is_some() && other_front() {
+            self.tray_menu = None;
+        }
+    }
+    /// A click on an inline tray icon.
+    pub fn tray_clicked(&mut self, key: String, right: bool, now: u64) {
+        // Refused over a game: no tray menu to wait for.
+        if self.peek {
+            return;
+        }
+        self.tray_before = glass_sys::desktop::front_window();
+        self.tray_menu = Some((key, now));
+        // The icon's own menu takes over from the bar's (V1). The More icons page stays
+        // under it: closing it on a right-click read as the click being lost.
+        if !(right && self.card == Some(Route::Tray)) {
+            self.card = None;
+        }
+        self.pinned = false;
+        self.no_tip = true;
+    }
+    /// Opens (or closes) the menu under an icon, whatever the icons are grouped into.
+    pub fn own_menu(&mut self, r: Route) {
+        (self.shelf, self.clock_card) = (false, None);
+        self.pinned = false;
+        self.leave_until = 0;
+        self.no_tip = true;
+        self.card = (self.card != Some(r)).then_some(r);
+    }
     /// The pointer is on the right pill (status icons, chevron, clock) or a tray icon.
     pub fn over_right(&self) -> bool {
         self.tray_hover.is_some()
@@ -724,7 +922,11 @@ impl Interaction {
                 r.status()
                     || matches!(
                         r,
-                        Route::Tray | Route::Clock | Route::Notifications | Route::Privacy
+                        Route::Tray
+                            | Route::Focus
+                            | Route::Clock
+                            | Route::Notifications
+                            | Route::Privacy
                     )
             })
     }
@@ -736,6 +938,11 @@ impl Interaction {
             self.tray_until,
             if self.hover.is_some() {
                 self.entered + 420
+            } else {
+                0
+            },
+            if self.tray_hover.is_some() {
+                self.tray_since + 420
             } else {
                 0
             },
@@ -821,7 +1028,10 @@ impl Placement {
                 b.x = self.right.x;
             }
             if route == Route::App {
-                let x = if self.rect(Route::Logo).is_none() && self.rect(Route::Search).is_none() {
+                let x = if [Route::Logo, Route::Search, Route::Grab]
+                    .iter()
+                    .all(|r| self.rect(*r).is_none())
+                {
                     self.left.x
                 } else {
                     b.x
@@ -848,6 +1058,9 @@ pub const TRAY_MAX: usize = 6;
 const TRAY_CELL: u32 = 24;
 /// Set on the narrowed settings when status icons had no room (they need the chevron's page).
 const SQUEEZED: &str = "_tray_squeezed";
+/// The bar is too narrow for the Focus icon beside the others.
+const NO_FOCUS: &str = "_focus_squeezed";
+/// Too narrow for the Grab button: it goes before Focus.
 /// How many tray icons show inline: "Tray icons: Always", or "On hover" while the right
 /// pill is hovered (V1 TrayPill); "Off": none (the chevron's page still has them).
 pub fn tray_inline(s: &Settings, d: &Data, ui: &Interaction, now: u64) -> usize {
@@ -888,12 +1101,16 @@ fn tray_file(exe: &str) -> String {
 pub fn tray_tucked(s: &Settings, exe: &str) -> bool {
     tray_names(s, "tray_hidden").contains(&tray_file(exe).to_lowercase())
 }
-/// The bar's icons first, the unpinned ones after, each in their own order.
+/// Pinned apps first, then the rest, the unpinned ones last; each in their own order.
 pub fn tray_sorted(
     s: &Settings,
     mut icons: Vec<glass_sys::controls::tray::Icon>,
 ) -> Vec<glass_sys::controls::tray::Icon> {
-    icons.sort_by_key(|i| tray_tucked(s, &i.exe));
+    let pins = tray_names(s, "tray_pins");
+    icons.sort_by_key(|i| {
+        let pinned = pins.contains(&tray_file(&i.exe).to_lowercase());
+        (tray_tucked(s, &i.exe), !pinned)
+    });
     icons
 }
 /// How many of [`tray_sorted`]'s icons may show in the bar.
@@ -918,10 +1135,6 @@ pub fn tray_pin(s: &Settings, exe: &str, on: bool) -> (String, String) {
     };
     (list("tray_pins", on), list("tray_hidden", !on))
 }
-/// A drag of this many pixels (from the press) moves a tray icon; a shaky click does not.
-pub fn tray_dropped(dx: i32, dy: i32) -> bool {
-    dx * dx + dy * dy >= 24 * 24
-}
 // A six-DIP slim bar cannot contain a legible eight-DIP text line.
 fn inside_percent(s: &Settings) -> bool {
     s.inside && s.battery_style != BatteryStyle::Slim
@@ -940,6 +1153,24 @@ pub(crate) const BUBBLE_PAD: u32 = 8;
 const ART: u32 = 11;
 const GLYPH: u32 = 10;
 const END: u32 = 11;
+/// Where a card hangs.
+/// The Focus card hangs under its own icon while a mode is on; without one it hangs under the
+/// status icons, else the clock.
+/// A status menu opened from the island hangs under it when its icon has no room.
+pub(crate) fn anchor(layout: &Placement, route: Route) -> Option<Rect> {
+    layout
+        .rect(route)
+        .or_else(|| {
+            (route == Route::Focus).then_some(())?;
+            [Route::Center, Route::Clock, Route::Notifications]
+                .into_iter()
+                .find_map(|r| layout.rect(r))
+        })
+        .or_else(|| {
+            let page = route.status() || route == Route::Clock;
+            (page && layout.music.w > 0).then_some(layout.music)
+        })
+}
 pub fn arrange(
     width: u32,
     s: &Settings,
@@ -1009,13 +1240,17 @@ fn arrange_measured(
     // (V1 TrayPill) it comes out with the icons, in their bubble, only while revealed.
     let squeezed = s.options.contains_key(SQUEEZED);
     let chevron = (s.tray || d.overflow)
-        && (squeezed || inline < d.tray.len() || d.tray.is_empty())
+        && (squeezed || inline < d.tray.len())
         && (!hover_mode || squeezed || tray_revealed(ui, now));
     if chevron {
         icons.push(Route::Tray)
     }
     // The tray's bubble: its icons and the chevron, apart from the status icons.
     let tray_bubble = inline > 0 || chevron;
+    let focus = d.focus.is_some() && !s.options.contains_key(NO_FOCUS);
+    if focus {
+        icons.push(Route::Focus)
+    }
     icons.extend(s.indicators.iter().copied());
     if s.separate || s.indicators.is_empty() {
         icons.push(Route::Center)
@@ -1089,12 +1324,16 @@ fn arrange_measured(
     let right_width = inset + sensor + icon_width + clock_gap + clock_width + END;
     if right_width + 2 * EDGE > width {
         let mut fewer = s.clone();
-        fewer.options.insert(SQUEEZED.into(), "1".into());
+        if inline > 0 || !focus {
+            fewer.options.insert(SQUEEZED.into(), "1".into());
+        }
         if inline > 0 {
             // Collapse inline apps first. Hover is not a smaller layout while
             // the pointer is still on the right or the tray page is open.
             fewer.options.insert("bar_tray".into(), "off".into());
             fewer.tray = true;
+        } else if focus {
+            fewer.options.insert(NO_FOCUS.into(), "1".into());
         } else if let Some(i) = fewer.indicators.iter().position(|r| *r != Route::Battery) {
             fewer.indicators.remove(i);
             fewer.tray = true;
@@ -1134,7 +1373,11 @@ fn arrange_measured(
     let grouped = cells.iter().filter(|c| !alone(c.0)).map(|c| c.1);
     let status = match (bubbles, grouped.clone().next(), grouped.clone().next_back()) {
         (true, Some(a), Some(b)) => dims(a.x - BUBBLE_PAD, b.end() + 2 * BUBBLE_PAD - a.x),
-        _ => dims(start + tray_width, icon_width - tray_width),
+        _ => {
+            // (Focus comes before the shared icons, outside their wash.)
+            let own = tray_width + 24 * u32::from(focus);
+            dims(start + own, icon_width - own)
+        }
     };
     if !s.separate && !s.indicators.is_empty() {
         hit.push((Route::Center, hit_box(status.x, status.w)))
@@ -1167,7 +1410,7 @@ fn arrange_measured(
     }
     let a = if s.compact { 16 } else { 18 };
     let min_music =
-        ART + if s.options.get("island_song_icon").is_some_and(|v| v == "eq") {
+        ART + if d.presenting || s.options.get("island_song_icon").is_some_and(|v| v == "eq") {
             0
         } else {
             a + 6
@@ -1204,13 +1447,19 @@ fn arrange_measured(
             let text = if large {
                 measured.saturating_add(48).clamp(168, 300)
             } else {
-                measured.min(220)
+                // Alive 12's line is long and short-lived; `available` still bounds it.
+                measured.min(if matches!(item.kind, Notice | Job) {
+                    420
+                } else {
+                    220
+                })
             };
             text + draw::dots_room(item.dots)
         } + match item.kind {
             Timer if matches!(item.countdown, Some(1..=10)) => 58,
             Charging => 64,
             Battery => 53,
+            Port => 45 + glass_ui::LAPTOP_SIDE.0 - 18,
             Friday => {
                 45 + item
                     .friday
@@ -1218,7 +1467,7 @@ fn arrange_measured(
             }
             _ => 45,
         };
-    } else if ui.expanded(now) || s.detail {
+    } else if !d.presenting && (ui.expanded(now) || s.detail) {
         desired += 8 + measure(&d.title, true).min(200);
         if !d.artist.is_empty() {
             desired += 14 + measure(&d.artist, false).min(100)
@@ -1311,6 +1560,11 @@ fn arrange_measured(
         hit.push((Route::Search, hit_box(x, 24)));
         x += 28
     }
+    // Beside Search, and only where the companion is installed.
+    if d.grab && room >= 142 {
+        hit.push((Route::Grab, hit_box(x, 24)));
+        x += 28
+    }
     let app_start = x;
     let app_icon = if s.app_icon { 20 } else { 0 };
     // Room inside the app's hover/press bubble at both ends (the icon never at its edge).
@@ -1366,6 +1620,36 @@ fn arrange_measured(
     })
 }
 
+#[test]
+fn the_greeting_is_not_cut_on_the_island() -> Result<()> {
+    let mut h = Interaction::default();
+    let d = Data {
+        battery: Some(82),
+        ..Data::fixture(false)
+    };
+    h.activities.greet(&d, 8 * 60, 0);
+    let line = "Good morning · no meetings · 82%";
+    let measure = |t: &str, _: bool| t.chars().count() as u32 * 9;
+    let s = Settings::default();
+    let p = arrange(1440, &s, &d, Time::SAMPLE, &h, 0, measure)?;
+    assert!(
+        p.music.w >= measure(line, true) + 45,
+        "{} holds {line}",
+        p.music.w
+    );
+    Ok(())
+}
+#[test]
+fn a_song_change_keeps_the_hovered_button() {
+    let mut h = Interaction::default();
+    h.player.hovered = Some(862);
+    let song = Data {
+        title: "Next".into(),
+        ..Default::default()
+    };
+    h.playback(&Data::default(), &song, 0);
+    assert_eq!(h.player.hovered, Some(862));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1551,7 +1835,9 @@ mod tests {
             0,
             text,
         )?;
-        assert!(p.rect(Route::Center).is_some() && p.rect(Route::Tray).is_some());
+        assert!(p.rect(Route::Center).is_some());
+        // No app icons here: the chevron shows only for status icons without room.
+        assert_eq!(p.rect(Route::Tray).is_some(), !p.hidden(&s).is_empty());
         assert!(p.right.end() <= 320);
         Ok(())
     }
@@ -1663,10 +1949,6 @@ mod tests {
         h.enter(Some(Route::Song), 100);
         assert!(h.song_card(400));
         h.enter(None, 500);
-        h.pinned = true;
-        h.over_card = true;
-        h.toggle_hint(600);
-        assert!(!h.song_card(961));
         let mut d = Data::fixture(false);
         let s = config::settings([("bar_battery_text".into(), "low".into())].into());
         for (p, charging, expected) in [
@@ -1910,5 +2192,243 @@ fn island_large_reserves_neighbors_at_two_hundred_percent() -> Result<()> {
             assert!(p.music.end() + GAP <= p.right.x);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn focus_card_has_somewhere_to_hang() {
+    for separate in ["one", "separate"] {
+        let s = config::settings([("bar_status".to_owned(), separate.to_owned())].into());
+        let h0 = Interaction::default();
+        let p = arrange(1440, &s, &Data::default(), Time::SAMPLE, &h0, 0, |t, _| {
+            t.len() as u32 * 7
+        })
+        .expect("bar");
+        let mut h = Interaction::default();
+        h.open_focus();
+        h.open_focus();
+        assert_eq!(h.card, Some(Route::Focus), "asking twice never closes it");
+        assert!(anchor(&p, Route::Focus).is_some(), "{separate}");
+    }
+}
+
+#[test]
+fn a_second_click_on_the_song_pill_closes_the_card() {
+    let mut h = Interaction::default();
+    let s = Settings::default();
+    h.enter(Some(Route::Song), 0);
+    h.click(&s, Route::Song);
+    assert!(h.song_card(1000));
+    h.click(&s, Route::Song);
+    assert!(!h.song_card(1001));
+}
+#[test]
+fn pinned_apps_come_first_and_an_empty_tray_has_no_chevron() -> Result<()> {
+    let icon = |exe: &str| glass_sys::controls::tray::Icon {
+        key: exe.into(),
+        tip: String::new(),
+        exe: exe.into(),
+        image: None,
+        inverted: None,
+    };
+    let mut s = Settings::default();
+    s.options.insert("tray_pins".into(), "two.exe".into());
+    let icons = tray_sorted(&s, vec![icon("one.exe"), icon("Two.exe")]);
+    assert_eq!(icons[0].exe, "Two.exe");
+    assert_eq!(tray_kept(&s, &icons), 2);
+    s.tray = true;
+    let p = arrange(
+        1440,
+        &s,
+        &Data::fixture(false),
+        Time::SAMPLE,
+        &Interaction::default(),
+        0,
+        |t, _| t.len() as u32 * 8,
+    )?;
+    assert!(p.rect(Route::Tray).is_none());
+    Ok(())
+}
+#[test]
+fn a_tray_apps_own_window_ends_the_hold_at_once() {
+    let mut h = Interaction {
+        tray_menu: Some(("app".into(), 0)),
+        ..Default::default()
+    };
+    h.tray_opened(|| false);
+    assert!(h.tray_menu.is_some());
+    h.tray_opened(|| true);
+    assert!(h.tray_menu.is_none());
+    h.tray_opened(|| panic!("nothing held, nothing asked"));
+}
+
+#[test]
+fn an_icons_own_menu_leaves_the_tray_page_open() {
+    let mut h = Interaction {
+        card: Some(Route::Tray),
+        ..Default::default()
+    };
+    h.tray_clicked("app".into(), true, 0);
+    assert_eq!(h.card, Some(Route::Tray));
+    h.tray_clicked("app".into(), false, 0);
+    assert_eq!(h.card, None, "a left click closes More icons as before");
+    h.card = Some(Route::Wifi);
+    h.tray_clicked("app".into(), true, 1);
+    assert_eq!(h.card, None);
+}
+
+/// Passed before and after: the capsule was lost to the panel's focus loss on the press
+/// (fixed in glass-ui), not to the toggle.
+#[test]
+fn closing_the_tray_page_by_its_chevron_keeps_the_bubble_under_the_pointer() {
+    let s = Settings::default();
+    let mut h = Interaction {
+        card: Some(Route::Tray),
+        hover: Some(Route::Tray),
+        ..Default::default()
+    };
+    h.click(&s, Route::Tray);
+    assert_eq!(h.card, None);
+    assert!(tray_revealed(&h, 1_000_000));
+}
+#[test]
+fn a_focus_mode_has_its_icon_before_the_status_icons() -> Result<()> {
+    let measure = |t: &str, _: bool| t.chars().count() as u32 * 7;
+    let h = Interaction::default();
+    let at = |width: u32, s: &Settings, focus| {
+        let d = Data {
+            focus,
+            ..Data::fixture(true)
+        };
+        arrange(width, s, &d, Time::SAMPLE, &h, 0, measure)
+    };
+    let mut dropped = 0;
+    for bubbles in ["0", "1"] {
+        for compact in ["", "compact"] {
+            for status in ["one", "separate"] {
+                let s = config::settings(
+                    [
+                        ("bar_bubbles".to_owned(), bubbles.to_owned()),
+                        ("bar_size".to_owned(), compact.to_owned()),
+                        ("bar_status".to_owned(), status.to_owned()),
+                    ]
+                    .into(),
+                );
+                let off = at(1440, &s, None)?;
+                assert!(off.rect(Route::Focus).is_none());
+                for mode in 0..4 {
+                    let on = at(1440, &s, Some(mode))?;
+                    let cell = on.rect(Route::Focus).ok_or("no icon")?;
+                    assert_eq!(
+                        anchor(&on, Route::Focus),
+                        Some(cell),
+                        "the card hangs there"
+                    );
+                    assert_eq!(on.at(cell.x + cell.w / 2, cell.y + 5), Some(Route::Focus));
+                    // It grows to the left: the other icons, their pill and the clock stay.
+                    for route in s.indicators.iter().chain([&Route::Center, &Route::Clock]) {
+                        assert_eq!(on.rect(*route), off.rect(*route), "{route:?}");
+                    }
+                    assert!(
+                        cell.end()
+                            <= on
+                                .icons
+                                .iter()
+                                .find(|i| s.indicators.contains(&i.0))
+                                .ok_or("icons")?
+                                .1
+                                .x
+                    );
+                    assert!(on.right.x < off.right.x && on.music.end() + GAP <= on.right.x);
+                }
+                // No room: Focus goes before a status icon does.
+                for width in 320..700 {
+                    let (Ok(on), Ok(off)) = (at(width, &s, Some(1)), at(width, &s, None)) else {
+                        continue;
+                    };
+                    let count = |p: &Placement| p.icons.iter().filter(|i| i.0.status()).count();
+                    assert_eq!(count(&on), count(&off), "{width}");
+                }
+                // Nor does it bring out the chevron of a tray that comes out on hover
+                // (wide text: a bar this narrow has no room for it).
+                let wide = |t: &str, _: bool| t.chars().count() as u32 * 34;
+                let mut s = s.clone();
+                s.options.insert("bar_tray".into(), "hover".into());
+                for width in 320..700 {
+                    let at = |focus| {
+                        let d = Data {
+                            focus,
+                            overflow: true,
+                            ..Data::fixture(true)
+                        };
+                        arrange(width, &s, &d, Time::SAMPLE, &h, 0, wide)
+                    };
+                    let (Ok(on), Ok(off)) = (at(Some(1)), at(None)) else {
+                        continue;
+                    };
+                    if on.rect(Route::Focus).is_none() {
+                        assert!(on.icons == off.icons, "{width}");
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(dropped > 0);
+    Ok(())
+}
+#[test]
+fn grab_has_its_button_only_when_installed_and_is_the_first_to_go() -> Result<()> {
+    let measure = |t: &str, _: bool| t.chars().count() as u32 * 7;
+    let h = Interaction::default();
+    let mut dropped = 0;
+    for bubbles in ["0", "1"] {
+        for status in ["one", "separate"] {
+            let s = config::settings(
+                [
+                    ("bar_bubbles".to_owned(), bubbles.to_owned()),
+                    ("bar_status".to_owned(), status.to_owned()),
+                ]
+                .into(),
+            );
+            let at = |width, focus, grab| {
+                let d = Data {
+                    focus,
+                    grab,
+                    ..Data::fixture(true)
+                };
+                arrange(width, &s, &d, Time::SAMPLE, &h, 0, measure)
+            };
+            for focus in [None, Some(1)] {
+                let (off, on) = (at(1440, focus, false)?, at(1440, focus, true)?);
+                assert!(off.rect(Route::Grab).is_none());
+                let cell = on.rect(Route::Grab).ok_or("no button")?;
+                assert_eq!(on.at(cell.x + cell.w / 2, cell.y + 5), Some(Route::Grab));
+                // It sits on the left after the logo and Search, before the app's name.
+                let app = on.rect(Route::App).ok_or("no app")?;
+                for before in [Route::Logo, Route::Search] {
+                    assert!(on.rect(before).is_none_or(|b| b.end() <= cell.x));
+                }
+                assert!(cell.end() <= app.x);
+                assert_eq!(off.rect(Route::App).map(|a| a.x), Some(cell.x));
+                // The right side never knows about it.
+                assert!(on.icons == off.icons && on.right == off.right);
+                assert_eq!(on.status, off.status);
+                // No room: Grab goes, and then the bar is the one without it.
+                for width in 320..700 {
+                    let (Ok(on), Ok(off)) = (at(width, focus, true), at(width, focus, false))
+                    else {
+                        continue;
+                    };
+                    assert!(on.icons == off.icons && on.right == off.right, "{width}");
+                    if on.rect(Route::Grab).is_none() {
+                        assert!(on.hit == off.hit && on.left == off.left, "{width}");
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(dropped > 0);
     Ok(())
 }

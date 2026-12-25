@@ -140,10 +140,12 @@ fn month_edges() {
     }
 }
 
-/// Keep the agenda feed local. Day navigation never fetches or opens a meeting.
+/// Keep the agenda feed local. Day navigation never fetches; only a Join click opens a meeting.
 #[derive(Default)]
 pub(crate) struct Schedule {
     events: Vec<glass_sys::agenda::Event>,
+    /// Each event's first and last local day.
+    days: Vec<Option<(Date, Date)>>,
     received: i64,
     pub day: Option<Vec<Slot>>,
 }
@@ -176,14 +178,40 @@ impl Schedule {
     pub fn update(&mut self, mut items: Vec<glass_sys::agenda::Event>, now: i64, date: Date) {
         // A reminder's synthetic 10-minute lifetime is not reserved meeting time.
         items.retain(|e| !e.reminder && e.end > e.start);
-        for e in &mut items {
-            e.join = None;
-        }
+        items.sort_by_key(|e| e.start);
+        self.days = items
+            .iter()
+            .map(|e| Some((local_date(e.start)?, local_date(e.end - 1)?)))
+            .collect();
         self.events = items;
         self.received = now;
         if self.day.is_some() {
             self.select(date);
         }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+    pub fn event(&self, index: usize) -> Option<&glass_sys::agenda::Event> {
+        self.events.get(index)
+    }
+    pub fn busy(&self, date: Date) -> bool {
+        self.days
+            .iter()
+            .flatten()
+            .any(|&(first, last)| first <= date && date <= last)
+    }
+    /// V1's two lists: today's events, and the next four within five days.
+    pub fn listed(&self, today: Date) -> (Vec<usize>, Vec<usize>) {
+        let until = today.add_days(5);
+        let pick = |want: &dyn Fn(Date, Date) -> bool| {
+            (0..self.events.len())
+                .filter(|&i| self.days[i].is_some_and(|(a, b)| want(a, b)))
+                .collect::<Vec<_>>()
+        };
+        let mut soon = pick(&|first, _| today < first && first <= until);
+        soon.truncate(4);
+        (pick(&|first, last| first <= today && today <= last), soon)
     }
     pub fn title(&self, index: usize) -> &str {
         let title = self.events[index].title.trim();
@@ -305,4 +333,27 @@ fn day_view_real_filetime_clips_midnight_and_ignores_reminders() {
     let rows = s.day.expect("selected day");
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].start, rows[0].end), (0, 1440));
+}
+/// V1's line under the date menu: up to three World Clock cities that are on another time than
+/// here. `utc` in Unix seconds; `offset("")` is the local one.
+pub(crate) fn clocks_line(cities: &str, utc: i64, offset: impl Fn(&str) -> Option<i64>) -> String {
+    let Some(here) = offset("") else {
+        return String::new();
+    };
+    let day = |at: i64| at.div_euclid(86_400);
+    cities
+        .split('|')
+        .filter_map(|city| {
+            let there = utc + offset(city).filter(|&o| o != here)?;
+            let next = match day(there).cmp(&day(utc + here)) {
+                std::cmp::Ordering::Less => " \u{2212}1",
+                std::cmp::Ordering::Greater => " +1",
+                std::cmp::Ordering::Equal => "",
+            };
+            let m = there.rem_euclid(86_400) / 60;
+            Some(format!("{city} {:02}:{:02}{next}", m / 60, m % 60))
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("  \u{b7}  ")
 }

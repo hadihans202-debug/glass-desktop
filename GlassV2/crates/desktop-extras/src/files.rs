@@ -270,55 +270,67 @@ pub fn perform(act: Act, live: bool) -> Receiver<std::result::Result<bool, Strin
         Act::Lock => unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
             .map(|_| true)
             .map_err(Into::into),
-        Act::Restart | Act::ShutDown | Act::UpdateRestart | Act::UpdateShutDown | Act::LogOut => {
-            power(act).map(|_| true)
-        }
         _ => Ok(false),
     })
 }
-/// Confirmed by the 0.6 s hold. The update versions install what Windows has staged.
-fn power(act: Act) -> Result<()> {
-    use windows::Win32::{Security::*, System::Shutdown::*};
-    // SAFETY: enables this process's own shutdown privilege, then asks Windows to shut down.
-    unsafe {
-        if act == Act::LogOut {
-            return Ok(ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED)?);
-        }
-        let mut token = HANDLE::default();
-        windows::Win32::System::Threading::OpenProcessToken(
-            windows::Win32::System::Threading::GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )?;
-        let mut tp = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            ..Default::default()
-        };
-        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        let ok = LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut tp.Privileges[0].Luid)
-            .and_then(|_| AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None));
-        let _ = windows::Win32::Foundation::CloseHandle(token);
-        ok?;
-        let flags = match act {
-            Act::Restart => SHUTDOWN_RESTART,
-            Act::UpdateRestart => SHUTDOWN_RESTART | SHUTDOWN_INSTALL_UPDATES,
-            Act::UpdateShutDown => SHUTDOWN_POWEROFF | SHUTDOWN_INSTALL_UPDATES,
-            _ => SHUTDOWN_POWEROFF,
-        };
-        let r = InitiateShutdownW(
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-            flags,
-            SHTDN_REASON_FLAG_PLANNED,
-        );
-        if r != 0 {
-            return Err(format!("shutdown refused ({r})").into());
-        }
-    }
-    Ok(())
-}
 /// Explorer opened on the folder with the file selected.
+/// Drags a desktop file out. Copy, move or link, as Explorer and V1 allow: copy only would
+/// leave a "- Copy" behind when it is let go over the desktop again.
+pub fn drag_out(owner: windows::Win32::Foundation::HWND, file: &Path) {
+    use windows::Win32::System::{Com::IDataObject, Ole::*};
+    // SAFETY: OLE scoped to this call; the shell's own data object for the item.
+    unsafe {
+        if !file.is_absolute() || OleInitialize(None).is_err() {
+            return;
+        }
+        let _ =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(file.as_os_str()), None)
+                .and_then(|item| item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+                .and_then(|data| {
+                    let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+                    SHDoDragDrop(Some(owner), &data, None, allowed)
+                });
+        OleUninitialize();
+    }
+}
+/// Explorer's desktop view: a child of Progman, or of a WorkerW once a wallpaper moved it.
+fn def_view() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetShellWindow};
+    // SAFETY: fixed class lookups; the handles are only queried or posted to.
+    unsafe {
+        let view = |top| FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None).ok();
+        if let Some(v) = view(GetShellWindow()) {
+            return Some(v);
+        }
+        let mut after = None;
+        while let Ok(top) = FindWindowExW(None, after, w!("WorkerW"), None) {
+            if let Some(v) = view(top) {
+                return Some(v);
+            }
+            after = Some(top);
+        }
+        None
+    }
+}
+pub fn icons_shown() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible};
+    // SAFETY: read-only queries on Explorer's icon list.
+    def_view().is_none_or(|view| unsafe {
+        FindWindowExW(Some(view), None, w!("SysListView32"), None)
+            .map_or(true, |list| IsWindowVisible(list).as_bool())
+    })
+}
+/// Explorer's own View > Show desktop icons (it saves the choice itself). Only on a click.
+pub fn toggle_icons() {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, WM_COMMAND},
+    };
+    if let Some(view) = def_view() {
+        // SAFETY: one fixed command posted to Explorer's desktop view.
+        let _ = unsafe { PostMessageW(Some(view), WM_COMMAND, WPARAM(0x7402), LPARAM(0)) };
+    }
+}
 pub fn reveal(path: &Path) -> Result<()> {
     // SAFETY: one PIDL made here and freed after the call.
     unsafe {

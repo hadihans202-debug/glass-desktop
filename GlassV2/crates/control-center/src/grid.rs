@@ -1,6 +1,21 @@
 //! The compact V1 tile grammar. Never persist rendered coordinates.
 use Tile::*;
-pub const DEFAULT: &str = "conn:s,focus:s,power:s,studio:w,captions:s,camera:s,display:w,sound:w,glass:w,buttons:w,media:w";
+pub const DEFAULT: &str = "conn:s,focus:s,power:s,studio:w,captions:s,camera:s,presenter:w,display:w,sound:w,glass:w,buttons:w,media:w";
+/// What the built-in layout held before a new tile could be told from a removed one. A default
+/// tile not in this list is offered once to a saved layout that never named it ([`Grid::saved`]).
+const FIRST: [Tile; 11] = [
+    Connections,
+    Focus,
+    Power,
+    Studio,
+    Captions,
+    Camera,
+    Display,
+    Sound,
+    Glass,
+    Buttons,
+    Media,
+];
 pub const GRID: u32 = 340;
 pub const GAP: u32 = 8;
 pub const UNIT: u32 = 64;
@@ -24,8 +39,9 @@ pub enum Tile {
     Airplane,
     Hotspot,
     Awake,
+    Presenter,
 }
-pub const TILES: [Tile; 18] = [
+pub const TILES: [Tile; 19] = [
     Connections,
     Focus,
     Power,
@@ -44,6 +60,7 @@ pub const TILES: [Tile; 18] = [
     Airplane,
     Hotspot,
     Awake,
+    Presenter,
 ];
 impl Tile {
     pub fn key(self) -> &'static str {
@@ -66,6 +83,7 @@ impl Tile {
             "airplane",
             "hotspot",
             "awake",
+            "presenter",
         ][self as usize]
     }
     pub fn title(self) -> &'static str {
@@ -78,7 +96,7 @@ impl Tile {
             "Camera",
             "Display",
             "Sound",
-            "Glass",
+            "Liquid Glass",
             "Quick actions",
             "Now Playing",
             "Night light",
@@ -88,6 +106,7 @@ impl Tile {
             "Airplane mode",
             "Mobile hotspot",
             "Keep awake",
+            "Presenter",
         ][self as usize]
     }
     /// The Windows setting a small tile switches (V1 Toggles.cs).
@@ -142,7 +161,8 @@ impl Grid {
         let mut items = Vec::new();
         for pair in text.split(',') {
             let (id, size) = pair.split_once(':').unwrap_or((pair, ""));
-            if let Some(tile) = TILES.into_iter().find(|t| t.key() == id.trim())
+            if size.trim() != "off"
+                && let Some(tile) = TILES.into_iter().find(|t| t.key() == id.trim())
                 && !items.iter().any(|&(old, _)| old == tile)
             {
                 items.push((tile, tile.normalize(size.trim() == "w")));
@@ -153,10 +173,38 @@ impl Grid {
         }
         Self(items)
     }
+    /// The owner's saved layout, with each newer default tile it has never seen on a row of its
+    /// own at its default place. One he removed is saved as "off" and stays away.
+    pub fn saved(text: &str) -> Self {
+        let mut grid = Self::parse(text);
+        let default = Self::parse(DEFAULT).0;
+        for (i, &(tile, wide)) in default.iter().enumerate() {
+            let named = text
+                .split(',')
+                .any(|pair| pair.split(':').next().unwrap_or("").trim() == tile.key());
+            if FIRST.contains(&tile) || named || grid.contains(tile) {
+                continue;
+            }
+            let before = default[..i].iter().rev();
+            let mut at = before
+                .filter_map(|b| grid.0.iter().position(|p| p.0 == b.0))
+                .next()
+                .map_or(0, |p| p + 1);
+            // Never between two half tiles that share a row.
+            while grid.0.get(at).is_some_and(|p| !p.1) {
+                at += 1;
+            }
+            grid.0.insert(at, (tile, wide));
+        }
+        grid
+    }
     pub fn text(&self) -> String {
+        let removed = Self::parse(DEFAULT).0.into_iter().map(|p| p.0);
+        let removed = removed.filter(|t| !FIRST.contains(t) && !self.contains(*t));
         self.0
             .iter()
             .map(|(tile, wide)| format!("{}:{}", tile.key(), if *wide { "w" } else { "s" }))
+            .chain(removed.map(|tile| format!("{}:off", tile.key())))
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -255,15 +303,35 @@ fn layout_parity() {
     let g = Grid::parse(DEFAULT);
     assert_eq!(g.text(), DEFAULT);
     let a = g.pack(true);
-    assert_eq!(a.len(), 11);
+    assert_eq!(a.len(), 12);
     assert_eq!((a[0].x, a[0].w, a[0].h), (0, 166, 136));
     assert_eq!((a[1].x, a[2].y, a[3].y), (174, 72, 144));
     assert_eq!(
         Grid::parse("unknown,conn:w,conn:s,buttons:s,media:s").text(),
-        "conn:s,buttons:w,media:w"
+        "conn:s,buttons:w,media:w,presenter:off"
     );
     assert_eq!(Grid::parse("").text(), DEFAULT);
     assert_eq!(Grid::parse("focus:s,conn:s,power:s").pack(true)[1].y, 72);
+}
+#[test]
+fn a_new_default_tile_is_offered_once_to_a_saved_layout() {
+    let old = "conn:s,focus:s,power:s,studio:w,captions:s,camera:s,saver:s,nearby:s,display:w";
+    let mut g = Grid::saved(old);
+    assert_eq!(
+        g.text(),
+        old.replace("display:w", "presenter:w,display:w"),
+        "on a row of its own, the rest untouched"
+    );
+    assert!(Grid::saved(&g.text()) == g);
+    g.edit(Presenter, Edit::Remove);
+    let again = Grid::saved(&g.text());
+    assert!(!again.contains(Presenter) && again == g, "removed for good");
+    g.edit(Presenter, Edit::Add);
+    assert!(Grid::saved(&g.text()) == g && g.contains(Presenter));
+    // Older default tiles that are missing were removed by the owner.
+    let few = Grid::saved("sound:w");
+    assert_eq!(few.text(), "presenter:w,sound:w");
+    assert_eq!(Grid::saved("").text(), DEFAULT);
 }
 #[test]
 fn edit_roundtrip() {

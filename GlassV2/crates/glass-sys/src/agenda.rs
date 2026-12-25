@@ -273,7 +273,8 @@ impl Zones {
                 }
                 self.0.insert(name.to_owned(), named_zone(name));
             }
-            Some(self.0.get(name)?.as_ref()? as *const Zone)
+            // A name Windows does not know is read as local time: better than losing it.
+            self.0.get(name)?.as_ref().map(|z| z as *const Zone)
         };
         let mut utc = SYSTEMTIME::default();
         let local = system(wall)?;
@@ -351,8 +352,12 @@ fn invitation(text: &str) -> Option<String> {
 }
 /// Open only a validated, supported meeting invitation after an explicit Join.
 pub fn join(event: &Event) -> bool {
+    event.join.as_deref().is_some_and(open_invitation)
+}
+/// Opens a call link, if it is one we know.
+pub fn open_invitation(link: &str) -> bool {
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    let Some(link) = event.join.as_deref().and_then(invitation) else {
+    let Some(link) = invitation(link) else {
         return false;
     };
     // SAFETY: validated HTTPS URL borrowed during this synchronous call.
@@ -569,6 +574,15 @@ fn relevant(head: &str) -> bool {
     .iter()
     .any(|name| key.eq_ignore_ascii_case(name))
 }
+/// A line's name (with its parameters) and value: split at the first ':' outside quotes.
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    let at = line.find(|c| {
+        quoted ^= c == '"';
+        c == ':' && !quoted
+    })?;
+    Some((&line[..at], &line[at + 1..]))
+}
 fn parse(ics: &str, now: i64) -> Vec<Event> {
     let from = now - 40 * DAY;
     let to = now + 70 * DAY;
@@ -608,7 +622,7 @@ fn parse(ics: &str, now: i64) -> Vec<Event> {
                 events.push(std::mem::take(&mut row));
             }
         } else if inside
-            && let Some(pair) = line.split_once(':')
+            && let Some(pair) = split_line(line)
             && relevant(pair.0)
         {
             row.push(pair);
@@ -920,7 +934,7 @@ pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Feed {
     let feed = reader.subscribe(wake);
     *shared = Arc::downgrade(&reader);
     let weak = shared.clone();
-    std::thread::spawn(move || {
+    crate::named("agenda", move || {
         let mut cache = Cache::default();
         while !stopped(&stop) {
             let next = Instant::now() + Duration::from_secs(300);
@@ -985,6 +999,17 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].title, "Group");
         assert!(events[0].join.is_some());
+    }
+    #[test]
+    fn unknown_and_quoted_time_zones_keep_the_event() {
+        let now = at("20261217T000000Z");
+        for head in [
+            "DTSTART;TZID=Nowhere/Special",
+            "DTSTART;TZID=\"(UTC+01:00) Somewhere: North\"",
+        ] {
+            let body = format!("BEGIN:VEVENT\n{head}:20261218T100000\nEND:VEVENT\n");
+            assert_eq!(parse(&body, now).len(), 1, "{head}");
+        }
     }
     #[test]
     fn recurrence_positions() {

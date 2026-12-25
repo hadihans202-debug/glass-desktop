@@ -12,6 +12,8 @@ use windows::{
 #[derive(Clone, Default, Debug)]
 pub struct Specs {
     pub model: String,
+    /// The laptop our 3D model is drawn after (2024 Zephyrus G14).
+    pub g14: bool,
     /// e.g. "Windows 11 Pro 25H2 (26300)".
     pub windows: String,
     pub version: String,
@@ -39,6 +41,7 @@ impl Specs {
     pub fn fixture() -> Self {
         Self {
             model: "ROG Zephyrus G14".into(),
+            g14: true,
             windows: "Windows 11 Pro 25H2 (26300)".into(),
             version: "25H2".into(),
             build: "26300".into(),
@@ -117,6 +120,7 @@ impl Specs {
                 Some(rev) if !build.is_empty() => format!("{build}.{rev}"),
                 _ => build.clone(),
             },
+            g14: product.as_ref().is_some_and(|p| p.contains("GA403")),
             model: family.or(product).unwrap_or_else(|| "This laptop".into()),
             windows: windows_name(
                 &reg(nt, "ProductName").unwrap_or_else(|| "Windows".into()),

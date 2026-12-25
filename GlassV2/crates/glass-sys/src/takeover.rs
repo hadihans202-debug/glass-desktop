@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicIsize, AtomicU8, Ordering::SeqCst},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -230,6 +230,8 @@ const CALLBACK: u32 = WM_APP + 78;
 const CREATED: u8 = 1;
 const MOVED: u8 = 2;
 const ENDED: u8 = 4;
+/// The screen signal changed (a thread message).
+const SCREEN: u32 = WM_APP + 50;
 thread_local! {
     static FLAGS: Cell<u8> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -252,6 +254,85 @@ const WFX: PCWSTR = w!(r"Software\Stardock\WindowFX4\WFX.ini\GLOBAL");
 const WFX_NAMES: [PCWSTR; 2] = [w!("CustomMinimizeAnim"), w!("CustomRestoreAnim")];
 fn app_key(app: &str) -> HSTRING {
     HSTRING::from(format!(r"{NOTES}\{app}"))
+}
+/// The keys inside one notification key (`""`: the root), and whether it has values of its own.
+fn note_key(app: &str) -> (Vec<String>, bool) {
+    let (mut inside, mut values) = (vec![], 0u32);
+    let mut key = HKEY::default();
+    let path = if app.is_empty() {
+        HSTRING::from(NOTES)
+    } else {
+        app_key(app)
+    };
+    // SAFETY: enumeration of our own user's key; names are bounded and the key closed after.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &path, None, KEY_READ, &mut key).is_err() {
+            return (inside, false);
+        }
+        for i in 0.. {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            let name_out = Some(PWSTR(name.as_mut_ptr()));
+            if RegEnumKeyExW(key, i, name_out, &mut len, None, None, None, None).is_err() {
+                break;
+            }
+            inside.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        let count = Some(&raw mut values);
+        let _ = RegQueryInfoKeyW(
+            key, None, None, None, None, None, None, count, None, None, None, None,
+        );
+        let _ = RegCloseKey(key);
+    }
+    (inside, values > 0)
+}
+/// Every app id below the root. A desktop app's id is often a path, whose parts Windows keeps as
+/// keys inside each other: only the last one is the app.
+fn app_ids(read: &mut dyn FnMut(&str) -> (Vec<String>, bool)) -> Vec<String> {
+    let mut ids = vec![];
+    let mut open: Vec<_> = read("").0.into_iter().map(|app| (app, 0)).collect();
+    while let Some((app, depth)) = open.pop() {
+        let (inside, own) = read(&app);
+        if own || inside.is_empty() {
+            ids.push(app.clone());
+        }
+        if depth < 16 {
+            open.extend(inside.iter().map(|n| (format!(r"{app}\{n}"), depth + 1)));
+        }
+    }
+    ids
+}
+#[test]
+fn an_app_whose_id_is_a_path_is_found_whole() {
+    let keys = [
+        "Mail!App",
+        r"{1AC1}",
+        r"{1AC1}\Shell",
+        r"{1AC1}\Shell\v1.0",
+        r"{1AC1}\Shell\v1.0\shell.exe",
+        r"{1AC1}\other.exe",
+        r"Both",
+        r"Both\inner.exe",
+    ];
+    let mut ids = app_ids(&mut |app| {
+        let inside = keys.iter().filter_map(|k| match app {
+            "" => Some(*k),
+            _ => k.strip_prefix(app)?.strip_prefix('\\'),
+        });
+        let inside = inside.filter(|k| !k.contains('\\')).map(String::from);
+        (inside.collect(), app == "Both")
+    });
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "Both",
+            r"Both\inner.exe",
+            "Mail!App",
+            r"{1AC1}\Shell\v1.0\shell.exe",
+            r"{1AC1}\other.exe",
+        ]
+    );
 }
 fn show_banner(app: &str) -> Option<u32> {
     let mut v = 0u32;
@@ -445,25 +526,7 @@ impl Desk for Real {
         }
     }
     fn eligible(&mut self) -> Vec<String> {
-        let mut list = vec![];
-        let mut key = HKEY::default();
-        // SAFETY: enumeration of our own user's key; names are bounded and the key closed after.
-        unsafe {
-            let notes = HSTRING::from(NOTES);
-            if RegOpenKeyExW(HKEY_CURRENT_USER, &notes, None, KEY_READ, &mut key).is_err() {
-                return list;
-            }
-            for i in 0.. {
-                let mut name = [0u16; 256];
-                let mut len = name.len() as u32;
-                let name_out = Some(PWSTR(name.as_mut_ptr()));
-                if RegEnumKeyExW(key, i, name_out, &mut len, None, None, None, None).is_err() {
-                    break;
-                }
-                list.push(String::from_utf16_lossy(&name[..len as usize]));
-            }
-            let _ = RegCloseKey(key);
-        }
+        let mut list = app_ids(&mut note_key);
         // Windows' own prompts keep their banners: only Windows can press their buttons (V1 SystemToast).
         list.retain(|a| !crate::notifications::native_banner(a) && show_banner(a).is_none());
         list
@@ -666,13 +729,16 @@ struct Live {
     retried: bool,
     /// Explorer restarted: its app-bar list starts empty.
     lost: bool,
+    /// The last sync could read notifications (else it is retried on the 30 s beat).
+    listening: bool,
 }
 impl Live {
     fn sync(&mut self, want: Want) -> Result<()> {
         let path = self.path.clone();
         // V1 too turns Windows' banners off only once it can read the notifications.
+        self.listening = want.banners && crate::status::listener().is_ok_and(|l| l.is_some());
         let want = Want {
-            banners: want.banners && crate::status::listener().is_ok_and(|l| l.is_some()),
+            banners: self.listening,
             ..want
         };
         sync(&mut self.rec, want, &mut Real { nudge: true }, &mut |r| {
@@ -791,6 +857,7 @@ pub fn run(mut want: impl FnMut() -> Want) -> Result<()> {
         px: 0,
         retried: false,
         lost: false,
+        listening: false,
     };
     if live.rec.appbar != 0 {
         Real { nudge: false }.unreserve(live.rec.appbar);
@@ -800,7 +867,16 @@ pub fn run(mut want: impl FnMut() -> Want) -> Result<()> {
     let mut w = want();
     live.sync(w)?;
     live.reserve(w.strip, true)?;
-    let mut ticks = 0u32;
+    let mut synced = Instant::now();
+    // A new app registering for banners is a new key here.
+    let apps = NewApps::watch();
+    // The screen going or coming back ends the wait, so the next pass runs at once.
+    // SAFETY: no arguments.
+    let me = unsafe { GetCurrentThreadId() };
+    let _screen = crate::screen::subscribe(move || {
+        // SAFETY: a bare message to this thread's queue; lost if the thread has gone.
+        let _ = unsafe { PostThreadMessageW(me, SCREEN, WPARAM(0), LPARAM(0)) };
+    });
     /// The tray host runs while the taskbar is hidden; stopped first on the way out.
     struct Tray(bool);
     impl Drop for Tray {
@@ -815,8 +891,14 @@ pub fn run(mut want: impl FnMut() -> Want) -> Result<()> {
     // Never while V1 (or anything else) hosts the tray: tried again every 2 s.
     tray_on.0 = live.rec.hidden && tray_host::start();
     loop {
+        let mut handles = vec![stop.0];
+        handles.extend(apps.as_ref().map(|a| a.event));
+        let wait = beat(crate::screen::off());
         // SAFETY: valid handle slice; messages are drained below.
-        let woke = unsafe { MsgWaitForMultipleObjects(Some(&[stop.0]), false, 2000, QS_ALLINPUT) };
+        let woke = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, wait, QS_ALLINPUT) };
+        let registered = apps.is_some() && woke.0 == WAIT_OBJECT_0.0 + 1;
+        let watching = apps.as_ref().is_some_and(|a| !registered || a.arm());
+        let mut returned = false;
         if woke == WAIT_OBJECT_0 {
             return Ok(()); // Drop gives everything back
         }
@@ -826,6 +908,10 @@ pub fn run(mut want: impl FnMut() -> Want) -> Result<()> {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.hwnd.is_invalid() && msg.message == WM_APP + 49 {
                 wanted = true; // preview::wake: settings changed
+                continue;
+            }
+            if msg.hwnd.is_invalid() && msg.message == SCREEN {
+                returned = true;
                 continue;
             }
             // SAFETY: a message just taken from our queue.
@@ -851,18 +937,20 @@ pub fn run(mut want: impl FnMut() -> Want) -> Result<()> {
                 }
             }
         }
-        let tick = woke == WAIT_TIMEOUT;
-        if wanted {
-            let next = want();
-            if next != w {
-                w = next;
-                live.sync(w)?;
-            }
-        }
-        ticks = ticks.wrapping_add(u32::from(tick));
-        // Explorer restarted, or a new app may have registered for banners (every 30 s).
-        if flags & CREATED != 0 || tick && w.banners && ticks.is_multiple_of(15) {
+        let tick = woke == WAIT_TIMEOUT || returned;
+        if asks(wanted, tick)
+            && let next = want()
+            && next != w
+        {
+            w = next;
             live.sync(w)?;
+        }
+        // Explorer restarted, or a new app may have registered for banners.
+        if flags & CREATED != 0
+            || w.banners && resync(registered, synced.elapsed(), live.listening && watching)
+        {
+            live.sync(w)?;
+            synced = Instant::now();
         }
         if tick && live.rec.hidden {
             Real { nudge: false }.show_bars(false);
@@ -880,6 +968,87 @@ pub fn run(mut want: impl FnMut() -> Want) -> Result<()> {
             live.reserve(w.strip, flags & MOVED != 0)?;
         }
     }
+}
+
+/// The housekeeping wait: 2 s, far longer while nobody can see the desktop.
+fn beat(screen_off: bool) -> u32 {
+    if screen_off { 30_000 } else { 2000 }
+}
+/// Whether to walk the banner apps again. `sure`: the registry watch is armed and the
+/// notifications readable, so only a slow safety pass is left; else V1's 30 s retry.
+fn resync(registered: bool, since: Duration, sure: bool) -> bool {
+    registered || since >= Duration::from_secs(if sure { 300 } else { 30 })
+}
+/// Signals when an app's notification settings key appears or goes.
+struct NewApps {
+    key: HKEY,
+    event: HANDLE,
+}
+impl NewApps {
+    fn watch() -> Option<Self> {
+        let mut key = HKEY::default();
+        // SAFETY: a notify-only handle on our own user's key and an unnamed auto-reset
+        // event, both closed in Drop.
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(NOTES),
+                None,
+                KEY_NOTIFY,
+                &mut key,
+            )
+            .ok()
+            .ok()?;
+            let Ok(event) = CreateEventW(None, false, false, None) else {
+                let _ = RegCloseKey(key);
+                return None;
+            };
+            let apps = Self { key, event };
+            apps.arm().then_some(apps)
+        }
+    }
+    /// One signal per arm, on the arming thread.
+    fn arm(&self) -> bool {
+        // SAFETY: both handles live as long as self.
+        unsafe {
+            RegNotifyChangeKeyValue(
+                self.key,
+                // (an id that is a path is made inside another key)
+                true,
+                REG_NOTIFY_CHANGE_NAME,
+                Some(self.event),
+                true,
+            )
+            .is_ok()
+        }
+    }
+}
+impl Drop for NewApps {
+    fn drop(&mut self) {
+        // SAFETY: sole owner of both.
+        unsafe {
+            let _ = RegCloseKey(self.key);
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+#[test]
+fn housekeeping_slows_only_while_unseen() {
+    assert_eq!((beat(false), beat(true)), (2000, 30_000));
+    let s = Duration::from_secs;
+    assert!(resync(true, s(0), true), "a new app, at once");
+    assert!(!resync(false, s(30), true), "nothing registered");
+    assert!(resync(false, s(300), true), "slow safety pass");
+    assert!(
+        resync(false, s(30), false),
+        "no access yet: retried as before"
+    );
+    assert!(!resync(false, s(29), false));
+}
+/// When `want` is asked: when woken, and on every tick, so a Notification Center that failed
+/// or started late (nothing wakes us for that) gets Windows' banners back in step.
+fn asks(woken: bool, tick: bool) -> bool {
+    woken || tick
 }
 
 #[cfg(test)]
@@ -930,6 +1099,12 @@ mod tests {
                 self.wfx.clone(),
             )
         }
+    }
+    #[test]
+    fn a_tick_asks_again_what_is_wanted() {
+        assert!(asks(true, false));
+        assert!(asks(false, true));
+        assert!(!asks(false, false));
     }
     impl Desk for Fake {
         fn autohide(&mut self) -> bool {

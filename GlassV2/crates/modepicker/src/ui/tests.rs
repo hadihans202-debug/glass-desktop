@@ -11,6 +11,7 @@ use crate::planner::{
 use crate::stats::{
     Apps, Battery, BatteryPoint, BatteryRun, Hog, Memory, Report, RunEnd, Stats, Timed,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -129,12 +130,16 @@ fn sample_stats(ac: bool) -> Stats {
             rate_mw: Some(if ac { 24_000 } else { -11_000 }),
             remaining_mwh: Some(if ac { 62_000 } else { 43_000 }),
             full_mwh: Some(76_000),
+            chip_mw: None,
         }),
         report: at(Report {
             design_mwh: 80_000,
             cycles: Some(112),
         }),
         cpu_temp_c: at(48),
+        weak_charger: false,
+        cpu_hot: false,
+        memory_full: false,
         memory: at(Memory {
             load_pct: 62,
             avail_bytes: 6 << 30,
@@ -160,10 +165,11 @@ fn sample_stats(ac: bool) -> Stats {
         runs: Arc::new(runs),
         summary: None,
         watts: [(2, 9.5), (0, 24.)].into_iter().collect(),
+        health: Arc::default(),
     }
 }
 
-fn model(ac: bool) -> Model {
+pub(super) fn model(ac: bool) -> Model {
     let mut p = fake_picker(if ac { 3 } else { 2 });
     p.backend.battery.ac = Some(ac);
     let now = crate::hw::now_ms();
@@ -174,11 +180,13 @@ fn model(ac: bool) -> Model {
             mode: 3,
             reason: Reason::Selected,
             at_ms: now - 120_000,
+            ac,
         },
         Change {
             mode: BALANCED,
             reason: Reason::External,
             at_ms: now - 3_900_000,
+            ac,
         },
     ];
     m.status.last_session = Some(format!("1h 35m{DOT}38% used{DOT}11 W avg"));
@@ -456,6 +464,62 @@ fn preview_never_writes() {
     );
 }
 
+/// Live watts: the battery's own rate. On the charger it is only what goes into the battery.
+#[test]
+fn battery_name_says_live_watts() -> R {
+    let mut m = Model::new(Status::default(), sample_stats(false), 1, false);
+    let set = |m: &mut Model, ac, rate_mw| {
+        let b = &mut m.stats.battery.as_mut().expect("sample battery").value;
+        (b.ac, b.rate_mw) = (Some(ac), rate_mw);
+    };
+    for (ac, rate, words) in [
+        (false, Some(-18_200), "On battery, using 18 W · "),
+        (true, Some(45_000), "Plugged in, charging at 45 W · "),
+        (true, Some(-8_000), "Plugged in, draining 8 W · "),
+        (true, Some(200), "Plugged in · "),
+        (false, None, "On battery · "),
+    ] {
+        set(&mut m, ac, rate);
+        let line = battery_line(&m);
+        assert!(line.starts_with(words), "{line}");
+    }
+    // The footer's longest line fits.
+    m.stats.weak_charger = true;
+    let f = render_home(&m)?;
+    assert!(f.cut.is_empty(), "{:?}", f.cut);
+    // The longest words fit beside Health, and the panel's button says them.
+    for rate in [140_000, -140_000] {
+        set(&mut m, true, Some(rate));
+        let f = render_home(&m)?;
+        assert!(f.cut.is_empty(), "{:?}", f.cut);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_line_shows_watts() {
+    let b = |ac, rate_mw| {
+        Some(crate::stats::Battery {
+            ac,
+            rate_mw,
+            ..Default::default()
+        })
+    };
+    assert_eq!(source_line(b(Some(false), Some(-18_200))), "Using 18 W");
+    assert_eq!(source_line(b(Some(true), Some(45_000))), "Charging at 45 W");
+    assert_eq!(source_line(b(Some(true), Some(-8_000))), "Draining 8 W");
+    assert_eq!(source_line(b(Some(true), Some(200))), "Plugged in");
+    assert_eq!(source_line(b(Some(false), None)), "On battery");
+    // At the charge limit the battery rests: only the processor's own meter has a number.
+    let rest = b(Some(true), Some(0)).map(|b| crate::stats::Battery {
+        chip_mw: Some(13_885),
+        ..b
+    });
+    assert_eq!(source_line(rest), "Processor using 14 W");
+    assert_eq!(source_line(b(None, None)), "Battery");
+    assert_eq!(source_line(None), "Unavailable");
+}
+
 /// Missing or stale readings show as "—" / unavailable, never as zero.
 #[test]
 fn unavailable_stats_render_as_unavailable() -> R {
@@ -714,7 +778,7 @@ fn pictures() -> R {
         busy.switching = Some(Switching {
             plan: Plan::Turbo,
             id: Some(1),
-            line: pending_line("Turbo", Some("Work")),
+            line: pending_line(Plan::Turbo, Some("Work"), core::ECO),
             done: false,
             ok: false,
         });
@@ -745,8 +809,18 @@ fn pictures() -> R {
                 light,
             )?;
         }
+        // Another plan's icon under the pointer: the line says what it changes.
+        let f = panel::render(&ui, t, &bat, None, 0)?;
+        let hovered = f.marks.plan_icons.last().copied();
+        let f = panel::render(&ui, t, &bat, hovered, 0)?;
+        shoot(&ui, &dir, "home-battery-hover", &f, light)?;
         // The battery log: on battery now, an older run picked, nothing logged yet.
         let mut now_on = bat.clone();
+        now_on.stats.health = Arc::new(
+            (0u32..40)
+                .map(|w| (20_200 + 7 * w, 99 - (w / 6) as u8 + u8::from(w % 5 == 0)))
+                .collect(),
+        );
         now_on.view = View::Session;
         let mut picked = now_on.clone();
         picked.run_pick = Some(0);
@@ -797,6 +871,7 @@ fn pictures() -> R {
             (View::Tools, "tools"),
             (View::Awake, "awake"),
             (View::Cleanup, "cleanup"),
+            (View::Space, "space"),
             (View::Notes, "notes"),
             (View::Snippets, "snippets"),
             (View::AlertLog, "alert-log"),
@@ -808,6 +883,8 @@ fn pictures() -> R {
             (View::Clips, "clips30"),
             (View::Layouts, "layouts"),
             (View::Outputs, "outputs"),
+            (View::Lid, "lid"),
+            (View::LidPick, "lid-pick"),
         ] {
             let mut m = x.clone();
             m.view = v;
@@ -853,6 +930,7 @@ fn extras_shown() -> Extras {
     s.values.insert("kb_level".into(), "2".into());
     s.values.insert("kb_2".into(), "0".into());
     s.values.insert("kb_1".into(), "3".into());
+    s.values.insert("lid_game".into(), "Flow:2:1".into());
     Extras {
         settings: s,
         awake: Some(2.4),
@@ -879,11 +957,23 @@ fn extras_shown() -> Extras {
             ],
             clocks: Some((1410, 2835)),
         }),
+        board: None,
         helper: (true, true),
         admin_scan: 0,
         admin_rows: None,
         allowed: vec![r"C:\Program Files\Wireshark\Wireshark.exe".into()],
         v2: v2_shown(),
+        lid: crate::ui::LidLight {
+            host: Some(crate::lid::Host {
+                present: true,
+                base: Some(crate::lid::Look::new(12)),
+                battery_off: true,
+                closed_off: true,
+            }),
+            now: Some(0),
+            pick: 3,
+            failed: false,
+        },
     }
 }
 
@@ -897,7 +987,11 @@ fn v2_shown() -> crate::extras::v2::Shown {
                  2026-12-19 10:02  Call the garage, remind me in 2 h\r\n";
     let snippets = "[Work]\r\n;sig = Kind regards,\\nSam\r\n;addr = 1 Example Street\r\n\
                     [Games]\r\n;gg = good game, {time}\r\n";
+    let mut space = glass_sys::space::Map::default();
+    space.looking = Some((0, 0));
+    space.hear(0, glass_sys::space::Said::Done(panel::space::sample()));
     v2::Shown {
+        space,
         awake: Some(AwakeRun {
             until: Until::Minutes(60),
             since: now - 12 * 60_000,
@@ -949,6 +1043,10 @@ fn v2_cards(m: &Model) -> Vec<(&'static str, card::Card)> {
         (
             "popup-v2-clean-bin",
             p::clean_ask(Clean::RecycleBin, Some(2_147_483_648)),
+        ),
+        (
+            "popup-v2-clean-temp",
+            p::clean_ask(Clean::Temp, Some(1_288_490_189)),
         ),
         ("popup-v2-cleaned", p::cleaned(Clean::Browsers, 734_003_200)),
         (
@@ -1107,10 +1205,11 @@ fn page_change_stays_inside_plate() -> R {
     let home = panel::render(&ui, t, &m, None, 0)?;
     m.view = View::Sound;
     let sound = panel::render(&ui, t, &m, None, 0)?;
-    let pad = home.tree.size().1 - sound.tree.size().1;
-    for f in [&home, &sound, &sound.padded(pad)?] {
-        // Shadows and SHELL, then BODY: no row is a sibling of the plate.
-        assert_eq!(f.tree.children().len(), 5);
+    let padded = panel::render(&ui, t, &m, None, home.tree.size().1)?;
+    assert_eq!(padded.tree.size(), home.tree.size());
+    for f in [&home, &sound, &padded] {
+        // The shadow and SHELL, then BODY: no row is a sibling of the plate.
+        assert_eq!(f.tree.children().len(), 3);
         let [cx, cy, cw, ch] = f.card;
         for n in body(f) {
             let ((x, y), (w, h)) = (n.origin(), n.size());
@@ -1126,8 +1225,8 @@ fn page_change_stays_inside_plate() -> R {
         false,
         false,
     );
-    host.animate_tree(sound.padded(pad)?.tree, motion)?;
-    look::clip_to_plate(&host)?;
+    host.animate_tree(padded.tree.clone(), motion)?;
+    look::clip_to_plate(&host, &padded.tree)?;
     let geo = |h: &glass_ui::Host,
                id|
      -> Result<CompositionRoundedRectangleGeometry, Box<dyn std::error::Error>> {
@@ -1138,7 +1237,7 @@ fn page_change_stays_inside_plate() -> R {
     assert_eq!(mask.CornerRadius()?, plate.CornerRadius()?);
     // Growing back keeps the same binding (rebinding is idempotent).
     host.animate_tree(home.tree.clone(), motion)?;
-    look::clip_to_plate(&host)?;
+    look::clip_to_plate(&host, &home.tree)?;
     assert_eq!(geo(&host, look::BODY)?, mask);
     Ok(())
 }
@@ -1150,7 +1249,8 @@ fn page_change_stays_inside_plate() -> R {
 fn motion_marks_groups_and_shapes() -> R {
     let ui = glass_ui::Ui::new()?;
     let t = Theme::new(false);
-    let m = tuned(model(true));
+    let mut m = tuned(model(true));
+    m.more.sound = Some(Sound::default());
     let f = panel::render(&ui, t, &m, None, 0)?;
     let k = &f.marks;
     assert_eq!(
@@ -1172,16 +1272,15 @@ fn motion_marks_groups_and_shapes() -> R {
     // A plan icon's hover is a fill plus the named label (no re-render).
     assert!(f.fill_only(None, Some(close.id)) && f.fill_only(Some(close.id), Some(plan.id)));
     assert!(k.plan_icons.contains(&plan.id));
-    let (label, w, rest) = k.plan_label.ok_or("plan label")?;
-    let named = panel::render(&ui, t, &m, Some(plan.id), 0)?;
-    assert_eq!(named.marks.plan_label.map(|l| l.0), Some(label));
+    let label = k.preview.line;
     let Act::Plan(p) = plan.act else {
         return Err("plan act".into());
     };
+    let [line, sets, _] = k.preview.texts(Some(p));
     // Every text the label shows has the same size, so `replace` swaps only its sprite.
     assert_eq!(
-        panel::plan_label(&ui, t, rest, w)?.size(),
-        panel::plan_label(&ui, t, plan_title(p), w)?.size()
+        panel::line_label(&ui, t, line)?.size(),
+        panel::line_label(&ui, t, sets)?.size()
     );
     // No Home target re-renders on hover any more.
     assert!(f.hits.iter().all(|h| f.fill_only(None, Some(h.id))));
@@ -1196,7 +1295,7 @@ fn motion_marks_groups_and_shapes() -> R {
         .iter()
         .any(|n| n.origin() == (x, y) && n.size() == (w, h) && n.children().len() == 2);
     assert!(grouped, "press group");
-    let g = f.padded(30)?;
+    let g = panel::render(&ui, t, &m, None, f.tree.size().1 + 30)?;
     assert_eq!(g.tree.size().1, f.tree.size().1 + 30);
     assert_eq!(
         (g.card[1], g.hits[0].r[1]),
@@ -1231,11 +1330,18 @@ fn motion_marks_groups_and_shapes() -> R {
 fn count_up_and_levels_keep_one_size() -> R {
     let ui = glass_ui::Ui::new()?;
     let t = Theme::new(false);
-    for (from, to) in [("0", "54°C"), ("80%", "9%"), ("0", "100%"), ("12%", "87%")] {
+    for (cell, from, to) in [
+        (0, "0", "54°C"),
+        (1, "80%", "9%"),
+        (1, "0", "100%"),
+        (1, "12%", "87%"),
+        (2, "0", "Standard"),
+        (3, "0", "Charging"),
+    ] {
         let mut sizes = Vec::new();
         for i in 0..=48 {
             let s = crate::extras::count_text(from, to, i as f32 / 48.);
-            let size = panel::count_label(&ui, t, &s)?.size();
+            let size = panel::count_label(&ui, t, cell, &s)?.size();
             if sizes.last() != Some(&size) {
                 sizes.push(size);
             }
@@ -1297,7 +1403,10 @@ fn motion_frames() -> R {
         for (i, key) in f.marks.counts.iter().enumerate() {
             let s = crate::extras::count_text("0", &to[i], p);
             if shown[i] != s {
-                if host.replace(*key, panel::count_label(&ui, t, &s)?).is_err() {
+                if host
+                    .replace(*key, panel::count_label(&ui, t, i, &s)?)
+                    .is_err()
+                {
                     m.more.count = Some((p, std::array::from_fn(|_| "0".to_owned())));
                     host.set_tree(panel::render(&ui, t, &m, None, 0)?.tree)?;
                     relayouts += 1;
@@ -1571,6 +1680,7 @@ fn on_screen_motion() -> R {
         return Ok(());
     }
     let dir = std::env::var_os("MODEPICKER_SHOTS").map(std::path::PathBuf::from);
+    const ROOM: u32 = 900;
     let ui = glass_ui::Ui::new()?;
     let t = Theme::new(false);
     let motion = Motion::resolve(Preset::Default, "popups", |_| None, true, false, false);
@@ -1578,6 +1688,7 @@ fn on_screen_motion() -> R {
     let refresh = glass_ui::diagnostics::timing()?.4 / 10_000.;
     eprintln!("refresh {refresh:.2} ms");
     let mut m = tuned(model(true));
+    m.max_h = ROOM;
     m.more.sound = Some(Sound {
         output: "Speakers".into(),
         volume: 40,
@@ -1593,7 +1704,7 @@ fn on_screen_motion() -> R {
             break;
         }
         let at = |name: &str| dir.as_ref().map(|d| d.join(format!("{name}.png")));
-        let mut f = panel::render(&ui, t, &m, None, 0)?;
+        let mut f = panel::render(&ui, t, &m, None, ROOM)?;
         let mut host = ui.host(Kind::Popup, &f.tree, 0, false)?;
         host.place(panel_origin(&f, host.scale()), 0., 0)?;
         f.install(&host)?;
@@ -1627,7 +1738,7 @@ fn on_screen_motion() -> R {
             for (i, key) in counts.iter().enumerate() {
                 let s = crate::extras::count_text("0", &to[i], p);
                 if shown[i] != s {
-                    h.replace(*key, panel::count_label(&ui, t, &s)?)?;
+                    h.replace(*key, panel::count_label(&ui, t, i, &s)?)?;
                     shown[i] = s;
                 }
             }
@@ -1638,7 +1749,8 @@ fn on_screen_motion() -> R {
         }
         // Hover down the targets (100 ms in / 200 ms out tints) and across the plan icons (label swap).
         let hovers: Vec<look::Hover> = f.hovers.iter().copied().take(8).collect();
-        let (label, lw, rest) = f.marks.plan_label.ok_or("plan label")?;
+        let preview = f.marks.preview.clone();
+        let label = preview.line;
         let icons = f.marks.plan_icons.clone();
         let mut last: Option<usize> = None;
         let r = watch(&mut host, &mut obs, 1300., &[], |h, ms| {
@@ -1652,12 +1764,9 @@ fn on_screen_motion() -> R {
                 } else if let Some(id) = icons.get(i - hovers.len())
                     && let Some(Act::Plan(p)) = f.act(*id)
                 {
-                    let text = if i.is_multiple_of(2) {
-                        plan_title(p)
-                    } else {
-                        rest
-                    };
-                    h.replace(label, panel::plan_label(&ui, t, text, lw)?)?;
+                    let over = i.is_multiple_of(2).then_some(p);
+                    let [line, _, _] = preview.texts(over);
+                    h.replace(label, panel::line_label(&ui, t, line)?)?;
                     let swap = glass_ui::Appear {
                         ms: 150.,
                         delay: 0.,
@@ -1705,9 +1814,9 @@ fn on_screen_motion() -> R {
             r.mode = Some(plans[next].1);
         }
         l.motion.blob_tail = Some(was);
-        let stretched = panel::render(&ui, t, &l, None, 0)?;
+        let stretched = panel::render(&ui, t, &l, None, ROOM)?;
         l.motion.blob_tail = None;
-        let tail = panel::render(&ui, t, &l, None, 0)?;
+        let tail = panel::render(&ui, t, &l, None, ROOM)?;
         host.animate_tree(stretched.tree.clone(), plan_m)?;
         plan_change(&mut host, &f, &stretched, plan_m);
         let mut tailed = false;
@@ -1731,33 +1840,16 @@ fn on_screen_motion() -> R {
         tail.install(&host)?;
         f = tail;
         // Page change to Sound: old rows leave left 100 ms, new ones come from 16 px right
-        // 220 ms, 30 ms apart; the window grows or trims in one step.
+        // 220 ms, 30 ms apart; the window keeps its place and height.
         let mut v = l.clone();
-        v.motion.page_out = true;
-        let leaving = panel::render(&ui, t, &v, None, 0)?;
-        v.motion.page_out = false;
-        if let Some(pad) = f.tree.size().1.checked_sub(leaving.tree.size().1) {
-            host.set_tree(leaving.padded(pad)?.tree)?;
-        }
+        v.motion.page_out = Some(0);
+        let leaving = panel::render(&ui, t, &v, None, ROOM)?;
+        v.motion.page_out = None;
+        host.set_tree(leaving.tree)?;
         v.view = View::Sound;
-        v.motion.page_in = true;
-        let page = panel::render(&ui, t, &v, None, 0)?;
-        v.motion.page_in = false;
-        let (oh, nh) = (f.tree.size().1, page.tree.size().1);
-        eprintln!("page: {oh} -> {nh} DIP");
-        let mut done = None;
-        if nh > oh {
-            host.set_tree_at(f.padded(nh - oh)?.tree, panel_origin(&page, host.scale()))?;
-            // A fresh capture for the new size (WGC's frame pool keeps the old one); let it
-            // settle first so its start-up is not counted as the page's frames.
-            obs = Observer::new(&host)?;
-            watch(&mut host, &mut obs, 150., &[], |_, _| Ok(true))?;
-            host.animate_tree(page.tree.clone(), motion)?;
-        } else {
-            let tree = page.padded(oh - nh)?.tree;
-            done = Some(host.batched(|h| h.animate_tree(tree, motion))?);
-        }
-        look::clip_to_plate(&host)?;
+        let page = panel::render(&ui, t, &v, None, ROOM)?;
+        eprintln!("page: {} -> {} DIP", f.card[3], page.card[3]);
+        let (_, done) = super::app::animate_page(&mut host, &f, page, motion, false, TURN)?;
         // Early (old rows leaving), mid (the plate's edge crossing rows) and late (new rows settling).
         let page_shots: Vec<_> = [
             (40., "page-crossfade-40ms"),
@@ -1777,11 +1869,9 @@ fn on_screen_motion() -> R {
         if !shots {
             cadence("page", r, refresh);
         }
-        let page = panel::render(&ui, t, &v, None, 0)?;
-        if nh < oh {
-            host.set_tree_at(page.tree.clone(), panel_origin(&page, host.scale()))?;
-            obs = Observer::new(&host)?;
-        }
+        let page = panel::render(&ui, t, &v, None, ROOM)?;
+        look::unclip_body(&host)?;
+        host.hit_area(&[page.area()])?;
         page.install(&host)?;
         // Volume: a press glides there (120 ms Out), the drag follows 1:1 each frame.
         let sl = *page
@@ -1830,7 +1920,7 @@ fn on_screen_motion() -> R {
         if let Some(s) = v.more.sound.as_mut() {
             s.volume = level;
         }
-        host.set_tree(panel::render(&ui, t, &v, None, 0)?.tree)?;
+        host.set_tree(panel::render(&ui, t, &v, None, ROOM)?.tree)?;
         let mut notch = 0;
         let r = watch(&mut host, &mut obs, 1000., &[], |h, ms| {
             if notch < 4 && ms >= notch as f32 * 110. {
@@ -1839,7 +1929,7 @@ fn on_screen_motion() -> R {
                 if let Some(s) = v.more.sound.as_mut() {
                     s.volume = level;
                 }
-                h.animate_tree(panel::render(&ui, t, &v, None, 0)?.tree, motion)?;
+                h.animate_tree(panel::render(&ui, t, &v, None, ROOM)?.tree, motion)?;
                 notch += 1;
             }
             Ok(ms < 4. * 110. + 300.)
@@ -1905,7 +1995,7 @@ fn on_screen_motion() -> R {
 #[test]
 fn every_page_fits_and_nothing_is_cut() -> R {
     use View::*;
-    const ALL: [View; 42] = [
+    const ALL: [View; 45] = [
         Home,
         Cpu,
         Mem,
@@ -1932,6 +2022,7 @@ fn every_page_fits_and_nothing_is_cut() -> R {
         Tools,
         Awake,
         Cleanup,
+        Space,
         Notes,
         Snippets,
         AlertLog,
@@ -1948,6 +2039,8 @@ fn every_page_fits_and_nothing_is_cut() -> R {
         Ai,
         AiFeatures,
         AiFeatures2,
+        Lid,
+        LidPick,
     ];
     let dir = std::env::var_os("LIVE_G_PICTURES").map_or_else(
         || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/live-g-pictures"),
@@ -2047,19 +2140,6 @@ fn shoot_screen(ui: &glass_ui::Ui, dir: &std::path::Path, name: &str, f: &Frame,
     Ok(())
 }
 
-#[test]
-fn close_release_stays_inside_the_same_button() -> R {
-    let ui = glass_ui::Ui::new_proof()?;
-    let frame = panel::render(&ui, Theme::new(false), &model(true), None, 0)?.padded(64)?;
-    let close = frame.find(&Act::Close).ok_or("missing Close")?;
-    let [x, y, w, h] = close.r.map(|v| v as f32);
-    assert!(frame.close_release(close.id, [x + w / 2. + 3., y + h / 2.]));
-    assert!(!frame.close_release(close.id, [x + w, y]));
-    assert!(!frame.close_release(close.id, [x, y + h]));
-    assert!(!frame.close_release(close.id + 1, [x, y]));
-    Ok(())
-}
-
 /// Live, after any sub-page only the bottom of the card was drawn (header, Back/Close and the
 /// first rows missing), and it stayed so after closing and opening again. This runs the app's
 /// own steps (`present`, `trim_panel`, the parked reopen) on a hidden proof compositor at
@@ -2067,16 +2147,17 @@ fn close_release_stays_inside_the_same_button() -> R {
 /// window does, and reads the window's pixels: the plate must be drawn at the top.
 #[test]
 fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
-    use super::app::{panel_origin, settled};
+    use super::app::settled;
     use glass_ui::diagnostics::Observer;
     use glass_ui::{Done, Host, Input, Kind, Motion, Preset};
+    const ROOM: u32 = 870;
     let dir = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from);
     let ui = glass_ui::Ui::new_proof()?;
     let t = Theme::new(false);
     let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
     let mut m = tuned(model(true));
     m.more = extras_shown();
-    m.max_h = 870;
+    m.max_h = ROOM;
     m.more.sound = Some(Sound {
         output: "Speakers".into(),
         volume: 40,
@@ -2096,8 +2177,8 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
         Ok(())
     };
     // The top can be present while a stale Sound-size clip hides the bottom third.
-    // Check both the plate at 36 px and light text in the bottom quarter of Home.
-    let sample = |host: &Host, name: &str| -> Out<(i32, usize)> {
+    // Check both the plate 12 px under its top and light text in the bottom quarter of Home.
+    let sample = |host: &Host, name: &str, top: usize| -> Out<(i32, usize)> {
         let path = dir.as_ref().map(|d| d.join(format!("{name}.png")));
         let mut obs = Observer::proof(host)?;
         for _ in 0..200 {
@@ -2107,7 +2188,11 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
             if obs.inspect_fixture(path.as_deref(), |w, h, bytes| {
                 let px = bytes.as_chunks::<4>().0;
                 let w = w as usize;
-                result.0 = px[36 * w..37 * w].iter().filter(|p| p[3] > 100).count() as i32;
+                // The clear plate alone is about a tenth (alpha 26); no plate is 0.
+                result.0 = px[top * w..(top + 1) * w]
+                    .iter()
+                    .filter(|p| p[3] > 12)
+                    .count() as i32;
                 result.1 = px[h as usize * 3 / 4 * w..]
                     .iter()
                     .filter(|p| p[0] > 195 && p[1] > 195 && p[2] > 195)
@@ -2118,38 +2203,28 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
         }
         Err(format!("{name}: no frame").into())
     };
-    // App::show_view + present: the old page leaves, the new one comes in; a shorter one is
-    // padded and trims once settled, a taller one grows the window first.
+    // App::show_view + present: the old page leaves, the new one comes in, in a window that
+    // keeps its height.
     let show = |host: &mut Host, f: &mut Frame, m: &mut Model, v: View| -> Out<Option<Done>> {
-        m.motion.page_out = true;
-        let leaving = panel::render(&ui, t, m, None, 0)?;
-        m.motion.page_out = false;
-        if let Some(pad) = f.tree.size().1.checked_sub(leaving.tree.size().1) {
-            host.set_tree(leaving.padded(pad)?.tree)?;
-        }
+        m.motion.page_out = Some(0);
+        let leaving = panel::render(&ui, t, m, None, ROOM)?;
+        m.motion.page_out = None;
+        host.set_tree(leaving.tree)?;
         m.view = v;
-        m.motion.page_in = true;
-        let next = panel::render(&ui, t, m, None, 0)?;
-        m.motion.page_in = false;
-        let (shown, settle) = super::app::animate_page(host, f, next, motion, false)?;
+        let next = panel::render(&ui, t, m, None, ROOM)?;
+        let (shown, settle) = super::app::animate_page(host, f, next, motion, false, TURN)?;
         shown.install(host)?;
         *f = shown;
         Ok(settle)
     };
-    let trim = |host: &mut Host, f: &mut Frame, m: &Model| -> R {
+    let trim = |host: &Host, f: &Frame| -> R {
         look::unclip_body(host)?;
         assert!(host.layer(look::BODY)?.Clip().is_err());
-        let page = panel::render(&ui, t, m, None, 0)?;
-        if page.tree.size() != f.tree.size() {
-            host.set_tree_at(page.tree.clone(), panel_origin(&page, host.scale()))?;
-            page.install(host)?;
-            *f = page;
-        }
-        Ok(())
+        Ok(host.hit_area(&[f.area()])?)
     };
     let mut bad = Vec::new();
     let mut check = |host: &Host, name: &str, f: &Frame| -> R {
-        let (n, text) = sample(host, name)?;
+        let (n, text) = sample(host, name, f.card[1] as usize * 2 + 12)?;
         if f.find(&Act::Close).is_some() && f.find(&Act::Open(View::Sound)).is_some() && text < 500
         {
             bad.push(format!("{name}: only {text} bright pixels near footer"));
@@ -2160,7 +2235,7 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
         }
         Ok(())
     };
-    let mut f = panel::render(&ui, t, &m, None, 0)?;
+    let mut f = panel::render(&ui, t, &m, None, ROOM)?;
     let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
     f.install(&host)?;
     run(&host, 300, None)?;
@@ -2170,14 +2245,14 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
         let settle = show(&mut host, &mut f, &mut m, v)?;
         run(&host, 2500, settle.as_ref())?;
         if settle.is_some() {
-            trim(&mut host, &mut f, &m)?;
+            trim(&host, &f)?;
         }
         run(&host, 300, None)?;
         check(&host, &format!("mp-{v:?}"), &f)?;
         let settle = show(&mut host, &mut f, &mut m, View::Home)?;
         run(&host, 2500, settle.as_ref())?;
         if settle.is_some() {
-            trim(&mut host, &mut f, &m)?;
+            trim(&host, &f)?;
         }
         run(&host, 300, None)?;
         check(&host, &format!("mp-{v:?}-back"), &f)?;
@@ -2189,10 +2264,10 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
     run(&host, 60, None)?;
     assert!(
         growing.as_ref().is_some_and(|d| !d.finished()),
-        "do not park a growing Home in a padded window"
+        "the Home grow must still be moving"
     );
-    let refresh = panel::render(&ui, t, &m, None, 0)?;
-    let (refreshed, joined) = super::app::animate_page(&mut host, &f, refresh, motion, true)?;
+    let refresh = panel::render(&ui, t, &m, None, ROOM)?;
+    let (refreshed, joined) = super::app::animate_page(&mut host, &f, refresh, motion, true, TURN)?;
     f = refreshed;
     f.install(&host)?;
     let mut waiting: Vec<_> = shrinking.into_iter().chain(growing).chain(joined).collect();
@@ -2201,7 +2276,7 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
         run(&host, 16, None)?;
     }
     assert!(waiting.is_empty(), "interrupted resize never settled");
-    trim(&mut host, &mut f, &m)?;
+    trim(&host, &f)?;
     run(&host, 300, None)?;
     check(&host, "mp-sound-fast-back", &f)?;
     // A hover redraw during the shrink adds an empty batch that lands at once: the trim still
@@ -2216,19 +2291,16 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
         run(&host, 16, None)?;
     }
     assert!(waiting.is_empty(), "resize never settled");
-    trim(&mut host, &mut f, &m)?;
+    trim(&host, &f)?;
     run(&host, 300, None)?;
     check(&host, "mp-hover-during-shrink", &f)?;
     // Back, close and open again: the parked window shows Home whole.
     let back = show(&mut host, &mut f, &mut m, View::Home)?;
-    assert!(
-        back.is_some(),
-        "a grow from a trimmed page also blocks parking"
-    );
+    assert!(back.is_some(), "a grow from a trimmed page is batched too");
     run(&host, 2500, back.as_ref())?;
-    trim(&mut host, &mut f, &m)?;
+    trim(&host, &f)?;
     m.view = View::Home;
-    f = panel::render(&ui, t, &m, None, 0)?;
+    f = panel::render(&ui, t, &m, None, ROOM)?;
     host.set_tree(f.tree.clone())?;
     f.install(&host)?;
     run(&host, 300, None)?;
@@ -2242,7 +2314,7 @@ fn sub_pages_and_a_reopen_are_drawn_from_the_top() -> R {
     );
     drop(host);
     m.view = View::Home;
-    f = panel::render(&ui, t, &m, None, 0)?;
+    f = panel::render(&ui, t, &m, None, ROOM)?;
     let host = ui.host(Kind::Popup, &f.tree, 200, false)?;
     f.install(&host)?;
     run(&host, 300, None)?;
@@ -2384,7 +2456,8 @@ fn live_pulse_hero_200() -> R {
                         0,
                     )?;
                     m.motion.blob_tail = None;
-                    let (next, _) = super::app::animate_page(host, &previous, next, motion, false)?;
+                    let (next, _) =
+                        super::app::animate_page(host, &previous, next, motion, false, TURN)?;
                     next.install(host)?;
                     super::app::plan_change(host, &previous, &next, motion);
                     assert_eq!(host.layer(key)?, &identity);
@@ -2616,4 +2689,1390 @@ fn review_shows_deltas_and_consumes_only_a_nonempty_selection_once() {
     assert!(plan.closing().is_none());
     assert!(m.tune.take_review().is_none());
     assert_eq!(panel::page(&m, View::Review).heading, "Applying changes");
+}
+
+/// Any saved AI key counts, not only Gemini's.
+#[test]
+fn tune_page_names_ai_with_any_key() {
+    let mut m = model(true);
+    (m.advice.ready, m.tune.ai_off) = (true, Some(crate::planner::ai::Problem::NoKey));
+    let p = panel::page(&m, View::Tune);
+    assert!(
+        p.rows[0].desc.starts_with("AI looks at"),
+        "{}",
+        p.rows[0].desc
+    );
+    (m.advice.ready, m.tune.ai_off) = (false, Some(crate::planner::ai::Problem::NoKey));
+    assert!(
+        panel::page(&m, View::Tune).rows[0]
+            .desc
+            .starts_with("Rules")
+    );
+}
+
+/// "Colourful icons" off: the mode's colour is gone from Home, warnings keep theirs.
+#[test]
+fn mono_panel_has_no_mode_hue() -> R {
+    use glass_sys::tint;
+    fn fills(n: &glass_ui::Node, out: &mut Vec<u32>) {
+        if let glass_ui::Paint::Rect { argb, .. } = n.paint() {
+            out.push(*argb & 0xff_ffff);
+        }
+        n.children().iter().for_each(|c| fills(c, out));
+    }
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = model(true);
+    let t = Theme::new(false);
+    let modes =
+        ["Silent", "Balanced", "Turbo", "Work", "Max Battery"].map(|n| mode_look(n).0 & 0xff_ffff);
+    let coloured = || -> std::result::Result<usize, Box<dyn std::error::Error>> {
+        let mut all = vec![];
+        fills(&panel::render(&ui, t, &m, None, 0)?.tree, &mut all);
+        Ok(all.iter().filter(|c| modes.contains(c)).count())
+    };
+    assert!(coloured()? > 0);
+    tint::force_switches(Some(tint::MONO));
+    let left = coloured()?;
+    let marks = (t.ink(look::AMBER), t.ink(look::GREEN));
+    tint::force_switches(None);
+    assert_eq!(left, 0);
+    // Amber, a step nearer the ink only as far as it needs to read.
+    let [_, r, g, b] = marks.0.to_be_bytes();
+    assert!(r > g && g > b, "warnings keep their colour: {:x}", marks.0);
+    assert_eq!(marks.1, t.text);
+    Ok(())
+}
+
+#[test]
+fn every_surface_names_a_mode_as_the_panel_does() {
+    let m = model(true);
+    let slot = m.status.mode().expect("mode");
+    assert_eq!(m.title_of(slot), m.friendly());
+    assert_eq!(m.title_of(BALANCED), "Gaming");
+    let app = include_str!("app.rs");
+    assert!(app.contains("let mut tip = self.model.friendly();"));
+}
+
+#[test]
+fn a_saved_note_has_a_delete_button() -> R {
+    use glass_ui::Ui;
+    let ui = Ui::new()?;
+    let mut m = model(true);
+    m.view = View::Notes;
+    m.more.v2.notes = crate::extras::v2::parse_notes("2026-12-20 10:00  one\n");
+    let f = panel::render(&ui, Theme::new(true), &m, None, 0)?;
+    assert!(
+        f.find(&Act::NoteDeleteAsk(0, "2026-12-20 10:00".into()))
+            .is_some()
+    );
+    assert!(
+        f.find(&Act::NoteFlip(0, true)).is_some(),
+        "the row still pins"
+    );
+    Ok(())
+}
+#[test]
+fn a_past_mode_keeps_the_name_it_had_then() {
+    let (plugged, unplugged) = (model(true), model(false));
+    let slot = unplugged
+        .plans()
+        .iter()
+        .find(|p| p.0 == Plan::Silent)
+        .expect("silent")
+        .1;
+    assert_eq!(plugged.title_on(slot, false), "Silent");
+    assert_eq!(plugged.title_on(slot, true), plugged.title_of(slot));
+    assert_eq!(unplugged.title_on(slot, true), plugged.title_of(slot));
+}
+
+#[test]
+fn a_switch_that_turns_the_rtx_off_says_the_screen_may_blink() {
+    let line = |p, gpu| pending_line(p, Some("Gaming"), gpu);
+    assert!(line(Plan::LowPowerCharging, STANDARD).contains("may blink"));
+    for (p, gpu) in [
+        (Plan::LowPowerCharging, ECO),
+        (Plan::LowPowerCharging, core::UNKNOWN),
+        (Plan::Work, STANDARD),
+    ] {
+        assert!(
+            line(p, gpu).ends_with("Last confirmed: Gaming"),
+            "{p:?} {gpu}"
+        );
+    }
+}
+
+/// Every word of Home as it is drawn (a hidden proof window), laid over a white, a black and
+/// a striped window in the tone the panel wears there: 4.5:1 right beside the strokes.
+#[test]
+fn home_reads_over_white_black_and_striped_windows() -> R {
+    use glass_ui::{Input, Node, Paint, Tone, over};
+    fn words(n: &Node, [x, y]: [u32; 2], out: &mut Vec<([u32; 4], u32)>) {
+        let ((nx, ny), (w, h)) = (n.origin(), n.size());
+        let at = [x + nx, y + ny];
+        if let Paint::Text { argb, .. } = n.paint() {
+            out.push(([at[0], at[1], w, h], *argb));
+        }
+        n.children().iter().for_each(|c| words(c, at, out));
+    }
+    let ui = glass_ui::Ui::new_proof()?;
+    look::plain_glass();
+    let m = model(true);
+    let (mut bad, mut read) = (vec![], 0);
+    for g in [0, 50, 100] {
+        glass_sys::tint::force_liquid(Some(g));
+        for tone in [Tone::Dark, Tone::Light] {
+            let t = Theme::configured(true, true).toned(tone);
+            let f = panel::render(&ui, t, &m, None, 0)?;
+            let host = ui.host(glass_ui::Kind::Popup, &f.tree, 200, false)?;
+            let mut all = vec![];
+            words(&f.tree, [0, 0], &mut all);
+            // A half-clear copy under an icon would wear a halo of the wrong side.
+            assert!(all.iter().all(|w| w.1 >> 24 == 255), "one solid ink each");
+            // Drawn in the plate's own ink (a chosen tile's disc has its own).
+            all.retain(|(_, ink)| *ink == t.text || *ink == t.muted);
+            assert!(all.len() > 30);
+            let mut shot = (0, vec![]);
+            let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+            for _ in 0..200 {
+                Input::pump(&mut [])?;
+                Input::wait(&host, Duration::from_millis(8))?;
+                if o.inspect_fixture(None, |w, _, px| shot = (w as usize, px.to_vec()))? {
+                    break;
+                }
+            }
+            let (wide, px) = shot;
+            assert!(wide > 0, "no frame");
+            let stripes = |x: usize| {
+                if (x / 24).is_multiple_of(2) {
+                    0xff00_0000
+                } else {
+                    0xffff_ffff
+                }
+            };
+            // The window that hurts this ink. None: the stripes, only the strokes on that side.
+            let hard = match tone {
+                Tone::Dark => 0xffff_ffff,
+                Tone::Light => 0xff00_0000,
+            };
+            for plain in [Some(0xff00_0000), Some(0xffff_ffff), None] {
+                // The window shows through what is not covered (premultiplied pixels).
+                let seen = |x: usize, y: usize| {
+                    let i = (y * wide + x) * 4;
+                    let under = plain.unwrap_or_else(|| stripes(x));
+                    let left = 255 - u32::from(px[i + 3]);
+                    (0..3).fold(0xff00_0000, |all, c| {
+                        let b = (under >> (8 * c) & 255) * left / 255;
+                        all | (u32::from(px[i + c]) + b).min(255) << (8 * c)
+                    })
+                };
+                let light = |c| glass_core::luminance(c) + 0.05;
+                for (r, ink) in &all {
+                    let [x, y, w, h] = r.map(|v| 2 * v as usize);
+                    // (a 10 DIP arrow is a mark: its own side only, thin strokes blur this read)
+                    let word = w > 40;
+                    if !word && plain.is_none_or(|p| p == hard) {
+                        continue;
+                    }
+                    let stroke = |x: usize, y: usize| {
+                        let c = seen(x, y);
+                        (0..3).all(|b| (c >> (8 * b) & 255).abs_diff(ink >> (8 * b) & 255) < 24)
+                    };
+                    // From a stroke outwards: past its soft edge, within two DIP, the ground
+                    // that sets it off the most.
+                    let away = |y: usize, xs: &[usize]| {
+                        let all = xs.iter().map(|&x| light(seen(x, y)));
+                        let pick = if tone == Tone::Dark {
+                            f64::min
+                        } else {
+                            f64::max
+                        };
+                        all.reduce(pick).unwrap_or(0.)
+                    };
+                    let mut beside = vec![];
+                    for yy in y..y + h {
+                        for xx in x + 4..(x + w).saturating_sub(4) {
+                            if (plain.is_some() || stripes(xx) == hard) && stroke(xx, yy) {
+                                if !stroke(xx - 1, yy) {
+                                    beside.push(away(yy, &[xx - 2, xx - 3, xx - 4]));
+                                }
+                                if !stroke(xx + 1, yy) {
+                                    beside.push(away(yy, &[xx + 2, xx + 3, xx + 4]));
+                                }
+                            }
+                        }
+                    }
+                    if beside.len() < 20 {
+                        continue;
+                    }
+                    read += 1;
+                    beside.sort_by(f64::total_cmp);
+                    let back = beside[beside.len() / 2];
+                    let ink = light(over(*ink, 0xff00_0000));
+                    let got = ink.max(back) / ink.min(back);
+                    // A row's 10 DIP arrow is a mark, not a word, and the stripes are sharper here
+                    // than the blurred window behind a real plate.
+                    let need = if w <= 20 { 3. } else { 4.5 };
+                    if got < need {
+                        bad.push(format!("{g} {tone:?} {plain:x?} {r:?} {got:.2}"));
+                    }
+                }
+            }
+        }
+    }
+    glass_sys::tint::force_liquid(None);
+    assert!(read > 300, "{read} words read");
+    assert!(bad.is_empty(), "{} words\n{}", bad.len(), bad.join("\n"));
+    Ok(())
+}
+
+/// Live, "Mic muted" arrived just after Back: every key under the stats moved on by one, so the
+/// shortcuts took over nodes of another parent and flew in from the top left. What is on Home
+/// keeps its keys, and a key its parent, whatever else comes and goes.
+#[test]
+fn a_status_that_comes_or_goes_moves_no_other_key() -> R {
+    fn parents(n: &glass_ui::Node, up: usize, out: &mut HashMap<usize, usize>) {
+        let up = n.key().inspect(|&k| _ = out.insert(k, up)).unwrap_or(up);
+        n.children().iter().for_each(|c| parents(c, up, out));
+    }
+    let ui = glass_ui::Ui::new()?;
+    let mut m = tuned(model(true));
+    m.more.bt = vec![("Headphones".into(), 80), ("Controller".into(), 70)];
+    m.more.v2.mic_muted = None;
+    let before = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+    m.more.v2.mic_muted = Some(true);
+    m.more.pinned = 2;
+    m.more.bt.push(("Mouse".into(), 60));
+    let after = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+    assert!(after.card[3] > before.card[3], "the stats grew");
+    for h in &before.hits {
+        assert_eq!(after.find(&h.act).map(|a| a.id), Some(h.id), "{:?}", h.act);
+    }
+    let mut a = HashMap::new();
+    parents(&before.tree, 0, &mut a);
+    let same = |f: &Frame, what: &str| {
+        let mut b = HashMap::new();
+        parents(&f.tree, 0, &mut b);
+        for (k, up) in &a {
+            assert!(b.get(k).is_none_or(|p| p == up), "{what}: {k} moved");
+        }
+    };
+    same(&after, "statuses");
+    // The rest of what can change on Home while another page is open.
+    m.more.bt.clear();
+    m.status.trip = !m.status.trip;
+    m.stats.temps = Default::default();
+    m.stats.battery = None;
+    m.more.sound = None;
+    same(
+        &panel::render(&ui, Theme::new(false), &m, None, 0)?,
+        "readings",
+    );
+    m.status.calib = 1;
+    m.more.awake = Some(1.);
+    m.switching = Some(crate::ui::Switching {
+        plan: crate::core::Plan::Turbo,
+        id: None,
+        line: "Switching".into(),
+        done: false,
+        ok: false,
+    });
+    same(
+        &panel::render(&ui, Theme::new(false), &m, None, 0)?,
+        "a switch",
+    );
+    Ok(())
+}
+
+/// Live, the second sub-page in a row cut the panel's bottom off at once and slid it down: the
+/// continuous-corner plate is mounted afresh when its size changes, and the engine springs a
+/// fresh plate from its end size. The bottom row of the plate must be drawn in every frame.
+#[test]
+fn the_plate_keeps_its_bottom_while_a_page_turns() -> R {
+    plate_keeps_its_bottom(true)?;
+    plate_keeps_its_bottom(false)
+}
+fn plate_keeps_its_bottom(squircle: bool) -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut t = Theme::new(false);
+    t.material = Some(glass_ui::Material {
+        squircle,
+        ..Default::default()
+    });
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    let room = panel::render(&ui, t, &m, None, 0)?.tree.size().1;
+    let mut f = panel::render(&ui, t, &m, None, room)?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 100, false)?;
+    let row = (f.card[1] + f.card[3] - 6) as usize;
+    let mut frames = 0;
+    for v in [View::Limit, View::Session, View::Home, View::Limit] {
+        m.view = v;
+        let next = panel::render(&ui, t, &m, None, room)?;
+        assert_ne!(next.card[3], f.card[3], "{v:?} has its own height");
+        let (shown, done) = super::app::animate_page(&mut host, &f, next, motion, false, TURN)?;
+        f = shown;
+        let done = done.ok_or("a resize is batched")?;
+        let mut obs = Observer::proof(&host)?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while !done.finished() && Instant::now() < end {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(8))?;
+            let mut drawn = 0;
+            if obs.inspect_fixture(None, |w, _, px| {
+                let px = &px.as_chunks::<4>().0[row * w as usize..(row + 1) * w as usize];
+                drawn = px.iter().filter(|p| p[3] > 12).count();
+            })? {
+                frames += 1;
+                assert!(
+                    drawn > 300,
+                    "{squircle} {v:?}: {drawn} px of the bottom row drawn"
+                );
+            }
+        }
+        look::unclip_body(&host)?;
+    }
+    assert!(frames > 8, "{frames} frames seen");
+    // Reopened with less room (the work area changed): the same page, higher up in its window.
+    let up = 40;
+    let next = panel::render(&ui, t, &m, None, room - up)?;
+    assert_eq!(next.card, [f.card[0], f.card[1] - up, f.card[2], f.card[3]]);
+    host.set_tree(next.tree)?;
+    look::unclip_body(&host)?;
+    let mut obs = Observer::proof(&host)?;
+    let (mut inside, mut below) = (0, usize::MAX);
+    let end = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < end {
+        Input::pump(&mut [])?;
+        Input::wait(&host, Duration::from_millis(8))?;
+        obs.inspect_fixture(None, |w, h, px| {
+            let rows = (row - up as usize)..h as usize;
+            let solid: Vec<_> = rows
+                .map(|y| {
+                    let px = &px.as_chunks::<4>().0[y * w as usize..(y + 1) * w as usize];
+                    px.iter().filter(|p| p[3] > 150).count()
+                })
+                .collect();
+            // Then past the plate's own bottom edge, in its shadow.
+            (inside, below) = (solid[0], solid[8..].iter().copied().max().unwrap_or(0));
+        })?;
+    }
+    assert!(inside > 300 && below == 0, "{squircle}: {inside} {below}");
+    Ok(())
+}
+
+/// Live, a dark line ran under the title of a settings page nobody had scrolled, and a dark
+/// strip stuck out square behind the panel's round bottom corners.
+#[test]
+fn soft_edges_show_only_past_rows_and_inside_the_corners() -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind};
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.view = View::Alerts;
+    m.max_h = 520;
+    let f = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+    let host = ui.host(Kind::Popup, &f.tree, 100, false)?;
+    let (top, vp, rows) = f.scroll.ok_or("no scrolling band")?;
+    let mut input = Input::default();
+    input.viewport(&host, top, Some((vp, rows)))?;
+    look::scroll_edges(&host, f.scroll)?;
+    let [x, y, w, h] = f.card;
+    // Beside the header, just under it, and the plate's square bottom corner.
+    let spots = [
+        [x + w / 2, top - 2],
+        [x + w / 2, top + 1],
+        [x + 1, y + h - 2],
+    ];
+    let look_at = |s: f32| -> Out<[u8; 3]> {
+        let mut obs = Observer::proof(&host)?;
+        let (mut seen, end) = ([0; 3], Instant::now() + Duration::from_millis(400));
+        while Instant::now() < end {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(8))?;
+            obs.inspect_fixture(None, |w, _, px| {
+                seen = spots.map(|p| {
+                    let [x, y] = p.map(|v| (v as f32 * s) as usize);
+                    px.as_chunks::<4>().0[y * w as usize + x][3]
+                });
+            })?;
+        }
+        Ok(seen)
+    };
+    let s = host.scale();
+    let [over, under, corner] = look_at(s)?;
+    assert!(over.abs_diff(under) <= 3, "a line at rest: {over} {under}");
+    assert!(corner < over / 2, "square corner: {corner} of {over}");
+    let sc = input.scroller().ok_or("no scroller")?;
+    sc.drag_to(24. * s)?;
+    let [_, scrolled, _] = look_at(s)?;
+    assert!(scrolled > under + 10, "no edge: {scrolled} {under}");
+    Ok(())
+}
+
+/// The GPU page lists what keeps the RTX awake, or says in one line why nothing is listed.
+#[test]
+fn gpu_page_says_when_nothing_is_on_the_rtx() {
+    let mut m = model(false);
+    m.view = View::Gpu;
+    let set = |m: &mut Model, list: Option<Vec<Hog>>| {
+        let mut apps = (*m.stats.apps.as_ref().expect("sample apps").value).clone();
+        apps.gpu = list;
+        m.stats.apps.as_mut().expect("sample apps").value = Arc::new(apps);
+    };
+    let titles = |m: &Model| -> Vec<String> {
+        let rows = panel::page(m, View::Gpu).rows;
+        rows[3..].iter().map(|r| r.title.clone()).collect()
+    };
+    let none = "Nothing keeps the RTX awake";
+    set(&mut m, Some(Vec::new()));
+    assert_ne!(m.status.gpu(), ECO);
+    assert_eq!(titles(&m), [none]);
+    set(&mut m, None);
+    assert_eq!(titles(&m), ["Can't tell what keeps the RTX awake"]);
+    let mut fresh = m.clone();
+    fresh.stats.apps = None;
+    assert_eq!(titles(&fresh), ["Looking…"]);
+    // Our own programs count: they may be what keeps it awake.
+    let own = Hog {
+        name: "GHelper".into(),
+        label: "G-Helper".into(),
+        ..m.stats.apps.as_ref().expect("sample apps").value.cpu[0].clone()
+    };
+    set(&mut m, Some(vec![own]));
+    assert_eq!(titles(&m), ["G-Helper"]);
+    let mut eco = model(false);
+    let mut p = fake_picker(2);
+    p.backend.config.as_mut().expect("config").gpu = ECO;
+    p.refresh(2);
+    eco.status = Status::of(&mut p);
+    set(&mut eco, Some(Vec::new()));
+    assert_eq!(titles(&eco), [none]);
+}
+
+/// Every cleanup shows its card first, and the card says what happens to the files.
+#[test]
+fn every_cleanup_asks_first() {
+    use super::pages2::clean_ask;
+    use crate::extras::v2::Clean;
+    for k in Clean::ALL {
+        let c = clean_ask(k, Some(2_147_483_648));
+        assert_eq!(c.choices[0].act, Some(Act::CleanRun(k)));
+        assert_eq!(c.choices[1].act, Some(Act::Dismiss));
+        let bin = k == Clean::Installers;
+        assert_eq!(c.choices[0].desc.contains("Recycle Bin"), bin, "{k:?}");
+        assert_eq!(c.choices[0].desc.contains("for good"), !bin, "{k:?}");
+        assert_eq!(c.warn, !bin, "{k:?}");
+        // Windows' own temp folder is cleaned too, but not counted.
+        assert_eq!(c.title.contains("at least 2.0 GB"), k == Clean::Temp);
+        assert_eq!(clean_ask(k, None).title, "Free the space?");
+    }
+    // A row, a block or a key only ever asks: nothing in the handlers starts a run by itself.
+    for source in [include_str!("app/more2.rs"), include_str!("app/more.rs")] {
+        assert!(!source.contains("act(Act::CleanRun"));
+    }
+}
+
+/// The new switches sit in one group of their own, once.
+#[test]
+fn the_panel_switches_share_one_header() {
+    let rows = crate::extras::ALERTS;
+    let at = rows.iter().position(|s| s.group == "Panel").expect("rows");
+    let keys: Vec<_> = rows[at..].iter().map(|s| (s.group, s.key)).collect();
+    let mine = ["healthlog", "cleanblocks", "modechips", "spacemap"].map(|k| ("Panel", k));
+    assert_eq!(keys, mine);
+}
+
+/// A render that turns the page.
+const TURN: super::app::Wave = super::app::Wave {
+    since: 0.,
+    going: &[],
+    scrolled: 0.,
+    lands: 0.,
+    top: 0,
+};
+
+/// Alerts, another page, Alerts again at once: its rows were still on their way out, and all
+/// of them stood there in one frame.
+#[test]
+fn a_page_turned_back_to_at_once_still_comes_in() -> R {
+    use glass_ui::{Kind, Motion, Preset};
+    const ROOM: u32 = 500;
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.view = View::Hardware;
+    let from = panel::render(&ui, t, &m, None, ROOM)?;
+    m.view = View::Alerts;
+    let to = panel::render(&ui, t, &m, None, ROOM)?;
+    let band = |f: &super::look::Frame| f.scroll.map(|s| s.1);
+    assert!(
+        band(&to).is_some() && band(&to) != band(&from),
+        "a band comes in"
+    );
+    let going: Vec<_> = to.marks.rows.iter().map(|r| r.0).collect();
+    let mut host = ui.host(Kind::Popup, &from.tree, 100, false)?;
+    let wave = super::app::Wave {
+        since: 0.,
+        going: &going,
+        scrolled: 0.,
+        lands: 0.,
+        top: 0,
+    };
+    let (shown, _) = super::app::animate_page(&mut host, &from, to, motion, false, wave)?;
+    let had = |k| from.marks.rows.iter().any(|r| r.0 == k);
+    for &(k, y) in shown.marks.rows.iter().filter(|r| !had(r.0)) {
+        assert_eq!(host.layer(k)?.Opacity()?, 0., "{k} at {y}");
+    }
+    Ok(())
+}
+
+/// The battery pages say the watts first, and only as measured.
+#[test]
+fn battery_pages_say_the_power_now() {
+    for (rate, chip, title) in [
+        (Some(45_000), None, "Charging at 45 W"),
+        (Some(-8_000), None, "Draining 8 W"),
+        (Some(0), Some(14_020), "Processor using 14 W"),
+        (Some(0), None, "Plugged in"),
+    ] {
+        let mut m = model(true);
+        let b = &mut m.stats.battery.as_mut().expect("sample battery").value;
+        (b.ac, b.rate_mw, b.chip_mw) = (Some(true), rate, chip);
+        for v in [View::Limit, View::Session] {
+            assert_eq!(panel::page(&m, v).rows[0].title, title, "{v:?}");
+        }
+    }
+}
+
+/// Tabs of one family share their header: it stands still, and one pill slides.
+#[test]
+fn tabs_keep_their_header_and_slide_one_pill() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    let families: [&[View]; 2] = [
+        &[View::Alerts, View::Hardware],
+        &[View::Services, View::Devices, View::Dns],
+    ];
+    for family in families {
+        let mut chrome = Vec::new();
+        for v in family {
+            m.view = *v;
+            let f = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+            let keys: Vec<_> = f.marks.rows.iter().map(|r| r.0).collect();
+            let shared = keys.iter().copied().filter(|k| *k >= 90_000);
+            chrome.push(shared.filter(|k| *k < 91_000).collect::<Vec<_>>());
+        }
+        assert!(chrome[0].len() > 6, "{:?}", chrome[0]);
+        assert!(chrome.iter().all(|c| *c == chrome[0]), "{family:?}");
+        // On a page that scrolls the header and its tabs stay above the scrolling band: in it,
+        // another tab's copy would be measured from another parent and fly in.
+        for v in family {
+            m.view = *v;
+            let f = panel::render(&ui, Theme::new(false), &m, None, 460)?;
+            let Some((top, ..)) = f.scroll else { continue };
+            for k in &chrome[0] {
+                let at = f.tree.rect_of(*k).map_or(0, |r| r[1]);
+                assert!(at < top, "{v:?}: {k} at {at}, rows from {top}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A hover goes straight from one colour to the other: no fill passes through clear black.
+#[test]
+fn a_hover_never_starts_from_clear_black() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    for v in [View::Home, View::Alerts, View::Services, View::Gpu] {
+        m.view = v;
+        for light in [false, true] {
+            let f = panel::render(&ui, Theme::new(light), &m, None, 0)?;
+            for h in &f.hovers {
+                if h.off >> 24 == 0 || h.on >> 24 == 0 {
+                    assert_eq!(h.off & 0xffffff, h.on & 0xffffff, "{v:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Live, a page change went through an empty box: the old rows were gone before the new came.
+#[test]
+fn a_page_turn_never_shows_an_empty_card() -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    const ROOM: u32 = 870;
+    let dir = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from);
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.max_h = ROOM;
+    let mut f = panel::render(&ui, t, &m, None, ROOM)?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+    f.install(&host)?;
+    let end = Instant::now() + Duration::from_millis(400);
+    let mut obs = Observer::proof(&host)?;
+    while Instant::now() < end {
+        Input::pump(&mut [])?;
+        Input::wait(&host, Duration::from_millis(8))?;
+        let _ = obs.time()?;
+    }
+    drop(obs);
+    // (The last two: from a page that scrolls.)
+    for v in [
+        View::Gpu,
+        View::Home,
+        View::Cpu,
+        View::Limit,
+        View::Alerts,
+        View::Hardware,
+    ] {
+        let mut next = m.clone();
+        next.view = v;
+        let page = panel::render(&ui, t, &next, None, ROOM)?;
+        m.motion.page_out = Some(page.card[1] as i32 - f.card[1] as i32);
+        host.set_tree(panel::render(&ui, t, &m, None, ROOM)?.tree)?;
+        // Where both pages have a card.
+        let top = page.card[1].max(f.card[1]) as usize * 2 + 8;
+        let low = (page.card[1] + page.card[3] / 2) as usize * 2;
+        let mut obs = Observer::proof(&host)?;
+        // Ink on the whole card and on its lower half.
+        let ink = |obs: &mut Observer, name: Option<String>| -> Out<Option<[usize; 2]>> {
+            let path = dir.as_ref().zip(name).map(|(d, n)| d.join(n));
+            let mut lit = [0; 2];
+            let seen = obs.inspect_fixture(path.as_deref(), |w, _, px| {
+                // Words and glyphs, not the plate or the cards.
+                lit = [top, low].map(|from| {
+                    let rows = &px.as_chunks::<4>().0[from * w as usize..];
+                    rows.iter()
+                        .map(|p| usize::from(p[1].saturating_sub(90)))
+                        .sum()
+                });
+            })?;
+            Ok(seen.then_some(lit))
+        };
+        let mut lit = Vec::new();
+        let (shown, _) = super::app::animate_page(&mut host, &f, page, motion, false, TURN)?;
+        shown.install(&host)?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1000) {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(8))?;
+            let ms = start.elapsed().as_millis();
+            if let Some(n) = ink(&mut obs, Some(format!("turn-{v:?}-{ms:03}.png")))? {
+                lit.push((ms, n));
+            }
+        }
+        for half in [0, 1] {
+            let ends = lit[0].1[half].min(lit[lit.len() - 1].1[half]);
+            let least = lit.iter().min_by_key(|l| l.1[half]).ok_or("frames")?;
+            eprintln!(
+                "{v:?} {half}: {} frames, least {least:?} of {ends}",
+                lit.len()
+            );
+            // The longest stretch under a fifth: a dip of a frame or two is not an empty box (the
+            // old rows are all but gone before the new ones can be read).
+            let mut from = None;
+            let mut empty = 0;
+            for &(at, n) in &lit {
+                if n[half] * 100 < ends * 20 {
+                    empty = empty.max(at - *from.get_or_insert(at));
+                } else {
+                    from = None;
+                }
+            }
+            let most = [40, 80][half];
+            assert!(empty < most, "{v:?} {half}: empty {empty} ms of {ends}");
+            // Never wholly blank, however short.
+            assert!(
+                half == 1 || least.1[0] * 100 >= ends * 4,
+                "{v:?}: {least:?}"
+            );
+        }
+        look::unclip_body(&host)?;
+        f = shown;
+        m = next;
+    }
+    Ok(())
+}
+
+/// The countdown stood lower than the reading beside it.
+#[test]
+fn the_countdown_shares_the_readings_baseline() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let c = card::restart(None);
+    let f = card::render(&ui, Theme::new(true), &c, &model(true), None, None, 1., 19)?;
+    let time = f.tree.rect_of(card::TIME).ok_or("countdown")?;
+    // The texts of the header band, left of the countdown.
+    let head: Vec<_> = (100..110)
+        .filter_map(|k| f.tree.rect_of(k))
+        .filter(|r| r[3] > 10 && r[1].abs_diff(time[1]) < 8 && r[0] < time[0])
+        .collect();
+    assert!(head.len() >= 2, "{head:?}");
+    for r in head {
+        assert_eq!([r[1], r[3]], [time[1], time[3]]);
+    }
+    Ok(())
+}
+
+/// Muted at 30 % is 30 % with the crossed-out speaker, as in Control Center.
+#[test]
+fn muted_sound_keeps_its_level() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    for v in [View::Home, View::Sound] {
+        m.view = v;
+        for muted in [false, true] {
+            if let Some(s) = m.more.sound.as_mut() {
+                (s.volume, s.muted) = (30, muted);
+            }
+            let f = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+            assert_eq!(f.marks.sliders[0].level, 30, "{v:?} {muted}");
+        }
+    }
+    assert_ne!(panel::speaker(true), panel::speaker(false));
+    Ok(())
+}
+
+/// Live, the first open said 0 % with an empty slider until the level had been read.
+#[test]
+fn an_unread_volume_shows_no_level() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    for v in [View::Home, View::Sound] {
+        m.view = v;
+        let read = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+        let mut unread = m.clone();
+        // (Only the level is missing: the apps' rows come with it.)
+        unread.more.sound = None;
+        if let Some(s) = m.more.sound.as_mut() {
+            s.apps.clear();
+        }
+        let known = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+        let f = panel::render(&ui, Theme::new(false), &unread, None, 0)?;
+        assert!(
+            !read.marks.sliders.is_empty() && f.marks.sliders.is_empty(),
+            "{v:?}"
+        );
+        // The level lands in its place: no row moves or changes its key.
+        assert_eq!(f.card, known.card, "{v:?}");
+        let rows = &known.marks.rows;
+        let gone: Vec<_> = (f.marks.rows.iter())
+            .filter(|r| !rows.contains(r))
+            .collect();
+        assert!(gone.is_empty(), "{v:?}: {gone:?}");
+        m.more = extras_shown();
+    }
+    Ok(())
+}
+
+/// A scrolling page left in one piece, under or before the rows that took its place: its lower
+/// rows wait for the wave, as on any other page.
+#[test]
+fn a_scrolling_page_leaves_from_the_top_down() -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    const ROOM: u32 = 870;
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.max_h = ROOM;
+    m.view = View::Alerts;
+    let f = panel::render(&ui, t, &m, None, ROOM)?;
+    assert!(f.scroll.is_some());
+    let mut next = m.clone();
+    next.view = View::Hardware;
+    let page = panel::render(&ui, t, &next, None, ROOM)?;
+    m.motion.page_out = Some(page.card[1] as i32 - f.card[1] as i32);
+    let leaving = panel::render(&ui, t, &m, None, ROOM)?;
+    let mut host = ui.host(Kind::Popup, &leaving.tree, 200, false)?;
+    f.install(&host)?;
+    let low = (f.card[1] + f.card[3] * 3 / 4) as usize * 2;
+    let mut obs = Observer::proof(&host)?;
+    let mut run = |host: &glass_ui::Host, ms: u64| -> Out<Vec<usize>> {
+        let (mut ink, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(8))?;
+            obs.inspect_fixture(None, |w, _, px| {
+                let rows = &px.as_chunks::<4>().0[low * w as usize..];
+                let lit = |p: &[u8; 4]| usize::from(p[1].saturating_sub(90));
+                ink.push(rows.iter().map(lit).sum());
+            })?;
+        }
+        Ok(ink)
+    };
+    let whole = *run(&host, 300)?.last().ok_or("a frame")?;
+    super::app::animate_page(&mut host, &f, page, motion, false, TURN)?;
+    let least = run(&host, 130)?.into_iter().min().ok_or("frames")?;
+    assert!(least * 10 > whole * 7, "{least} of {whole}");
+    Ok(())
+}
+
+/// Live, the clicked row (and rows that had moved before) stood at full strength over the new
+/// page until the whole band went: every row of a scrolling page fades in its turn.
+#[test]
+fn a_clicked_row_leaves_in_turn_with_the_others() -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    use windows_core::h;
+    const ROOM: u32 = 870;
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.max_h = 640;
+    m.view = View::Hardware;
+    let f = panel::render(&ui, t, &m, None, ROOM)?;
+    let top = f.scroll.ok_or("the page scrolls")?.0;
+    let mut next = m.clone();
+    next.view = View::Fans;
+    let page = panel::render(&ui, t, &next, None, ROOM)?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+    let mut obs = Observer::proof(&host)?;
+    let mut run = |host: &glass_ui::Host, ms: u64| -> R {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(8))?;
+            let _ = obs.time()?;
+        }
+        Ok(())
+    };
+    run(&host, 300)?;
+    let row = f.find(&Act::Open(View::Fans)).ok_or("the row")?.id;
+    host.press(row, true, 0.96, motion)?;
+    run(&host, 60)?;
+    host.press(row, false, 1., motion)?;
+    m.motion.page_out = Some(page.card[1] as i32 - f.card[1] as i32);
+    host.set_tree(panel::render(&ui, t, &m, None, ROOM)?.tree)?;
+    let bottom = f.card[1] + f.card[3];
+    let band = f.marks.rows.iter().filter(|r| {
+        let y = r.1 + f.card[1];
+        (top..bottom).contains(&y)
+    });
+    let rows: Vec<_> = band
+        .map(|r| Ok((r.0, host.layer(r.0)?.clone())))
+        .collect::<Out<_>>()?;
+    assert!(rows.iter().any(|r| r.0 == row), "the clicked row is in it");
+    super::app::animate_page(&mut host, &f, page, motion, false, TURN)?;
+    for (k, layer) in rows {
+        let fades = layer.TryGetAnimationController(h!("Opacity")).is_ok();
+        assert!(fades, "{k} stands still (clicked: {})", k == row);
+    }
+    Ok(())
+}
+
+/// Live, the sizes came while Cleanup stood: the bar faded in over "Temporary files", which only
+/// later was clear of it. Nothing shows between rows that move apart before there is room.
+#[test]
+fn the_size_bar_waits_for_its_room() -> R {
+    use crate::extras::v2::Clean;
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    const ROOM: u32 = 870;
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.max_h = ROOM;
+    m.view = View::Cleanup;
+    m.more.v2.cleanup = Default::default();
+    let bare = panel::render(&ui, t, &m, None, ROOM)?;
+    m.more.v2.cleanup = [(Clean::Shaders, 9 << 30)].into();
+    let violet = |p: &[u8; 4]| p[0] > p[1].saturating_add(12) && p[2] > p[1].saturating_add(5);
+    // While the page still turns, and long after.
+    for since in [300., 2000.] {
+        let page = panel::render(&ui, t, &m, None, ROOM)?;
+        assert!(page.card[3] > bare.card[3] + 30, "the card grows");
+        let mut host = ui.host(Kind::Popup, &bare.tree, 200, false)?;
+        let mut obs = Observer::proof(&host)?;
+        let mut seen: Vec<(u128, usize)> = Vec::new();
+        let mut run = |host: &glass_ui::Host, ms: u64, out: &mut Vec<_>| -> R {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(ms) {
+                Input::pump(&mut [])?;
+                Input::wait(host, Duration::from_millis(4))?;
+                let at = start.elapsed().as_millis();
+                let mut n = 0;
+                if obs.inspect_fixture(None, |_, _, px| {
+                    n = px.as_chunks::<4>().0.iter().filter(|p| violet(p)).count();
+                })? {
+                    out.push((at, n));
+                }
+            }
+            Ok(())
+        };
+        run(&host, 300, &mut seen)?;
+        let before = seen.last().ok_or("a frame")?.1;
+        seen.clear();
+        let wave = super::app::Wave {
+            since,
+            going: &[],
+            scrolled: 0.,
+            lands: 0.,
+            top: 0,
+        };
+        super::app::animate_page(&mut host, &bare, page, motion, false, wave)?;
+        run(&host, 800, &mut seen)?;
+        let whole = seen.last().ok_or("a frame")?.1.saturating_sub(before);
+        assert!(whole > 1000, "{whole} px of the bar");
+        let early = seen.iter().filter(|s| s.0 < look::ROOM as u128 - 20);
+        let early = early.map(|s| s.1.saturating_sub(before)).max();
+        let early = early.ok_or("early frames")?;
+        assert!(
+            early * 10 < whole,
+            "{since}: {early} of {whole} px too soon"
+        );
+    }
+    Ok(())
+}
+
+/// The Fans page came with one row and grew when its readings did: the first rows slid up under
+/// the ones that arrived.
+#[test]
+fn the_fans_page_has_its_shape_before_its_readings() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.view = View::Fans;
+    let read = panel::render(&ui, Theme::new(false), &m, None, 870)?;
+    m.more.fans = None;
+    let bare = panel::render(&ui, Theme::new(false), &m, None, 870)?;
+    assert_eq!(bare.card, read.card);
+    assert_eq!(bare.marks.rows, read.marks.rows);
+    Ok(())
+}
+
+/// Late data that makes a card taller: its rows go up together with the ones already there.
+#[test]
+fn late_rows_slide_with_the_rows_above_them() -> R {
+    use glass_ui::{Kind, Motion, Preset};
+    const ROOM: u32 = 870;
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.view = View::Cpu;
+    let full = panel::render(&ui, t, &m, None, ROOM)?;
+    m.stats.apps = None;
+    let short = panel::render(&ui, t, &m, None, ROOM)?;
+    let up = short.card[1] as f32 - full.card[1] as f32;
+    assert!(up > 40., "the card grows: {up}");
+    let had: Vec<_> = short.marks.rows.iter().map(|r| r.0).collect();
+    let mut host = ui.host(Kind::Popup, &short.tree, 100, false)?;
+    let wave = super::app::Wave {
+        since: 400.,
+        going: &[],
+        scrolled: 0.,
+        lands: 0.,
+        top: 0,
+    };
+    let (shown, _) = super::app::animate_page(&mut host, &short, full, motion, false, wave)?;
+    // (A layer's own offset is where its slide starts from.)
+    let last = shown.marks.rows.iter().filter(|r| !had.contains(&r.0));
+    let mut late = 0;
+    for &(k, y) in last {
+        let start = host.layer(k)?.Offset()?.Y;
+        let place = (shown.card[1] + y) as f32;
+        // The foot stands at the card's bottom, which never moves.
+        if start == place + up {
+            late += 1;
+        } else {
+            assert_eq!(start, place, "{k} at {y}");
+        }
+    }
+    assert!(late > 3, "{late} rows ride along");
+    Ok(())
+}
+
+/// Live, the tabs of Cleanup slid over the old size bar for 2 to 4 frames (and up over the new
+/// one on the way back): what lies in the header's way shows only below it.
+#[test]
+fn cleanup_tabs_never_lie_over_the_size_bar() -> R {
+    use crate::extras::v2::Clean;
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    const ROOM: u32 = 870;
+    let dir = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from);
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    m.more.v2.cleanup = [(Clean::Shaders, 9 << 30)].into();
+    m.more.v2.space = Default::default();
+    m.more.v2.space.looking = Some((7, 34 << 30));
+    m.max_h = ROOM;
+    m.view = View::Cleanup;
+    let mut f = panel::render(&ui, t, &m, None, ROOM)?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+    let s = host.scale();
+    // (The first page stands before it turns.)
+    let mut obs = Observer::proof(&host)?;
+    let end = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < end {
+        Input::pump(&mut [])?;
+        Input::wait(&host, Duration::from_millis(8))?;
+        let _ = obs.time()?;
+    }
+    drop(obs);
+    // The bar's violet, far from the grey header and the page's other colours.
+    let violet = |p: &[u8; 4]| p[0] > p[1].saturating_add(12) && p[2] > p[1].saturating_add(5);
+    for v in [View::Space, View::Cleanup] {
+        let mut next = m.clone();
+        next.view = v;
+        let page = panel::render(&ui, t, &next, None, ROOM)?;
+        let down = page.card[1] as i32 - f.card[1] as i32;
+        assert!(down.abs() > 60, "{v:?}: the header travels {down}");
+        m.motion.page_out = Some(down);
+        host.set_tree(panel::render(&ui, t, &m, None, ROOM)?.tree)?;
+        let head = (page.head as f32 * s) as usize;
+        let mut obs = Observer::proof(&host)?;
+        let (shown, _) = super::app::animate_page(&mut host, &f, page, motion, false, TURN)?;
+        let (mut seen, mut bar, start) = (0, 0, Instant::now());
+        while start.elapsed() < Duration::from_millis(900) {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(4))?;
+            let ms = start.elapsed().as_millis();
+            let path = dir
+                .as_ref()
+                .map(|d| d.join(format!("tabs-{v:?}-{ms:03}.png")));
+            let mut over = 0;
+            if obs.inspect_fixture(path.as_deref(), |w, _, px| {
+                let rows: Vec<_> = px.as_chunks::<4>().0.chunks(w as usize).collect();
+                let count = |r: &[[u8; 4]]| r.iter().filter(|p| violet(p)).count();
+                // The plate's top edge, wherever it is on its way.
+                let mid = w as usize / 2;
+                let top = rows.iter().position(|r| r[mid][3] > 150).unwrap_or(0);
+                over = rows[top..top + head].iter().map(|r| count(r)).sum();
+                bar += rows[top + head..].iter().map(|r| count(r)).sum::<usize>();
+            })? {
+                seen += 1;
+                assert!(
+                    over < 40,
+                    "{v:?} {ms} ms: {over} px of the bar in the header"
+                );
+            }
+        }
+        assert!(
+            seen > 8 && bar > 1000,
+            "{v:?}: {seen} frames, {bar} px of the bar"
+        );
+        look::unclip_body(&host)?;
+        look::uncut_rows(&host, &shown)?;
+        for (k, _) in &shown.marks.rows {
+            assert!(host.layer(*k)?.Clip().is_err(), "{k} is whole again");
+        }
+        f = shown;
+        m = next;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_card_in_the_same_place_hands_its_picture_over() {
+    let a = ((300, 200), false);
+    assert!(super::app::hands_over(a, true, a));
+    assert!(
+        !super::app::hands_over(a, false, a),
+        "no picture to take over"
+    );
+    assert!(
+        !super::app::hands_over(a, true, ((300, 260), false)),
+        "another height"
+    );
+    assert!(
+        !super::app::hands_over(a, true, ((300, 200), true)),
+        "another place"
+    );
+}
+/// A card that takes another's place: the old one, gone a moment too soon, was still in the
+/// screen's last frame and became the new card's background (a flat grey).
+#[test]
+fn a_replaced_card_stays_until_the_new_one_shows() {
+    let app = include_str!("app.rs");
+    let body = &app[app.find("fn show_card(").expect("show_card")..];
+    let body = &body[..body.find("fn redraw_popup(").expect("its end")];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
+    assert!(at("self.popup.take()") < at("look::tone_behind("));
+    assert!(at("show_inactive()") < at("drop(replaced)"));
+    assert!(!body.contains("self.popup = None"));
+}
+
+/// Live, the picked pill vanished or came flying from over the title: with "No change" picked
+/// it was drawn inside that tile, else on the page. Every pick from every other: one parent, on
+/// its own tile, and no name changes on the way.
+#[test]
+fn the_lid_pages_pill_only_slides_from_tile_to_tile() -> R {
+    use crate::lid::{Look, MOMENTS, NAMES};
+    use glass_ui::Node;
+    fn walk(n: &Node, up: usize, out: &mut HashMap<usize, (usize, Node)>) {
+        let up = n
+            .key()
+            .inspect(|&k| _ = out.insert(k, (up, n.clone())))
+            .unwrap_or(up);
+        n.children().iter().for_each(|c| walk(c, up, out));
+    }
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.view = View::LidPick;
+    m.max_h = 870;
+    for light in [false, true] {
+        let t = Theme::new(light);
+        let looks = [None, Some(Look::Off)].into_iter();
+        let looks = looks.chain((0..NAMES.len()).map(|i| Some(Look::new(i as u8))));
+        let mut seen = Vec::new();
+        for look in looks {
+            m.more.settings.values.clear();
+            if let Some(l) = look {
+                (m.more.settings.values).insert(MOMENTS[0].key.into(), l.store());
+            }
+            let f = panel::render(&ui, t, &m, None, 870)?;
+            let mut nodes = HashMap::new();
+            walk(&f.tree, 0, &mut nodes);
+            let tile = f.find(&Act::LidSet(0, look)).ok_or("a tile")?.r;
+            seen.push((f, nodes, tile));
+        }
+        // The one fill on the first pick's tile that lies elsewhere with the next pick.
+        let keys: Vec<usize> = (seen[0].1.keys().copied())
+            .filter(|k| {
+                let at = |i: usize| seen[i].0.tree.rect_of(*k);
+                at(0) == Some(seen[0].2) && at(1) == Some(seen[1].2)
+            })
+            .collect();
+        let &[pill] = keys.as_slice() else {
+            return Err(format!("one pill: {keys:?}").into());
+        };
+        for (f, nodes, tile) in &seen {
+            assert_eq!(f.tree.rect_of(pill), Some(*tile));
+            for (_, other, _) in &seen {
+                for (k, (up, node)) in nodes {
+                    let Some((o, was)) = other.get(k) else {
+                        continue;
+                    };
+                    assert_eq!(up, o, "{k} changes parents");
+                    if let (glass_ui::Paint::Text { .. }, true) = (node.paint(), *up != 0) {
+                        assert!(node.paint() == was.paint(), "{k}: another ink");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The same on the compositor: in every frame there is one pill, on the tiles.
+#[test]
+fn the_lid_pages_pill_is_on_the_tiles_in_every_frame() -> R {
+    use crate::lid::{Look, MOMENTS};
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    const ROOM: u32 = 870;
+    let dir = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from);
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Snappy, "menus", |_| None, true, false, false);
+    let mut m = tuned(model(true));
+    m.view = View::LidPick;
+    m.max_h = ROOM;
+    let mut f = panel::render(&ui, t, &m, None, ROOM)?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+    let s = host.scale();
+    let picks = [Some(8), Some(5), None, Some(18), Some(0), None, Some(12)];
+    for (step, pick) in picks.into_iter().enumerate() {
+        m.more.settings.values.clear();
+        let look = pick.map(Look::new);
+        if let Some(l) = look {
+            (m.more.settings.values).insert(MOMENTS[0].key.into(), l.store());
+        }
+        let next = panel::render(&ui, t, &m, None, ROOM)?;
+        let first = next.find(&Act::LidSet(0, None)).ok_or("a tile")?.r;
+        let tile = next.find(&Act::LidSet(0, look)).ok_or("a tile")?.r;
+        let wave = super::app::Wave {
+            since: 9e9,
+            going: &[],
+            scrolled: 0.,
+            lands: 0.,
+            top: 0,
+        };
+        let mut obs = Observer::proof(&host)?;
+        let (shown, _) = super::app::animate_page(&mut host, &f, next, motion, false, wave)?;
+        let (start, mut seen) = (Instant::now(), Vec::new());
+        while start.elapsed() < Duration::from_millis(700) {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(4))?;
+            let ms = start.elapsed().as_millis();
+            let path = (dir.as_ref()).map(|d| d.join(format!("lid-{step}-{ms:03}.png")));
+            let mut found = None;
+            obs.inspect_fixture(path.as_deref(), |w, _, px| {
+                let rows: Vec<_> = px.as_chunks::<4>().0.chunks(w as usize).collect();
+                // The card's top edge now: the tiles' place moves with it.
+                let mid = w as usize / 2;
+                let top = rows.iter().position(|r| r[mid][3] > 150).unwrap_or(0);
+                let grid = top + ((first[1] - shown.card[1]) as f32 * s) as usize;
+                let end = (grid + (7. * 44. * s) as usize).min(rows.len());
+                // A run as long as most of a pill, of the pill's grey (a tile is far darker).
+                let lit = |r: &[[u8; 4]]| {
+                    let mut run = 0;
+                    r.iter().any(|p| {
+                        run = if p[1] > 98 { run + 1 } else { 0 };
+                        run > (tile[2] as f32 * s * 0.6) as usize
+                    })
+                };
+                let count = |r: std::ops::Range<usize>| rows[r].iter().filter(|r| lit(r)).count();
+                let clear = (first[1] - shown.card[1]) as usize / 2;
+                found = Some((count(top + 8..grid - clear.min(12)), count(grid..end)));
+            })?;
+            seen.extend(found.map(|(over, on)| (ms, over, on)));
+        }
+        assert!(seen.len() > 4, "{step}: {} frames", seen.len());
+        for (ms, over, on) in seen {
+            assert_eq!(over, 0, "{step} at {ms} ms: a pill over the title");
+            assert!(
+                on > 12,
+                "{step} at {ms} ms: no pill on the tiles ({on} rows)"
+            );
+        }
+        look::unclip_body(&host)?;
+        f = shown;
+    }
+    Ok(())
+}
+
+/// Live, the Suggestions card with two lines of text lay under the footer and "History".
+#[test]
+fn homes_footer_is_below_the_last_card() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    let mut tall = Vec::new();
+    for title in [
+        "Short",
+        "Stop Teams from starting up every time and let it rest until then",
+    ] {
+        m.advice.waiting = vec![crate::advisor::Waiting {
+            id: 1,
+            feature: crate::advisor::Feature::Background,
+            item: crate::advisor::Item {
+                title: title.into(),
+                why: String::new(),
+                action: None,
+            },
+            by: None,
+        }];
+        for devices in 0..5 {
+            m.more.bt = vec![("Headphones".into(), 80); devices];
+            let f = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+            let last = f.find(&Act::Open(View::Advice)).ok_or("the card")?.r;
+            let foot = f.find(&Act::Open(View::History)).ok_or("the footer")?.r;
+            assert_eq!(foot[1], last[1] + last[3] + 7, "{devices} devices");
+            tall.push(last[3]);
+        }
+    }
+    assert!(tall[5] > tall[0], "two lines: {tall:?}");
+    Ok(())
+}
+
+/// Live, going back from a short page to a long one left the card's new upper part empty for
+/// 150 ms: its rows waited for a wave that began at the new top, far above the old page.
+#[test]
+fn a_card_that_grows_is_never_empty_at_the_top() -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    const ROOM: u32 = 870;
+    let dir = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from);
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut bad = Vec::new();
+    for (from, to) in [(View::LidPick, View::Lid), (View::Cleanup, View::Home)] {
+        let mut m = tuned(model(true));
+        m.more = extras_shown();
+        // ("No change" on the lid light's page: the short one.)
+        m.more.settings.values.clear();
+        m.max_h = ROOM;
+        m.view = from;
+        let f = panel::render(&ui, t, &m, None, ROOM)?;
+        let mut next = m.clone();
+        next.view = to;
+        let page = panel::render(&ui, t, &next, None, ROOM)?;
+        let grows = f.card[1] as i32 - page.card[1] as i32;
+        assert!(grows > 60, "{from:?}: grows {grows}");
+        m.motion.page_out = Some(-grows);
+        let leaving = panel::render(&ui, t, &m, None, ROOM)?;
+        let mut host = ui.host(Kind::Popup, &leaving.tree, 200, false)?;
+        f.install(&host)?;
+        let old_top = (f.card[1] as f32 * host.scale()) as usize;
+        let mut obs = Observer::proof(&host)?;
+        // Per frame: the plate's top edge, and the ink of every 4th line above the old card.
+        let mut frames: Vec<(u128, usize, Vec<usize>)> = Vec::new();
+        let mut run = |host: &glass_ui::Host, ms: u64, out: &mut Vec<_>| -> R {
+            let (start, mut shown) = (Instant::now(), out.is_empty() && ms < 500);
+            while start.elapsed() < Duration::from_millis(ms) {
+                Input::pump(&mut [])?;
+                Input::wait(host, Duration::from_millis(4))?;
+                let at = start.elapsed().as_millis();
+                // (One picture, in mid-change: writing it takes many frames.)
+                let shot = dir.as_ref().filter(|_| at >= 110 && !shown);
+                let path = shot.map(|d| d.join(format!("grow-{to:?}-{at:03}.png")));
+                let mut seen = None;
+                obs.inspect_fixture(path.as_deref(), |w, _, px| {
+                    let rows: Vec<_> = px.as_chunks::<4>().0.chunks(w as usize).collect();
+                    let top = rows.iter().position(|r| r[w as usize / 2][3] > 150);
+                    let lit = |r: &&[[u8; 4]]| {
+                        (r.iter()
+                            .step_by(4)
+                            .map(|p| usize::from(p[1].saturating_sub(70))))
+                        .sum()
+                    };
+                    let ink = rows[..old_top].iter().step_by(4).map(lit).collect();
+                    seen = Some((at, top.unwrap_or(old_top), ink));
+                })?;
+                shown |= path.is_some() && seen.is_some();
+                out.extend(seen);
+            }
+            Ok(())
+        };
+        run(&host, 300, &mut frames)?;
+        frames.clear();
+        super::app::animate_page(&mut host, &f, page, motion, false, TURN)?;
+        run(&host, 900, &mut frames)?;
+        let end = frames.last().ok_or("a frame")?.2.clone();
+        let (mut since, mut empty) = (None, 0);
+        for (at, top, ink) in &frames {
+            // What the plate has uncovered so far, against the same lines at rest.
+            let sum = |i: &[usize]| i[((top + 8) / 4).min(i.len())..].iter().sum::<usize>();
+            let (now, rest) = (sum(ink), sum(&end));
+            if rest > 200 && now * 5 < rest {
+                empty = empty.max(at - *since.get_or_insert(*at));
+            } else {
+                since = None;
+            }
+        }
+        eprintln!("{to:?}: {} frames, empty for {empty} ms", frames.len());
+        assert!(frames.len() > 20, "{to:?}: {} frames", frames.len());
+        // (Home's card that reaches over the old top waits for that page: a thin strip.)
+        if empty > 80 {
+            bad.push(format!("{to:?}: empty for {empty} ms"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+    Ok(())
 }

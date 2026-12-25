@@ -119,9 +119,41 @@ impl Rows {
             })
             .collect();
         rows.sort_by_key(|r| (!r.connected, !r.paired));
+        one_row_each(&mut rows);
         rows.truncate(ROWS);
         rows
     }
+}
+
+/// One device, one row (V1). A device paired over both kinds of Bluetooth keeps the classic row,
+/// the only one that connects from here. A nearby copy of a paired one goes: the same address, or
+/// the LE side of a classic device, which often hides its address. A second one of the same model
+/// stays, so it can be paired.
+pub(crate) fn one_row_each(rows: &mut Vec<Item>) {
+    let twin = |r: &Item, other: &Item| {
+        let same = tail(&r.id) == tail(&other.id);
+        let other_side = address(&r.id).is_none() && address(&other.id).is_some();
+        other.paired
+            && other.name == r.name
+            && if r.paired {
+                same && other_side
+            } else {
+                same || other_side || tail(&r.id).is_none()
+            }
+    };
+    let all = rows.clone();
+    rows.retain(|r| !all.iter().any(|other| other.id != r.id && twin(r, other)));
+}
+/// The device's own address, the end of "Bluetooth#Bluetooth<radio>-<device>" and of its LE twin.
+fn tail(id: &str) -> Option<u64> {
+    let hex = id.rsplit_once('-')?.1.replace(':', "");
+    (hex.len() == 12)
+        .then(|| u64::from_str_radix(&hex, 16).ok())
+        .flatten()
+}
+/// The address of a classic Bluetooth device; None for Bluetooth LE.
+fn address(id: &str) -> Option<u64> {
+    tail(id.strip_prefix("Bluetooth#")?)
 }
 
 fn prop<T: RuntimeType + 'static>(
@@ -165,13 +197,15 @@ fn keys(names: &[&str]) -> IIterable<HSTRING> {
 fn device_battery(container: GUID) -> Option<u8> {
     const BATTERY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
     let aqs = HSTRING::from(format!("System.Devices.ContainerId:=\"{{{container:?}}}\""));
-    let list = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
-        &aqs,
-        &keys(&[BATTERY]),
-        DeviceInformationKind::Device,
+    let list = within(
+        DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+            &aqs,
+            &keys(&[BATTERY]),
+            DeviceInformationKind::Device,
+        )
+        .ok()?,
+        ASK,
     )
-    .ok()?
-    .join()
     .ok()?;
     list.into_iter()
         .filter_map(|d| prop::<u8>(&d.Properties().ok()?, BATTERY))
@@ -179,34 +213,57 @@ fn device_battery(container: GUID) -> Option<u8> {
         .max()
 }
 
+/// The rows and who hears of them. Windows' first burst (every paired device, within a few ms)
+/// goes out as one list; after that every change goes out at once.
+struct Feed<F> {
+    rows: Rows,
+    open: bool,
+    /// The page is gone: a battery read that comes back late says nothing.
+    closed: bool,
+    publish: F,
+}
+impl<F: Fn(Vec<Item>, bool)> Feed<F> {
+    fn change(&mut self, f: impl FnOnce(&mut Rows) -> bool) {
+        if f(&mut self.rows) && self.open && !self.closed {
+            (self.publish)(self.rows.items(), false)
+        }
+    }
+    /// The burst is in; `all`: Windows has finished looking.
+    fn send(&mut self, all: bool) {
+        self.open = true;
+        if !self.closed {
+            (self.publish)(self.rows.items(), all)
+        }
+    }
+}
+/// How long the first burst is collected.
+const BURST: Duration = Duration::from_millis(50);
 /// A running device watcher. Dropping it stops discovery (it costs radio time and battery).
 pub(crate) struct Watch {
     watcher: DeviceWatcher,
     tokens: [i64; 4],
+    close: Box<dyn Fn()>,
 }
 impl Watch {
-    pub(crate) fn start(publish: impl Fn(Vec<Item>) + Send + Sync + 'static) -> Result<Self> {
-        let rows = Arc::new(Mutex::new(Rows::default()));
-        let publish = Arc::new(publish);
+    /// `publish` gets the whole list, and true once Windows has finished looking.
+    pub(crate) fn start(publish: impl Fn(Vec<Item>, bool) + Send + 'static) -> Result<Self> {
+        let feed = Arc::new(Mutex::new(Feed {
+            rows: Rows::default(),
+            open: false,
+            closed: false,
+            publish,
+        }));
         let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
             &HSTRING::from(AQS),
             &keys(&[PAIRED, CONNECTED, CATEGORY, CONTAINER]),
             DeviceInformationKind::AssociationEndpoint,
         )?;
-        // The paired burst goes out as one list once enumerated (or after a second, if Windows is slow).
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let started = Instant::now();
+        // (Sent under the lock: two threads never pass each other with an older list.)
         let changed = {
-            let (rows, publish, ready) = (rows.clone(), publish.clone(), ready.clone());
+            let feed = feed.clone();
             move |f: &dyn Fn(&mut Rows) -> bool| {
-                let Ok(mut r) = rows.lock() else { return };
-                if f(&mut r)
-                    && (ready.load(std::sync::atomic::Ordering::Acquire)
-                        || started.elapsed() > Duration::from_secs(1))
-                {
-                    let items = r.items();
-                    drop(r);
-                    publish(items)
+                if let Ok(mut feed) = feed.lock() {
+                    feed.change(f)
                 }
             }
         };
@@ -219,7 +276,6 @@ impl Watch {
                     let kind = category(&props);
                     let container = prop::<GUID>(&props, CONTAINER);
                     let connected = prop(&props, CONNECTED).unwrap_or(false);
-                    let level = container.filter(|_| connected).and_then(device_battery);
                     a(&|rows| {
                         let changed = rows.put(
                             &id,
@@ -228,8 +284,13 @@ impl Watch {
                             Some(connected),
                         );
                         rows.kind(&id, kind.clone(), container);
-                        rows.battery(&id, level) | changed
+                        changed
                     });
+                    // The row first: a battery query takes 10-20 ms.
+                    if let Some(c) = container.filter(|_| connected) {
+                        let level = device_battery(c);
+                        a(&|rows| rows.battery(&id, level));
+                    }
                 }
                 Ok(())
             },
@@ -267,25 +328,37 @@ impl Watch {
                 Ok(())
             },
         ))?;
+        let whole = feed.clone();
         let enumerated = watcher.EnumerationCompleted(&TypedEventHandler::new(move |_, _| {
-            ready.store(true, std::sync::atomic::Ordering::Release);
-            if let Ok(r) = rows.lock() {
-                let items = r.items();
-                drop(r);
-                publish(items)
+            if let Ok(mut feed) = whole.lock() {
+                feed.send(true)
             }
             Ok(())
         }))?;
+        let own = feed.clone();
         let this = Self {
             watcher,
             tokens: [added, updated, removed, enumerated],
+            close: Box::new(move || {
+                if let Ok(mut feed) = own.lock() {
+                    feed.closed = true
+                }
+            }),
         };
         this.watcher.Start()?;
+        // (On the radios' own thread. Windows says it has finished only after 10 s and more.)
+        std::thread::sleep(BURST);
+        if let Ok(mut feed) = feed.lock()
+            && !feed.open
+        {
+            feed.send(false)
+        }
         Ok(this)
     }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
+        (self.close)();
         let w = &self.watcher;
         // Throws when the watcher already stopped by itself (radio off): nothing to undo.
         let _ = w.Stop();
@@ -297,10 +370,12 @@ impl Drop for Watch {
 }
 
 const ASK: Duration = Duration::from_secs(3);
-/// Connect (or disconnect) a paired device. Headphones and speakers go through their Bluetooth audio
-/// driver's documented one-shot reconnect (KSPROPERTY_ONESHOT_RECONNECT, what Windows' own Settings
-/// uses); other devices connect from their own side, so those return E_NOTIMPL.
+/// Connect (or disconnect) a paired device. Headphones and speakers connect through their Bluetooth
+/// audio driver's documented one-shot reconnect (KSPROPERTY_ONESHOT_RECONNECT, what Windows' own
+/// Settings uses); other devices connect from their own side, so those return E_NOTIMPL. Any
+/// classic device disconnects; Bluetooth LE ones do neither from here.
 pub(crate) fn connect(id: &str, on: bool, permit: &crate::controls::Permit) -> Result<()> {
+    let device = address(id).ok_or(E_NOTIMPL)?;
     let info = within(
         DeviceInformation::CreateFromIdAsyncWithKindAndAdditionalProperties(
             &HSTRING::from(id),
@@ -313,13 +388,17 @@ pub(crate) fn connect(id: &str, on: bool, permit: &crate::controls::Permit) -> R
     if prop::<bool>(&props, CONNECTED) == Some(on) {
         return Ok(());
     }
-    let container = prop::<GUID>(&props, CONTAINER).ok_or(E_NOTIMPL)?;
-    let property = if on {
-        KSPROPERTY_ONESHOT_RECONNECT
+    if on {
+        let container = prop::<GUID>(&props, CONTAINER).ok_or(E_NOTIMPL)?;
+        one_shot(container, permit)?;
     } else {
-        KSPROPERTY_ONESHOT_DISCONNECT
-    };
-    one_shot(container, property, permit)?;
+        permit.check()?;
+        drop_link(device)?;
+    }
+    wait(id, on, Duration::from_secs(if on { 15 } else { 8 }))
+}
+/// Until Windows says the device's link is up (or down), or a time-out error.
+fn wait(id: &str, on: bool, limit: Duration) -> Result<()> {
     // Subscribe before the first status check, so no change is missed.
     let device = within(BluetoothDevice::FromIdAsync(&HSTRING::from(id))?, ASK)?;
     let want = if on {
@@ -333,7 +412,7 @@ pub(crate) fn connect(id: &str, on: bool, permit: &crate::controls::Permit) -> R
         Ok(())
     }))?;
     let result = (|| {
-        let end = Instant::now() + Duration::from_secs(if on { 15 } else { 8 });
+        let end = Instant::now() + limit;
         while device.ConnectionStatus()? != want {
             rx.recv_timeout(end.saturating_duration_since(Instant::now()))
                 .map_err(|_| ERROR_TIMEOUT.to_hresult())?;
@@ -344,17 +423,49 @@ pub(crate) fn connect(id: &str, on: bool, permit: &crate::controls::Permit) -> R
     result
 }
 
+#[link(name = "bthprops.cpl", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    fn BluetoothFindFirstRadio(params: *const u32, radio: *mut HANDLE) -> HANDLE;
+    fn BluetoothFindRadioClose(find: HANDLE) -> i32;
+}
+/// Drop the whole link through the radio (V1 BtConnect.Drop); the device stays paired. The sound
+/// driver's own one-shot disconnect leaves stereo connected on this PC (AMD's audio offload).
+fn drop_link(address: u64) -> Result<()> {
+    const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x41000c;
+    if cfg!(test) {
+        return Err(E_ACCESSDENIED.into());
+    }
+    // SAFETY: BLUETOOTH_FIND_RADIO_PARAMS is its own size alone (4). The find handle is closed at
+    // once and the radio's after its one call, which reads the 8-byte address.
+    unsafe {
+        let mut radio = HANDLE::default();
+        let find = BluetoothFindFirstRadio(&4, &mut radio);
+        if find.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
+        BluetoothFindRadioClose(find);
+        let result = windows::Win32::System::IO::DeviceIoControl(
+            radio,
+            IOCTL_BTH_DISCONNECT_DEVICE,
+            Some((&raw const address).cast()),
+            8,
+            None,
+            0,
+            Some(&mut 0),
+            None,
+        );
+        let _ = CloseHandle(radio);
+        result
+    }
+}
+
 // PKEY_Device_ContainerId
 const CONTAINER_KEY: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
     pid: 2,
 };
-/// Ask every Bluetooth audio filter of the device for the one-shot. Ok when one took it.
-fn one_shot(
-    container: GUID,
-    property: KSPROPERTY_BTAUDIO,
-    permit: &crate::controls::Permit,
-) -> Result<()> {
+/// Ask every Bluetooth audio filter of the device to reconnect. Ok when one took it.
+fn one_shot(container: GUID, permit: &crate::controls::Permit) -> Result<()> {
     // SAFETY: COM is initialized on this worker. Each property value is cleared and each
     // COM-allocated id freed before the next endpoint; no interface outlives this call.
     unsafe {
@@ -413,7 +524,7 @@ fn one_shot(
                         Anonymous: KSIDENTIFIER_0 {
                             Anonymous: KSIDENTIFIER_0_0 {
                                 Set: KSPROPSETID_BtAudio,
-                                Id: property.0 as u32,
+                                Id: KSPROPERTY_ONESHOT_RECONNECT.0 as u32,
                                 Flags: KSPROPERTY_TYPE_GET,
                             },
                         },
@@ -473,7 +584,14 @@ pub(crate) fn pair(id: &str, permit: &crate::controls::Permit) -> Result<()> {
     let _ = custom.RemovePairingRequested(token);
     use DevicePairingResultStatus as S;
     match result?.Status()? {
-        S::Paired | S::AlreadyPaired => Ok(()),
+        S::Paired | S::AlreadyPaired => {
+            // Windows usually connects new headphones itself; if not, they are asked once their
+            // sound driver is in (V1). It is paired either way.
+            if address(id).is_some() && wait(id, true, Duration::from_secs(6)).is_err() {
+                let _ = connect(id, true, permit);
+            }
+            Ok(())
+        }
         S::RequiredHandlerNotRegistered | S::NoSupportedProfiles | S::AuthenticationNotAllowed => {
             Err(E_NOTIMPL.into())
         }
@@ -485,6 +603,78 @@ pub(crate) fn pair(id: &str, permit: &crate::controls::Permit) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_first_burst_is_one_list_and_nothing_after_it_waits() {
+        let sent = Mutex::new(vec![]);
+        let mut feed = Feed {
+            rows: Rows::default(),
+            open: false,
+            closed: false,
+            publish: |items: Vec<Item>, all| sent.lock().expect("list").push((items.len(), all)),
+        };
+        let add = |id: &'static str| {
+            move |r: &mut Rows| r.put(id, Some(id.into()), Some(true), Some(false))
+        };
+        // Windows' burst, with no event after it: still sent.
+        feed.change(add("a"));
+        feed.change(add("b"));
+        assert!(sent.lock().expect("list").is_empty());
+        feed.send(false);
+        // A change in the first second, before Windows has finished looking.
+        feed.change(add("c"));
+        feed.change(add("c")); // nothing new
+        feed.send(true);
+        assert_eq!(
+            *sent.lock().expect("list"),
+            [(2, false), (3, false), (3, true)]
+        );
+        // The page closed while a battery was read: nothing more goes out.
+        feed.closed = true;
+        feed.change(add("d"));
+        feed.send(true);
+        assert_eq!(sent.lock().expect("list").len(), 3);
+    }
+    #[test]
+    fn one_row_per_device_and_its_address() {
+        // V1's made-up ids.
+        let classic = "Bluetooth#Bluetooth8c:17:59:aa:bb:cc-ac:80:0a:12:34:56";
+        let le = "BluetoothLE#BluetoothLE8c:17:59:aa:bb:cc-ac:80:0a:12:34:56";
+        assert_eq!(
+            (address(classic), address(le)),
+            (Some(0xAC800A123456), None)
+        );
+        assert_eq!(address("Bluetooth#Bluetoothx"), None);
+        let mut r = Rows::default();
+        let mut put = |id: &str, name: &str, paired| {
+            r.put(id, Some(name.into()), Some(paired), Some(false));
+            r.items().into_iter().map(|i| i.id).collect::<Vec<_>>()
+        };
+        assert_eq!(put(le, "Buds", true), [le]);
+        assert_eq!(
+            put(classic, "Buds", true),
+            [classic],
+            "the one that connects"
+        );
+        assert_eq!(put("near", "Buds", false), [classic], "a nearby copy");
+        // Two of the same model are two devices.
+        let second = "Bluetooth#Bluetooth8c:17:59:aa:bb:cc-ac:80:0a:12:34:57";
+        assert_eq!(put(second, "Buds", true), [classic, second]);
+        assert_eq!(put("far", "Radio", false).len(), 3);
+        // A second one of a model already paired shows, to be paired; the LE side of a paired
+        // classic one, under an address of its own, does not.
+        let third = "Bluetooth#Bluetooth8c:17:59:aa:bb:cc-ac:80:0a:12:34:58";
+        assert!(put(third, "Buds", false).contains(&third.into()));
+        let side = "BluetoothLE#BluetoothLE8c:17:59:aa:bb:cc-5e:80:0a:12:34:59";
+        assert!(!put(side, "Buds", false).contains(&side.into()));
+        let pads =
+            [1, 2].map(|n| format!("BluetoothLE#BluetoothLE8c:17:59:aa:bb:cc-ac:80:0a:0:0:0{n}"));
+        let pads = pads.map(|p| p.replace(":0:0:0", ":00:00:0"));
+        put(&pads[0], "Pad", true);
+        assert!(
+            pads.iter()
+                .all(|p| put(p, "Pad", *p == pads[0]).contains(p))
+        );
+    }
     #[test]
     fn rows_merge_watcher_events() {
         let mut r = Rows::default();

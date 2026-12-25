@@ -1,7 +1,9 @@
 //! The real transport: keys from Windows Credential Manager, HTTPS POST over WinHTTP to the
 //! provider's fixed host and path, and the open windows' titles for the gate. Never used by tests.
 //! A key goes only into a request header: never a URL, a log, an error or a file.
-use crate::{Fail, Format, LIMIT, Net, Provider, gate::looks_like_key, key_targets};
+use crate::{
+    AppNames, Fail, Format, LIMIT, Net, Provider, Title, gate::looks_like_key, key_targets,
+};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 use windows::{
@@ -9,12 +11,14 @@ use windows::{
         Foundation::{HWND, LPARAM},
         Networking::WinHttp::*,
         Security::Credentials::*,
-        UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        },
     },
     core::{BOOL, HSTRING, PCWSTR, w},
 };
 
-pub struct Live;
+pub struct Live(pub AppNames);
 
 impl Net for Live {
     fn has_key(&self, p: &Provider) -> bool {
@@ -35,12 +39,12 @@ impl Net for Live {
             .chain(key.iter().map(|&b| u16::from(b)))
             .collect();
         key.fill(0);
-        let r = send(p, &header, body.as_bytes(), timeout);
+        let r = https_post("Glass", p.host, p.path, &header, body.as_bytes(), timeout);
         header.fill(0);
         r
     }
 
-    fn window_titles(&self) -> Vec<String> {
+    fn window_titles(&self) -> Vec<Title> {
         unsafe extern "system" fn visit(h: HWND, p: LPARAM) -> BOOL {
             // SAFETY: EnumWindows is synchronous and `p` points at the Vec below for its whole run.
             unsafe {
@@ -49,18 +53,26 @@ impl Net for Live {
                     let n = GetWindowTextW(h, &mut buf);
                     if n > 0 {
                         let t = String::from_utf16_lossy(&buf[..n as usize]);
-                        (*(p.0 as *mut Vec<String>)).push(t);
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(h, Some(&mut pid));
+                        (*(p.0 as *mut Vec<(String, u32)>)).push((t, pid));
                     }
                 }
             }
             true.into()
         }
-        let mut out: Vec<String> = Vec::new();
+        let mut out: Vec<(String, u32)> = Vec::new();
         // SAFETY: the callback only pushes into `out`, which outlives the call.
         unsafe {
             let _ = EnumWindows(Some(visit), LPARAM((&raw mut out) as isize));
         }
-        out
+        // Names are looked up after the enumeration, never inside the callback.
+        out.into_iter()
+            .map(|(text, pid)| Title {
+                text,
+                app: (self.0)(pid),
+            })
+            .collect()
     }
 }
 
@@ -123,8 +135,16 @@ fn handle(h: *mut core::ffi::c_void) -> Result<Handle, Fail> {
     }
 }
 
-/// ModePicker's Gemini POST (planner/sys.rs) with the host and path from the provider.
-fn send(p: &Provider, header: &[u16], body: &[u8], timeout: Duration) -> Result<Vec<u8>, Fail> {
+/// One HTTPS POST: no cookies, no redirects, one overall deadline, at most `LIMIT` read on.
+/// The only send in the app (ModePicker's Gemini planner uses it too).
+pub fn https_post(
+    agent: &str,
+    host: &str,
+    path: &str,
+    header: &[u16],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, Fail> {
     let begun = Instant::now();
     let t = timeout.as_millis().min(i32::MAX as u128) as i32;
     let off = |_| Fail::Offline;
@@ -133,18 +153,18 @@ fn send(p: &Provider, header: &[u16], body: &[u8], timeout: Duration) -> Result<
     // order; reads are bounded by the buffer and LIMIT.
     unsafe {
         let session = handle(WinHttpOpen(
-            w!("Glass"),
+            &HSTRING::from(agent),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         ))?;
         WinHttpSetTimeouts(session.0, t, t, t, t).map_err(off)?;
-        let connection = handle(WinHttpConnect(session.0, &HSTRING::from(p.host), 443, 0))?;
+        let connection = handle(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
         let request = handle(WinHttpOpenRequest(
             connection.0,
             w!("POST"),
-            &HSTRING::from(p.path),
+            &HSTRING::from(path),
             PCWSTR::null(),
             PCWSTR::null(),
             null(),
@@ -167,6 +187,8 @@ fn send(p: &Provider, header: &[u16], body: &[u8], timeout: Duration) -> Result<
             0,
         )
         .map_err(off)?;
+        // From here the request is on its way, so a failure still counts against the day.
+        let off = |_| Fail::Late;
         WinHttpReceiveResponse(request.0, null_mut()).map_err(off)?;
         let (mut status, mut size) = (0u32, 4u32);
         WinHttpQueryHeaders(
@@ -186,7 +208,7 @@ fn send(p: &Provider, header: &[u16], body: &[u8], timeout: Duration) -> Result<
         // One overall deadline: a server trickling bytes can't hold the caller.
         while out.len() <= LIMIT {
             if begun.elapsed() > timeout {
-                return Err(Fail::Offline);
+                return Err(Fail::Late);
             }
             let mut n = 0;
             WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n)

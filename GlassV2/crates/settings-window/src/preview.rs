@@ -11,6 +11,63 @@ use std::cell::RefCell;
 const W: u32 = crate::view::CW;
 const SCREEN: u32 = 2 * W;
 pub const TILE: usize = 298_100;
+/// The look and value named on the Appearance glass, a layer of its own (one for each tone, so the
+/// other backdrop's crosses over with it) that a drag repaints alone.
+pub fn level_key(light: bool) -> usize {
+    298_003 + usize::from(light)
+}
+/// The wallpaper (0) and the sentence (1) of that preview, one of each per tone.
+pub fn toned_key(n: usize, light: bool) -> usize {
+    LAYER + 20 + 2 * n + usize::from(light)
+}
+/// The first of its four labels.
+pub const TAG: usize = LAYER + 25;
+/// The glass plates of that preview: a drag tints them in place too.
+pub const PLATES: [usize; 2] = [LAYER + 10, LAYER + 11];
+const LINE: u32 = 342;
+/// The picked look and the glass value, at the preview's half size.
+pub fn level(ui: &Ui, t: &Theme, s: &Store) -> Result<Node> {
+    let rows = crate::catalog::pages().iter().flat_map(|p| p.sections);
+    let look = rows
+        .flat_map(|g| g.rows)
+        .find_map(|r| match r.ctl {
+            crate::catalog::Ctl::Choice(options, default) if r.key == "appearance" => {
+                let now = s.get(r.key).unwrap_or(default);
+                options.iter().find(|o| o.1 == now).map(|o| o.0)
+            }
+            _ => None,
+        })
+        .unwrap_or("Custom");
+    let line = format!("{look}  \u{b7}  {}% liquid", t.liquid);
+    let label = ui.label(&line, 10.5, 400, LINE / 2, false, t.muted)?;
+    Ok(label
+        .fixed_width(LINE / 2, glass_ui::Align::Start)?
+        .keyed(level_key(t.light))
+        .entering(COME)
+        .leaving(WORDS_GO))
+}
+/// One picture gives way to the next: the new one fades in over the old, which goes only
+/// then, so the glass never shows through between two desktops.
+const COME: glass_ui::Appear = glass_ui::Appear {
+    ms: 140.,
+    delay: 0.,
+    offset: [0., 0.],
+    scale: 1.,
+    curve: glass_ui::Curve::Linear,
+};
+const GO: glass_ui::Appear = glass_ui::Appear {
+    ms: 80.,
+    delay: 120.,
+    ..COME
+};
+/// Words cross over: nothing solid stands under them to cover the old ones.
+const WORDS_GO: glass_ui::Appear = glass_ui::Appear { ms: 140., ..COME };
+/// The picture of one kind of page (a desktop, the glass, the bar, the island), and the desktop
+/// of one page. What stands on a new one, like its Dock's icons, comes with it. A picture that is
+/// one bitmap has a layer for each tone, so the other backdrop fades in over the old one: under
+/// one key its pixels changed at once.
+const KIND: usize = 298_300;
+const DESK: usize = 298_310;
 #[derive(Clone)]
 pub struct Preview {
     pub node: Node,
@@ -99,7 +156,7 @@ fn wallpaper(t: &Theme, w: u32, h: u32) -> Result<Node> {
             let light = (0.26 + 0.4 * u + 0.2 * v + 0.25 * (1. - ridge * 3.).max(0.))
                 * if t.light { 1. } else { 0.72 };
             for (shift, channel) in [(0, 247.), (8, 192.), (16, 124.)] {
-                let tone = ((t.tone >> shift) & 255) as f32;
+                let tone = ((t.wall >> shift) & 255) as f32;
                 px.push((tone * 0.3 + channel * light * 0.7) as u8);
             }
             px.push(255);
@@ -116,7 +173,7 @@ fn bar_settings(s: &Store, t: &Theme, song: bool, look: Option<&str>) -> bar::Se
         values.insert("bar_island_look".into(), look.into());
     }
     let mut settings = config::settings(values);
-    settings.wallpaper = t.tone;
+    settings.wallpaper = t.wall;
     settings
 }
 /// The bar over a strip of wallpaper on a 2x-wide screen, rendered at the window's density.
@@ -127,27 +184,46 @@ fn bar_strip(
     st: &bar::Settings,
     deck: Deck,
 ) -> Result<(bar::Placement, u32, Node)> {
-    let h = Interaction {
-        activities: deck,
-        ..Default::default()
-    };
+    let mut h = Interaction::default();
+    h.activities = deck;
     let (p, node) = draw::render(ui, SCREEN, st, &Data::fixture(true), Time::SAMPLE, &h, 0)?;
     let tall = (p.height + 17) & !1;
     let scene = Node::leaf(SCREEN, tall, Paint::Empty)?
         .with_children(vec![(0, 0, wallpaper(t, SCREEN, tall)?), (0, 0, node)])?;
     Ok((p, tall, scene))
 }
+/// The full-size strip's slice of the screen [x, width]: the bar's right end.
+fn near_span(island: bar::Rect, right_end: u32) -> (u32, u32) {
+    let end = right_end.clamp(W, SCREEN);
+    let start = end - W;
+    // The island is in the half-size strip above: a narrower slice beats half a pill.
+    let x = if island.x < start && island.end() + 8 > start {
+        (island.end() + 8).min(end)
+    } else {
+        start
+    };
+    (x, end - x)
+}
+#[test]
+fn the_full_size_strip_never_cuts_the_island_in_half() {
+    let island = |x, w| bar::Rect { x, y: 0, w, h: 30 };
+    // The island sits across the crop's left edge: start past it.
+    assert_eq!(near_span(island(460, 90), SCREEN), (558, SCREEN - 558));
+    // Clear of the edge on either side: the usual right half.
+    assert_eq!(near_span(island(300, 90), SCREEN), (W, W));
+    assert_eq!(near_span(island(520, 90), SCREEN), (W, W));
+}
 /// The whole bar at half size above its right-hand half at full size (clock, battery, icons).
 fn menu_bar(ui: &Ui, t: &Theme, s: &Store, percent: u32, look: Option<&str>) -> Result<Node> {
     let st = bar_settings(s, t, false, look);
     let (p, tall, scene) = bar_strip(ui, t, &st, Deck::default())?;
     let d = percent as f32 / 100.;
-    let right = (p.right.end() + 12).clamp(W, SCREEN) - W;
+    let (x, w) = near_span(p.music, p.right.end() + 12);
     let near = rounded(
         crop(
             &render(ui, &scene, percent)?,
-            (right as f32 * d) as u32,
-            (W as f32 * d) as u32,
+            (x as f32 * d) as u32,
+            (w as f32 * d) as u32,
         ),
         8. * d,
     );
@@ -161,7 +237,7 @@ fn menu_bar(ui: &Ui, t: &Theme, s: &Store, percent: u32, look: Option<&str>) -> 
     Ok(
         Node::leaf(W, tall / 2 + 8 + tall, Paint::Empty)?.with_children(vec![
             (0, 0, whole),
-            (0, tall / 2 + 8, image(near, W, tall)?),
+            (W - w, tall / 2 + 8, image(near, w, tall)?),
         ])?,
     )
 }
@@ -261,11 +337,10 @@ fn dock(
     let depth = n + 22;
     let mut tiles = Vec::new();
     let mut icons = Vec::new();
-    let level = ["glass_level_dock", "glass_level"]
-        .into_iter()
-        .find_map(|k| s.get(k)?.parse::<u8>().ok())
-        .unwrap_or(if t.material.frosted { 100 } else { 0 });
-    let tint = glass_core::glass_fill_level(t.material.wash, t.tone, level);
+    let tint = glass_ui::inner(
+        glass_core::glass_fill_level(t.material.wash, t.wall, 100 - t.liquid),
+        t.liquid,
+    );
     // Along and across the screen edge; `across` 0 is the Dock's outer edge.
     let start = limit.saturating_sub(length) / 2 + if vertical { 48 } else { 0 };
     let place = |along: u32, across: u32, w: u32, h: u32| match edge {
@@ -299,7 +374,7 @@ fn dock(
         tiles.push([x / 2, y / 2, (x + w) / 2 - x / 2, (y + h) / 2 - y / 2]);
         if running {
             let (x, y, ..) = place(along + pitch / 2 - 2, 3, 4, 4);
-            let dot = if glass_core::luminance(t.tone) > 0.32 {
+            let dot = if glass_core::luminance(t.wall) > 0.32 {
                 0xfa182030
             } else {
                 0xfaffffff
@@ -362,14 +437,6 @@ fn dock(
                 "Manual start"
             }
             .into(),
-            "Appearance" => format!(
-                "{}  ·  {}% frost",
-                choice("appearance"),
-                s.get("glass_level")
-                    .and_then(|n| n.parse::<u8>().ok())
-                    .unwrap_or(0)
-                    .min(100)
-            ),
             "Animations" if s.on("reduce_motion", false) => "Reduced motion".into(),
             "Animations" if !s.on("anim", true) => "Motion off".into(),
             "Animations" => format!("{} enabled  ·  {}", switches(), choice("anim_live_fps")),
@@ -462,10 +529,308 @@ fn dock(
         W,
         sh / 2,
     )?;
+    let at = (crate::catalog::pages().iter()).position(|p| p.name == page);
+    let base = (base.keyed(DESK + 2 * at.unwrap_or(0) + usize::from(t.light)))
+        .entering(COME)
+        .leaving(GO);
     icons.insert(0, (0, 0, base));
     Ok(Preview {
         node: Node::leaf(W, sh / 2, Paint::Empty)?.with_children(icons)?,
         tiles,
+    })
+}
+/// The Appearance preview taken apart: wallpaper, glass, then words and icons.
+pub const LAYER: usize = 298_200;
+/// How far each layer sits right of and below the one behind it, and one card's size (DIP).
+pub const APART: [u32; 2] = [40, 22];
+const CARD: [u32; 2] = [
+    W - 2 * (APART[0] + glass_ui::SHADOW_REACH),
+    168 - 2 * (APART[1] + glass_ui::SHADOW_REACH),
+];
+/// The glass card's panel ends here; its small Dock starts 6 lower.
+const PANEL_H: u32 = 76;
+/// The middle card's fill: the real plates' colour at the glass value, opaque when solid.
+fn glass_card_fill(t: &Theme, solid: bool) -> u32 {
+    if solid {
+        return t.tint | 0xff00_0000;
+    }
+    let fill = glass_core::glass_fill_level(t.material.wash, t.wall, 100 - t.liquid);
+    glass_ui::inner(fill, t.liquid)
+}
+/// `PLATES`' fill now, for a drag: what a rebuild would draw.
+pub fn plate_now(t: &Theme, s: &Store) -> u32 {
+    glass_card_fill(&scene_side(t), s.on("solid_glass", false))
+}
+/// The painted scene's wallpaper colour is on the window's side, or its words could not be read.
+fn scene_side(t: &Theme) -> Theme {
+    let mut t = *t;
+    if (glass_core::luminance(t.wall) > 0.32) != t.light {
+        t.wall = if t.light { 0xe5edff } else { 0x172034 };
+    }
+    t
+}
+/// How layer `i` comes in: from the stack to its own place, or with simple motion (battery)
+/// and Reduce motion a fade where it is.
+pub fn lift(i: usize, m: glass_ui::Motion) -> glass_ui::Appear {
+    let away = if m.live { 1. - i as f32 } else { 0. };
+    glass_ui::Appear {
+        ms: if m.live { 420. } else { 150. },
+        delay: if m.live { 60. * i as f32 } else { 0. },
+        offset: APART.map(|v| v as f32 * away),
+        scale: 1.,
+        curve: glass_ui::Curve::Enter,
+    }
+}
+#[test]
+fn the_cards_travel_only_with_full_motion() {
+    use glass_ui::{Motion, Preset};
+    let at = |key: &'static str, battery| {
+        let read =
+            move |k: &str| (k == key).then_some(if k == "reduce_motion" { "1" } else { "0" });
+        let m = Motion::resolve(Preset::Default, "glass_layers", read, true, battery, false);
+        (m.instant, [0, 1, 2].map(|i| lift(i, m).offset))
+    };
+    assert_eq!(at("", false), (false, [[40., 22.], [0., 0.], [-40., -22.]]));
+    let still = [[0., 0.]; 3];
+    assert_eq!(at("reduce_motion", false), (false, still));
+    assert_eq!(at("", true), (false, still), "battery");
+    assert_eq!(at("anim_glass_layers", false), (true, still), "row off");
+}
+/// Three flat cards, apart. Only the middle one follows the glass settings. Blur and the bent
+/// edge are not painted: a still picture cannot show them, and the caption says so.
+fn layers(ui: &Ui, t: &Theme, s: &Store, percent: u32) -> Result<Node> {
+    let t = &scene_side(t);
+    let [w, h] = CARD;
+    let (reach, top) = (
+        glass_ui::SHADOW_REACH,
+        glass_ui::SHADOW_REACH - glass_ui::SHADOW_DROP,
+    );
+    let round = t.material.squircle;
+    // What the other backdrop paints in other colours is another layer, which fades in over the
+    // old one: the picture jumped.
+    let toned = |n: usize| toned_key(n, t.light);
+    // Shadow keys follow the three layers' own.
+    let shadow = |n: usize, w, h, r, smooth| -> Result<Node> {
+        Ok(Node::shadow(w, h, r)?
+            .continuous(smooth)
+            .keyed(LAYER + 3 + n))
+    };
+    // Each layer's name, on a small tag of its own so it reads on any of them. The same on both
+    // backdrops: on the way from dark on white to white on dark there is always an empty pill.
+    let (paper, ink) = (0xf22a2d36, 0xfff5f6fa);
+    let tag = |n: usize, name: &str| -> Result<Node> {
+        let name = ui.label(name, 10.5, 600, 160, false, ink)?;
+        let (w, h) = name.size();
+        Ok(rect(w + 14, 16, paper, 8., None)?
+            .with_children(vec![(7, 16_u32.saturating_sub(h) / 2, name)])?
+            .keyed(TAG + n))
+    };
+    let picture = rounded(
+        render(ui, &wallpaper(t, w, h)?, percent)?,
+        16. * percent as f32 / 100.,
+    );
+    let back = vec![
+        (0, 0, shadow(0, w, h, 16., false)?),
+        (
+            reach,
+            top,
+            image(picture, w, h)?
+                .keyed(toned(0))
+                .entering(COME)
+                .leaving(GO),
+        ),
+        (reach + 14, top + 3, tag(0, "Wallpaper")?),
+    ];
+    let icons = [
+        "dock_fixed_apps",
+        "dock_fixed_mission",
+        "dock_fixed_games",
+        "dock_fixed_downloads",
+        "dock_fixed_control",
+        "dock_fixed_trash",
+    ];
+    let fill = glass_card_fill(t, s.on("solid_glass", false));
+    let plate =
+        |w, h, r| -> Result<Node> { Ok(rect(w, h, fill, r, Some(0x75ffffff))?.continuous(round)) };
+    let dock_y = PANEL_H + 6;
+    let (dock_w, dock_h) = (icons.len() as u32 * 24 + 8, h - dock_y);
+    let dock_x = (w - dock_w) / 2;
+    let (name, dock) = (tag(1, "Glass")?, tag(2, "Dock glass")?);
+    let level_x = reach + 14 + name.size().0 + 8;
+    let dock_name = [dock_w, dock_h].map(|v| v / 2);
+    let (tag_w, tag_h) = dock.size();
+    let glass = vec![
+        (0, 0, shadow(1, w, PANEL_H, 16., round)?),
+        (dock_x, dock_y, shadow(2, dock_w, dock_h, 9., round)?),
+        (reach, top, plate(w, PANEL_H, 16.)?.keyed(PLATES[0])),
+        (
+            reach + dock_x,
+            top + dock_y,
+            plate(dock_w, dock_h, 9.)?.keyed(PLATES[1]),
+        ),
+        (
+            reach + dock_x + dock_name[0] - tag_w / 2,
+            top + dock_y + dock_name[1] - tag_h / 2,
+            dock,
+        ),
+        // Clear of the front card once apart.
+        (reach + 14, top + 3, name),
+        (level_x, top + 4, level(ui, t, s)?),
+    ];
+    let mut front = vec![
+        (0, 0, shadow(3, w, h, 16., false)?),
+        (reach, top, rect(w, h, 0x10ffffff, 16., Some(0x55ffffff))?),
+        // Both lines stay over the glass and the wallpaper, together and apart.
+        (reach + 14, top + 20, tag(3, "Words and icons")?),
+        (
+            reach + 16,
+            top + 40,
+            ui.label(
+                "The real glass also blurs and bends what is behind it.",
+                10.5,
+                400,
+                w - 2 * APART[0] - 16,
+                false,
+                t.muted,
+            )?
+            .keyed(toned(1))
+            .entering(COME)
+            .leaving(WORDS_GO),
+        ),
+    ];
+    for (i, (glyph, colour)) in icons.iter().filter_map(|k| fixed_icon(k)).enumerate() {
+        let colour = if s.on("icon_color", true) {
+            colour
+        } else {
+            glass_sys::tint::grey(colour)
+        };
+        let glyph = ui.symbol(glyph, 10., 0xffffffff)?;
+        let (gw, gh) = glyph.size();
+        let tile = rect(18, 18, colour, 5., Some(0x55ffffff))?
+            .continuous(true)
+            .with_children(vec![(
+                18_u32.saturating_sub(gw) / 2,
+                18_u32.saturating_sub(gh) / 2,
+                glyph,
+            )])?;
+        front.push((reach + dock_x + 7 + 24 * i as u32, top + dock_y + 4, tile));
+    }
+    let cards = [back, glass, front]
+        .into_iter()
+        .zip(0..)
+        .map(|(parts, i)| {
+            let card = Node::leaf(w + 2 * reach, h + 2 * reach, Paint::Empty)?
+                .with_children(parts)?
+                .keyed(LAYER + i as usize)
+                .entering(glass_ui::Appear::NONE);
+            Ok((i * APART[0], i * APART[1], card))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Node::leaf(W, 168, Paint::Empty)?.with_children(cards)?)
+}
+#[cfg(test)]
+fn glass_apart_fixture(name: &str) -> Result<(Ui, std::path::PathBuf, Store)> {
+    let root = crate::fixture_root(name)?;
+    let store = Store::open(&root, None)?;
+    Ok((Ui::new_proof()?, root, store))
+}
+#[test]
+fn glass_settings_change_only_the_middle_card() -> Result<()> {
+    let (ui, root, mut s) = glass_apart_fixture("glass-apart-cards")?;
+    let mut cards = |changes: &[(&'static str, &str)]| -> Result<[Vec<u8>; 3]> {
+        for (k, v) in [
+            ("glass_liquid", "100"),
+            ("glass_colour", "default"),
+            ("solid_glass", "0"),
+            ("icon_color", "1"),
+        ]
+        .iter()
+        .chain(changes)
+        {
+            s.show(k, (*v).into());
+        }
+        let t = Theme::new(&s, 0x182233);
+        let node = for_page(&ui, &t, &s, "Appearance", 100, None)?
+            .ok_or("preview")?
+            .node;
+        assert_eq!(node.size(), (W, 168));
+        let of = |i: usize| ui.offscreen(&node.children()[i], 100);
+        for i in 0..3 {
+            assert_eq!(node.children()[i].key(), Some(LAYER + i));
+        }
+        Ok([of(0)?, of(1)?, of(2)?])
+    };
+    let base = cards(&[])?;
+    for change in [
+        ("glass_liquid", "0"),
+        ("glass_colour", "ruby"),
+        ("solid_glass", "1"),
+    ] {
+        let now = cards(&[change])?;
+        assert!(now[0] == base[0] && now[2] == base[2], "{change:?}");
+        assert!(now[1] != base[1], "{change:?}");
+    }
+    let plain = cards(&[("icon_color", "0")])?;
+    assert!(plain[0] == base[0] && plain[1] == base[1] && plain[2] != base[2]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+#[test]
+fn the_glass_card_is_true_and_its_words_read() -> Result<()> {
+    let (_ui, root, mut s) = glass_apart_fixture("glass-apart-fill")?;
+    for (tone, wall) in [
+        (0x182233, 0x182233),
+        (0xe5edff, 0xe5edff),
+        // A window over something bright on a dark wallpaper, and the reverse.
+        (0xffffff, 0x000000),
+        (0x000000, 0xffffff),
+    ] {
+        for wash in ["default", "ocean", "sunset", "ruby", "frost", "wallpaper"] {
+            s.show("glass_colour", wash.into());
+            let fill = |g: u8, solid: bool| {
+                let t = scene_side(&Theme::at(&s, tone, wall, g));
+                (t, glass_card_fill(&t, solid))
+            };
+            assert!(fill(0, false).1 >> 24 > fill(100, false).1 >> 24);
+            for g in [0, 50, 100] {
+                assert_eq!(fill(g, true).1 >> 24, 255);
+                let (t, plate) = fill(g, false);
+                let scene = wallpaper(&t, 160, 64)?;
+                let Paint::Image { bgra, .. } = scene.paint() else {
+                    return Err("wallpaper".into());
+                };
+                for px in bgra.as_chunks::<4>().0 {
+                    let on_glass = glass_ui::over(plate, u32::from_le_bytes(*px));
+                    for under in [on_glass, glass_ui::over(0x10ffffff, on_glass)] {
+                        let l = glass_core::luminance(under) + 0.05;
+                        let k = glass_core::luminance(t.muted) + 0.05;
+                        assert!(k.max(l) / k.min(l) >= 4.5, "{tone:x} {wash} {g} {under:x}");
+                    }
+                }
+            }
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// How tall a page's preview will be, without drawing it: its rows stand in their place first.
+pub fn height(ui: &Ui, t: &Theme, s: &Store, page: &str, look: Option<&str>) -> Result<u32> {
+    let strip = |song, deck| {
+        Ok::<_, Box<dyn std::error::Error>>(
+            bar_strip(ui, t, &bar_settings(s, t, song, look), deck)?.1,
+        )
+    };
+    Ok(match page {
+        "Menu Bar" => {
+            let tall = strip(false, Deck::default())?;
+            tall / 2 + 8 + tall
+        }
+        "Island and Live Activities" => {
+            strip(true, Deck::default())? + 8 + strip(true, Deck::preview("timer", 0))?
+        }
+        _ => 168,
     })
 }
 /// The preview for a page, if it has one; cached until a setting, the tone or the density changes.
@@ -480,8 +845,9 @@ pub fn for_page(
     use std::hash::{Hash, Hasher};
     // Cache only the fingerprint. Never retain settings text in preview keys.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (percent, look, t.tone, t.material.wash, t.material.frosted).hash(&mut hasher);
-    for item in s.values.iter().filter(|(k, _)| *k != "settings_page") {
+    (percent, look, t.light, t.wall, t.material.wash, t.liquid).hash(&mut hasher);
+    let page_ask = |k: &str| matches!(k, "settings_page" | "settings_page_ask");
+    for item in s.values.iter().filter(|(k, _)| !page_ask(k)) {
         item.hash(&mut hasher);
     }
     let key = hasher.finish();
@@ -496,11 +862,17 @@ pub fn for_page(
         node,
         tiles: Vec::new(),
     };
-    let node = match page {
-        "Menu Bar" => flat(menu_bar(ui, t, s, percent, look)?),
-        "Island and Live Activities" => flat(island(ui, t, s, percent, look)?),
-        _ => dock(ui, t, s, percent, page, look)?,
+    let (kind, mut node) = match page {
+        "Appearance" => (1, flat(layers(ui, t, s, percent)?)),
+        "Menu Bar" => (2, flat(menu_bar(ui, t, s, percent, look)?)),
+        "Island and Live Activities" => (3, flat(island(ui, t, s, percent, look)?)),
+        _ => (0, dock(ui, t, s, percent, page, look)?),
     };
+    // The first two keep their parts, which cross over by themselves.
+    let tone = usize::from(kind > 1 && t.light);
+    node.node = (node.node.keyed(KIND + 2 * kind + tone))
+        .entering(COME)
+        .leaving(GO);
     CACHE.with_borrow_mut(|c| {
         c.retain(|(p, _, _)| p != page);
         if c.len() >= 3 {

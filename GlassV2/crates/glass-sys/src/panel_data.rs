@@ -139,6 +139,26 @@ fn audio_look(pid: u32, path: &str) -> AudioLook {
         look
     })
 }
+/// Sound sessions of one program share a row and its slider (V1 AppVolume): Discord has two
+/// processes that play. Unknown (one we may not look into): only the process itself.
+pub(crate) fn same_program(a: (u32, &str), b: (u32, &str)) -> bool {
+    a.0 == b.0 || !a.1.is_empty() && a.1.eq_ignore_ascii_case(b.1)
+}
+/// What [`same_program`] compares: the package's app, else the exe.
+pub(crate) fn program(pid: u32) -> String {
+    crate::app_names::app_id(pid)
+        .or_else(|| desktop::process_file(pid).ok())
+        .unwrap_or_default()
+}
+#[test]
+fn one_program_has_one_sound_row() {
+    let app = (7, r"C:\x\app.exe");
+    assert!(same_program(app, (8, r"c:\X\App.exe")) && same_program(app, (7, "")));
+    assert!(!same_program(app, (8, r"C:\y\app.exe")));
+    assert!(!same_program((7, ""), (8, "")), "two unknown ones");
+    let source = include_str!("controls.rs");
+    assert!(source.contains(concat!("panel_data::same_", "program(")));
+}
 pub(crate) fn read() -> (Snapshot, Targets) {
     let mut targets = Targets::default();
     let mut s = Snapshot::default();
@@ -157,16 +177,19 @@ pub(crate) fn read() -> (Snapshot, Targets) {
         targets.output = device_id(&levels.device).ok();
         s.volume = percent(levels.master);
         s.muted = Some(levels.muted);
+        let mut programs: Vec<String> = Vec::new();
         for (pid, level, muted) in levels.apps {
             if s.apps.len() >= 64 {
                 break;
             }
-            if s.apps.iter().any(|a| a.pid == pid) {
-                continue;
-            }
             let Some(volume) = percent(level) else {
                 continue;
             };
+            let program = program(pid);
+            let mut listed = s.apps.iter().zip(&programs);
+            if listed.any(|(a, p)| same_program((a.pid, p), (pid, &program))) {
+                continue;
+            }
             let path = desktop::process_file(pid).unwrap_or_default();
             let (label, icon) = audio_look(pid, &path);
             let name = label
@@ -189,6 +212,7 @@ pub(crate) fn read() -> (Snapshot, Targets) {
                 volume,
                 muted,
             });
+            programs.push(program);
         }
     }
     let _ = audio_devices(&mut s, &mut targets);
@@ -228,6 +252,21 @@ fn utf16(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())])
 }
 
+/// The microphones (V1's input list): `connected` is the default for calls, `level` its own.
+/// Call on a COM worker.
+pub fn inputs() -> Result<Vec<Item>> {
+    let mut s = Vec::new();
+    // SAFETY: COM initialized by the caller; property values are cleared after each read.
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let active = devices
+            .GetDefaultAudioEndpoint(eCapture, eCommunications)
+            .and_then(|d| device_id(&d))
+            .ok();
+        endpoints(&devices, eCapture, active.as_deref(), &mut s)?;
+    }
+    Ok(s)
+}
 pub(crate) fn device_id(device: &IMMDevice) -> Result<String> {
     // SAFETY: GetId returns a COM-allocated, nul-terminated string.
     unsafe {
@@ -255,10 +294,27 @@ fn audio_devices(s: &mut Snapshot, targets: &mut Targets) -> Result<()> {
             .GetDefaultAudioEndpoint(eRender, eMultimedia)
             .and_then(|d| device_id(&d))
             .ok();
-        let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        for i in 0..outputs.GetCount()?.min(32) {
+        endpoints(&devices, eRender, active.as_deref(), &mut s.outputs)?;
+    }
+    Ok(())
+}
+/// One row per active endpoint of `flow`.
+///
+/// # Safety
+/// COM is initialized on this thread.
+unsafe fn endpoints(
+    devices: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    active: Option<&str>,
+    into: &mut Vec<Item>,
+) -> Result<()> {
+    // SAFETY: the caller initialized COM. Each property value is cleared before processing
+    // the next endpoint, including failed conversions.
+    unsafe {
+        let all = devices.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        for i in 0..all.GetCount()?.min(32) {
             let item = || -> Result<Item> {
-                let d = outputs.Item(i)?;
+                let d = all.Item(i)?;
                 let id = device_id(&d)?;
                 let mut value = d
                     .OpenPropertyStore(STGM_READ)?
@@ -273,7 +329,7 @@ fn audio_devices(s: &mut Snapshot, targets: &mut Targets) -> Result<()> {
                     .ok()
                     .and_then(percent);
                 Ok(Item {
-                    connected: active.as_ref() == Some(&id),
+                    connected: active == Some(id.as_str()),
                     id,
                     name: utf16(&name),
                     level,
@@ -281,7 +337,7 @@ fn audio_devices(s: &mut Snapshot, targets: &mut Targets) -> Result<()> {
                 })
             };
             if let Ok(v) = item() {
-                s.outputs.push(v)
+                into.push(v)
             }
         }
     }
@@ -411,6 +467,8 @@ fn bluetooth() -> Vec<Item> {
             }
         }
     }
+    // As in the live list, or a row would leave each time the page opens.
+    crate::bluetooth::one_row_each(&mut items);
     items
 }
 
@@ -499,24 +557,19 @@ impl Wlan {
         Ok(networks)
     }
 }
-pub(crate) fn connection(
-    profile: Option<&str>,
+/// Leave the network in use, if it still is the one the click meant.
+pub(crate) fn disconnect(
     expected: Option<&String>,
     permit: &crate::controls::Permit,
 ) -> Result<()> {
-    let mut wlan = Wlan::open()?;
+    let wlan = Wlan::open()?;
     let available = wlan.networks()?;
-    if available.iter().find(|n| n.connected).map(|n| &n.name) != expected {
+    let used = available.iter().find(|n| n.connected).map(|n| &n.name);
+    if used != expected {
         return Err(E_INVALIDARG.into());
     }
     permit.check()?;
-    if let Some(name) = profile {
-        if name.is_empty() || !available.iter().any(|v| v.id == name) {
-            return Err(E_INVALIDARG.into());
-        }
-        return crate::wifi::connect(&mut wlan, name);
-    }
-    if !available.iter().any(|v| v.connected) {
+    if used.is_none() {
         return Err(E_NOTIMPL.into());
     }
     // SAFETY: live client handle and interface from Wlan::open.
@@ -728,6 +781,15 @@ pub(crate) fn studio(
             *cache = result.as_ref().copied().unwrap_or_default();
         }
         result
+    }
+}
+
+/// Makes an output the default for every role (Windows' own "set as default"). Call on a thread.
+pub fn set_default_output(id: &str) -> bool {
+    // SAFETY: COM for this thread, as `set_default` asks.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        crate::controls::set_default(id).is_ok()
     }
 }
 

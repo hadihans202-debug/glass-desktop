@@ -6,14 +6,16 @@
 //!   --hud-preview --perf             < 30 s on screen: rest CPU, memory, frames during fake changes
 //!   --hud-preview --perf --rest      the 11 s rest measurement only; nothing is shown
 mod hud;
+mod keys;
 mod logic;
 mod look;
+mod nudge;
 mod osd;
 mod popups;
 mod shot;
 mod sys;
 
-use glass_sys::desktop::Fullscreen;
+use glass_sys::{desktop::Fullscreen, muted_talk::Tell};
 use glass_ui::{Input, Kind as Window, Node, Paint, Preset, Ui, diagnostics};
 use logic::{Arrival, F6, Kind, Level, Merge, Pill, Step};
 use look::{Look, Settings};
@@ -130,11 +132,16 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
         return Err("a preview is already running (p7-hud --quit)".into());
     };
     let settings = Settings::load();
-    // The Glass slider's saved level for every glass fill (a change restarts the HUD).
+    // The Glass slider's saved value. A drag arrives as a message; the file, when saved, by
+    // event: neither restarts the HUD or polls.
     glass_sys::tint::load();
+    let live = !preview && perf.is_none();
+    let dir = live.then(glass_core::settings_dir).flatten();
+    let _glass = (dir.as_ref())
+        .and_then(|d| glass_sys::preview::Changes::new(d, glass_sys::tint::load).ok());
     glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
     let tone = glass_sys::preview::wallpaper_tone().unwrap_or(0xffcccccc);
-    let look = Look::new(&settings, tone);
+    let look = Look::new(&settings, tone).worn(glass_ui::Tone::windows());
     let hud_motion = |kind| settings.hud_motion(kind);
     let shot_motion = settings.motion(Preset::Default, "screenshot");
     let (tx, rx) = mpsc::channel();
@@ -144,6 +151,19 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
     sys::watch_brightness(tx.clone(), wake.clone());
     sys::watch_power(tx.clone(), wake.clone());
     sys::watch_keyboard(tx.clone(), wake.clone());
+    sys::watch_light_keys(tx.clone(), wake.clone());
+    // "You're muted" (nudge.rs). It asks its switch again whenever the settings are saved.
+    let (notify, signal) = (tx.clone(), wake.clone());
+    let muted_talk = live
+        .then(|| {
+            glass_sys::muted_talk::Listener::start(move |tell| {
+                let _ = notify.send(Ev::MutedTalk(tell));
+                signal();
+            })
+        })
+        .flatten();
+    let _switch = (muted_talk.as_ref().zip(dir.as_ref()))
+        .and_then(|(m, d)| glass_sys::preview::Changes::new(d, m.looker()).ok());
     // Production only: Windows' and G-Helper's own popups give way to this HUD. Dropped on
     // any exit (also a panic): every popup gets its area back.
     let (notify, signal) = (tx.clone(), wake.clone());
@@ -163,6 +183,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
     let mut power_at: Option<Instant> = None;
     let thumbs = settings.on("screenshot_thumb");
     let msgs = sys::Messages::new(thumbs)?;
+    msgs.light_keys();
     let key = logic::hotkey(preview);
     let f6_on = settings.on("key_f6");
     let mut held = f6_on && msgs.hotkey(true, key);
@@ -174,7 +195,8 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
     // Screenshots. Re-read at each window change, so the switch needs no HUD restart.
     let shot_key = logic::shot_key(preview);
     let shot_on = || glass_sys::quick::value(&glass_sys::settings_text(), "key_shot") != Some("0");
-    let mut shot_held = shot_on() && msgs.hotkey_id(2, true, shot_key);
+    let mut shot_switch = shot_on();
+    let mut shot_held = shot_switch && msgs.hotkey_id(2, true, shot_key);
     let mut shot_at: Option<(Instant, logic::Capture)> = None;
     let mut launched: Option<Instant> = None;
     let _foreground = sys::foreground_hook();
@@ -199,12 +221,14 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
     let mut click = Click::default();
     // Made once at start and reused (V1 had to pre-warm its pill: the first key was late).
     let mut hud = hud::Hud::new(&ui, look)?;
+    hud.roll = !settings.motion(Preset::Snappy, "hud_roll").instant;
     // In a game: G-Helper-style feedback for a key just pressed (osd.rs), made hidden now.
     let mut game_osd = osd::GameOsd::new()?;
     let mut hud_input = Input::default();
     let mut pages_at = None;
     let mut trim_at = Some(Instant::now() + Duration::from_secs(5));
     let mut thumb: Option<shot::Thumb<'_>> = None;
+    let mut nudge: Option<nudge::Nudge<'_>> = None;
     let mut merge = Merge::default();
     let mut retry: Option<(PathBuf, u8, Instant)> = None;
     let mut recheck: Option<Instant> = None;
@@ -219,13 +243,17 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
     }
     let start_input = diagnostics::last_input()?;
     loop {
+        // The pill takes no clicks and is first; then the thumbnail, the nudge last.
+        let thumb_slot = usize::from(thumb.is_some());
         let event = {
             let indicator = (&mut hud_input, &mut hud.host, &[][..]);
-            if let Some(t) = &mut thumb {
-                Input::pump(&mut [(&mut t.input, &mut t.host, &t.keys[..]), indicator])?
-            } else {
-                Input::pump(&mut [indicator])?
-            }
+            let card = (thumb.as_mut()).map(|t| (&mut t.input, &mut t.host, &t.keys[..]));
+            let told = (nudge.as_mut()).map(|n| (&mut n.input, &mut n.host, &nudge::KEYS[..]));
+            let mut hosts: Vec<_> = [Some(indicator), card, told]
+                .into_iter()
+                .flatten()
+                .collect();
+            Input::pump(&mut hosts)?
         };
         if exit.set() {
             break;
@@ -242,14 +270,20 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
             if full {
                 recheck = Some(now + Duration::from_secs(1));
             }
+            if !full && let Some(m) = &muted_talk {
+                m.front_changed();
+            }
             want = logic::hold_f6(full, &sys::foreground_exe());
             if f6_on && want != held {
                 let ok = msgs.hotkey(want, key);
                 held = if want { ok } else { !ok };
             }
-            if moved && shot_on() != shot_held {
-                let ok = msgs.hotkey_id(2, !shot_held, shot_key);
-                shot_held ^= ok;
+            if moved {
+                shot_switch = shot_on();
+            }
+            if let Some(on) = logic::shot_step(shot_switch, want, shot_held) {
+                let ok = msgs.hotkey_id(2, on, shot_key);
+                shot_held = if on { ok } else { !ok };
             }
             // Only exclusive fullscreen gives the popups back; in a borderless game the
             // feedback below replaces them.
@@ -266,7 +300,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
                     };
                     ok("HUD", hud.away(instant));
                 }
-                thumb = None;
+                (thumb, nudge) = (None, None);
             }
         }
         // Wanted but taken by another app: tried again every 2 s (V1).
@@ -361,6 +395,19 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
         for ev in rx.try_iter() {
             match ev {
                 Ev::Device(name) => hud.device(name),
+                Ev::MutedTalk(Tell::Failed) if !full_now() => {
+                    let made = nudge::Nudge::new(&ui, &look, true, hud_motion(Kind::Mic));
+                    nudge = ok("nudge", made.and_then(|mut n| n.show(now).map(|()| n)));
+                }
+                Ev::MutedTalk(Tell::Talking) if !full_now() => {
+                    let made = nudge::Nudge::new(&ui, &look, false, hud_motion(Kind::Mic));
+                    nudge = ok("nudge", made.and_then(|mut n| n.show(now).map(|()| n)));
+                }
+                Ev::MutedTalk(_) => {
+                    if let Some(n) = &mut nudge {
+                        ok("nudge", n.away());
+                    }
+                }
                 Ev::Power(plugged) => {
                     power_at = Some(now);
                     if let Some(p) = sys::battery_percent() {
@@ -380,7 +427,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
                     if mic_at == Some(at) {
                         mic_at = None;
                         game_osd.dismiss_mic(at);
-                        if pill.shown.is_some_and(|l| l.kind == Kind::Mic) && pill.hide() {
+                        if pill.shown.is_some_and(|l| l.kind.ghelper_key()) && pill.hide() {
                             ok(
                                 "HUD",
                                 hud.away(glass_ui::Motion {
@@ -393,15 +440,16 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
                 }
                 Ev::Level(level) => {
                     let at = Instant::now();
-                    mic_at = (level.kind == Kind::Mic).then_some(at);
+                    mic_at = level.kind.ghelper_key().then_some(at);
                     pending_mic = logic::PendingMic::default();
                     // A plug-in's own brightness / keyboard-light switch is not a key press.
                     let since = power_at.map(|t| now.saturating_duration_since(t));
                     let full = full_now();
                     // Let the worker verify the actual mask before the first
-                    // desktop mic frame. Borderless and exclusive games retain
-                    // their separate OSD and hand-back paths.
-                    if level.kind == Kind::Mic
+                    // desktop frame of a key G-Helper answers too. Borderless and exclusive
+                    // games retain their separate OSD and hand-back paths.
+                    if level.kind.ghelper_key()
+                        && !logic::after_power(level.kind, since)
                         && !preview
                         && !full
                         && let Some(p) = &popups
@@ -410,8 +458,9 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
                         pending_mic = logic::PendingMic::new(at, level);
                         continue;
                     }
+                    let pressed = osd::since_input().min(sys::since_light_key());
                     if full
-                        && logic::game_osd(level.kind, osd::exclusive(), osd::since_input(), since)
+                        && logic::game_osd(level.kind, osd::exclusive(), pressed, since)
                         && ok("game feedback", game_osd.show(level, at)).is_some()
                         && let Some(p) = &popups
                     {
@@ -473,7 +522,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
             if step != Step::Ignore {
                 ok(
                     "HUD",
-                    hud.set(&ui, level, step == Step::Show, hud_motion(Kind::Mic)),
+                    hud.set(&ui, level, step == Step::Show, hud_motion(level.kind)),
                 );
             }
         }
@@ -500,11 +549,21 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
                 retry = Some((path, tries - 1, now + Duration::from_millis(300)));
             }
         }
-        // The HUD takes no input (click-through); only the thumbnail's events matter.
-        let thumb_event = match event {
-            Some((0, e)) if thumb.is_some() => Some(e),
-            _ => None,
-        };
+        // The HUD takes no input (click-through): the thumbnail's events, and the nudge's.
+        let sent_to = |slot| event.filter(|e| slot > 0 && e.0 == slot).map(|e| e.1);
+        let thumb_event = sent_to(thumb_slot);
+        if let Some(n) = &mut nudge {
+            let answer = ok("nudge", n.event(sent_to(thumb_slot + 1), now));
+            match (answer, &muted_talk) {
+                (Some(nudge::Answer::Unmute), Some(m)) => m.unmute(),
+                (Some(nudge::Answer::Dismissed), Some(m)) => m.dismissed(),
+                _ => {}
+            }
+            // Dropped once its exit has landed, or when it cannot be drawn.
+            if answer.is_none() || n.gone() {
+                nudge = None;
+            }
+        }
         if let Some(t) = &mut thumb {
             let stays = ok("thumbnail", t.event(thumb_event)).unwrap_or(false);
             merge.leaving = t.leaving();
@@ -524,6 +583,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
         if pill.until.is_some()
             || hud.closing.is_some()
             || thumb.is_some()
+            || nudge.is_some()
             || game_osd.next(now).is_some()
             || retry.is_some()
             || shot_at.is_some()
@@ -568,6 +628,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
         .flatten()
         .map(|t| t.saturating_duration_since(now))
         .chain(thumb.as_ref().map(shot::Thumb::wait))
+        .chain(nudge.as_ref().map(|n| n.wait(now)))
         .min()
         .unwrap_or(Duration::from_secs(60));
         if event.is_none() {
@@ -763,7 +824,7 @@ fn pictures(dir: &Path) -> Result<()> {
                 }
                 let face = match level {
                     Some(l) => hud::face(&ui, &look, l, Some("Speakers (Realtek(R) Audio)"))?,
-                    None => shot::tree(&ui, &look, &shot::synthetic(), false)?,
+                    None => shot::tree(&ui, &look, &shot::synthetic(), false, true)?,
                 };
                 let (w, h) = face.size();
                 let (w, h) = (w + 48, h + 48);
@@ -839,9 +900,11 @@ fn hud_matches_the_spec_and_the_shared_tint() -> windows::core::Result<()> {
         assert_eq!(track.origin().0 + hud::TRACK + 10 + 36 + 16, hud::W);
         let fill = glass_core::glass_fill(look.wash, tone, false);
         let tints = diagnostics::tint_samples(&face, m);
-        assert!(!tints.is_empty() && tints.iter().all(|&t| t == fill));
-        let card = shot::tree(&ui, &look, &shot::synthetic(), true)?;
-        assert!(diagnostics::tint_samples(&card, m).contains(&fill));
+        // The same colour at the strength of the one slider.
+        let shown = fill & 0xffffff | u32::from(glass_ui::plate_alpha(100, false)) << 24;
+        assert!(!tints.is_empty() && tints.iter().all(|&t| t == shown));
+        let card = shot::tree(&ui, &look, &shot::synthetic(), true, true)?;
+        assert!(diagnostics::tint_samples(&card, m).contains(&shown));
     }
     Ok(())
 }
@@ -861,7 +924,7 @@ fn unasked_windows_never_take_the_front() -> Result<()> {
     let front = unsafe { GetForegroundWindow() };
     let pill = hud::Hud::new(&ui, look)?;
     // shot::Thumb::new shows at once, so its window kind is made here hidden.
-    let card = shot::tree(&ui, &look, &shot::synthetic(), false)?;
+    let card = shot::tree(&ui, &look, &shot::synthetic(), false, true)?;
     let thumb = ui.host(Window::Bar, &card, 100, false)?;
     for h in [pill.host.hwnd(), thumb.hwnd()] {
         // SAFETY: style and visibility reads of our own window.
@@ -936,4 +999,20 @@ fn mode_pictures() -> Result<()> {
     }
     assert_eq!(n, 20);
     Ok(())
+}
+/// A slider drag no longer restarts this process: it follows the settings file by event.
+#[test]
+fn the_hud_follows_the_settings_file() {
+    let source = include_str!("lib.rs");
+    assert!(source.contains(concat!("Changes::new(d, ", "glass_sys::tint::load)")));
+}
+/// The microphone's loudness is never read by a preview, a measurement or the pictures.
+#[test]
+fn only_the_real_hud_listens_for_muted_talk() {
+    let source = include_str!("lib.rs");
+    let at = source.find("let muted_talk = live").expect("gated");
+    let start = concat!("Listener", "::start(");
+    assert_eq!(source.matches(start).count(), 1);
+    assert!(source[at..][..120].contains(start));
+    assert!(source.contains(concat!("let live = !preview ", "&& perf.is_none();")));
 }

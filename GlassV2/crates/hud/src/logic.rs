@@ -17,6 +17,12 @@ pub enum Kind {
     /// G-Helper's power mode changed (its Fn key, G-Helper or ModePicker); value: `mode_value`.
     Mode,
 }
+impl Kind {
+    /// G-Helper answers these keys with a popup of its own at the same moment.
+    pub fn ghelper_key(self) -> bool {
+        matches!(self, Self::Mic | Self::Keyboard)
+    }
+}
 /// The power modes the HUD names, in ModePicker's order: (name, Segoe glyph, light, dark ink).
 /// Glyphs are V1's (Dropdowns.cs ModeGlyph); colours the owner's (IconColors "mode").
 pub const MODES: [(&str, char, u32, u32); 5] = [
@@ -63,6 +69,219 @@ pub fn keyboard_change(old: [Option<u8>; 2], new: [Option<u8>; 2], ac: bool) -> 
     let i = usize::from(!ac);
     let (was, now) = (old[i]?, new[i]?);
     (was != now && now <= 3).then_some(now)
+}
+/// The laptop's own light keys. They reach Windows as a firmware event, never as keyboard input.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LightKey {
+    Screen,
+    /// The keyboard light one step up (true) or down.
+    Step(bool),
+    /// The keyboard light's next step, round to off.
+    Cycle,
+}
+/// The firmware's event numbers; Shift turns the screen keys into keyboard-light keys.
+pub fn light_key(event: u32, shift: bool) -> Option<LightKey> {
+    Some(match event {
+        196 => LightKey::Step(true),
+        197 => LightKey::Step(false),
+        199 => LightKey::Cycle,
+        16 | 32 if shift => LightKey::Step(event == 32),
+        16 | 32 => LightKey::Screen,
+        _ => return None,
+    })
+}
+/// The firmware's number in one report of the ASUS keyboard's own channel (report 0x5A, then the
+/// number; 0 when the key is let go). Newer ROG laptops send their light keys only this way,
+/// older ones only as a WMI event, with the same numbers.
+pub fn light_code(report: &[u8]) -> Option<u32> {
+    match report {
+        [0x5a, code, ..] if *code != 0 => Some(u32::from(*code)),
+        _ => None,
+    }
+}
+/// One press counted once, should a laptop send it both ways (`hid` or WMI).
+#[derive(Default)]
+pub struct Once(Option<(bool, u32, Instant)>);
+impl Once {
+    pub fn news(&mut self, hid: bool, code: u32, at: Instant) -> bool {
+        let twin = self.0.is_some_and(|(from, last, then)| {
+            from != hid
+                && last == code
+                && at.saturating_duration_since(then) < Duration::from_millis(200)
+        });
+        if !twin {
+            self.0 = Some((hid, code, at));
+        }
+        !twin
+    }
+}
+#[test]
+fn a_light_key_counts_once_from_either_way() {
+    assert_eq!(light_code(&[0x5a, 0xc4, 0, 0, 0, 0]), Some(196));
+    assert_eq!(light_code(&[0x5a, 0xc5]), Some(197));
+    for other in [&[0x5a, 0][..], &[0x5a], &[0x5d, 0xc4], &[0x5e, 0xc4], &[]] {
+        assert_eq!(light_code(other), None, "{other:?}");
+    }
+    let t = Instant::now();
+    let ms = |m| t + Duration::from_millis(m);
+    let mut once = Once::default();
+    assert!(once.news(true, 196, t));
+    assert!(!once.news(false, 196, ms(30)), "the same press, over WMI");
+    assert!(once.news(true, 196, ms(90)), "a quick second press");
+    assert!(!once.news(false, 196, ms(110)));
+    assert!(once.news(false, 197, ms(120)), "another key");
+    assert!(once.news(false, 197, ms(150)) && once.news(true, 197, ms(900)));
+}
+/// The keyboard light a key leads to. G-Helper writes it to its file only 2 s later, after its
+/// own popup has come and gone, so this HUD works it out from the last one.
+pub fn light_after(key: LightKey, now: u8) -> Option<u8> {
+    Some(match key {
+        LightKey::Screen => return None,
+        LightKey::Step(true) => (now + 1).min(3),
+        LightKey::Step(false) => now.saturating_sub(1),
+        LightKey::Cycle => (now + 1) % 4,
+    })
+}
+/// What says whether a change of the screen's brightness is worth a popup.
+#[derive(Default, Clone, Copy)]
+pub struct Signs {
+    /// The last press of a screen-brightness key.
+    pub key: Option<Instant>,
+    /// Windows dims the idle screen now.
+    pub dim: bool,
+    /// When it stopped.
+    pub woke: Option<Instant>,
+    /// When the power plan changed: each plan has a brightness of its own.
+    pub plan: Option<Instant>,
+    /// The last popup.
+    pub shown: Option<Instant>,
+}
+impl Signs {
+    const NEAR: Duration = Duration::from_secs(1);
+    fn near(at: Option<Instant>, now: Instant) -> bool {
+        at.is_some_and(|at| now.saturating_duration_since(at) < Self::NEAR)
+    }
+    /// Its key was just pressed, or its popup is still up: nothing to wait for.
+    pub fn sure(&self, now: Instant) -> bool {
+        Self::near(self.key, now) || Self::near(self.shown, now) && self.asked(now)
+    }
+    /// Someone changed it, not Windows by itself.
+    // shortcut: a light sensor's own changes show too, tell them apart if a laptop with one asks.
+    pub fn asked(&self, now: Instant) -> bool {
+        let own = self.dim || Self::near(self.woke, now) || Self::near(self.plan, now);
+        Self::near(self.key, now) || !own
+    }
+    /// WMI repeats a level (`was` is the one before) with nobody at the PC: only a different one
+    /// is news, or a press of the key.
+    pub fn news(&self, was: Option<u32>, level: u32, now: Instant) -> bool {
+        was != Some(level) || Self::near(self.key, now)
+    }
+    /// A key at its limit has the level read, which is slow: not again while a held key's last
+    /// popup is this young, or the reads would queue up and outlast the press.
+    pub fn read(&self, now: Instant) -> bool {
+        self.shown
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(300))
+    }
+}
+#[test]
+fn a_brightness_change_shows_unless_windows_made_it() {
+    let now = Instant::now() + Duration::from_secs(60);
+    let ago = |ms| Some(now - Duration::from_millis(ms));
+    let quiet = Signs::default();
+    assert!(
+        quiet.asked(now),
+        "no keyboard input before it: the Fn keys send none"
+    );
+    assert!(!quiet.sure(now), "but it waits for the signs below");
+    let plan = Signs {
+        plan: ago(200),
+        ..quiet
+    };
+    assert!(!plan.asked(now), "a power-mode switch");
+    assert!(
+        Signs {
+            plan: ago(4000),
+            ..quiet
+        }
+        .asked(now)
+    );
+    assert!(
+        !Signs { dim: true, ..quiet }.asked(now),
+        "an idle screen dims"
+    );
+    assert!(
+        !Signs {
+            woke: ago(300),
+            ..quiet
+        }
+        .asked(now),
+        "and comes back"
+    );
+    let pressed = Signs {
+        key: ago(80),
+        ..plan
+    };
+    assert!(
+        pressed.asked(now) && pressed.sure(now),
+        "a press always shows"
+    );
+    let held = Signs {
+        shown: ago(100),
+        ..quiet
+    };
+    assert!(held.sure(now), "a held key keeps up");
+    assert!(!held.read(now), "and reads nothing between two popups");
+    assert!(quiet.read(now) && plan.read(now));
+    let shown = Signs {
+        shown: ago(300),
+        ..quiet
+    };
+    assert!(shown.read(now));
+    // A repeated level is no news to someone who watches a film, a new one or a key is.
+    assert!(!quiet.news(Some(40), 40, now));
+    assert!(quiet.news(Some(40), 45, now) && quiet.news(None, 40, now));
+    assert!(pressed.news(Some(100), 100, now));
+    // The charger is known to the HUD's loop.
+    let plugged = Some(Duration::from_millis(500));
+    assert!(after_power(Kind::Brightness, plugged));
+}
+#[test]
+fn the_workers_and_the_pill_ask_these_rules() {
+    let sys = include_str!("sys.rs");
+    let body = |from: &str| &sys[sys.find(from).expect("the function")..][..1200];
+    assert!(body("pub fn watch_brightness(").contains("signs.asked(now)"));
+    assert!(body("pub fn watch_brightness(").contains(".news(was, raw, "));
+    assert!(body("fn light_key_pressed(").contains(".read(now)"));
+    assert!(body("pub fn watch_light_keys(").contains("logic::light_key(event, shift)"));
+    assert!(body("fn light_key_pressed(").contains("logic::light_after(key"));
+    let set = include_str!("hud.rs");
+    let set = &set[set.find("pub fn set(").expect("set")..];
+    let at = |what: &str| set.find(what).expect("the call");
+    assert!(
+        at("glass_ui::tone_at(") < at("framed(face_at("),
+        "the tone before the first frame"
+    );
+}
+#[test]
+fn the_light_keys_know_their_level_at_once() {
+    use LightKey::*;
+    assert_eq!(light_key(196, false), Some(Step(true)));
+    assert_eq!(light_key(197, false), Some(Step(false)));
+    assert_eq!(light_key(16, false), Some(Screen));
+    assert_eq!(light_key(16, true), Some(Step(false)));
+    assert_eq!(light_key(32, true), Some(Step(true)));
+    assert_eq!(light_key(124, false), None, "another key");
+    for (key, now, to) in [
+        (Step(true), 1, 2),
+        (Step(true), 3, 3),
+        (Step(false), 1, 0),
+        (Step(false), 0, 0),
+        (Cycle, 2, 3),
+        (Cycle, 3, 0),
+    ] {
+        assert_eq!(light_after(key, now), Some(to), "{key:?} from {now}");
+    }
+    assert_eq!(light_after(Screen, 1), None);
 }
 pub fn keyboard_name(value: f32) -> &'static str {
     ["Off", "Low", "Med", "High"][(value * 3.).round().clamp(0., 3.) as usize]
@@ -172,6 +391,19 @@ pub fn blank(live: bool, exclusive_game: bool) -> Popup {
         (true, true) => Popup::Restore,
         (true, false) => Popup::Blank,
     }
+}
+/// The admin helper keeps G-Helper's popup empty all the time this HUD shows the keys itself:
+/// not in an exclusive game, nor while a notice this HUD has no look for is `lent` its area.
+pub fn helper_blanks(exclusive_game: bool, lent: bool) -> bool {
+    blank(true, exclusive_game) == Popup::Blank && !lent
+}
+#[test]
+fn one_popup_everywhere() {
+    assert!(helper_blanks(false, false), "desktop and borderless games");
+    assert!(!helper_blanks(true, false), "an exclusive game: theirs");
+    assert!(!helper_blanks(false, true) && !helper_blanks(true, true));
+    assert!(Kind::Mic.ghelper_key() && Kind::Keyboard.ghelper_key());
+    assert!(!Kind::Volume.ghelper_key() && !Kind::Brightness.ghelper_key());
 }
 /// A blanked popup that showed while this HUD showed nothing (from 0.3 s before it to
 /// 0.6 s after) is a notice this HUD has no look for (airplane mode, a key at its limit):
@@ -376,6 +608,21 @@ pub fn f6(game: bool, sharex_usable: bool) -> F6 {
         (_, true) => F6::ShareX,
         _ => F6::Snip,
     }
+}
+/// The capture shortcut follows its switch and is let go for a game, as F6 is (`want` from
+/// `hold_f6`). `Some(on)`: register or release it now.
+pub fn shot_step(switch: bool, want: bool, held: bool) -> Option<bool> {
+    let on = switch && want;
+    (on != held).then_some(on)
+}
+#[test]
+fn the_capture_shortcut_is_let_go_in_a_game() {
+    let game = hold_f6(true, "game.exe");
+    assert_eq!(shot_step(true, game, true), Some(false), "a game in front");
+    assert_eq!(shot_step(true, game, false), None);
+    assert_eq!(shot_step(true, true, false), Some(true), "taken back after");
+    assert_eq!(shot_step(true, true, true), None);
+    assert_eq!(shot_step(false, true, true), Some(false), "switched off");
 }
 /// F6 stays registered over every app, browsers and Explorer included (V1 lost Chrome and
 /// Explorer when it let go per app). Only a fullscreen game in front gets the key back.
@@ -1002,4 +1249,45 @@ mod tests {
         assert_eq!(osd_ramp(OSD_RAMP), 255);
         assert_eq!(osd_ramp(Duration::from_secs(9)), 255);
     }
+}
+
+#[test]
+fn a_clicked_screenshot_opens_an_editor() {
+    let file = r"C:\Fixture dir\a&b.png";
+    assert_eq!(editor(file, true, true), Editor::ShareX);
+    assert_eq!(
+        editor(file, false, true),
+        Editor::Open(
+            "ms-screensketch:edit?source=Glass&isTemporary=false&filePath=C%3A%5CFixture%20dir%5Ca%26b.png"
+                .into()
+        )
+    );
+    assert_eq!(editor(file, false, false), Editor::Open(file.into()));
+    // The card's click goes through it.
+    assert!(include_str!("shot.rs").contains("sys::edit(&f)"));
+    assert!(include_str!("sys.rs").contains("logic::editor("));
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Editor {
+    ShareX,
+    Open(String),
+}
+/// A click on the screenshot thumbnail (V1 Screenshot.Edit; only pictures get a card).
+pub fn editor(file: &str, sharex: bool, snip: bool) -> Editor {
+    if sharex {
+        return Editor::ShareX;
+    }
+    if !snip {
+        return Editor::Open(file.into());
+    }
+    let mut uri = String::from("ms-screensketch:edit?source=Glass&isTemporary=false&filePath=");
+    for b in file.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Editor::Open(uri)
 }

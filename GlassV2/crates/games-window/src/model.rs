@@ -279,6 +279,13 @@ impl Prefs {
     pub fn set_cover(&mut self, game: &str, file: Option<&str>) -> io::Result<()> {
         self.put("games_covers", game, file)
     }
+    /// The banner the owner chose; empty (the default) means the automatic art.
+    pub fn hero(&self, game: &str) -> Option<String> {
+        self.value_of("games_heroes", game)
+    }
+    pub fn set_hero(&mut self, game: &str, file: Option<&str>) -> io::Result<()> {
+        self.put("games_heroes", game, file)
+    }
     pub fn sort(&self) -> Sort {
         Sort::parse(self.get("games_sort"))
     }
@@ -320,6 +327,14 @@ impl Prefs {
             .unwrap_or(0)
             .saturating_add(minutes);
         self.put("games_total", game, Some(&total.to_string()))
+    }
+    /// When `game` ran: start (unix seconds) and minutes.
+    pub fn sessions_of(&self, game: &str) -> Vec<(u64, u32)> {
+        self.rows("games_sessions", 3)
+            .into_iter()
+            .filter(|r| r[0] == game)
+            .filter_map(|r| Some((r[1].parse().ok()?, r[2].parse().ok()?)))
+            .collect()
     }
     /// Minutes per game since `cutoff` and in total.
     pub fn tally(&self, cutoff: u64) -> (BTreeMap<String, u32>, BTreeMap<String, u32>) {
@@ -364,12 +379,27 @@ impl Prefs {
         self.set("games_manual", &encode(&rows))?;
         if let Some(old) = old.filter(|o| *o != path)
             && let Some(from) = games::manual([old, "x", ""]).map(|g| g.key)
+            // Only the letter case changed: the same game, nothing to move or forget.
+            && from != game.key
         {
             if self.set_of("games_fav").contains(&from) {
                 self.flip("games_fav", &game.key)?;
             }
             if let Some(t) = self.played().get(&from).copied() {
                 self.mark_started(&game.key, t)?;
+            }
+            if let Some(f) = self.cover(&from) {
+                self.set_cover(&game.key, Some(&f))?;
+            }
+            if let Some(f) = self.hero(&from) {
+                self.set_hero(&game.key, Some(&f))?;
+            }
+            if let Some(plan) = self.plan(&from) {
+                self.set_plan(&game.key, Some(plan))?;
+            }
+            if self.set_of("games_hidden").contains(&from) {
+                self.flip("games_hidden", &from)?;
+                self.flip("games_hidden", &game.key)?;
             }
             self.forget(&from)?;
         }
@@ -382,11 +412,12 @@ impl Prefs {
         self.set("games_manual", &encode(&rows))?;
         self.forget(key)
     }
-    /// Its launch options, plan, cover choice and favourite mark go with it.
+    /// Its launch options, plan, cover and banner choices and favourite mark go with it.
     fn forget(&mut self, key: &str) -> io::Result<()> {
         self.set_args(key, "")?;
         self.set_plan(key, None)?;
         self.set_cover(key, None)?;
+        self.set_hero(key, None)?;
         if self.set_of("games_fav").contains(key) {
             self.flip("games_fav", key)?;
         }
@@ -564,6 +595,56 @@ pub fn guess_name(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// What a scan found, kept so the next open shows the right library in its first frame. What the
+/// owner chose is not in it (`merge` adds that).
+pub fn save_library(file: &Path, scanned: &[Title]) -> io::Result<()> {
+    let rows: Vec<Vec<String>> = (scanned.iter())
+        .map(|t| {
+            let or = |v: &Option<String>| v.clone().unwrap_or_default();
+            vec![
+                t.key.clone(),
+                t.name.clone(),
+                t.location.clone(),
+                or(&t.folder),
+                or(&t.executable),
+                or(&t.cover),
+                t.minutes.to_string(),
+                t.last.to_string(),
+            ]
+        })
+        .collect();
+    let text = encode(&rows);
+    // Most opens find the same games.
+    if std::fs::read_to_string(file).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::covers::save(file, text.as_bytes())
+}
+/// `save_library`'s list; none before the first scan.
+pub fn load_library(file: &Path) -> Option<Vec<Title>> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let some = |v: &String| (!v.is_empty()).then(|| v.clone());
+    let rows = decode(&text, 8);
+    Some(
+        rows.iter()
+            .map(|r| Title {
+                key: r[0].clone(),
+                name: r[1].clone(),
+                location: r[2].clone(),
+                folder: some(&r[3]),
+                executable: some(&r[4]),
+                cover: some(&r[5]),
+                minutes: r[6].parse().unwrap_or(0),
+                last: r[7].parse().unwrap_or(0),
+                ..Title::default()
+            })
+            .collect(),
+    )
+}
+
 /// One look at the power mode after a game quit (V1 `RestoreStep`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
@@ -641,6 +722,8 @@ mod tests {
         p.set_cover("steam:7", Some("chosen.png")).expect("cover");
         p.set_args("steam:7", "-novid").expect("args");
         p.add_session("steam:7", 1_000_000, 90).expect("session");
+        assert_eq!(p.sessions_of("steam:7"), [(1_000_000, 90)]);
+        assert!(p.sessions_of("steam:70").is_empty());
         p.save_manual(None, r"D:\Games\Fixture.exe", "Fixture", "")
             .expect("manual");
         let loose = |exe: &str| Title {
@@ -829,4 +912,17 @@ fn continue_playing() {
     let keys: Vec<&str> = recent(&all).iter().map(|t| t.key.as_str()).collect();
     assert_eq!(keys, ["a", "d", "e"]);
     assert!(recent(&all[1..3]).is_empty());
+}
+
+#[test]
+fn hero_choice_is_forgotten_with_the_game() -> io::Result<()> {
+    let mut p = Prefs::memory(&[]);
+    let key = p.save_manual(None, r"D:\x\x.exe", "X", "")?;
+    assert_eq!(p.hero(&key), None);
+    p.set_hero(&key, Some("banner.img"))?;
+    assert_eq!(p.hero(&key).as_deref(), Some("banner.img"));
+    p.remove_manual(&key)?;
+    assert_eq!(p.hero(&key), None);
+    assert!(p.get("games_heroes").is_empty());
+    Ok(())
 }

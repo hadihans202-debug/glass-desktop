@@ -1039,6 +1039,21 @@ pub fn local_time(stamp: i64) -> String {
     }
     format!("{:02}:{:02}", local.wHour, local.wMinute)
 }
+/// A time of day as the user's clock setting writes it (`preview::clock_24h`).
+pub fn clock_text(hour: u16, minute: u16, h24: bool) -> String {
+    if h24 {
+        return format!("{hour:02}:{minute:02}");
+    }
+    let half = if hour < 12 { "AM" } else { "PM" };
+    format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1)
+}
+#[test]
+fn a_time_is_written_either_way() {
+    assert_eq!(clock_text(17, 32, true), "17:32");
+    assert_eq!(clock_text(17, 32, false), "5:32 PM");
+    assert_eq!(clock_text(0, 5, false), "12:05 AM");
+    assert_eq!(clock_text(12, 0, false), "12:00 PM");
+}
 fn boundary(now: Duration, seconds: u64) -> Duration {
     Duration::from_secs(seconds - now.as_secs() % seconds)
         - Duration::from_nanos(u64::from(now.subsec_nanos()))
@@ -1070,7 +1085,7 @@ pub fn start_selected(wake: impl Fn() + Send + 'static, enabled: &[&str]) -> Fee
     {
         return Feed { rx, _stop: stop };
     }
-    std::thread::spawn(move || {
+    crate::named("widgets", move || {
         let Ok(_com) = status::Worker::new() else {
             return;
         };
@@ -1140,7 +1155,9 @@ pub fn start_selected(wake: impl Fn() + Send + 'static, enabled: &[&str]) -> Fee
                             clocks(value(&settings, "world_cities").unwrap_or("Dubai"), local);
                     }
                     if usage_on {
-                        data.usage = usage(&settings, local);
+                        // The recorder's line comes last: it wins over an old imported one.
+                        let today = crate::screentime::text();
+                        data.usage = usage(&format!("{settings}\n{today}"), local);
                     }
                     if batteries {
                         data.devices = devices();
@@ -1378,6 +1395,9 @@ mod tests {
         );
         local.wDay = 4;
         assert_eq!(usage(input, local), ["No activity today"]);
+        // The recorder's own line comes after an old imported one and wins.
+        let both = format!("{input}\nscreentime=2026-02-04|Three*120\n");
+        assert_eq!(usage(&both, local), ["2 min today", "Three  2 min"]);
     }
     #[test]
     fn city_search_and_outlook_are_bounded() {

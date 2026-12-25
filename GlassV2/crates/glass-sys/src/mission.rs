@@ -3,7 +3,7 @@ pub mod desktops;
 pub mod force;
 pub mod moves;
 use crate::{
-    desktop::dock::{AppWindow, Tracker},
+    desktop::dock::{AppWindow, Identity, Tracker},
     pilot_data::{self, Image},
     status,
 };
@@ -63,6 +63,19 @@ pub fn glass_in_front() -> bool {
                     folder(&f).is_some_and(|d| Some(d) == me.parent().map(Into::into))
                 })
             }))
+}
+/// The file name of the program that holds the front.
+pub fn front_exe() -> Option<String> {
+    let mut pid = 0;
+    // SAFETY: borrowed foreground handle, writable pid.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    let path = crate::desktop::process_file(pid).ok()?;
+    Some(
+        std::path::Path::new(&path)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 /// Gives `app` the front back while `ours` still holds it (Windows allows it then); a front
 /// taken by something else meanwhile (a game, a click elsewhere) is left alone.
@@ -129,6 +142,41 @@ fn metadata(app: &AppWindow) -> Option<(String, [i32; 4], [i32; 2])> {
     }
 }
 
+/// The program's friendly name: its package or file description, else the file's name.
+fn app_name(app: &AppWindow) -> String {
+    app.aumid
+        .as_deref()
+        .and_then(crate::app_names::of_app)
+        .or_else(|| crate::app_names::of_exe(&app.path))
+        .unwrap_or_else(|| file_name(app))
+}
+fn file_name(app: &AppWindow) -> String {
+    std::path::Path::new(&app.path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+/// An open app window for Spotlight. No `Debug`: the title is private.
+pub struct Open {
+    pub app: AppWindow,
+    pub name: String,
+    pub title: String,
+}
+/// Every app window now, front-most app first, never this process's own. Call on a COM worker.
+pub fn open_windows() -> Result<Vec<Open>> {
+    let groups = Tracker::default().snapshot()?;
+    Ok(groups
+        .into_iter()
+        .flat_map(|g| g.windows)
+        .filter_map(|app| {
+            let title = metadata(&app)?.0;
+            let name = app_name(&app);
+            Some(Open { app, name, title })
+        })
+        .collect())
+}
+
 pub struct Worker {
     request: mpsc::SyncSender<()>,
     results: mpsc::Receiver<(Vec<Source>, Option<desktops::Strip>)>,
@@ -143,12 +191,15 @@ impl Worker {
     fn start(wake: impl Fn() + Send + 'static, force_mode: bool) -> Self {
         let (request, commands) = mpsc::sync_channel(1);
         let (tx, results) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
+        crate::named("mission-windows", move || {
             let Ok(_com) = status::Worker::new() else {
                 return;
             };
             let mut tracker = Tracker::default();
             let mut icons = HashMap::new();
+            // Friendly names: a first look-up took 600 ms for six windows, while Mission Control
+            // stood still. The first list goes out without them.
+            let mut labels = HashMap::<Identity, String>::new();
             // Localized package names, reused across polls (a failed lookup retries).
             let mut names = HashMap::<String, String>::new();
             while commands.recv().is_ok() {
@@ -164,18 +215,8 @@ impl Worker {
                         if home[2] <= 0 || home[3] <= 0 {
                             continue;
                         }
-                        let name = app
-                            .aumid
-                            .as_deref()
-                            .and_then(crate::app_names::of_app)
-                            .or_else(|| crate::app_names::of_exe(&app.path))
-                            .unwrap_or_else(|| {
-                                std::path::Path::new(&app.path)
-                                    .file_stem()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned()
-                            });
+                        let name = labels.get(&group.identity).cloned();
+                        let name = name.unwrap_or_else(|| file_name(&app));
                         let icon = icons.get(&group.identity).cloned();
                         let hung = if force_mode {
                             force::status(&app)
@@ -235,9 +276,13 @@ impl Worker {
                 } else {
                     desktops::Strip::load()
                 };
+                // (the hosted apps above bring their own name)
+                let unnamed = |s: &Source, labels: &HashMap<_, _>| {
+                    s.home != [0; 4] && !labels.contains_key(&s.app.identity())
+                };
                 let missing = windows
                     .iter()
-                    .any(|s| !icons.contains_key(&s.app.identity()));
+                    .any(|s| !icons.contains_key(&s.app.identity()) || unnamed(s, &labels));
                 if missing {
                     if tx.send((windows.clone(), strip.clone())).is_err() {
                         return;
@@ -245,6 +290,10 @@ impl Worker {
                     wake();
                     icons.retain(|k, _| windows.iter().any(|s| &s.app.identity() == k));
                     for s in &mut windows {
+                        if unnamed(s, &labels) {
+                            s.name = app_name(&s.app);
+                            labels.insert(s.app.identity(), s.name.clone());
+                        }
                         if s.icon.is_none() {
                             s.icon = icons.get(&s.app.identity()).cloned().or_else(|| {
                                 let image = s
@@ -256,6 +305,12 @@ impl Worker {
                                 icons.insert(s.app.identity(), image.clone());
                                 Some(image)
                             });
+                        }
+                    }
+                    // Every window of an app, not only the first one read.
+                    for s in windows.iter_mut().filter(|s| s.home != [0; 4]) {
+                        if let Some(name) = labels.get(&s.app.identity()) {
+                            s.name.clone_from(name);
                         }
                     }
                 }
@@ -387,4 +442,12 @@ impl Live {
             Ok(Self(DwmRegisterThumbnail(owner, source)?))
         }
     }
+}
+#[test]
+fn the_first_list_waits_for_no_name() {
+    let source = include_str!("mission.rs");
+    let worker = &source[source.find("fn start(wake").expect("the worker")..];
+    let sent = worker.find("tx.send((windows.clone()").expect("first list");
+    let named = worker.find("app_name(&s.app)").expect("names");
+    assert!(sent < named && !worker[..sent].contains(concat!("app_", "name(")));
 }

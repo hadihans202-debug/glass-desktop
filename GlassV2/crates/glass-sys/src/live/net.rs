@@ -162,7 +162,61 @@ fn hotspot() -> Option<u32> {
         .then(|| m.ClientCount().unwrap_or(0))
 }
 
+/// How long the internet must stay gone (or back) before it is told: blips stay silent.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// Internet lost / back (alive 10). Only a loss of a Wi-Fi connection is told at first, and
+/// "back" only after a told loss.
+// shortcut: with a VPN up the internet profile is its adapter, so a Wi-Fi drop behind it is not
+// told; read the physical adapter if the owner runs a VPN all day.
+#[derive(Default)]
+pub(super) struct Link {
+    online: Option<bool>,
+    wifi: bool,
+    told: bool,
+    since: Option<Instant>,
+}
+impl Link {
+    /// Some(false): lost; Some(true): back.
+    fn step(&mut self, online: bool, wifi: bool, now: Instant) -> Option<bool> {
+        // The first read, and any read that agrees with what is known.
+        if self.online.is_none_or(|known| known == online) {
+            self.online = Some(online);
+            self.since = None;
+            if online {
+                self.wifi = wifi;
+            }
+            return None;
+        }
+        if now.saturating_duration_since(*self.since.get_or_insert(now)) < SETTLE {
+            return None;
+        }
+        self.online = Some(online);
+        self.since = None;
+        if online {
+            self.wifi = wifi;
+            return std::mem::take(&mut self.told).then_some(true);
+        }
+        self.told = self.wifi;
+        self.told.then_some(false)
+    }
+    fn due(&self) -> Option<Instant> {
+        self.since.map(|at| at + SETTLE)
+    }
+}
+/// (internet reachable, over Wi-Fi). No profile is offline.
+fn internet_now() -> (bool, bool) {
+    let Ok(p) = NetworkInformation::GetInternetConnectionProfile() else {
+        return (false, false);
+    };
+    let online = p
+        .GetNetworkConnectivityLevel()
+        .is_ok_and(|l| l == NetworkConnectivityLevel::InternetAccess);
+    (online, p.IsWlanConnectionProfile().unwrap_or(false))
+}
+
 pub(super) struct Net {
+    link: Link,
     token: Option<i64>,
     next: Option<Instant>,
 }
@@ -175,10 +229,19 @@ impl Net {
             }),
         )
         .ok();
-        Self { token, next: None }
+        Self {
+            link: Link::default(),
+            token,
+            next: None,
+        }
     }
     pub(super) fn due(&self) -> Option<Instant> {
-        self.next
+        self.next.into_iter().chain(self.link.due()).min()
+    }
+    /// A settled change of the internet since the last call.
+    pub(super) fn internet(&mut self, now: Instant) -> Option<bool> {
+        let (online, wifi) = internet_now();
+        self.link.step(online, wifi, now)
     }
     pub(super) fn read(&mut self, now: Instant) -> (Option<String>, Option<u32>) {
         let hot = hotspot();
@@ -197,6 +260,38 @@ impl Drop for Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blips_stay_silent_and_only_a_lost_wifi_is_told() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut l = Link::default();
+        assert_eq!(
+            l.step(true, true, at(0)),
+            None,
+            "the first read is not news"
+        );
+        assert_eq!(l.step(false, false, at(1)), None);
+        assert_eq!(l.due(), Some(at(6)));
+        assert_eq!(l.step(true, true, at(3)), None, "a blip");
+        assert_eq!(l.due(), None);
+        assert_eq!(l.step(false, false, at(10)), None);
+        assert_eq!(l.step(false, false, at(15)), Some(false));
+        assert_eq!(l.step(false, false, at(30)), None, "told once");
+        assert_eq!(l.step(true, true, at(31)), None);
+        assert_eq!(l.step(true, true, at(36)), Some(true));
+        // Cable: its loss and return are silent.
+        let mut l = Link::default();
+        l.step(true, false, at(0));
+        l.step(false, false, at(1));
+        assert_eq!(l.step(false, false, at(9)), None);
+        l.step(true, false, at(10));
+        assert_eq!(l.step(true, false, at(20)), None);
+        // Starting offline says nothing, nor does the first connection.
+        let mut l = Link::default();
+        assert_eq!(l.step(false, false, at(0)), None);
+        l.step(true, true, at(1));
+        assert_eq!(l.step(true, true, at(9)), None);
+    }
     #[test]
     fn vpn_adapters() {
         assert!(vpn_like("WireGuard Tunnel wg0") && vpn_like("Work VPN"));

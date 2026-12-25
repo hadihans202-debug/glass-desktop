@@ -5,7 +5,9 @@
 //! while this HUD shows nothing (airplane mode, a key at its limit) gets its area back until
 //! it hides. Every region change runs on a worker, so a hung Explorer can't hang the HUD; the
 //! area comes back in an exclusive-fullscreen game, on drop (normal exit, error or panic), and
-//! at the next start (a killed process).
+//! at the next start (a killed process). G-Helper runs as admin, so Windows refuses this process
+//! its window: ModePicker's admin helper empties that one, from the start of the run (see
+//! `Areas::sync`). Without the helper G-Helper's popup shows and this HUD's stays back.
 use crate::logic::{self, Osd, Popup};
 use std::{
     cell::RefCell,
@@ -189,6 +191,8 @@ fn sweep() -> Vec<isize> {
 #[derive(Default)]
 struct Track {
     owner: u32,
+    /// G-Helper's popup, not Windows'.
+    theirs: bool,
     /// When it last showed, while it is up.
     shown: Option<Instant>,
     /// Limited retries while the producer lays out the popup after SHOW.
@@ -197,18 +201,18 @@ struct Track {
     checked: bool,
     /// Showing a notice this HUD has no look for: its area is back until it hides.
     lent: bool,
-    matched_mic: bool,
+    matched_key: bool,
 }
 impl Track {
-    fn match_mic(&mut self, at: Instant) -> bool {
+    fn match_key(&mut self, at: Instant) -> bool {
         if !self.lent
             && self
                 .shown
                 .is_some_and(|s| s <= at + logic::OSD_CHECK && at <= s + logic::OSD_CHECK)
         {
-            self.matched_mic = true;
+            self.matched_key = true;
         }
-        self.matched_mic
+        self.matched_key
     }
 }
 fn owner(h: isize) -> u32 {
@@ -220,9 +224,10 @@ fn owner(h: isize) -> u32 {
     pid
 }
 
-/// The installed helper accepts just two fixed messages from Glass. Never
-/// invoke UAC, launch a process, wait for a reply or send a window handle.
-fn relay_region(h: HWND, empty: bool) {
+/// Tells the installed helper to keep G-Helper's popup empty, or to give its area back. Just two
+/// fixed messages: never invoke UAC, launch a process, wait for a reply or send a window handle.
+/// False: not delivered. Without a helper nothing is left to give back.
+fn ask_helper(empty: bool) -> bool {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::{
@@ -254,33 +259,22 @@ fn relay_region(h: HWND, empty: bool) {
             Some(format!(r"\\.\pipe\GlassV2.ModePicker.Helper.{}", own?))
         }
     }
-    let Some(pipe) = name() else { return };
-    let Ok(mut f) = std::fs::OpenOptions::new()
+    let Some(pipe) = name() else { return false };
+    let opened = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .security_qos_flags((SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION).0)
-        .open(pipe)
-    else {
-        return;
+        .open(pipe);
+    let mut f = match opened {
+        Ok(f) => f,
+        Err(e) => return !empty && e.kind() == std::io::ErrorKind::NotFound,
     };
-    if f.write_all(if empty {
+    f.write_all(if empty {
         b"hud-mask\n"
     } else {
         b"hud-restore\n"
     })
-    .is_err()
-    {
-        return;
-    }
-    // Let the helper reuse its single pipe immediately. Read back the actual
-    // region instead of trusting a reply. This is always the region worker.
-
-    for _ in 0..15 {
-        if (region_kind(h) == 1) == empty {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    .is_ok()
 }
 /// Revalidate after queueing and on every restore, including abnormal shutdown.
 /// A previously blank Explorer popup may have moved off its anchor.
@@ -302,12 +296,6 @@ fn change_region(id: isize, pid: u32, empty: bool) {
         });
     if valid && owner(id) == pid {
         region(id, empty);
-        if (region_kind(h) == 1) != empty
-            && matches!(classify(h), Some(Some(Osd::Helper)))
-            && owner(id) == pid
-        {
-            relay_region(h, empty);
-        }
     }
 }
 /// The popups' areas for one run (production only; Watch mode never gets here).
@@ -316,37 +304,93 @@ struct Areas {
     fallback: Option<Box<dyn Fn(Instant, bool) + Send>>,
     #[cfg(test)]
     test_region: Option<fn(isize, bool)>,
+    /// The way to the admin helper; None (tests, Watch): nobody is asked.
+    ask: Option<fn(bool) -> bool>,
+    /// The helper was asked to keep G-Helper's popup empty.
+    asked: bool,
+    /// When to say "give it back" again, after it could not be delivered.
+    again: Option<Instant>,
+    /// How many times it was said again since.
+    tries: u32,
     tracked: HashMap<isize, Track>,
     changed: Option<Instant>,
-    mic_probe: Option<(Instant, usize)>,
+    key_probe: Option<(Instant, usize)>,
+    /// G-Helper's popup kept its area last time (it runs as admin and no helper emptied it): only
+    /// then is a key's own pill held back until that popup had its chance to show.
+    refused: bool,
     game: bool,
 }
 impl Areas {
-    fn apply(&self, h: isize) {
-        if let Some(t) = self.tracked.get(&h) {
-            self.set_region(
-                h,
-                t.owner,
-                logic::blank(true, self.game) == Popup::Blank && !t.lent,
-            );
+    fn apply(&mut self, h: isize) {
+        let Some(t) = self.tracked.get(&h) else {
+            return;
+        };
+        let empty = logic::blank(true, self.game) == Popup::Blank && !t.lent;
+        let theirs = t.theirs;
+        self.set_region(h, t.owner, empty);
+        if !theirs {
+            return;
         }
+        let window = HWND(h as _);
+        let kept = || {
+            // SAFETY: a plain check of a borrowed handle.
+            unsafe { IsWindow(Some(window)) }.as_bool() && (region_kind(window) == 1) != empty
+        };
+        if !kept() {
+            return self.sync();
+        }
+        // Refused here: the helper does it. Asked again even if it was: it may have restarted.
+        if self.tell(empty) {
+            // Read back the real area instead of trusting an answer. Always the region worker.
+            for _ in 0..15 {
+                if !kept() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    /// The helper keeps G-Helper's popup empty from before it shows, except in an exclusive game
+    /// and while a notice this HUD has no look for is up.
+    fn sync(&mut self) {
+        let lent = self.tracked.values().any(|t| t.theirs && t.lent);
+        let on = logic::helper_blanks(self.game, lent);
+        if on != self.asked {
+            self.tell(on);
+        }
+    }
+    fn tell(&mut self, on: bool) -> bool {
+        let Some(ask) = self.ask else { return false };
+        let told = ask(on);
+        if told {
+            self.asked = on;
+        }
+        // "On" is asked again at the popup's next show; its area must come back without one.
+        // Each wait doubles and it ends after a minute; the next popup starts over.
+        let retry = !on && !told && self.tries < 8;
+        self.again = retry.then(|| Instant::now() + Duration::from_millis(250) * (1 << self.tries));
+        self.tries = if retry { self.tries + 1 } else { 0 };
+        told
     }
     // An elevated helper may reject a region change. Verify before handing
     // this one press back. Keep the worker off the UI thread and never
     // suppress a future press merely because G-Helper is running.
-    fn verify_mic(&mut self, id: isize, at: Instant) {
+    fn verify_key(&mut self, id: isize, at: Instant) {
         let Some(report) = &self.fallback else { return };
         let Some(t) = self.tracked.get_mut(&id) else {
             return;
         };
         let h = HWND(id as _);
-        if !self.game && t.matched_mic && !t.lent && owner(id)==t.owner
+        if !self.game && t.matched_key && !t.lent && owner(id)==t.owner
             && matches!(classify(h),Some(Some(Osd::Helper)))
             // SAFETY: read-only queries on the classified helper popup.
             && unsafe { IsWindowVisible(h) }.as_bool()
         {
             t.lent = region_kind(h) != 1;
+            self.refused = t.lent;
             report(at, t.lent);
+            // Theirs shows now: a helper that is only late must not empty it after all.
+            self.sync();
         }
     }
     fn set_region(&self, h: isize, pid: u32, empty: bool) {
@@ -366,21 +410,22 @@ impl Areas {
                 let t = self.tracked.entry(h).or_default();
                 *t = Track {
                     owner: pid,
+                    theirs: source == Osd::Helper,
                     shown,
                     ..Track::default()
                 };
                 // SHOW can arrive after the last probe, or replace a match the
                 // worker has already made. Use its event time and source directly.
                 if source == Osd::Helper
-                    && let Some((at, _)) = self.mic_probe
+                    && let Some((at, _)) = self.key_probe
                 {
-                    t.match_mic(at);
+                    t.match_key(at);
                 }
                 self.apply(h);
                 if source == Osd::Helper
-                    && let Some((at, _)) = self.mic_probe
+                    && let Some((at, _)) = self.key_probe
                 {
-                    self.verify_mic(h, at);
+                    self.verify_key(h, at);
                 }
             }
             Cmd::Forget(h) => {
@@ -389,13 +434,16 @@ impl Areas {
                 }
             }
             Cmd::Destroyed(h) => {
-                self.tracked.remove(&h);
+                if self.tracked.remove(&h).is_some_and(|t| t.theirs) {
+                    self.sync();
+                }
             }
             Cmd::Hidden(h) => {
                 if let Some(t) = self.tracked.get_mut(&h) {
                     let was_lent = t.lent;
                     *t = Track {
                         owner: t.owner,
+                        theirs: t.theirs,
                         ..Track::default()
                     };
                     if was_lent {
@@ -406,24 +454,24 @@ impl Areas {
             Cmd::Changed(at, kind) => {
                 self.changed = Some(at);
                 if !self.game {
-                    if kind == logic::Kind::Mic {
-                        self.mic_probe = Some((at, 0));
+                    if kind.ghelper_key() {
+                        self.key_probe = Some((at, 0));
                         self.find_helper(at, Some(at));
                         if let Some(report) = &self.fallback
-                            && !helper_running()
+                            && answer_now(self.refused, helper_running)
                         {
                             report(at, false);
                         }
                     } else {
                         // A later hardware action owns its own popup. Never
-                        // let an old mic probe adopt the next helper window.
-                        self.mic_probe = None;
+                        // let an old key's probe adopt the next helper window.
+                        self.key_probe = None;
                         self.find_helper(at, None);
                     }
                 }
                 let back: Vec<isize> = (self.tracked.iter_mut())
                     .filter(|(_, t)| {
-                        !(t.lent && t.matched_mic)
+                        !(t.lent && t.matched_key)
                             && t.shown.is_some_and(|s| logic::handled(Some(at), s))
                     })
                     .map(|(h, t)| {
@@ -437,24 +485,25 @@ impl Areas {
             }
             Cmd::Game(game) if game != self.game => {
                 self.game = game;
-                self.mic_probe = None;
+                self.key_probe = None;
                 // SAFETY: plain checks of borrowed handles.
                 self.tracked
                     .retain(|h, _| unsafe { IsWindow(Some(HWND(*h as _))) }.as_bool());
-                for &h in self.tracked.keys() {
+                for h in self.tracked.keys().copied().collect::<Vec<_>>() {
                     self.apply(h);
                 }
+                self.sync();
             }
             Cmd::Game(_) | Cmd::Stop(_) => {}
         }
     }
     // The mic endpoint can change before G-Helper creates its layered window
     // (340 ms observed). SHOW may arrive before the caption. Retry only the
-    // named OSD, only after a real mic change, and never beyond 600 ms.
-    const MIC_PROBE_MS: [u64; 5] = [60, 200, 380, 550, 600];
+    // named OSD, only after a real key's change, and never beyond 600 ms.
+    const KEY_PROBE_MS: [u64; 5] = [60, 200, 380, 550, 600];
     fn probe_due(&self) -> Option<Instant> {
-        let (at, index) = self.mic_probe?;
-        Some(at + Duration::from_millis(*Self::MIC_PROBE_MS.get(index)?))
+        let (at, index) = self.key_probe?;
+        Some(at + Duration::from_millis(*Self::KEY_PROBE_MS.get(index)?))
     }
     fn find_helper(&mut self, now: Instant, mic: Option<Instant>) {
         #[cfg(test)]
@@ -475,20 +524,21 @@ impl Areas {
             if t.shown.is_none() {
                 *t = Track {
                     owner: owner(id),
+                    theirs: true,
                     shown: Some(now),
                     ..Track::default()
                 };
             }
-            if mic.is_some_and(|at| now == at) && t.matched_mic && t.lent {
+            if mic.is_some_and(|at| now == at) && t.matched_key && t.lent {
                 // Rapid second press reuses the same visible helper HWND.
                 t.lent = false;
                 t.shown = mic;
             }
             if let Some(at) = mic
-                && t.match_mic(at)
+                && t.match_key(at)
             {
                 self.apply(id);
-                self.verify_mic(id, at);
+                self.verify_key(id, at);
             }
         }
     }
@@ -507,18 +557,23 @@ impl Areas {
             .filter(|t| !t.checked)
             .filter_map(|t| t.shown.map(|s| Self::deadline(t, s)))
             .chain(self.probe_due())
+            .chain(self.again)
             .min()
     }
     fn checks(&mut self, now: Instant) {
-        if let Some((at, _)) = self.mic_probe
+        if self.again.is_some_and(|at| now >= at) {
+            self.again = None;
+            self.sync();
+        }
+        if let Some((at, _)) = self.key_probe
             && self.probe_due().is_some_and(|due| now >= due)
         {
             let elapsed = now.saturating_duration_since(at);
             let next =
-                Self::MIC_PROBE_MS.partition_point(|&ms| Duration::from_millis(ms) <= elapsed);
+                Self::KEY_PROBE_MS.partition_point(|&ms| Duration::from_millis(ms) <= elapsed);
             // Keep the timestamp for already queued SHOW events. An exhausted
-            // cursor has no next deadline, and match_mic enforces the time bound.
-            self.mic_probe = Some((at, next));
+            // cursor has no next deadline, and match_key enforces the time bound.
+            self.key_probe = Some((at, next));
             if elapsed <= logic::OSD_CHECK && !self.game {
                 self.find_helper(now, Some(at));
             }
@@ -537,7 +592,7 @@ impl Areas {
                         .then_some(*h);
                 }
                 t.checked = true;
-                t.lent |= !t.matched_mic && !logic::handled(changed, shown);
+                t.lent |= !t.matched_key && !logic::handled(changed, shown);
                 // Explorer can reset its region after SHOW. Recheck even on a handled
                 // key. apply is a no-op when the region is already correct.
                 Some(*h)
@@ -552,10 +607,18 @@ impl Areas {
         for (h, t) in std::mem::take(&mut self.tracked) {
             self.set_region(h, t.owner, false);
         }
+        if self.asked {
+            // Not delivered: the helper gives it back itself once this process has ended.
+            self.tell(false);
+        }
     }
 }
 
-// Only on a real mic change, off the HUD thread. With no helper installed
+/// Our own pill at once, unless G-Helper's popup once kept its area and it still runs.
+fn answer_now(refused: bool, helper: impl FnOnce() -> bool) -> bool {
+    !refused || !helper()
+}
+// Only on a real mic or keyboard-light change, off the HUD thread. With no helper installed
 // there is no reason to wait for the delayed-show deadline.
 fn helper_running() -> bool {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -600,6 +663,7 @@ fn worker(rx: Receiver<Cmd>, live: bool, fallback: impl Fn(Instant, bool) + Send
     }
     let mut p = Areas {
         fallback: Some(Box::new(fallback)),
+        ask: Some(ask_helper),
         ..Areas::default()
     };
     // Found now and emptied ahead: Explorer's popup is never created again while it runs.
@@ -608,11 +672,15 @@ fn worker(rx: Receiver<Cmd>, live: bool, fallback: impl Fn(Instant, bool) + Send
             h,
             Track {
                 owner: owner(h),
+                theirs: class_and_title(HWND(h as _))
+                    .0
+                    .starts_with("WindowsForms10."),
                 ..Track::default()
             },
         );
         p.apply(h);
     }
+    p.sync();
     serve(p, rx);
 }
 fn serve(mut p: Areas, rx: Receiver<Cmd>) {
@@ -749,7 +817,7 @@ mod tests {
                 shown: Some(at),
                 ..Track::default()
             };
-            assert_eq!(track.match_mic(at + Duration::from_millis(ms)), expected);
+            assert_eq!(track.match_key(at + Duration::from_millis(ms)), expected);
         }
     }
     #[test]
@@ -782,7 +850,25 @@ mod tests {
         }
     }
     #[test]
-    fn keyboard_change_retires_mic_probe() {
+    fn a_mic_change_is_answered_at_once() {
+        assert!(answer_now(false, || true) && answer_now(true, || false));
+        assert!(!answer_now(true, || true));
+        let at = Instant::now();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let mut p = Areas {
+            test_region: Some(region),
+            fallback: Some(Box::new(move |at, helper| {
+                seen.lock().expect("seen").push((at, helper))
+            })),
+            ..Areas::default()
+        };
+        // No 600 ms wait for a popup that only a G-Helper key press would bring.
+        p.cmd(Cmd::Changed(at, logic::Kind::Mic));
+        assert_eq!(*got.lock().expect("got"), [(at, false)]);
+    }
+    #[test]
+    fn a_volume_change_retires_the_key_probe() {
         let at = Instant::now();
         let mut p = Areas {
             test_region: Some(region),
@@ -792,9 +878,128 @@ mod tests {
         assert!(p.probe_due().is_some());
         p.cmd(Cmd::Changed(
             at + Duration::from_millis(100),
-            logic::Kind::Keyboard,
+            logic::Kind::Volume,
         ));
-        assert!(p.mic_probe.is_none());
+        assert!(p.key_probe.is_none());
+    }
+    #[test]
+    fn the_keyboard_light_is_answered_like_the_mic() {
+        let at = Instant::now();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let mut p = Areas {
+            test_region: Some(region),
+            fallback: Some(Box::new(move |at, theirs| {
+                seen.lock().expect("seen").push((at, theirs))
+            })),
+            ..Areas::default()
+        };
+        p.cmd(Cmd::Changed(at, logic::Kind::Keyboard));
+        assert_eq!(*got.lock().expect("got"), [(at, false)], "at once");
+        assert!(p.key_probe.is_some(), "and its popup is still expected");
+    }
+    thread_local! {
+        static ASKS: RefCell<(Vec<bool>, bool)> = const { RefCell::new((vec![], true)) };
+    }
+    fn asks() -> Vec<bool> {
+        ASKS.with(|a| std::mem::take(&mut a.borrow_mut().0))
+    }
+    /// What the admin helper is told over a run, with no pipe and no window of G-Helper's.
+    #[test]
+    fn the_helper_is_on_for_the_run_and_off_when_glass_shows_nothing() {
+        fn ask(on: bool) -> bool {
+            ASKS.with(|a| {
+                let (said, up) = &mut *a.borrow_mut();
+                said.push(on);
+                *up
+            })
+        }
+        let up = |up| ASKS.with(|a| a.borrow_mut().1 = up);
+        let mut p = Areas {
+            test_region: Some(region),
+            ask: Some(ask),
+            ..Areas::default()
+        };
+        p.sync();
+        p.sync();
+        assert_eq!(asks(), [true], "before any popup, once");
+        p.cmd(Cmd::Game(true));
+        assert_eq!(asks(), [false], "an exclusive game gets it back");
+        p.cmd(Cmd::Game(false));
+        assert_eq!(asks(), [true]);
+        // A notice this HUD has no look for: back until it hides.
+        let (h, t) = (window(), Instant::now());
+        p.cmd(Cmd::Seen(h, owner(h), Osd::Helper, Some(t)));
+        assert_eq!((asks(), kind(h)), (vec![], 1));
+        p.checks(t + logic::OSD_CHECK);
+        assert_eq!((asks(), kind(h)), (vec![false], 0));
+        // It is destroyed without a HIDE.
+        p.cmd(Cmd::Destroyed(h));
+        assert_eq!(asks(), [true]);
+        // "Off" that is not delivered is said again; "on" only waits for the next popup.
+        up(false);
+        p.cmd(Cmd::Game(true));
+        assert_eq!(asks(), [false]);
+        let due = p.next().expect("another try");
+        up(true);
+        p.checks(due);
+        assert_eq!((asks(), p.next()), (vec![false], None));
+        // A helper that stays silent is not asked for the whole game, only ever more rarely.
+        p.cmd(Cmd::Game(false));
+        up(false);
+        p.cmd(Cmd::Game(true));
+        let mut waits = vec![];
+        while let Some(due) = p.next()
+            && waits.len() < 20
+        {
+            waits.push(due.saturating_duration_since(Instant::now()));
+            p.checks(due);
+        }
+        assert_eq!((waits.len(), asks().len()), (8, 10));
+        assert!(waits[7] > waits[0] * 50, "{waits:?}");
+        // The next popup starts over.
+        p.sync();
+        assert_eq!(asks(), [false]);
+        assert!(p.next().is_some());
+        up(true);
+        p.sync();
+        asks();
+        up(false);
+        p.cmd(Cmd::Game(false));
+        assert_eq!((asks(), p.next()), (vec![true], None));
+        up(true);
+        p.sync();
+        assert_eq!(asks(), [true]);
+        p.restore_all();
+        assert_eq!(asks(), [false], "the end of the run");
+        // SAFETY: the test's own hidden window.
+        unsafe {
+            let _ = DestroyWindow(HWND(h as _));
+        }
+    }
+    #[test]
+    fn a_popup_the_helper_must_empty_is_asked_for_every_time() {
+        // The region call is refused, as Windows does for an admin's window.
+        fn refused(_: isize, _: bool) {}
+        fn ask(on: bool) -> bool {
+            ASKS.with(|a| a.borrow_mut().0.push(on));
+            true
+        }
+        let mut p = Areas {
+            test_region: Some(refused),
+            ask: Some(ask),
+            ..Areas::default()
+        };
+        p.sync();
+        let h = window();
+        p.cmd(Cmd::Seen(h, owner(h), Osd::Helper, None));
+        assert_eq!(asks(), [true, true], "the helper may have restarted");
+        p.cmd(Cmd::Seen(h, owner(h), Osd::Windows, None));
+        assert!(asks().is_empty(), "never for Explorer's");
+        // SAFETY: the test's own hidden window.
+        unsafe {
+            let _ = DestroyWindow(HWND(h as _));
+        }
     }
     #[test]
     fn delayed_helper_only_keeps_the_matching_show_empty() {
@@ -815,7 +1020,7 @@ mod tests {
             p.tracked
                 .get_mut(&h)
                 .expect("shown popup tracked")
-                .match_mic(at)
+                .match_key(at)
         );
         p.checks(show + logic::OSD_CHECK);
         assert_eq!(kind(h), 1);
@@ -827,7 +1032,7 @@ mod tests {
             !p.tracked
                 .get_mut(&h)
                 .expect("shown popup tracked")
-                .match_mic(at)
+                .match_key(at)
         );
         p.checks(unrelated + logic::OSD_CHECK);
         assert_eq!(kind(h), 0);

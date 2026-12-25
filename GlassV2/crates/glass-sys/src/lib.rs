@@ -109,20 +109,34 @@ fn minimum_power_usage() -> Result<()> {
 }
 pub mod agenda;
 pub mod apps;
+pub mod brightness;
 pub mod catalog;
 pub mod click_away;
+pub mod companion;
+pub mod cut_off;
 pub mod desktop;
 pub mod energy;
+pub mod epic;
+pub mod error_log;
+pub mod file_tools;
 pub mod friday_link;
+pub mod gcal_api;
+pub mod gcal_feed;
+pub mod gcal_quick;
 pub mod hotkeys;
+pub mod island_actions;
 pub mod mission;
+pub mod muted_talk;
 pub mod notifications;
 pub mod pilot;
+pub mod raw_input;
+pub mod rings_door;
 pub mod search;
+pub mod space;
 pub mod spotify;
 pub mod status;
-pub mod storage;
 pub mod theme;
+pub mod wallpaper;
 pub mod widget_data;
 
 pub mod memory;
@@ -132,10 +146,13 @@ pub mod lyrics_paste;
 pub mod lyrics_server;
 pub mod pilot_data;
 pub mod roman;
+pub mod screen;
+pub mod screentime;
 
 pub mod system_toasts;
 
 pub mod live;
+pub mod presenter;
 pub mod preview;
 pub mod takeover;
 
@@ -145,6 +162,7 @@ pub mod app_names;
 mod bluetooth;
 pub mod controls;
 pub mod panel_data;
+pub mod ports;
 pub mod quick;
 pub mod tint;
 mod wifi;
@@ -190,4 +208,14 @@ pub fn settings_text() -> String {
         .map(|d| std::path::PathBuf::from(d).join(r"GlassV2\Settings\glass-v2-settings.txt"))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default()
+}
+/// `std::thread::spawn` with a name, so a busy thread can be told apart in a measurement.
+pub fn named<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(work)
+        .expect("thread")
 }

@@ -6,14 +6,30 @@ mod apps;
 mod check;
 mod churn;
 mod comparison;
+mod eyes;
 mod frames;
 mod keys;
 mod mission;
 mod perf;
 mod search;
+mod windows;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn run(args: &[String]) -> Result<()> {
     match args {
+        // The file tools' helper: before any window, COM or log.
+        [cmd] if cmd == "--file-job" => std::process::exit(glass_sys::file_tools::serve()),
+        // The icon read-ahead's helper (apps::read_ahead): no window either.
+        [cmd, px, skip] if cmd == "--read-icons" => {
+            // The shell holds stdin open: this process ends when it does, however it ends.
+            std::thread::spawn(|| {
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                std::process::exit(0);
+            });
+            if !apps::read_icons(px.parse()?, skip.parse()?, &mut std::io::stdout().lock())? {
+                std::process::exit(apps::HELD);
+            }
+            Ok(())
+        }
         [cmd] if matches!(cmd.as_str(), "--apps" | "--mission" | "--spotlight") => {
             let id = match cmd.as_str() {
                 "--apps" => 1,
@@ -56,7 +72,11 @@ fn run(args: &[String]) -> Result<()> {
         [cmd] if cmd == "--warm-proof" => frames::warm(),
         [cmd] if cmd == "--force-proof" => mission::force::proof(),
         [cmd] if cmd == "--force-preview" || cmd == "--force-quit" => {
-            mission::force::run(cmd == "--force-preview")
+            mission::force::run(cmd == "--force-preview", false)
+        }
+        // The owner's Ctrl+Alt+Esc only (keys.rs): Force Quit may open over a game.
+        [cmd, flag] if cmd == "--force-quit" && flag == "--over-game" => {
+            mission::force::run(false, true)
         }
         [cmd] if cmd == "--mission-proof" => mission::proof(),
         [cmd] if cmd == "--mission-budget" => mission::budget(),
@@ -76,19 +96,22 @@ fn run(args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        [cmd, live] if cmd == "--games" && live == "--live" => {
-            // Opened from the Dock, bar or desktop menu: one Games window at a time.
-            let Some(_one) = glass_sys::preview::single("Games")? else {
-                return Ok(());
-            };
-            games_window::run(std::slice::from_ref(live))
+        [cmd] if cmd == "--about" && glass_sys::preview::ask("window-about").unwrap_or(false) => {
+            // The running shell opens it, a third of a second sooner.
+            Ok(())
         }
-        [cmd] if cmd == "--about" => {
+        [cmd] if cmd == "--about" || cmd == "--whats-new" => {
             let Some(_one) = glass_sys::preview::single("About")? else {
                 return Ok(());
             };
-            desktop_extras::about_window()
+            desktop_extras::about_window(if cmd == "--about" {
+                desktop_extras::Act::About
+            } else {
+                desktop_extras::Act::WhatsNew
+            })
         }
+        // "Hide private parts" (file_tools::cover): the starter's process id; the path is on stdin.
+        [cmd, pid] if cmd == "--cover" => desktop_extras::cover_window(pid.parse()?),
         [cmd, rest @ ..] if cmd == "--games" => games_window::run(rest),
         [cmd, rest @ ..] if cmd == "--settings" => settings_window::run(rest),
         [cmd, rest @ ..] if cmd == "--hud-preview" => hud::run(rest),
@@ -182,8 +205,13 @@ fn report(args: &[String]) -> &'static str {
         _ => "v2-errors.txt",
     }
 }
-fn reason(e: &dyn std::error::Error) -> &'static str {
-    match e.to_string().as_str() {
+fn reason(e: &(dyn std::error::Error + 'static)) -> std::borrow::Cow<'static, str> {
+    // A HUD that died leaves its exit code: a panic (101) has no Windows crash record.
+    if let Some(HudEnded(code)) = e.downcast_ref() {
+        let code = code.map_or("none".into(), |c| format!("0x{:08X}", c as u32));
+        return format!("HUD process ended with code {code}").into();
+    }
+    std::borrow::Cow::Borrowed(match e.to_string().as_str() {
         "game or fullscreen" => "stress disabled by foreground safety check",
         "V1 running" => "blocked while Glass V1 is running",
         "V1 unknown" => "blocked because Glass V1 status is unknown",
@@ -198,10 +226,12 @@ fn reason(e: &dyn std::error::Error) -> &'static str {
         "sampling gap" => "insufficient cycles or suspended",
         "invalid run" | "invalid idle" | "counter reset" => "invalid measurement",
         "shortcut taken" => "held by another app; tried again every 2 s",
-        "hud ended" => "HUD process ended",
         "validation failed" => "fixture failed",
+        "panic" => "a part panicked",
+        "ended" => "a part ended",
+        "froze for 20 s: restarting" => "a part froze for 20 s; restarting",
         _ => "system or output failure",
-    }
+    })
 }
 /// Screens whose thread runs, and those parked with a warm device (bit = id).
 static LIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -239,16 +269,133 @@ fn marks(id: usize) -> [Option<std::time::Instant>; 3] {
 // The HUD supervisor already wakes every two seconds. Keep that process's
 // last known working set so parked surfaces don't each poll the child.
 use glass_sys::memory::HUD_WS;
+/// A press outside an open screen closes it: the Dock and bar take no focus, so no focus loss
+/// tells of a click on them.
+struct Away {
+    watch: glass_sys::click_away::Watcher,
+    at: Option<std::time::Instant>,
+}
+impl Away {
+    fn new() -> Self {
+        Self {
+            watch: glass_sys::click_away::Watcher::new(glass_sys::preview::wake()),
+            at: None,
+        }
+    }
+    /// The open screen's window; None once it closes.
+    fn open(&self, hwnd: Option<isize>) {
+        self.watch.watch(hwnd)
+    }
+    fn pressed(&mut self) -> bool {
+        let pressed = self.watch.pressed();
+        if pressed {
+            self.at = Some(std::time::Instant::now());
+        }
+        pressed
+    }
+    /// Whether an open request is the same click that just closed the screen.
+    fn swallows(&mut self) -> bool {
+        same_click(self.at.take(), std::time::Instant::now())
+    }
+}
+/// The Dock's Apps button closes on the press and asks for the screen again on the release.
+/// shortcut: a button held past this reopens it; carry the pressed button over if that is felt.
+fn same_click(at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    at.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(600))
+}
+#[test]
+fn the_button_that_closed_a_screen_does_not_reopen_it() {
+    let now = std::time::Instant::now();
+    let ms = std::time::Duration::from_millis;
+    assert!(same_click(Some(now), now + ms(150)));
+    assert!(!same_click(Some(now), now + ms(700)), "a new press");
+    assert!(!same_click(None, now), "not closed by a press");
+}
+/// The settings text for a loop that wakes anyway: read again only after the Settings folder
+/// changed, and once a minute in case a notice was missed.
+struct SettingsText {
+    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    watch: Option<glass_sys::preview::Changes>,
+    read: Option<std::time::Instant>,
+    text: String,
+}
+impl SettingsText {
+    fn new() -> Self {
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dirty.clone();
+        let watch = std::env::var_os("LOCALAPPDATA").and_then(|root| {
+            let dir = std::path::PathBuf::from(root).join(r"GlassV2\Settings");
+            glass_sys::preview::Changes::new(&dir, move || flag.store(true, SEQ)).ok()
+        });
+        Self {
+            dirty,
+            watch,
+            read: None,
+            text: String::new(),
+        }
+    }
+    fn text(&mut self) -> &str {
+        let changed = self.dirty.swap(false, SEQ);
+        if stale(
+            changed,
+            self.watch.is_some(),
+            self.read.map(|t| t.elapsed()),
+        ) {
+            self.text = glass_sys::settings_text();
+            // A failed read (empty) is tried again on the next pass.
+            self.read = (!self.text.is_empty()).then(std::time::Instant::now);
+        }
+        &self.text
+    }
+}
+fn stale(changed: bool, watched: bool, age: Option<std::time::Duration>) -> bool {
+    changed || !watched || age.is_none_or(|a| a >= std::time::Duration::from_secs(60))
+}
+#[test]
+fn settings_are_read_again_only_when_needed() {
+    let s = std::time::Duration::from_secs;
+    assert!(!stale(false, true, Some(s(2))));
+    assert!(stale(true, true, Some(s(2))), "the folder changed");
+    assert!(stale(false, false, Some(s(2))), "no watch: every pass");
+    assert!(stale(false, true, None), "never read");
+    assert!(stale(false, true, Some(s(60))), "the fallback");
+}
+/// The wait between two housekeeping passes: 2 s, but while nobody can see the screen 5 s
+/// slices, ended at once when it comes back. True: the shell stopped.
+fn rest(shell: glass_sys::preview::Shell) -> bool {
+    if glass_sys::screen::off() {
+        glass_sys::screen::wait_on(std::time::Duration::from_secs(5));
+        shell.stopped()
+    } else {
+        shell.wait(2000)
+    }
+}
 fn resident_budget_used() -> Option<u64> {
     let shell = glass_sys::sample().ok()?.resident;
     Some(glass_sys::memory::budget_resident(shell))
 }
-/// Soon after start-up, mount Apps (first) and Spotlight hidden (device, host and tree
+/// Soon after start-up, read the first page of Apps (list and icons, no window; whatever the
+/// process uses), then mount Apps (first) and Spotlight hidden (device, host and tree
 /// ready), so their first open is a show instead of a 125-186 ms cold start. Each one only
 /// while the process is under the 90 MB rest budget; Parked retires them as usual.
 fn prewarm(shell: glass_sys::preview::Shell) {
     use std::sync::atomic::Ordering::SeqCst;
-    std::thread::spawn(move || {
+    glass_sys::named("prewarm", move || {
+        // True once there is nothing more to try.
+        let prepared = || !keys::in_game() && apps::prepare().unwrap_or(true);
+        let mut early = false;
+        for _ in 0..20 {
+            if shell.wait(1500) {
+                return;
+            }
+            early = prepared();
+            if early {
+                break;
+            }
+        }
+        if early {
+            read_ahead(shell);
+        }
         for (id, name) in [(1, "apps"), (0, "spotlight")] {
             // Bar and Dock start first; retry until the router owns the routes.
             for _ in 0..20 {
@@ -256,7 +403,7 @@ fn prewarm(shell: glass_sys::preview::Shell) {
                     break;
                 }
                 let ws = resident_budget_used().unwrap_or(u64::MAX);
-                if ws >= glass_sys::memory::WS_LIMIT || glass_sys::desktop::game_holds_screen() {
+                if ws >= glass_sys::memory::WS_LIMIT || keys::in_game() {
                     continue;
                 }
                 if glass_sys::preview::warm_live(name).unwrap_or(false) {
@@ -264,7 +411,53 @@ fn prewarm(shell: glass_sys::preview::Shell) {
                 }
             }
         }
+        // A game or a full screen was up all along: again, seldom, until it has gone.
+        while !early {
+            if shell.wait(30_000) {
+                return;
+            }
+            early = prepared();
+            if early {
+                read_ahead(shell);
+            }
+        }
     });
+}
+/// The names and icons of the open apps for Mission Control's first picture, then every app's icon
+/// for a letter typed in Apps: once, four at a time, slower while the owner is at work, never in
+/// a game.
+fn read_ahead(shell: glass_sys::preview::Shell) {
+    let work = move || {
+        let mut input = None;
+        // False: stop reading, the shell is going or a game is up.
+        let mut rest = || {
+            let now = glass_ui::diagnostics::last_input().ok();
+            let used = std::mem::replace(&mut input, now) != now;
+            !shell.wait(if used { 300 } else { 30 }) && !keys::in_game()
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut named = false;
+        loop {
+            if rest() {
+                if !named {
+                    mission::prepare();
+                    named = true;
+                }
+                if !matches!(apps::read_ahead(&exe, &mut rest), Ok(false)) {
+                    return;
+                }
+            }
+            // A game or a full screen, waited out with no reading process alive; or the end.
+            if shell.wait(30_000) {
+                return;
+            }
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("glass-read-ahead".into())
+        .spawn(work);
 }
 /// Keep the window pumping while its exit plays, then return so the caller parks:
 /// the compositor's batch decides the end (`Done`), never a timer.
@@ -281,13 +474,16 @@ fn settle(
         glass_ui::Input::wait(host, done.left())?;
     }
 }
-// One delayed trim per startup or launcher retirement. Use the existing
-// two-second supervisor poll. Never trim on a close or while using Glass.
+// One delayed trim per startup or launcher retirement, and one per quiet spell that
+// follows real input. Use the existing two-second supervisor poll. Never trim on a
+// close or while using Glass.
 static HEAP_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[derive(Default)]
 struct IdleHeap {
     pending: bool,
+    /// Real input since the last trim: Dock and bar use regrows the working set.
+    used: bool,
     quiet: u8,
     input: Option<u32>,
 }
@@ -301,15 +497,17 @@ impl IdleHeap {
         busy: impl FnOnce() -> bool,
     ) -> bool {
         self.pending |= dirty;
+        // Only a real change: a failed read is not use.
+        self.used |= matches!((self.input, input), (Some(old), Some(new)) if old != new);
         if dirty || live != 0 || input.is_none() || input != self.input {
             self.input = input;
             self.quiet = 0;
-        } else if self.pending {
+        } else if self.pending || self.used {
             self.quiet += 1;
             if u64::from(self.quiet) * 2 >= glass_sys::memory::QUIET_SECS {
                 self.quiet = 0;
                 if !busy() {
-                    self.pending = false;
+                    (self.pending, self.used) = (false, false);
                     return true;
                 }
             }
@@ -340,6 +538,34 @@ fn idle_heap_defers_through_games_then_runs_once_after_twelve_quiet_seconds() {
     assert!(!state.due(true, 0, Some(2), || false));
     for n in 1..=31 {
         assert_eq!(state.due(false, 0, Some(2), || false), n == 6);
+    }
+}
+
+#[test]
+fn idle_heap_rearms_once_after_use_and_not_without_input() {
+    let mut state = IdleHeap::default();
+    assert!(!state.due(true, 0, Some(1), || false));
+    for n in 1..=6 {
+        assert_eq!(state.due(false, 0, Some(1), || false), n == 6);
+    }
+    for _ in 0..60 {
+        assert!(!state.due(false, 0, Some(1), || false), "no new input");
+    }
+    // Real use: one more trim once it is quiet again, deferred by a game or a live launcher.
+    assert!(!state.due(false, 0, Some(2), || false));
+    for _ in 0..30 {
+        assert!(!state.due(false, 0, Some(2), || true));
+    }
+    for _ in 0..30 {
+        assert!(!state.due(false, 1, Some(2), || false));
+    }
+    for n in 1..=60 {
+        assert_eq!(state.due(false, 0, Some(2), || false), n == 6);
+    }
+    // A failed input read is not use.
+    assert!(!state.due(false, 0, None, || false));
+    for _ in 0..30 {
+        assert!(!state.due(false, 0, Some(3), || false));
     }
 }
 
@@ -382,7 +608,8 @@ fn shell() -> Result<()> {
     use glass_sys::preview::Shell;
     // Both direct and restart launches must check before claiming shell resources.
     require_v1_absent(glass_sys::desktop::glass_running())?;
-    let Some(shell) = Shell::claim()? else {
+    use glass_sys::error_log::Call;
+    let Some(shell) = Shell::claim().call("shell.claim")? else {
         return Ok(());
     };
     // A power mode a game still owes from before a restart; the shell keeps the process alive.
@@ -392,10 +619,13 @@ fn shell() -> Result<()> {
     let _ = glass_core::shared();
     // The saved Glass slider level, before the bar and Notification Center draw their first glass.
     glass_sys::tint::load();
+    // And again when another process saves it.
+    let _glass = glass_core::settings_dir()
+        .and_then(|d| glass_sys::preview::Changes::new(&d, glass_sys::tint::load).ok());
     type Part = fn(Shell) -> Result<()>;
     // The first FROZEN parts draw on their part thread and are watched by the freeze guard.
     const FROZEN: usize = 5;
-    let parts: [(&str, Part); 10] = [
+    let parts: [(&str, Part); 11] = [
         ("--shell-bar", |_| {
             bar::preview::run(bar::config::Profile::open(bar::config::overrides(&[])?)?)
         }),
@@ -412,8 +642,9 @@ fn shell() -> Result<()> {
             desktop_extras::shell_stacks(&|| s.stopped())
         }),
         ("--shell-screens", |s| {
+            use glass_sys::error_log::Call;
             prewarm(s);
-            Ok(glass_sys::preview::resident_until(s, surface)?)
+            Ok(glass_sys::preview::resident_until(s, surface).call("screens.route")?)
         }),
         ("--shell-desktop", |_| desktop()),
         ("--shell-keys", keys::run),
@@ -421,9 +652,10 @@ fn shell() -> Result<()> {
         ("--shell-corners", |s| {
             desktop_extras::shell_corners(&|| s.stopped())
         }),
+        ("--shell-windows", windows::run),
     ];
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    static IDS: [AtomicU32; 10] = [const { AtomicU32::new(0) }; 10];
+    static IDS: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
     let names = parts.map(|p| p.0);
     let threads: Vec<_> = parts
         .into_iter()
@@ -523,6 +755,7 @@ fn desktop() -> Result<()> {
     })
     .ok();
     let (mut height, mut own) = (strip(&bar.initial), [true, true]);
+    use glass_sys::error_log::Call;
     Ok(glass_sys::takeover::run(move || {
         if let Some(s) = bar.take() {
             height = strip(&s);
@@ -541,7 +774,8 @@ fn desktop() -> Result<()> {
             banners: CENTER.load(SEQ) != 0,
             wfx: own[1],
         }
-    })?)
+    })
+    .call("desktop.takeover")?)
 }
 /// The HUD (volume, brightness, mic, keyboard light, charger OSD, the in-game key OSD that never
 /// takes focus, F6 screenshots and their thumbnail) as its own process, so a busy shell never
@@ -571,8 +805,13 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
     if hud::run(&["--quit".into()]).is_ok() {
         std::thread::sleep(Duration::from_millis(500));
     }
+    let mut settings = SettingsText::new();
+    // Outside the loop: a HUD restart does not start the 20 minutes again.
+    let (mut eyes, start) = (eyes::Eyes::default(), Instant::now());
+    // Same: the day's minutes survive a HUD restart. Saves itself on drop.
+    let mut screen_time = glass_sys::screentime::Recorder::new();
     loop {
-        let text = glass_sys::settings_text();
+        let text = settings.text().to_owned();
         FREE_FOR_GAME.store(free_for_game(&text), SEQ);
         HUD_WS.store(0, std::sync::atomic::Ordering::Relaxed);
         let seen = hud_keys(&text);
@@ -588,18 +827,17 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
                 heap.pending = true;
                 heap.quiet = 0;
             }
-            if (heap.pending || HEAP_DIRTY.load(SEQ))
-                && heap.due(
-                    HEAP_DIRTY.swap(false, SEQ),
-                    LIVE.load(SEQ),
-                    glass_ui::diagnostics::last_input().ok(),
-                    || {
-                        glass_sys::mission::glass_in_front()
-                            || glass_sys::desktop::game_holds_screen()
-                            || glass_sys::desktop::game_foreground()
-                    },
-                )
-                && resident_budget_used().is_some_and(|bytes| bytes > glass_sys::memory::WS_LIMIT)
+            // Every poll: the input time must be seen changing.
+            if heap.due(
+                HEAP_DIRTY.swap(false, SEQ),
+                LIVE.load(SEQ),
+                glass_ui::diagnostics::last_input().ok(),
+                || {
+                    glass_sys::mission::glass_in_front()
+                        || glass_sys::desktop::game_holds_screen()
+                        || glass_sys::desktop::game_foreground()
+                },
+            ) && resident_budget_used().is_some_and(|bytes| bytes > glass_sys::memory::WS_LIMIT)
             {
                 let _ = glass_sys::memory::release_idle_heap();
                 // Do not evict executable and live UI pages if compaction sufficed.
@@ -607,19 +845,27 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
                     let _ = glass_sys::memory::trim_own_pages();
                 }
             }
-            // shortcut: settings are polled every 2 s; the HUD restart takes a moment.
-            if shell.wait(2000) {
+            if rest(shell) {
                 quit(&mut child);
                 return Ok(());
             }
-            if child.try_wait()?.is_some() {
-                return Err("hud ended".into());
+            if let Some(status) = child.try_wait()? {
+                return Err(HudEnded(status.code()).into());
             }
-            let now = glass_sys::settings_text();
+            let now = settings.text();
             // Settings' glass levels reach every surface of the shell within this poll.
-            FREE_FOR_GAME.store(free_for_game(&now), SEQ);
-            glass_sys::tint::load_levels(&now);
-            if hud_keys(&now) != seen {
+            FREE_FOR_GAME.store(free_for_game(now), SEQ);
+            glass_sys::tint::load_levels(now);
+            screen_time.step(now);
+            if eyes.step(
+                start.elapsed().as_millis() as u64,
+                glass_ui::diagnostics::last_input().ok(),
+                keys::opted(now, "eye_breaks"),
+                || glass_sys::desktop::game_holds_screen() || glass_sys::desktop::game_foreground(),
+            ) {
+                glass_sys::live::eye_break();
+            }
+            if hud_keys(now) != seen {
                 quit(&mut child);
                 break;
             }
@@ -629,12 +875,10 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
 // Reuse the settings poll. The memory pressure limits still apply when disabled.
 static FREE_FOR_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 fn free_for_game(text: &str) -> bool {
-    !text
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .any(|(key, value)| {
-            key.trim() == "gfx_free_game" && matches!(value.trim(), "0" | "false" | "off")
-        })
+    !matches!(
+        glass_sys::quick::value(text, "gfx_free_game"),
+        Some("0" | "false" | "off")
+    )
 }
 #[test]
 fn release_is_optional() {
@@ -642,7 +886,8 @@ fn release_is_optional() {
     assert!(!free_for_game("gfx_free_game = 0"));
     assert_eq!(hud_keys("gfx_free_game=0"), hud_keys("gfx_free_game=1"));
 }
-/// The settings lines the HUD reads (hud/src/look.rs, lib.rs).
+/// The settings lines the HUD reads (hud/src/look.rs, lib.rs). Not the glass amount: the HUD
+/// follows that itself, so a slider drag never restarts it.
 fn hud_keys(text: &str) -> Vec<&str> {
     text.lines()
         .filter(|l| {
@@ -654,31 +899,88 @@ fn hud_keys(text: &str) -> Vec<&str> {
                         | "screenshot_thumb"
                         | "games_manual"
                         | "reduce_motion"
-                        | "glass_tint"
-                        | "glass_level"
-                        | "glass_material"
-                        | "glass_level_menus"
-                        | "glass_lens_big"
-                        | "glass_lens_sample"
-                        | "glass_lens_strength"
+                        | "glass_colour"
+                        | "solid_glass"
+                        | "icon_color"
                 )
         })
         .collect()
 }
 #[test]
-fn hud_follows_lens_consent_and_menu_optics() {
+fn a_glass_drag_never_restarts_the_hud() {
+    // The HUD follows these itself, through the live message and the settings file.
     for key in [
+        "glass_liquid",
+        "glass_tint",
+        "glass_level",
         "glass_level_menus",
+        "glass_level_apps",
+        "glass_material",
         "glass_lens_big",
         "glass_lens_sample",
         "glass_lens_strength",
     ] {
+        assert_eq!(hud_keys(&format!("{key}=0")), hud_keys(&format!("{key}=1")));
+    }
+    for key in ["solid_glass", "icon_color", "glass_colour"] {
         assert_ne!(hud_keys(&format!("{key}=0")), hud_keys(&format!("{key}=1")));
     }
-    assert_eq!(
-        hud_keys("glass_level_apps=0"),
-        hud_keys("glass_level_apps=1")
-    );
+}
+#[test]
+fn a_panic_an_exit_and_a_freeze_are_told_apart() {
+    let source = include_str!("main.rs");
+    let said = ["panic", "ended", "froze for 20 s: restarting"].map(|s| {
+        assert!(source.contains(&format!("\"{s}\".into()")), "{s}");
+        let e: Box<dyn std::error::Error> = s.into();
+        reason(&*e).into_owned()
+    });
+    assert!(!said.iter().any(|s| s == "system or output failure"));
+    assert!(said[0] != said[1] && said[1] != said[2] && said[0] != said[2]);
+}
+/// Every window names its glass surface before it is made: big ones keep one still picture,
+/// the rest are live. And each process follows the settings file without polling it.
+#[test]
+fn every_surface_names_its_glass() {
+    for (name, source, start, surface) in [
+        (
+            "spotlight",
+            include_str!("search.rs"),
+            "\npub fn run(watch",
+            "PANEL",
+        ),
+        (
+            "mission",
+            include_str!("mission/screens.rs"),
+            "\npub(super) fn run(",
+            "PANEL",
+        ),
+        (
+            "force quit",
+            include_str!("mission/force.rs"),
+            "\npub fn run(",
+            "Menus",
+        ),
+        ("apps", include_str!("apps.rs"), "\npub fn run(", "Apps"),
+    ] {
+        let run = &source[source.find(start).expect(name)..];
+        let named = run
+            .find(&format!(
+                "glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::{surface}))"
+            ))
+            .expect(name);
+        assert!(
+            named
+                < run
+                    .find("ui.host(")
+                    .or(run.find("create(&ui"))
+                    .or(run.find("window(&ui"))
+                    .expect(name),
+            "{name}"
+        );
+    }
+    let main = include_str!("main.rs");
+    let shell = &main[main.find("\nfn shell()").expect("shell")..];
+    assert!(shell.contains("Changes::new(&d, glass_sys::tint::load)"));
 }
 
 #[test]
@@ -688,6 +990,12 @@ fn hud_restarts_only_for_its_own_keys() {
     assert_ne!(hud_keys(a), hud_keys("dock=1\r\nkey_f6=0\r\nhud_mic=1\r\n"));
 }
 /// Seconds a part has been "Not responding", checked every 5 s.
+/// A kept-ready launcher rebuilds its look when the wallpaper tone, colour or material change.
+pub(crate) fn restyled(old: &games_window::ui::Theme, new: &games_window::ui::Theme) -> bool {
+    // `sheet` and `field` carry the glass value.
+    let of = |t: &games_window::ui::Theme| (t.tone, t.wash, t.frosted, t.sheet, t.field);
+    of(old) != of(new)
+}
 fn frozen(silent: u32, hung: impl FnOnce() -> bool) -> u32 {
     if hung() { silent + 5 } else { 0 }
 }
@@ -700,57 +1008,102 @@ fn freeze_guard_needs_20_silent_seconds() {
     }
     assert_eq!(frozen(s, || true), 20);
 }
+/// A part that keeps failing logs each restart: past the limit the report starts over, one old
+/// file kept.
+fn cap_log(path: &std::path::Path) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > glass_core::LOG_LIMIT) {
+        let _ = std::fs::rename(path, path.with_extension("old"));
+    }
+}
+#[test]
+fn error_log_is_capped() {
+    let dir = std::env::temp_dir().join(format!("glass-errlog-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("temp dir");
+    let log = dir.join("v2-errors.txt");
+    std::fs::write(&log, "small").expect("write");
+    cap_log(&log);
+    assert!(log.exists(), "a small log stays");
+    std::fs::write(&log, vec![b'x'; 65537]).expect("write");
+    cap_log(&log);
+    assert!(!log.exists(), "a big log moves aside");
+    assert!(dir.join("v2-errors.old").exists());
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+/// The fixed option name an error line starts with; anything else stays out of the log.
+fn op(args: &[String]) -> &str {
+    args.first()
+        .map(String::as_str)
+        .filter(|s| {
+            matches!(
+                *s,
+                "--shell"
+                    | "--shell-after"
+                    | "--hud-preview"
+                    | "--read-icons"
+                    | "--games"
+                    | "--settings"
+                    | "--desktop-preview"
+                    | "--about"
+                    | "--whats-new"
+                    | "--mission-proof"
+                    | "--mission-preview"
+                    | "--mission-budget"
+                    | "--mission"
+                    | "--apps"
+                    | "--spotlight"
+                    | "--apps-budget"
+                    | "--apps-reopen"
+                    | "--apps-preview"
+                    | "--apps-proof"
+                    | "--spotlight-proof"
+                    | "--spotlight-budget"
+                    | "--phase6-memory"
+                    | "--force-proof"
+                    | "--force-preview"
+                    | "--spotlight-preview"
+                    | "--shell-bar"
+                    | "--shell-dock"
+                    | "--shell-screens"
+                    | "--shell-desktop"
+                    | "--shell-center"
+                    | "--shell-menu"
+                    | "--shell-stacks"
+                    | "--shell-keys"
+                    | "--shell-hud"
+                    | "--shell-corners"
+                    | "--shell-windows"
+                    | "--key-spotlight"
+                    | "--key-apps"
+                    | "--key-mission"
+                    | "--key-force-quit"
+                    | "--key-control"
+                    | "--key-center"
+                    | "--key-grab"
+            )
+        })
+        .unwrap_or("run")
+}
+#[derive(Debug)]
+struct HudEnded(Option<i32>);
+impl std::fmt::Display for HudEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("hud ended")
+    }
+}
+impl std::error::Error for HudEnded {}
 fn log_error(args: &[String], e: &(dyn std::error::Error + 'static)) {
     use std::io::Write;
+    // None: the same line was written under a minute ago.
+    let Some(line) = glass_sys::error_log::line(op(args), e, &reason(e)) else {
+        return;
+    };
+    cap_log(std::path::Path::new(report(args)));
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(report(args))
     {
-        let op = args
-            .first()
-            .map(String::as_str)
-            .filter(|s| {
-                matches!(
-                    *s,
-                    "--mission-proof"
-                        | "--mission-preview"
-                        | "--mission-budget"
-                        | "--mission"
-                        | "--apps"
-                        | "--spotlight"
-                        | "--apps-budget"
-                        | "--apps-reopen"
-                        | "--apps-preview"
-                        | "--apps-proof"
-                        | "--spotlight-proof"
-                        | "--spotlight-budget"
-                        | "--phase6-memory"
-                        | "--force-proof"
-                        | "--force-preview"
-                        | "--spotlight-preview"
-                        | "--shell-bar"
-                        | "--shell-dock"
-                        | "--shell-screens"
-                        | "--shell-desktop"
-                        | "--shell-center"
-                        | "--shell-menu"
-                        | "--shell-stacks"
-                        | "--shell-keys"
-                        | "--shell-hud"
-                        | "--shell-corners"
-                        | "--key-spotlight"
-                        | "--key-apps"
-                        | "--key-mission"
-                        | "--key-force-quit"
-                )
-            })
-            .unwrap_or("run");
-        if let Some(code) = glass_sys::search::hresult(e) {
-            let _ = writeln!(f, "ERROR {op} HRESULT 0x{code:08X}");
-        } else {
-            let _ = writeln!(f, "ERROR {op} {}", reason(e));
-        }
+        let _ = writeln!(f, "{line}");
     }
 }
 fn main() -> std::process::ExitCode {
@@ -765,6 +1118,25 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+#[test]
+fn an_error_line_names_its_process_and_the_hud_exit_code() {
+    for name in [
+        "--hud-preview",
+        "--games",
+        "--settings",
+        "--desktop-preview",
+        "--shell",
+    ] {
+        assert_eq!(op(&[name.into()]), name);
+    }
+    assert_eq!(op(&["anything private".into()]), "run");
+    assert_eq!(
+        reason(&HudEnded(Some(101))),
+        "HUD process ended with code 0x00000065"
+    );
+    // The repeat gate is the writer's.
+    assert!(include_str!("main.rs").contains(concat!("glass_sys::error_log::", "line(")));
 }
 #[test]
 fn safe_failure() {

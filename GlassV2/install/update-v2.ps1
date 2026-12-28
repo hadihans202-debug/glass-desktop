@@ -1,6 +1,7 @@
 # Updates an installed Glass V2 in place, the way V1's silent updater does. The new build goes beside the old one
 # as <name>.new; then, with V2 stopped (never while a game runs), each old file becomes <name>.previous.<ext> and the
-# new one takes its place, and V2 starts again as it was (sign-in tasks are not changed). If a restarted app fails,
+# new one takes its place, and V2 starts again as it was (sign-in tasks keep their on/off state; the two on-screen
+# tasks are set to normal priority if an older install left them below normal). If a restarted app fails,
 # the previous build goes back by itself (the broken one is kept as <name>.failed.<ext>).
 #
 #   .\update-v2.ps1                       release build, stage, swap, restart
@@ -240,6 +241,7 @@ Invoke-Change "Swap $(@($moves | ForEach-Object { Split-Path $_.File -Leaf }) -j
         $script:done = @()
     }
 }
+foreach ($name in $V2Glass, $V2Picker) { Set-TaskNormal $name }   # before the restart, so the new processes get it
 Write-Host 'Starting V2 again'
 if (-not $done) {
     Start-V2 $was

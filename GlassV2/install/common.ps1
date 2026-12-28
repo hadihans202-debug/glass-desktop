@@ -184,12 +184,32 @@ function Set-Task([string]$Name, [string]$Exe, [string]$Arguments, [string]$RunL
         }
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $action = if ($Arguments) { New-ScheduledTaskAction -Execute $Exe -Argument $Arguments -WorkingDirectory $WorkDir } else { New-ScheduledTaskAction -Execute $Exe -WorkingDirectory $WorkDir }
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        # Task Scheduler starts a program below normal unless told otherwise (its default priority is 7).
+        # The apps on screen run at normal priority (4), so other work cannot make them stutter; the helper keeps the default.
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+            -Priority $(if ($RunLevel -eq 'Limited') { 4 } else { 7 })
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $RunLevel
         $n = Split-Task $Name
         Register-ScheduledTask @n -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
             -Principal $principal -Settings $settings -Force | Out-Null
         if (-not $on) { Disable-ScheduledTask @n | Out-Null }
+    }
+}
+
+# An install from before the priority fix has its on-screen tasks at Task Scheduler's default (7, below normal).
+# Sets an existing task to normal priority (4) and changes nothing else. Takes effect at the task's next start.
+function Set-TaskNormal([string]$Name) {
+    if ($Ctx.Fake) { return }
+    $n = Split-Task $Name
+    $t = Get-ScheduledTask @n -ErrorAction SilentlyContinue
+    if (-not $t -or $t.Settings.Priority -eq 4) { return }
+    try {
+        Invoke-Change "Run task '$Name' at normal priority" {
+            $t.Settings.Priority = 4
+            Set-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null
+        }
+    } catch {
+        Write-Warning "Task '$Name' stays at its old priority: $($_.Exception.Message)"
     }
 }
 

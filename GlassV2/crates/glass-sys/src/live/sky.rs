@@ -4,9 +4,10 @@
 //! runs on its own short thread, so a slow connection never holds the live worker. Only the city's
 //! validated coordinates leave the PC (the same request the weather widget makes).
 use super::{SKY, Signal, Weather};
+use crate::widget_data::{keep_sky, unix_now};
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// Open-Meteo's 15-minute slot at time T holds the rain of the 15 minutes before T; 0.1 mm is the
@@ -84,7 +85,8 @@ fn path(settings: &str) -> Option<String> {
         "/v1/forecast?latitude={lat:.2}&longitude={lon:.2}&current=temperature_2m,weather_code,precipitation&minutely_15=precipitation&forecast_minutely_15=8&timezone=auto&timeformat=unixtime"
     ))
 }
-/// The island wants weather: Middle island "Weather", or the rain alert on (V1 default on).
+/// The island wants weather: Middle island "Weather", the rain alert on (V1 default on), rain
+/// and snow on the desktop, or fog on the panels (both default on).
 fn wanted(settings: &str) -> bool {
     let get = |key: &str| {
         settings
@@ -93,8 +95,11 @@ fn wanted(settings: &str) -> bool {
             .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
             .map(|(_, v)| v.trim().to_ascii_lowercase())
     };
+    let on = |key: &str| !matches!(get(key).as_deref(), Some("0" | "off" | "false"));
     get("bar_idle").is_some_and(|v| v == "weather")
-        || !matches!(get("live_rain").as_deref(), Some("0" | "off" | "false"))
+        || ["live_rain", "window_weather", "glass_fog"]
+            .map(on)
+            .contains(&true)
 }
 
 /// Read results land here; the worker takes them on its SKY bit.
@@ -141,15 +146,14 @@ impl Sky {
         let _ = std::thread::Builder::new()
             .name("glass-sky".into())
             .spawn(move || {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
+                let now = unix_now();
                 let report = crate::agenda::https_get("api.open-meteo.com", &path)
                     .and_then(|body| parse(&body, now));
                 // A failed read keeps the last report (the island keeps what it shows).
                 if let Some(r) = report
                     && let Ok(mut s) = slot.lock()
                 {
+                    keep_sky(r.1, r.2, now, r.0);
                     *s = Some(Some(r));
                     signal.mark(SKY);
                 }
@@ -220,7 +224,14 @@ mod tests {
         assert!(path("weather_lat=952\nweather_lon=13.4").is_none());
         assert!(path("weather_lat=x&y\nweather_lon=1").is_none());
         assert!(wanted(""));
-        assert!(!wanted("live_rain=0"));
-        assert!(wanted("live_rain=0\nbar_idle=weather"));
+        assert!(
+            wanted("live_rain=0"),
+            "rain on the desktop is on by default"
+        );
+        assert!(wanted("window_weather=0"));
+        assert!(wanted("live_rain=0\nwindow_weather=0"), "fog on the panels");
+        let none = "live_rain=0\nwindow_weather=0\nglass_fog=0";
+        assert!(!wanted(none));
+        assert!(wanted(&format!("{none}\nbar_idle=weather")));
     }
 }

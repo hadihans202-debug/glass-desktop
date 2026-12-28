@@ -16,6 +16,17 @@ const INNER: u32 = W - 32;
 const PAGE: usize = 30;
 /// What a card shows only while it is pointed at: its x and its "…".
 /// shortcut: pointer only, reveal on focus too when the list gets keyboard cards.
+/// A closed deck's two lines (`card` + 6 and + 7) slide out under its front card (`out` 1) and
+/// back (0). Other cards have none.
+fn peek(host: &glass_ui::Host, card: usize, out: f32) -> Result<()> {
+    for (i, edge) in [card + 6, card + 7].into_iter().enumerate() {
+        if host.layer(edge).is_ok() {
+            let down = out * 3. * (i + 1) as f32;
+            host.roll(edge, glass_ui::Axis::Y, down, 0.2, glass_ui::Curve::Out, 60)?;
+        }
+    }
+    Ok(())
+}
 fn revealed(card: usize) -> [usize; 2] {
     [card + 1, DOTS + card]
 }
@@ -222,10 +233,16 @@ enum Action {
     Remind(Id, Option<i64>),
     /// Close the reminder chips.
     RemindClose,
+    /// Open them, from the "…" choices.
+    Reminding(Id),
+    /// The "Remind me 18:00" chip of this message.
+    When(Card),
     Toggle(String),
     PickPause(Option<Id>),
     /// Unfold a long message, or fold it again.
     More(Id),
+    /// The login code in this message.
+    CopyCode(Card),
     Pause(String, Option<u32>),
     Dismiss(Vec<Id>),
 }
@@ -239,6 +256,97 @@ struct Frame {
 }
 /// Puts back the clip a card had.
 type Untie = Box<dyn Fn() -> Result<()>>;
+/// The keys of a message's reminder chips. They carry the place (under its row in "Later", or
+/// under its card), so that no chip ever slides from one place to another.
+const TIME: usize = 1 << 45;
+const CHIPS: usize = 6;
+fn time_keys(id: Id, on_row: bool) -> std::ops::Range<usize> {
+    let from = TIME + 100 + id.0 as usize * 16 + if on_row { 8 } else { 0 };
+    from..from + CHIPS
+}
+fn is_time(key: usize) -> bool {
+    (TIME..TIME << 1).contains(&key)
+}
+/// "Remind me…" among the "…" choices.
+const ASK: usize = 56;
+/// The list's rows melt over this many DIP at its edges.
+const SOFT: f32 = 16.;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pick {
+    At(i64),
+    AfterGame,
+}
+/// The times "Remind me" offers: words, width, time. `midnight`: local, today.
+fn later_choices(now: i64, midnight: i64, h24: bool) -> Vec<(String, u32, Pick)> {
+    let clock = |hour| widget_data::clock_text(hour, 0, h24);
+    let hours = |n: i64| midnight + n * 3600 * feed::SECOND;
+    let mut all = vec![
+        ("In 10 min".into(), 84, Pick::At(now + 600 * feed::SECOND)),
+        ("In 1 hour".into(), 84, Pick::At(now + 3600 * feed::SECOND)),
+    ];
+    if now < hours(17) {
+        let words = format!("This evening {}", clock(18));
+        all.push((words, 140, Pick::At(hours(18))));
+    } else if now < hours(20) {
+        all.push((format!("Tonight {}", clock(21)), 140, Pick::At(hours(21))));
+    }
+    let morning = format!("Tomorrow {}", clock(9));
+    all.push((morning, 120, Pick::At(hours(24 + 9))));
+    all.push(("After my game".into(), 112, Pick::AfterGame));
+    all
+}
+/// What a row under "Later" says before the name.
+fn row_time(due: i64, midnight: i64, now: i64, h24: bool) -> String {
+    if due < 0 {
+        "Ready".into()
+    } else if due == AFTER_GAME {
+        "After your game".into()
+    } else {
+        cue::due_text(due, midnight, now, &widget_data::local_clock(due, h24)).0
+    }
+}
+/// The "Remind me" chips of the message `id` from `y` on, under its card or its row; returns
+/// where the next thing goes. `set`: it has a reminder, so the last chip removes it.
+fn times(
+    ui: &Ui,
+    (parts, actions): (&mut Parts, &mut BTreeMap<usize, Action>),
+    mut y: u32,
+    (id, on_row, set, midnight): (Id, bool, bool, i64),
+) -> Result<u32> {
+    let last = if set {
+        ("Remove".into(), 80, Action::Remind(id, None))
+    } else {
+        ("Cancel".into(), 70, Action::RemindClose)
+    };
+    let times = later_choices(feed::now(), midnight, preview::clock_24h())
+        .into_iter()
+        .map(|(label, w, pick)| {
+            let due = match pick {
+                Pick::At(due) => due,
+                Pick::AfterGame => AFTER_GAME,
+            };
+            (label, w, Action::Remind(id, Some(due)))
+        });
+    let mut x = 0;
+    for (key, (label, w, action)) in time_keys(id, on_row).zip(times.chain([last])) {
+        if x + w > INNER {
+            (x, y) = (0, y + 36);
+        }
+        let chip = chip(ui, &label, w, key, false)?;
+        parts.push((x, y, chip.leaving(CHIPS_OUT)));
+        actions.insert(key, action);
+        x += w + 8;
+    }
+    Ok(y + 40)
+}
+/// The delay of each chip that rises in: one starts 30 ms after the other, whatever each is
+/// held for (`Host::held`, which `transition` adds).
+fn in_turn(holds: &[f32]) -> Vec<f32> {
+    let longest = holds.iter().copied().fold(0., f32::max);
+    (holds.iter().enumerate())
+        .map(|(i, hold)| longest + i as f32 * 30. - hold)
+        .collect()
+}
 #[derive(Default)]
 pub(super) struct Center<'a> {
     pub cards: Vec<Card>,
@@ -249,6 +357,19 @@ pub(super) struct Center<'a> {
     paused_by: &'static str,
     /// The card whose "Remind me" chips are open.
     reminding: Option<Id>,
+    /// They are under its row in "Later", not under the card.
+    on_row: bool,
+    /// The messages with a reminder, so one that was dismissed still comes back.
+    pub kept: Vec<Card>,
+    /// There was no room for one more reminder.
+    full: bool,
+    /// The card whose "Remind me 18:00" chip has new words: `render` moves it.
+    timed: Option<usize>,
+    /// The fog on the plate, and whether this opening has fog. Both go before `surface`.
+    fog: Option<glass_ui::fog::Fog>,
+    foggy: bool,
+    /// The soft edge of the list.
+    fade: Option<glass_ui::fade::Fade>,
     pub denied: bool,
     hidden: HashSet<Id>,
     expanded: HashSet<String>,
@@ -273,6 +394,8 @@ pub(super) struct Center<'a> {
     pub dirty: bool,
     busy: Option<Instant>,
     retire_at: Option<Instant>,
+    /// When it closed, for the "Memory" setting's age.
+    parked: Option<Instant>,
     saved_scroll: Option<f32>,
     hover: Option<usize>,
     timing_fixture: Option<u32>,
@@ -284,6 +407,8 @@ pub(super) struct Center<'a> {
     shutting: Option<String>,
     /// Those rows.
     left: Vec<usize>,
+    /// Chips and headings `make_room` faded: the next `render` drops them.
+    sent: Vec<usize>,
     /// Scroll back to the top once the exit has run (a new page).
     rescroll: bool,
     /// A card under the finger, by key.
@@ -293,6 +418,8 @@ pub(super) struct Center<'a> {
     deep: HashSet<String>,
     /// One of them was just turned round or set off: `tick` renders it at once.
     turned: bool,
+    /// The card whose code chip has new words: `render` moves it.
+    coded: Option<usize>,
     /// Until they have landed.
     landing: Option<glass_ui::Done>,
     /// The closed deck about to open: its cards are put in it first.
@@ -349,6 +476,12 @@ impl<'a> Center<'a> {
     pub fn lost(&self) -> bool {
         self.showing && self.focus.as_ref().is_some_and(glass_ui::MenuFocus::lost)
     }
+    /// A capture picker is up: the panel stays, the keyboard goes back.
+    pub fn give_back_keys(&self) {
+        if let Some(focus) = &self.focus {
+            focus.give_back();
+        }
+    }
     /// The heading a card sits under.
     fn section(&self, n: &Card, today: i64) -> u8 {
         if self.played.contains(&n.id) {
@@ -403,36 +536,51 @@ impl<'a> Center<'a> {
                     INNER - 8,
                     WHITE,
                 )?
-                .keyed(36),
+                .keyed(36)
+                .leaving(CHIPS_OUT),
             ));
+            y += 26;
+        }
+        if self.full {
+            let line = text(ui, "16 reminders at most", 12., INNER - 8, WHITE)?;
+            parts.push((4, y, line.keyed(42).leaving(CHIPS_OUT)));
             y += 26;
         }
         if !self.paused_by.is_empty() {
             let line = format!("Banners paused: {}", self.paused_by);
-            parts.push((4, y, text(ui, &line, 12., INNER - 8, MUTED)?.keyed(37)));
+            let line = text(ui, &line, 12., INNER - 8, MUTED)?.keyed(37);
+            parts.push((4, y, line.leaving(CHIPS_OUT)));
             y += 26;
         }
         let start = feed::today();
         let later = o.later();
         let mut saved: Vec<_> = later
             .iter()
-            .filter_map(|&(id, due)| Some((self.cards.iter().find(|n| n.id == id)?, due)))
+            .filter_map(|&(id, due)| {
+                Some((
+                    self.cards.iter().chain(&self.kept).find(|n| n.id == id)?,
+                    due,
+                ))
+            })
             .collect();
         saved.sort_by_key(|(_, due)| due.saturating_abs());
         if !saved.is_empty() {
-            parts.push((2, y, text(ui, "Later", 14., INNER - 4, WHITE)?.keyed(38)));
+            let title = text(ui, "Later", 14., INNER - 4, WHITE)?.keyed(38);
+            parts.push((2, y, title.leaving(CHIPS_OUT)));
             y += 28;
+            let h24 = preview::clock_24h();
             for (note, due) in saved {
-                let when = if due < 0 {
-                    "Ready".into()
-                } else {
-                    cue::due_text(due, start, feed::now(), &widget_data::local_time(due)).0
-                };
+                let when = row_time(due, start, feed::now(), h24);
                 let key = key_of(note) + 5;
                 let row = format!("{when} · {}", note.name);
-                parts.push((0, y, chip(ui, &row, INNER, key, false)?));
+                let row = chip(ui, &row, INNER, key, false)?;
+                parts.push((0, y, row.leaving(CHIPS_OUT)));
                 actions.insert(key, Action::Open(note.clone()));
                 y += 40;
+                if self.on_row && self.reminding == Some(note.id) {
+                    let what = (note.id, true, true, start);
+                    y = times(ui, (&mut parts, &mut actions), y, what)?;
+                }
             }
         }
         let mut groups: Vec<(u8, &str, Vec<&Card>)> = Vec::new();
@@ -460,7 +608,9 @@ impl<'a> Center<'a> {
                 parts.push((
                     2,
                     y,
-                    text(ui, label, 14., INNER - 4, WHITE)?.keyed(30 + section as usize),
+                    text(ui, label, 14., INNER - 4, WHITE)?
+                        .keyed(30 + section as usize)
+                        .leaving(CHIPS_OUT),
                 ));
                 y += 28;
                 last = Some(section);
@@ -524,6 +674,14 @@ impl<'a> Center<'a> {
                 if long {
                     actions.insert(MORE + id, Action::More(note.id));
                 }
+                if (tile.children().iter()).any(|n| n.key() == Some(code_chip::CODE + id)) {
+                    let copy = Action::CopyCode((*note).clone());
+                    actions.insert(code_chip::CODE + id, copy);
+                }
+                let when = when_chip::WHEN + id;
+                if (tile.children().iter()).any(|n| n.key() == Some(when)) {
+                    actions.insert(when, Action::When((*note).clone()));
+                }
                 if !app.is_empty() {
                     actions.insert(DOTS + id, Action::PickPause(Some(note.id)));
                 }
@@ -574,34 +732,10 @@ impl<'a> Center<'a> {
                 }
                 actions.insert(id + 1, Action::Dismiss(vec![note.id]));
                 y += h + 10;
-                if self.reminding == Some(note.id) {
-                    // FILETIME ticks: 30 minutes on, or tomorrow at 9.
-                    let soon = feed::now() + 1800 * feed::SECOND;
-                    let tomorrow = start + (86_400 + 9 * 3600) * feed::SECOND;
+                if !self.on_row && self.reminding == Some(note.id) {
                     let set = later.iter().any(|r| r.0 == note.id);
-                    let last = if set {
-                        ("Remove", 80, Action::Remind(note.id, None))
-                    } else {
-                        ("Cancel", 70, Action::RemindClose)
-                    };
-                    let mut x = 0;
-                    for (i, (label, w, action)) in [
-                        ("In 30 min", 86, Action::Remind(note.id, Some(soon))),
-                        (
-                            "Tomorrow 9:00",
-                            118,
-                            Action::Remind(note.id, Some(tomorrow)),
-                        ),
-                        last,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        parts.push((x, y, chip(ui, label, w, 50 + i, false)?));
-                        actions.insert(50 + i, action);
-                        x += w + 8;
-                    }
-                    y += 40;
+                    let what = (note.id, false, set, start);
+                    y = times(ui, (&mut parts, &mut actions), y, what)?;
                 }
                 if multiple && !expanded {
                     y += 14
@@ -620,7 +754,12 @@ impl<'a> Center<'a> {
                     .enumerate()
                     {
                         let k = id + 12 + index;
-                        parts.push((x, y, chip(ui, label, w, k, false)?));
+                        let mut choice = chip(ui, label, w, k, false)?;
+                        if index == 0 {
+                            // The first time chip comes where it stands.
+                            choice = choice.leaving(CHIPS_OUT);
+                        }
+                        parts.push((x, y, choice));
                         actions.insert(
                             k,
                             minutes.map_or(Action::PickPause(None), |m| {
@@ -629,6 +768,10 @@ impl<'a> Center<'a> {
                         );
                         x += w + 8;
                     }
+                    y += 36;
+                    let ask = chip(ui, "Remind me…", 100, ASK, false)?;
+                    parts.push((0, y, ask.leaving(CHIPS_OUT)));
+                    actions.insert(ASK, Action::Reminding(note.id));
                     y += 40;
                 }
             }
@@ -645,7 +788,8 @@ impl<'a> Center<'a> {
                     12,
                     y + 5,
                     text(ui, &format!("Paused until {end}"), 12., INNER - 120, MUTED)?
-                        .keyed(key + 13),
+                        .keyed(key + 13)
+                        .leaving(CHIPS_OUT),
                 ));
                 parts.push((INNER - 90, y, chip(ui, "Resume", 90, key + 12, true)?));
                 actions.insert(key + 12, Action::Pause(app.into(), None));
@@ -740,17 +884,31 @@ impl<'a> Center<'a> {
             })
             .collect();
         let mut arrived = vec![];
+        // Reminder chips that are not there yet: they rise in, one after the other.
+        let mut chips = vec![];
         for untie in std::mem::take(&mut self.cuts) {
             untie()?
         }
         if let Some(s) = &mut self.surface {
             let shown = frame.order.iter().chain(frame.places.iter().flatten());
             arrived.extend(shown.filter(|&&k| s.host.layer(k).is_err()));
+            let times = frame.actions.keys().copied().filter(|k| is_time(*k));
+            chips.extend(times.filter(|k| s.host.layer(*k).is_err()));
             if moving {
                 let done = s.host.batched(|h| h.animate_tree(frame.tree, motion))?;
                 self.landing = Some(done);
             } else {
                 s.host.animate_tree(frame.tree, motion)?;
+            }
+            // Asked for again before they were dropped: they come back from where they are.
+            for key in std::mem::take(&mut self.sent) {
+                if s.host.layer(key).is_ok() {
+                    let back = Appear {
+                        scale: 1.,
+                        ..Appear::ENTER
+                    };
+                    s.host.transition(key, back, false, motion)?;
+                }
             }
             s.keys = keys;
         } else {
@@ -768,8 +926,29 @@ impl<'a> Center<'a> {
                 input: Input::default(),
             });
         }
+        let (coded, timed) = (self.coded.take(), self.timed.take());
         let s = self.surface.as_mut().ok_or("surface")?;
+        if let Some(key) = coded {
+            code_chip::answer(&mut s.host, key, o.fresh("nc_open"))?;
+        }
+        if let Some(key) = timed {
+            when_chip::answer(&mut s.host, key, o.fresh("nc_open"))?;
+        }
         s.input.viewport(&s.host, TOP, Some((VIEW, ROWS)))?;
+        if self.showing {
+            let holds: Vec<f32> = chips.iter().map(|&k| s.host.held(k)).collect();
+            for (&key, delay) in chips.iter().zip(in_turn(&holds)) {
+                let rise = Appear {
+                    ms: 150.,
+                    delay,
+                    offset: [0., 8.],
+                    scale: 1.,
+                    curve: Curve::Out,
+                };
+                s.host.seed(key, 1., 0.)?;
+                s.host.transition(key, rise, false, motion)?;
+            }
+        }
         for (i, &key) in frame.order.iter().enumerate() {
             for part in revealed(key) {
                 // A card with no app has no "…".
@@ -845,14 +1024,96 @@ impl<'a> Center<'a> {
                 }
             }
         }
-        if moving {
-            self.cuts.push(fill_panel(&s.host)?);
+        // Before `fill_panel`, which puts back the clip it found.
+        self.soften()?;
+        if moving && let Some(s) = &self.surface {
+            let inset = self.fade.as_ref().map_or(0., glass_ui::fade::Fade::inset);
+            self.cuts.push(fill_panel(&s.host, inset)?);
         }
         self.order = frame.order;
         self.actions = frame.actions;
         self.dirty = false;
+        if self.showing && self.fog.is_none() {
+            self.air();
+        }
         self.lock(motion);
         Ok(())
+    }
+    /// The list's rows melt at its edges, between two strips, also while a deck fans out or
+    /// gathers: the panel's own edge cuts the lower strip until it is down there.
+    fn soften(&mut self) -> Result<()> {
+        let Some(s) = &self.surface else {
+            self.fade = None;
+            return Ok(());
+        };
+        let fade = match self.fade.take().filter(|f| f.fits(&s.host, VIEW, ROWS)) {
+            Some(fade) => fade,
+            None => glass_ui::fade::Fade::strips(&s.host, VIEW, ROWS, SOFT)?,
+        };
+        // (Layer 1 is the parent of VIEW, not a sibling, but lies at 0 up and down, so the
+        // sum is the same.)
+        fade.keep_inside(s.host.layer(1)?)?;
+        // The clip is ours: the strips draw the rows it cuts off.
+        let inset = fade.inset();
+        self.fade = Some(fade);
+        let frame = s.host.layer(VIEW)?;
+        let clip = frame.Compositor()?.CreateInsetClip()?;
+        clip.SetTopInset(inset)?;
+        clip.SetBottomInset(inset)?;
+        frame.SetClip(&clip)?;
+        Ok(())
+    }
+    /// Fog on the plate when this opening has it. Never worth failing the panel over.
+    fn air(&mut self) {
+        self.fog = None;
+        let Some(s) = &mut self.surface else {
+            return;
+        };
+        if self.foggy
+            && let Ok(plate) = s.host.layer(1)
+            && let Ok(size) = plate.Size()
+        {
+            let size = [size.X / s.host.scale(), size.Y / s.host.scale()];
+            self.fog = glass_ui::fog::Fog::attach(&s.host, 1, size).ok();
+        }
+        s.input.report_bare_moves(self.fog.is_some());
+        s.input.report_moves(self.fog.is_some());
+    }
+    /// The pointer moved over the panel: a rub clears the fog there.
+    pub fn wipe(&self) {
+        if let (Some(fog), Some(s)) = (&self.fog, &self.surface) {
+            let _ = fog.wipe(s.input.position());
+        }
+    }
+    /// The theme, a switch or the power changed: the fog is judged and laid again.
+    pub fn clear_air(&mut self, o: &Options) {
+        self.fog = None;
+        self.foggy = self.showing && weather_fogs(o);
+    }
+    /// A game or a screen capture took the screen: the window goes, the list stays.
+    pub fn unmount(&mut self) {
+        (self.fog, self.fade, self.surface) = (None, None, None);
+    }
+    /// Set, move or (None) remove this message's reminder, keeping the message while it has
+    /// one. False: there was no room, nothing was saved.
+    pub fn remind(
+        &mut self,
+        o: &mut Options,
+        note: &Card,
+        due: Option<i64>,
+        at: i64,
+        live: bool,
+    ) -> bool {
+        let saved = o.remind(note.id, due, at, live);
+        self.full = !saved;
+        let rows = o.later();
+        self.kept
+            .retain(|c| c.id != note.id && rows.iter().any(|r| r.0 == c.id));
+        if saved && due.is_some() {
+            self.kept.push(note.clone());
+        }
+        self.dirty = true;
+        saved
     }
     fn lock(&mut self, motion: Motion) {
         self.busy = (!motion.instant)
@@ -898,6 +1159,11 @@ impl<'a> Center<'a> {
         }
         self.showing = true;
         self.motion = Some(motion);
+        // Judged at each open; turned round on the way out, the fog that is there stays.
+        if !back {
+            self.foggy = weather_fogs(o);
+            self.air();
+        }
         self.lock(motion);
         Ok(())
     }
@@ -905,14 +1171,17 @@ impl<'a> Center<'a> {
         let was_showing = self.showing;
         if was_showing {
             self.retire_at = Some(Instant::now() + Duration::from_secs(2));
+            self.parked = Some(Instant::now());
         }
         self.dirty |= self.choosing.is_some()
             || self.reminding.is_some()
             || self.pause_failed
+            || self.full
             || self.swipe.is_some();
         self.choosing = None;
-        self.reminding = None;
+        (self.reminding, self.on_row) = (None, false);
         self.pause_failed = false;
+        self.full = false;
         self.swipe = None;
         self.dirty |= !self.deep.is_empty();
         self.deep.clear();
@@ -934,18 +1203,26 @@ impl<'a> Center<'a> {
                 let _ = s.host.seed(part, 1., 0.);
             }
         }
-        // The focus goes back first, then it slides out the way it came; `tick` cloaks and
-        // keeps the window when that has landed.
+        // The focus goes back first, then it slides out the way it came, words before glass;
+        // `tick` cloaks and keeps the window when that has landed.
         self.focus = None;
         if was_showing && let Some(s) = &mut self.surface {
             let motion = self.motion.filter(|m| !m.instant);
-            self.closing =
-                motion.and_then(|m| s.host.batched(|h| h.transition(1, OUT, true, m)).ok());
+            self.closing = motion.and_then(|m| s.host.batched(|h| h.leave(1, OUT, m)).ok());
             if self.closing.is_none() {
                 s.host.park();
+                self.fog = None;
             }
         }
         self.showing = false;
+    }
+    /// This message's code was copied, or it is offered again.
+    pub fn code(&mut self, id: Id) {
+        if self.showing {
+            self.coded = self.cards.iter().find(|n| n.id == id).map(key_of);
+            // Its answer does not wait for a scroll to rest.
+            (self.dirty, self.busy) = (true, None);
+        }
     }
     pub fn event(
         &mut self,
@@ -968,6 +1245,8 @@ impl<'a> Center<'a> {
                                 || k == x + 7
                                 || k == DOTS + x
                                 || k == MORE + x
+                                || k == code_chip::CODE + x
+                                || k == when_chip::WHEN + x
                         })
                         .copied()
                 });
@@ -985,6 +1264,11 @@ impl<'a> Center<'a> {
                             if let Some(id) = id
                                 && self.order.contains(&id)
                             {
+                                // The cards under a closed deck peek out a little.
+                                let stack = o.fresh("nc_stack");
+                                if !stack.instant {
+                                    peek(&s.host, id, alpha)?;
+                                }
                                 for part in revealed(id) {
                                     if s.host.layer(part).is_ok() {
                                         s.host
@@ -1000,17 +1284,30 @@ impl<'a> Center<'a> {
             }
             Event::Close => self.hide(),
             Event::Context(hit) => {
-                // A right click on a card, its x or its deck chip: "Remind me".
-                let card = self
-                    .order
-                    .iter()
-                    .find(|&&x| (x..x + 8).contains(&hit) || hit == DOTS + x || hit == MORE + x)
-                    .and_then(|&x| self.cards.iter().find(|n| key_of(n) == x));
-                if let Some(card) = card {
-                    self.reminding = Some(card.id);
+                // A right click on a row under "Later" (first: its key is one of its card's), on
+                // a card, its x or its deck chip: "Remind me".
+                let row = match self.actions.get(&hit) {
+                    Some(Action::Open(n)) if hit == key_of(n) + 5 => Some(n.id),
+                    _ => None,
+                };
+                let card = || {
+                    self.order
+                        .iter()
+                        .find(|&&x| (x..x + 8).contains(&hit) || hit == DOTS + x || hit == MORE + x)
+                        .and_then(|&x| self.cards.iter().find(|n| key_of(n) == x))
+                        .map(|n| n.id)
+                };
+                if let Some(id) = row.or_else(card) {
+                    let place = (Some(id), row.is_some());
+                    if self.reminding.is_some() && (self.reminding, self.on_row) != place {
+                        self.make_room(&[], o)?;
+                    }
+                    (self.reminding, self.on_row) = place;
+                    self.choosing = None;
                     self.dirty = true;
                 }
             }
+            Event::Move(_) => self.wipe(),
             Event::Drag(id, dx, dy) => self.drag(id, dx, dy)?,
             Event::Release(id) => self.release(id, source, o)?,
             Event::Cancel => self.release(usize::MAX, source, o)?,
@@ -1050,6 +1347,11 @@ impl<'a> Center<'a> {
                         }
                         self.dirty = true;
                     }
+                    Action::CopyCode(note) => {
+                        if code_chip::press(&note, |c| !live || glass_sys::login_code::copy(c)) {
+                            self.code(note.id);
+                        }
+                    }
                     Action::Pause(app, m) => {
                         self.pause_failed = !o.pause(&app, m, feed::now(), live);
                         self.choosing = None;
@@ -1077,12 +1379,38 @@ impl<'a> Center<'a> {
                         }
                     }
                     Action::Remind(id, due) => {
-                        o.remind(id, due, feed::now(), live);
-                        self.reminding = None;
+                        let note = self.cards.iter().chain(&self.kept).find(|n| n.id == id);
+                        if let Some(note) = note.cloned() {
+                            self.remind(o, &note, due, feed::now(), live);
+                            // Removed: its row goes too, and the last one takes "Later" along.
+                            let mut more = vec![];
+                            if due.is_none() {
+                                more.push(key_of(&note) + 5);
+                                let rows = self.actions.iter().filter(|(k, a)| is_row(**k, a));
+                                if rows.count() == 1 {
+                                    more.push(38);
+                                }
+                            }
+                            self.make_room(&more, o)?;
+                        }
+                        (self.reminding, self.on_row) = (None, false);
+                        self.dirty = true;
+                    }
+                    Action::Reminding(id) => {
+                        (self.reminding, self.on_row, self.choosing) = (Some(id), false, None);
+                        self.dirty = true;
+                    }
+                    Action::When(note) => {
+                        if when_chip::press(self, o, &note, feed::now(), live) {
+                            self.timed = Some(key_of(&note));
+                            // Its answer does not wait for a scroll to rest.
+                            self.busy = None;
+                        }
                         self.dirty = true;
                     }
                     Action::RemindClose => {
-                        self.reminding = None;
+                        self.make_room(&[], o)?;
+                        (self.reminding, self.on_row) = (None, false);
                         self.dirty = true;
                     }
                     Action::Open(note) => {
@@ -1165,6 +1493,28 @@ impl<'a> Center<'a> {
                 }
                 Ok(())
             })?);
+        }
+        Ok(())
+    }
+    /// The open time chips and `more` fade first; `tick` closes the gap once they cannot be read.
+    fn make_room(&mut self, more: &[usize], o: &Options) -> Result<()> {
+        let motion = o.motion("nc_open");
+        let Some(s) = &self.surface else {
+            return Ok(());
+        };
+        if !self.showing || motion.instant {
+            return Ok(());
+        }
+        let chips = self.actions.keys().copied().filter(|k| is_time(*k));
+        self.sent = chips
+            .chain(more.iter().copied())
+            .filter(|k| s.host.layer(*k).is_ok())
+            .collect();
+        for &key in &self.sent {
+            s.host.transition(key, CHIPS_OUT, true, motion)?;
+        }
+        if !self.sent.is_empty() {
+            self.busy = Some(Instant::now() + reflow_at(0., CHIPS_OUT.ms, motion));
         }
         Ok(())
     }
@@ -1253,6 +1603,10 @@ impl<'a> Center<'a> {
             }
         }
         self.cards.retain(|n| !self.hidden.contains(&n.id));
+        // A reminder that was shown goes with its message; one that still waits keeps it.
+        let later = o.later();
+        self.kept
+            .retain(|c| !(ids.contains(&c.id) && later.iter().any(|r| r.0 == c.id && r.1 < 0)));
         source.dismiss(ids);
         self.dirty = true;
         // Siblings close the gap once the last card is ~60 % gone (spec).
@@ -1261,9 +1615,15 @@ impl<'a> Center<'a> {
             .map(|d| Instant::now() + d);
         Ok(())
     }
-    // Drop only the parked visual tree under pressure. Preserve history, deck
-    // expansion and scroll position, and never trim the shared UI during a swipe.
-    fn retire(&mut self, now: Instant, resident: impl FnOnce() -> u64) -> Option<Duration> {
+    // Drop only the parked visual tree under pressure, or once it is older than the
+    // "Memory" setting keeps it. Preserve history, deck expansion and scroll position, and
+    // never trim the shared UI during a swipe.
+    fn retire(
+        &mut self,
+        now: Instant,
+        keep: Option<Duration>,
+        resident: impl FnOnce() -> u64,
+    ) -> Option<Duration> {
         let due = self.retire_at?;
         if self.showing || self.surface.is_none() {
             self.retire_at = None;
@@ -1272,13 +1632,19 @@ impl<'a> Center<'a> {
         if now < due {
             return Some(due - now);
         }
+        // (`due` is 2 s after it parked, or a later retry: its age counts from `parked`.)
+        let left = keep
+            .zip(self.parked)
+            .map(|(keep, at)| keep.saturating_sub(now.saturating_duration_since(at)));
         // The shell may cross its budget after the first grace period.
-        if resident() <= glass_sys::memory::WS_LIMIT {
+        if left != Some(Duration::ZERO) && resident() <= glass_sys::memory::WS_LIMIT {
             let retry = Duration::from_secs(15);
+            let retry = left.map_or(retry, |left| retry.min(left));
             self.retire_at = Some(now + retry);
             return Some(retry);
         }
         self.retire_at = None;
+        (self.fog, self.fade) = (None, None);
         self.saved_scroll = self
             .surface
             .as_mut()?
@@ -1293,6 +1659,7 @@ impl<'a> Center<'a> {
         self.leaning = None;
         self.cuts.clear();
         self.going.clear();
+        self.sent.clear();
         self.busy = None;
         if std::mem::take(&mut self.rescroll) {
             self.saved_scroll = None;
@@ -1313,18 +1680,23 @@ impl<'a> Center<'a> {
             if let Some(s) = &self.surface {
                 s.host.park();
             }
+            self.fog = None;
             // Its grace starts once it is gone: a slow close must not use it up.
             if let Some(at) = &mut self.retire_at {
                 *at = Instant::now() + Duration::from_secs(2);
+                self.parked = Some(Instant::now());
             }
         }
-        if let Some(wait) = self.retire(Instant::now(), || {
+        let keep = glass_sys::memory::keep(&format!("memory={}", o.get("memory")));
+        if let Some(wait) = self.retire(Instant::now(), keep, || {
             glass_sys::sample().map_or(0, |s| glass_sys::memory::budget_resident(s.resident))
         }) {
             return Ok(wait);
         }
         if mounted && self.surface.is_none() {
             ui.trim_closed_panel();
+            crate::draw::forget();
+            let _ = glass_sys::memory::release_idle_heap();
             glass_sys::memory::MENU_RETIRED.store(true, std::sync::atomic::Ordering::Release);
         }
         if self.showing {
@@ -1394,6 +1766,17 @@ impl<'a> Center<'a> {
         }
         Ok(Duration::from_secs(60))
     }
+}
+/// Fog for this opening. (Tests never read the owner's weather or power.)
+fn weather_fogs(o: &Options) -> bool {
+    !cfg!(test)
+        && foggy(
+            o.get("glass_fog"),
+            widget_data::fog_now(),
+            glass_sys::tint::solid(),
+            glass_sys::status::power().is_ok_and(|p| p.saver),
+            desktop::game_holds_screen(),
+        )
 }
 /// An empty list: a picture, a title and one quiet line, centred.
 fn empty(ui: &Ui, parts: &mut Parts, glyph: char, title: (usize, &str), line: &str) -> Result<()> {
@@ -1482,6 +1865,11 @@ const HEADING_OUT: Appear = Appear {
     curve: Curve::Out,
     ..Appear::EXIT
 };
+/// Chips and headings that make room: a full 120 ms, but below reading level early.
+const CHIPS_OUT: Appear = Appear {
+    curve: Curve::Out,
+    ..Appear::EXIT
+};
 /// The `at`-th card of a group (1: right behind the front one) comes out of its deck, or goes
 /// back: smaller the further back, no deeper than the two edges a closed deck shows. Layout moves
 /// it, on the same spring as every other row.
@@ -1502,15 +1890,23 @@ fn tucked_in(at: usize, h: u32, bottom: u32) -> u32 {
     (low - h as f32 / 2. * (1. + tall)).round().max(0.) as u32
 }
 /// The list goes on to the panel's lower edge while that is on its way: the page has its new
-/// height at once, and would leave the panel empty below it.
-fn fill_panel(host: &Host) -> Result<Untie> {
+/// height at once, and would leave the panel empty below it. `inset`: what the soft edges'
+/// strips draw instead (`Fade::inset`); such a page is as tall as the panel gets.
+fn fill_panel(host: &Host, inset: f32) -> Result<Untie> {
     let (p, v) = (host.layer(1)?, host.layer(VIEW)?);
     let c = v.Compositor()?;
     let clip = c.CreateRectangleClip()?;
     clip.SetRight(v.Size()?.X)?;
-    let edge = c.CreateExpressionAnimationWithExpression(&"p.Size.Y - v.Offset.Y".into())?;
+    clip.SetTop(inset)?;
+    let to = if inset > 0. {
+        "Min(p.Size.Y - v.Offset.Y, v.Size.Y - l)"
+    } else {
+        "p.Size.Y - v.Offset.Y"
+    };
+    let edge = c.CreateExpressionAnimationWithExpression(&to.into())?;
     edge.SetReferenceParameter(&"p".into(), p)?;
     edge.SetReferenceParameter(&"v".into(), v)?;
+    edge.SetScalarParameter(&"l".into(), inset)?;
     clip.StartAnimation(&"Bottom".into(), &edge)?;
     let (layer, was) = (v.clone(), v.Clip().ok());
     v.SetClip(&clip)?;
@@ -1576,6 +1972,10 @@ fn row_leave(i: usize) -> Appear {
 }
 fn key_of(n: &Card) -> usize {
     100 + n.id.0 as usize * 16
+}
+/// A row under "Later": it opens its message, too.
+fn is_row(key: usize, action: &Action) -> bool {
+    matches!(action, Action::Open(n) if key == key_of(n) + 5)
 }
 /// When the reflow may start after dismissing `last + 1` cards: the last one is ~60 % gone.
 fn reflow_after(last: usize, motion: Motion) -> Duration {
@@ -1714,19 +2114,362 @@ fn parked_center_releases_only_after_grace_and_keeps_history() -> Result<()> {
     c.showing = true;
     c.hide();
     let now = Instant::now();
-    assert!(c.retire(now, || panic!("too early")).is_some());
+    assert!(c.retire(now, None, || panic!("too early")).is_some());
     let count = c.cards.len();
     let due = now + Duration::from_secs(3);
     let retry = c
-        .retire(due, || glass_sys::memory::WS_LIMIT)
+        .retire(due, None, || glass_sys::memory::WS_LIMIT)
         .expect("retry while parked");
     assert!(c.surface.is_some());
-    assert!(c.retire(due + retry / 2, || panic!("too early")).is_some());
-    c.retire(due + retry, || glass_sys::memory::WS_LIMIT + 1);
+    assert!(
+        c.retire(due + retry / 2, None, || panic!("too early"))
+            .is_some()
+    );
+    c.retire(due + retry, None, || glass_sys::memory::WS_LIMIT + 1);
     assert!(c.surface.is_none() && c.actions.is_empty() && c.order.is_empty());
     assert_eq!(c.cards.len(), count);
     c.render(&ui, &o)?;
     assert!(c.surface.is_some() && !c.order.is_empty());
+    // "Memory: small": under the budget it still goes, at 30 s and not before; one wake
+    // lands on that time.
+    c.showing = true;
+    c.hide();
+    let keep = glass_sys::memory::keep("memory=small");
+    let parked = c.parked.ok_or("parked")?;
+    let under = || glass_sys::memory::WS_LIMIT;
+    let at = |s| parked + Duration::from_secs(s);
+    assert_eq!(c.retire(at(20), keep, under), Some(Duration::from_secs(10)));
+    assert!(c.surface.is_some());
+    assert_eq!(c.retire(at(30), keep, || panic!("old enough")), None);
+    assert!(c.surface.is_none() && c.fade.is_none());
+    assert_eq!(c.cards.len(), count);
+    Ok(())
+}
+#[test]
+fn reminder_chips_offer_the_day_and_fit() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let midnight = feed::today();
+    let hour = 3600 * feed::SECOND;
+    for (at, evening) in [
+        (9 * hour, Some("This evening")),
+        (17 * hour - feed::SECOND, Some("This evening")),
+        (17 * hour, Some("Tonight")),
+        (20 * hour, None),
+        (24 * hour - feed::SECOND, None),
+    ] {
+        for h24 in [true, false] {
+            let all = later_choices(midnight + at, midnight, h24);
+            let words: Vec<_> = all.iter().map(|c| c.0.as_str()).collect();
+            let found = words
+                .iter()
+                .find(|w| w.contains("evening") || w.starts_with("Tonight"));
+            assert_eq!(found.is_some(), evening.is_some(), "{at}");
+            assert!(evening.is_none_or(|e| found.is_some_and(|w| w.starts_with(e))));
+            assert_eq!(all.len(), 4 + usize::from(evening.is_some()));
+            // With "Remove" they still have a key each.
+            assert!(all.len() < CHIPS);
+            for (label, w, pick) in &all {
+                assert!(*w <= INNER);
+                let natural = ui.label(label, 12., 600, 1000, false, WHITE)?.size().0;
+                assert!(natural <= w - 10, "{label}");
+                assert!(*pick == Pick::AfterGame || matches!(pick, Pick::At(t) if *t > midnight));
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn after_my_game_waits_for_the_game_to_be_gone() {
+    let now = Instant::now();
+    let after = |s| now + Duration::from_secs(s);
+    let game = Some((7, 1));
+    let mut g = AfterGame::default();
+    // No game yet: it waits.
+    assert!(!g.step(true, None, |_| panic!("nothing watched"), now));
+    assert!(!g.step(true, game, |_| panic!("in front"), after(1)));
+    // Alt+Tab away: the window is still there.
+    assert!(!g.step(true, None, |_| true, after(60)));
+    assert_eq!(g.wait(after(60)), None);
+    assert!(!g.step(true, None, |_| false, after(61)));
+    assert_eq!(g.wait(after(61)), Some(GAME_OVER));
+    // It comes back within 20 s: forgotten.
+    assert!(!g.step(true, Some((8, 1)), |_| false, after(70)));
+    assert_eq!(g.wait(after(70)), None);
+    assert!(!g.step(true, None, |_| false, after(80)));
+    assert!(!g.step(true, None, |_| false, after(99)));
+    assert!(g.step(true, None, |_| false, after(100)));
+    assert!(!g.step(true, None, |_| false, after(200)), "once");
+    // Full-screen video is no game.
+    use glass_sys::desktop::FullscreenKind as Kind;
+    for kind in [Kind::None, Kind::Video] {
+        assert!(!is_game(false, true, || kind));
+    }
+    assert!(is_game(false, true, || Kind::Game));
+    assert!(!is_game(false, false, || panic!("not asked")));
+    assert!(is_game(true, false, || panic!("not asked")));
+}
+#[test]
+fn a_reminder_outlives_its_message_and_asks_for_room() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut o = Options::default();
+    let mut c = Center::default();
+    let now = feed::now();
+    c.sync(feed::fixtures(2, now), false);
+    let note = c.cards[1].clone();
+    let source = feed::Source::start(true, || {});
+    assert!(c.remind(&mut o, &note, Some(AFTER_GAME), now, false));
+    // Its message is dismissed: the Later row and the banner still have it.
+    c.remove(vec![note.id], &source, &o)?;
+    c.sync(vec![c.cards[0].clone()], false);
+    let row = key_of(&note) + 5;
+    assert!(c.frame(&ui, &o, 540)?.actions.contains_key(&row));
+    assert_eq!(o.next_due(now), Duration::from_secs(60));
+    assert!(o.take_due(&c.cards, &c.kept, now, true, true).is_empty());
+    o.after_game(now, false);
+    let due = o.take_due(&c.cards, &c.kept, now, true, true);
+    assert_eq!(due.len(), 1);
+    assert!(due[0].id == note.id);
+    // Not shown yet: still due. After a restart there is no card, only the plain line, and
+    // nothing before Windows' list has come.
+    assert!(o.take_due(&[], &[], now, false, true).is_empty());
+    let lost = o.take_due(&[], &[], now, true, true);
+    assert!(lost.len() == 1 && lost[0].app.is_empty() && lost[0].title == "Reminder");
+    o.shown(note.id, now, false);
+    assert!(o.take_due(&c.cards, &c.kept, now, true, true).is_empty());
+    // Full: a shown row makes room; with all sixteen waiting the panel says so.
+    for i in 0..15 {
+        assert!(o.remind(Id(1000 + i, now), Some(now + feed::SECOND), now, false));
+    }
+    assert!(o.remind(Id(2000, now), Some(now + feed::SECOND), now, false));
+    assert!(o.later().iter().all(|r| r.0 != note.id));
+    let note = c.cards[0].clone();
+    assert!(!c.remind(&mut o, &note, Some(now + feed::SECOND), now, false));
+    assert!(c.full && c.kept.is_empty());
+    // "…" offers "Remind me…", which opens the times.
+    c.choosing = Some(note.id);
+    assert!(matches!(
+        c.frame(&ui, &o, 540)?.actions.get(&ASK),
+        Some(Action::Reminding(id)) if *id == note.id
+    ));
+    Ok(())
+}
+#[test]
+fn a_ready_row_goes_with_its_message_or_can_be_removed() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let source = feed::Source::start(true, || {});
+    let now = feed::now();
+    let start = |o: &mut Options| {
+        let mut c = Center::default();
+        c.sync(feed::fixtures(2, now), false);
+        let note = c.cards[1].clone();
+        assert!(c.remind(o, &note, Some(now), now, false));
+        (c, note)
+    };
+    // It was shown, then its message is dismissed: the row goes too.
+    let mut o = Options::default();
+    let (mut c, note) = start(&mut o);
+    let row = key_of(&note) + 5;
+    o.shown(note.id, now, false);
+    assert!(c.frame(&ui, &o, 540)?.actions.contains_key(&row));
+    c.remove(vec![note.id], &source, &o)?;
+    assert!(!c.frame(&ui, &o, 540)?.actions.contains_key(&row));
+    // Dismissed while it waits, the row stays, and once it was shown a right click has "Remove".
+    let mut o = Options::default();
+    let (mut c, note) = start(&mut o);
+    c.remove(vec![note.id], &source, &o)?;
+    o.shown(note.id, now, false);
+    let f = c.frame(&ui, &o, 540)?;
+    assert!(f.actions.contains_key(&row));
+    (c.actions, c.order) = (f.actions, f.order);
+    c.event(Event::Context(row), &source, &mut o, false)?;
+    let f = c.frame(&ui, &o, 540)?;
+    let removes = |f: &Frame| -> Vec<usize> {
+        let of = |a: &Action| matches!(a, Action::Remind(id, None) if *id == note.id);
+        let all = f.actions.iter().filter(|(_, a)| of(a));
+        all.map(|(k, _)| *k).collect()
+    };
+    let [remove] = removes(&f)[..] else {
+        return Err("one Remove".into());
+    };
+    assert!(is_time(remove));
+    let below = |f: &Frame, on_row: bool, top: usize| -> Result<bool> {
+        let y = |key| f.tree.rect_of(key).map(|r| r[1]);
+        let first = time_keys(note.id, on_row).start;
+        Ok(y(first).ok_or("chips")? > y(top).ok_or("above")?)
+    };
+    assert!(below(&f, true, row)?);
+    c.actions = f.actions;
+    c.event(Event::Activate(remove), &source, &mut o, false)?;
+    assert!(o.later().is_empty() && c.reminding.is_none() && !c.on_row);
+    assert!(!c.frame(&ui, &o, 540)?.actions.contains_key(&row));
+    // With its card there too, the chips open once: under what was clicked.
+    let mut o = Options::default();
+    let (mut c, note) = start(&mut o);
+    let card = key_of(&note);
+    let f = c.frame(&ui, &o, 540)?;
+    let first = key_of(&c.cards[0]);
+    (c.actions, c.order) = (f.actions, f.order);
+    for (hit, under_card) in [(row, false), (card, true), (row, false)] {
+        c.event(Event::Context(hit), &source, &mut o, false)?;
+        let f = c.frame(&ui, &o, 540)?;
+        assert_eq!(removes(&f).len(), 1);
+        assert!(below(&f, !under_card, row)?);
+        assert_eq!(below(&f, !under_card, first)?, under_card);
+        assert_eq!(below(&f, !under_card, card)?, under_card);
+    }
+    Ok(())
+}
+#[test]
+fn a_later_row_says_the_time_as_windows_does() {
+    let hours = |n: i64| feed::today() + n * 3600 * feed::SECOND;
+    let now = hours(12);
+    let says = |due, h24| row_time(due, feed::today(), now, h24);
+    assert!(says(hours(21), false).ends_with("PM"));
+    let long = says(hours(21), true);
+    assert!(!long.is_empty() && !long.contains('M'), "{long}");
+    assert_eq!(says(-hours(21), false), "Ready");
+    assert_eq!(says(AFTER_GAME, false), "After your game");
+    let source = include_str!("widgets/cards.rs");
+    let due = concat!("local_clock(e.start, ", "glass_sys::preview::clock_24h())");
+    assert!(source.contains(due), "the Reminders widget too");
+}
+#[test]
+fn the_time_chips_come_from_left_to_right() -> Result<()> {
+    let in_order = |holds: &[f32]| {
+        let delays = in_turn(holds);
+        assert!(delays.iter().all(|d| *d >= 0.), "{delays:?}");
+        let starts: Vec<f32> = holds.iter().zip(&delays).map(|(h, d)| h + d).collect();
+        let step = |w: &[f32]| (w[1] - w[0] - 30.).abs() < 0.01;
+        assert!(starts.windows(2).all(step), "{starts:?}");
+    };
+    in_order(&[90., 90., 90., 90., 0., 0.]);
+    in_order(&[0.; 6]);
+    in_order(&[0., 90., 0.]);
+    // From the "…" choices: some chips land on words that leave and wait for them.
+    let ui = Ui::new_proof()?;
+    let mut o = Options::default();
+    let mut c = Center::timing_fixture(200);
+    c.sync(feed::fixtures(2, feed::now()), false);
+    c.show(&ui, &o)?;
+    c.choosing = Some(c.cards[0].id);
+    c.render(&ui, &o)?;
+    // (What is not there yet holds nothing back.)
+    let host = &c.surface.as_ref().ok_or("surface")?.host;
+    let mut seen = glass_ui::diagnostics::Observer::proof(host)?;
+    let id = c.cards[0].id;
+    let place = c.frame(&ui, &o, Center::height())?.tree;
+    let place = place.rect_of(key_of(&c.cards[0]) + 12).ok_or("30 min")?;
+    // How much brighter the first chip's middle is than the plate just under it.
+    let shows = |w: usize, px: &[u8]| -> f32 {
+        let [x, y, across, _] = place.map(|v| v as usize * 2);
+        let row = |y: usize| {
+            let part = (px.chunks_exact(w * 4).nth(y).unwrap_or_default().iter())
+                .skip((x + 28) * 4)
+                .take((across - 56) * 4);
+            part.map(|v| f32::from(*v)).sum::<f32>()
+        };
+        let plate = (y + 66..y + 70).map(row).sum::<f32>() / 4.;
+        (4..52).map(|i| (row(y + i) - plate).max(0.)).sum()
+    };
+    let mut rest = 0.;
+    live(&mut c, &ui, &o, &mut seen, 900, |_, w, px| {
+        rest = shows(w, px)
+    })?;
+    let source = feed::Source::start(true, || {});
+    c.event(Event::Activate(ASK), &source, &mut o, false)?;
+    assert!(c.sent.is_empty(), "the hand-over waits, no more");
+    c.render(&ui, &o)?;
+    let host = &c.surface.as_ref().ok_or("surface")?.host;
+    let chips = time_keys(id, false).filter(|k| c.actions.contains_key(k));
+    let holds: Vec<f32> = chips.map(|k| host.held(k)).collect();
+    assert!(holds.iter().any(|h| *h != holds[0]), "{holds:?}");
+    in_order(&holds);
+    // "30 min" is as good as gone when "In 10 min" comes to the same place.
+    let mut frames = vec![];
+    live(&mut c, &ui, &o, &mut seen, 400, |at, w, px| {
+        frames.push((at, shows(w, px) / rest))
+    })?;
+    let low = frames.iter().map(|f| f.1).fold(1., f32::min);
+    // (2 % for some 30 ms; a busy PC may miss the lowest frame. It was 29 % without its own exit.)
+    assert!(rest > 0. && low < 0.2, "{low}: {frames:?}");
+    let last = frames[frames.len() - 1].1;
+    assert!(last > 0.5, "the new one is there: {frames:?}");
+    assert!(1. - CHIPS_OUT.curve.at(0.75) < 0.05);
+    Ok(())
+}
+#[test]
+fn fog_and_the_soft_edge_lie_on_the_list() -> Result<()> {
+    for (switch, on) in [("", true), ("1", true), ("0", false), ("off", false)] {
+        assert_eq!(foggy(switch, true, false, false, false), on, "{switch}");
+    }
+    // No weather, solid glass, Energy Saver, a game: none.
+    for (weather, solid, saver, game) in [
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
+        assert!(!foggy("1", weather, solid, saver, game));
+    }
+    let ui = Ui::new_proof()?;
+    let o = Options::default();
+    let mut c = Center::timing_fixture(200);
+    c.show(&ui, &o)?;
+    assert!(c.fog.is_none(), "tests read no weather");
+    // 36 cards scroll: the edge is there, at 200 %.
+    let inset = c.fade.as_ref().map(glass_ui::fade::Fade::inset);
+    assert_eq!(inset, Some(SOFT * 2.));
+    let children = |c: &Center| -> Result<i32> {
+        Ok(c.surface
+            .as_ref()
+            .ok_or("surface")?
+            .host
+            .layer(1)?
+            .Children()?
+            .Count()?)
+    };
+    let was = children(&c)?;
+    c.foggy = true;
+    c.air();
+    assert!(c.fog.is_some());
+    assert_eq!(children(&c)?, was + 1);
+    c.wipe();
+    // A plain redraw keeps the same fog.
+    c.dirty = true;
+    c.render(&ui, &o)?;
+    assert_eq!(children(&c)?, was + 1);
+    c.unmount();
+    assert!(c.fog.is_none() && c.fade.is_none() && c.surface.is_none());
+    Ok(())
+}
+/// Pictures of the list's soft edge and of the reminder chips (`GLASS_PICTURES=<dir>`).
+#[test]
+fn soft_edge_and_chip_pictures() -> Result<()> {
+    let Ok(dir) = std::env::var("GLASS_PICTURES") else {
+        return Ok(());
+    };
+    let ui = Ui::new_proof()?;
+    let mut o = Options::default();
+    let mut c = Center::timing_fixture(200);
+    let keep = |c: &Center, name: &str| -> Result<()> {
+        let host = &c.surface.as_ref().ok_or("surface")?.host;
+        crate::preview::proof_shot(host, &Path::new(&dir).join(name), 900)
+    };
+    c.show(&ui, &o)?;
+    keep(&c, "list-top.png")?;
+    let source = feed::Source::start(true, || {});
+    let scroll = c.surface.as_mut().and_then(|s| s.input.scroller());
+    scroll.ok_or("scroll")?.drag_to(150.)?;
+    keep(&c, "list-scrolled.png")?;
+    let scroll = c.surface.as_mut().and_then(|s| s.input.scroller());
+    scroll.ok_or("scroll")?.drag_to(0.)?;
+    let first = c.order[0];
+    c.event(Event::Context(first), &source, &mut o, false)?;
+    c.render(&ui, &o)?;
+    keep(&c, "list-remind.png")?;
+    c.foggy = true;
+    c.air();
+    keep(&c, "list-fog.png")?;
     Ok(())
 }
 
@@ -1738,6 +2481,16 @@ fn the_center_slides_out_before_it_parks() -> Result<()> {
     let mut c = Center::timing_fixture(200);
     let o = Options::default();
     c.show(&ui, &o)?;
+    let host = &c.surface.as_ref().ok_or("surface")?.host;
+    let mut seen = glass_ui::diagnostics::Observer::proof(host)?;
+    // The words of the header: its title and its chips.
+    let header = |w, px: &[u8]| light_in(px, w, [16, 10, 340, 40]);
+    let mut before = 0;
+    live(&mut c, &ui, &o, &mut seen, 900, |_, w, px| {
+        before = header(w, px)
+    })?;
+    assert!(before > 200, "{before}");
+    assert!(!fades(&c, VIEW)?);
     c.motion = Some(Motion {
         preset: Preset::Default,
         fade: false,
@@ -1746,12 +2499,18 @@ fn the_center_slides_out_before_it_parks() -> Result<()> {
         speed: 1.,
     });
     c.hide();
+    assert!(fades(&c, VIEW)?, "the words go before the glass");
     assert!(!c.showing && c.leaving(), "still seen while it leaves");
     assert!(c.tick(&ui, &o)? <= Duration::from_secs(2));
     assert!(c.leaving() && c.surface.is_some(), "not dropped halfway");
     // Opened again meanwhile: the same window turns round.
     c.show(&ui, &o)?;
     assert!(c.showing && !c.leaving());
+    let mut back = 0;
+    live(&mut c, &ui, &o, &mut seen, 600, |_, w, px| {
+        back = header(w, px)
+    })?;
+    assert!(back.abs_diff(before) < 20, "{before}, then {back}");
     c.hide();
     let end = Instant::now() + Duration::from_secs(3);
     while c.leaving() && Instant::now() < end {
@@ -1759,6 +2518,7 @@ fn the_center_slides_out_before_it_parks() -> Result<()> {
         c.tick(&ui, &o)?;
     }
     assert!(!c.leaving() && c.surface.is_some(), "parked, and kept");
+    assert!(!fades(&c, VIEW)?, "its words wait whole");
     // With animations off it goes at once.
     c.show(&ui, &o)?;
     c.motion = c.motion.map(|m| Motion { instant: true, ..m });
@@ -2135,25 +2895,364 @@ fn a_group_fans_out_and_gathers_again() -> Result<()> {
     assert!(c.deep.is_empty() && c.going.is_empty() && !c.dirty);
     Ok(())
 }
+/// Scrolled a little, a group opens and closes with the soft edges on all the way.
+/// `GLASS_PICTURES=<dir>` keeps the frames.
+#[test]
+fn the_soft_edge_stays_while_a_group_moves() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut o = Options::default();
+    o.values.insert("anim_battery_simple".into(), "0".into());
+    let mut c = Center::timing_fixture(200);
+    // Noon, so no card crosses midnight.
+    let mut notes = feed::fixtures(40, feed::today() + 12 * 3600 * feed::SECOND);
+    for (i, note) in notes.iter_mut().enumerate() {
+        let name = if i < 4 {
+            "Orchard".into()
+        } else {
+            format!("App {i}")
+        };
+        let n = std::sync::Arc::make_mut(note);
+        (n.app, n.name) = (name.clone(), name);
+    }
+    let key = key_of(&notes[0]);
+    c.sync(notes, false);
+    let source = feed::Source::start(true, || {});
+    c.show(&ui, &o)?;
+    let scroll = c.surface.as_mut().and_then(|s| s.input.scroller());
+    scroll.ok_or("scroll")?.drag_to(80.)?;
+    // The strips are there, and the rows end where they begin.
+    let soft = |c: &Center, moving: bool| -> Result<()> {
+        assert_eq!(!c.deep.is_empty(), moving);
+        let inset = c.fade.as_ref().map(glass_ui::fade::Fade::inset);
+        assert_eq!(inset, Some(SOFT * 2.));
+        Ok(())
+    };
+    soft(&c, false)?;
+    let host = &c.surface.as_ref().ok_or("surface")?.host;
+    let mut seen = glass_ui::diagnostics::Observer::proof(host)?;
+    let dir = std::env::var_os("GLASS_PICTURES").map(std::path::PathBuf::from);
+    run_for(&mut c, &ui, &mut seen, ("soft-rest", 900))?;
+    for (name, key) in [("soft-open", key + 3), ("soft-shut", LESS + key)] {
+        c.event(Event::Activate(key), &source, &mut o, false)?;
+        c.tick(&ui, &o)?;
+        soft(&c, true)?;
+        let (start, mut lines) = (Instant::now(), vec![]);
+        while !c.deep.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            Input::pump(&mut [])?;
+            c.tick(&ui, &o)?;
+            let host = &c.surface.as_ref().ok_or("surface")?.host;
+            Input::wait(host, Duration::from_millis(4))?;
+            let file = format!("{name}-{:04}.png", start.elapsed().as_millis());
+            let file = dir.as_ref().map(|d| d.join(file));
+            seen.inspect_fixture(file.as_deref(), |w, _, px| {
+                // How much a line of the panel differs along its middle.
+                let spread = |y: usize| {
+                    let row = &px[y * w as usize * 4..][60 * 4..700 * 4];
+                    let green = || row.as_chunks::<4>().0.iter().map(|p| p[1]);
+                    green().max().zip(green().min()).map_or(0, |(a, b)| a - b)
+                };
+                let top = 2 * TOP as usize;
+                lines.push((spread(top), spread(top + 2 * SOFT as usize)));
+            })?;
+        }
+        soft(&c, false)?;
+        // Words and cards under the edge melt there in every frame, and none is cut.
+        assert!(lines.iter().any(|l| l.1 > 60), "{name}: {lines:?}");
+        assert!(lines.iter().all(|l| l.0 < 20), "{name}: {lines:?}");
+    }
+    Ok(())
+}
+/// Runs the list for `ms` as the shell does, with its own switches; `look` gets each new picture
+/// (its time, its width in px and its BGRA pixels).
+#[cfg(test)]
+fn live<'a>(
+    c: &mut Center<'a>,
+    ui: &'a Ui,
+    o: &Options,
+    seen: &mut glass_ui::diagnostics::Observer,
+    ms: u64,
+    mut look: impl FnMut(u128, usize, &[u8]),
+) -> Result<()> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(ms) {
+        Input::pump(&mut [])?;
+        c.tick(ui, o)?;
+        let host = &c.surface.as_ref().ok_or("surface")?.host;
+        Input::wait(host, Duration::from_millis(2))?;
+        let at = start.elapsed().as_millis();
+        seen.inspect_fixture(None, |w, _, px| look(at, w as usize, px))?;
+    }
+    Ok(())
+}
+/// How many light pixels stand in this part of a picture (DIP: left, top, width, height).
+#[cfg(test)]
+fn light_in(px: &[u8], w: usize, place: [u32; 4]) -> usize {
+    let [x, y, across, down] = place.map(|v| v as usize * 2);
+    (px.chunks_exact(w * 4).skip(y).take(down))
+        .flat_map(|row| row.as_chunks::<4>().0.iter().skip(x).take(across))
+        .filter(|p| p[..3].iter().all(|v| *v > 150))
+        .count()
+}
+#[cfg(test)]
+fn fades(c: &Center, key: usize) -> Result<bool> {
+    let host = &c.surface.as_ref().ok_or("surface")?.host;
+    let layer = host.layer(key)?;
+    Ok(layer.TryGetAnimationController(&"Opacity".into()).is_ok())
+}
+/// Of the red, green, blue, magenta and yellow icon: how strong it is, and its first column and
+/// row (px).
+#[cfg(test)]
+type Icons = [(u8, usize, usize); 5];
+#[cfg(test)]
+fn icons(w: usize, px: &[u8]) -> Icons {
+    let mut out = [(0, usize::MAX, usize::MAX); 5];
+    // (Every fourth pixel: reading them all takes longer than a frame.)
+    for (y, row) in px.chunks_exact(w * 4).enumerate().step_by(4) {
+        for (x, &[b, g, r, _]) in row.as_chunks::<4>().0.iter().enumerate().step_by(4) {
+            // Grey: the plate and the words.
+            if r.abs_diff(g) < 8 && g.abs_diff(b) < 8 {
+                continue;
+            }
+            let over = |hi: u8, lo: u8| hi.saturating_sub(lo);
+            let strong = [
+                over(r, g.max(b)),
+                over(g, r.max(b)),
+                over(b, r.max(g)),
+                over(r.min(b), g),
+                over(r.min(g), b),
+            ];
+            for (icon, a) in out.iter_mut().zip(strong) {
+                icon.0 = icon.0.max(a);
+                if a > 40 {
+                    (icon.1, icon.2) = (icon.1.min(x), icon.2.min(y));
+                }
+            }
+        }
+    }
+    out
+}
+/// A dismissed card goes once: it never turns back or shows again, and in a deck the next one
+/// does not come through it.
+#[test]
+fn a_dismissed_card_goes_once() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let source = feed::Source::start(true, || {});
+    let all = ["Orchard", "Meadow", "Harbour", "Quarry", "Lantern"];
+    let deck = ["Orchard"; 2];
+    for (what, names) in [
+        ("x", &all[..2]),
+        ("swipe", &all[..2]),
+        ("deck", &deck[..]),
+        ("clear", &all[..]),
+    ] {
+        let mut o = Options::default();
+        let (mut c, keys) = painted_as(names);
+        c.show(&ui, &o)?;
+        let host = &c.surface.as_ref().ok_or("surface")?.host;
+        let mut seen = glass_ui::diagnostics::Observer::proof(host)?;
+        c.event(Event::Hover(Some(keys[0])), &source, &mut o, false)?;
+        let mut rest = [(0, 0, 0); 5];
+        live(&mut c, &ui, &o, &mut seen, 1000, |_, w, px| {
+            rest = icons(w, px)
+        })?;
+        assert!(rest[0].0 > 150, "{what}: {rest:?}");
+        match what {
+            "clear" => c.event(Event::Activate(3), &source, &mut o, false)?,
+            "swipe" => {
+                for dx in [20, 120, 300] {
+                    c.event(Event::Drag(keys[0], dx, 0), &source, &mut o, false)?;
+                }
+                c.event(Event::Release(keys[0]), &source, &mut o, false)?;
+            }
+            _ => c.event(Event::Activate(keys[0] + 1), &source, &mut o, false)?,
+        }
+        let mut frames: Vec<(u128, Icons)> = vec![];
+        live(&mut c, &ui, &o, &mut seen, 900, |at, w, px| {
+            frames.push((at, icons(w, px)))
+        })?;
+        assert!(frames.len() > 10, "{what}: {} frames", frames.len());
+        let leaving = if what == "clear" { 5 } else { 1 };
+        for i in 0..leaving {
+            let went: Vec<_> = frames.iter().map(|f| (f.0, f.1[i].0, f.1[i].1)).collect();
+            let (mut low, mut far) = (255_u8, 0);
+            for &(_, a, x) in &went {
+                assert!(a <= low.saturating_add(12), "{what} {i} again: {went:?}");
+                low = low.min(a);
+                if x < usize::MAX {
+                    assert!(x + 4 >= far, "{what} {i} turned back: {went:?}");
+                    far = far.max(x);
+                }
+            }
+            assert!(low < 12, "{what} {i} stayed: {went:?}");
+        }
+        if what != "clear" {
+            // The next one ends in its place.
+            let end = frames[frames.len() - 1].1[1];
+            let there = end.0 > 150 && end.2.abs_diff(rest[0].2) <= 4;
+            assert!(there, "{what}: {end:?} for {rest:?}");
+        }
+        if what == "deck" {
+            let both = frames.iter().find(|f| f.1[0].0 > 12 && f.1[1].0 > 12);
+            assert!(both.is_none(), "one through the other: {both:?}");
+        }
+    }
+    Ok(())
+}
+/// An open list of two cards, the first `kept` of them with a reminder.
+#[cfg(test)]
+fn with_reminders<'a>(
+    ui: &'a Ui,
+    o: &mut Options,
+    kept: usize,
+) -> Result<(Center<'a>, Vec<Card>, glass_ui::diagnostics::Observer)> {
+    let (mut c, _) = painted_as(&["Orchard", "Meadow"]);
+    let (notes, now) = (c.cards.clone(), feed::now());
+    for note in &notes[..kept] {
+        assert!(c.remind(o, note, Some(now), now, false));
+    }
+    c.show(ui, o)?;
+    let host = &c.surface.as_ref().ok_or("surface")?.host;
+    let mut seen = glass_ui::diagnostics::Observer::proof(host)?;
+    live(&mut c, ui, o, &mut seen, 700, |_, _, _| {})?;
+    Ok((c, notes, seen))
+}
+/// The key of the chip that does this.
+#[cfg(test)]
+fn key_with(c: &Center, wanted: impl Fn(&Action) -> bool) -> Result<usize> {
+    let found = c.actions.iter().find(|(_, a)| wanted(a));
+    Ok(*found.ok_or("no such chip")?.0)
+}
+#[test]
+fn a_later_row_leaves_before_the_list_closes_up() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let source = feed::Source::start(true, || {});
+    // One row (it takes "Later" along) or two; the loop on time, or 200 ms late.
+    for (rows, late) in [(1, false), (2, false), (1, true)] {
+        let mut o = Options::default();
+        let (mut c, notes, mut seen) = with_reminders(&ui, &mut o, rows)?;
+        let id = notes[0].id;
+        let row = key_of(&notes[0]) + 5;
+        c.event(Event::Context(row), &source, &mut o, false)?;
+        live(&mut c, &ui, &o, &mut seen, 900, |_, _, _| {})?;
+        // The middle of the row, where its words stand and no title comes past.
+        let tree = c.frame(&ui, &o, Center::height())?.tree;
+        let [x, y, w, h] = tree.rect_of(row).ok_or("row")?;
+        let words = [x + 90, y, w - 180, h];
+        let remove = key_with(&c, |a| matches!(a, Action::Remind(n, None) if *n == id))?;
+        assert!(!fades(&c, 38)? && !fades(&c, row)?);
+        c.event(Event::Activate(remove), &source, &mut o, false)?;
+        assert!(fades(&c, row)? && fades(&c, remove)?, "answered at once");
+        assert_eq!(fades(&c, 38)?, rows == 1, "it stays for the other row");
+        if late {
+            std::thread::sleep(Duration::from_millis(200));
+        } else {
+            assert!(c.tick(&ui, &o)? <= Duration::from_millis(72));
+            assert!(c.actions.contains_key(&remove), "the gap closes later");
+        }
+        let mut lit = vec![];
+        live(&mut c, &ui, &o, &mut seen, 700, |at, w, px| {
+            lit.push((at, light_in(px, w, words)))
+        })?;
+        if rows == 1 {
+            // They fade once; what comes up from below is not there yet in the first 160 ms.
+            let early: Vec<_> = lit.iter().filter(|l| l.0 < 160).collect();
+            let falls = early.windows(2).all(|l| l[1].1 <= l[0].1 + 4);
+            assert!(early.len() > 4 && falls, "late {late}: {lit:?}");
+            assert_eq!(early[early.len() - 1].1, 0, "late {late}: {lit:?}");
+        }
+        let host = &c.surface.as_ref().ok_or("surface")?.host;
+        assert!(host.layer(row).is_err() && host.layer(remove).is_err());
+        assert_eq!(host.layer(38).is_ok(), rows == 2);
+        assert!(c.sent.is_empty() && !c.dirty && o.later().len() == rows - 1);
+    }
+    Ok(())
+}
+#[test]
+fn time_chips_never_slide_to_another_place() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let source = feed::Source::start(true, || {});
+    let mut o = Options::default();
+    let (mut c, notes, mut seen) = with_reminders(&ui, &mut o, 1)?;
+    let (card, row) = (key_of(&notes[0]), key_of(&notes[0]) + 5);
+    // The same message, under its card and under its row: no key in common.
+    let chips = |c: &Center| -> Result<HashSet<usize>> {
+        let of = |a: &Action| matches!(a, Action::Remind(..) | Action::RemindClose);
+        let all = c.frame(&ui, &o, 660)?.actions;
+        Ok(all.iter().filter(|e| of(e.1)).map(|e| *e.0).collect())
+    };
+    c.reminding = Some(notes[0].id);
+    let under_card = chips(&c)?;
+    c.on_row = true;
+    let under_row = chips(&c)?;
+    (c.reminding, c.on_row) = (None, false);
+    assert!(under_card.len() > 4 && under_card.len() == under_row.len());
+    assert!(under_card.is_disjoint(&under_row), "{under_card:?}");
+    // Those under the card fade where they are, the others come under the row.
+    for again in [false, true] {
+        c.event(Event::Context(card), &source, &mut o, false)?;
+        assert!(c.sent.is_empty(), "nothing to wait for (again: {again})");
+        live(&mut c, &ui, &o, &mut seen, 900, |_, _, _| {})?;
+    }
+    c.event(Event::Context(row), &source, &mut o, false)?;
+    let sent: HashSet<_> = c.sent.iter().copied().collect();
+    assert_eq!(sent, under_card);
+    live(&mut c, &ui, &o, &mut seen, 700, |_, _, _| {})?;
+    let host = &c.surface.as_ref().ok_or("surface")?.host;
+    assert!(under_card.iter().all(|k| host.layer(*k).is_err()));
+    assert!(under_row.iter().all(|k| host.layer(*k).is_ok()));
+    // Closed with "Cancel" and opened again while they still fade: they are back in full.
+    let other = key_of(&notes[1]);
+    c.event(Event::Context(other), &source, &mut o, false)?;
+    let mut lit = vec![];
+    for again in [false, true] {
+        if again {
+            let cancel = key_with(&c, |a| matches!(a, Action::RemindClose))?;
+            c.event(Event::Activate(cancel), &source, &mut o, false)?;
+            assert!(c.sent.contains(&cancel) && c.reminding.is_none());
+            live(&mut c, &ui, &o, &mut seen, 30, |_, _, _| {})?;
+            assert!(!c.sent.is_empty(), "still fading");
+            c.event(Event::Context(other), &source, &mut o, false)?;
+        }
+        live(&mut c, &ui, &o, &mut seen, 900, |_, _, _| {})?;
+        let first = time_keys(notes[1].id, false).start;
+        let tree = c.frame(&ui, &o, Center::height())?.tree;
+        let place = tree.rect_of(first).ok_or("chip")?;
+        // (As tall as the list is now.)
+        let host = &c.surface.as_ref().ok_or("surface")?.host;
+        let mut now = glass_ui::diagnostics::Observer::proof(host)?;
+        let mut light = 0;
+        live(&mut c, &ui, &o, &mut now, 200, |_, w, px| {
+            light = light_in(px, w, place)
+        })?;
+        lit.push(light);
+    }
+    assert!(lit[0] > 50 && lit[0].abs_diff(lit[1]) < 8, "{lit:?}");
+    Ok(())
+}
 /// Two groups, the first of three cards, each card's icon a colour of its own.
 #[cfg(test)]
 fn painted<'a>() -> (Center<'a>, Vec<usize>) {
+    painted_as(&["Orchard", "Orchard", "Orchard", "Meadow", "Meadow"])
+}
+/// A card of each of these apps, up to five: a red, green, blue, magenta and yellow icon.
+#[cfg(test)]
+fn painted_as<'a>(names: &[&str]) -> (Center<'a>, Vec<usize>) {
     let mut c = Center {
         timing_fixture: Some(200),
         ..Default::default()
     };
-    let mut notes = feed::fixtures(5, feed::today() + 12 * 3600 * feed::SECOND);
+    let noon = feed::today() + 12 * 3600 * feed::SECOND;
+    let mut notes = feed::fixtures(names.len() as u32, noon);
     let colours = [
         [0, 0, 255],
         [0, 255, 0],
         [255, 0, 0],
         [255, 0, 255],
-        [255; 3],
+        [0, 255, 255],
     ];
     for (i, note) in notes.iter_mut().enumerate() {
-        let name = if i < 3 { "Orchard" } else { "Meadow" };
         let n = std::sync::Arc::make_mut(note);
-        (n.app, n.name) = (name.into(), name.into());
+        (n.app, n.name) = (names[i].into(), names[i].into());
         let [b, g, r] = colours[i];
         n.icon = Some(glass_sys::pilot_data::Image {
             width: 2,

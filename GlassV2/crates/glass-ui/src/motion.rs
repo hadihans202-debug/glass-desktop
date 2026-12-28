@@ -449,6 +449,15 @@ impl Transform {
     pub(crate) fn drives(&self, layer: &ContainerVisual) -> bool {
         self.layer == *layer
     }
+    /// Ends a running offset flight at its target; scale and size go on.
+    pub(crate) fn land(&mut self) -> Result<()> {
+        let Some(f) = self.offset.take() else {
+            return Ok(());
+        };
+        let layer: CompositionObject = self.layer.cast()?;
+        constant(&layer, h!("Offset.X"), f.to.X)?;
+        constant(&layer, h!("Offset.Y"), f.to.Y)
+    }
     /// Where the offset is heading (px).
     pub(crate) fn aim(&self) -> [f32; 2] {
         self.offset.as_ref().map_or([0.; 2], |f| [f.to.X, f.to.Y])

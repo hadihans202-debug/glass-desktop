@@ -22,6 +22,34 @@ pub struct TextBox<'a, 'ui> {
 }
 impl<'a, 'ui> TextBox<'a, 'ui> {
     pub fn new(host: &'a mut Host<'ui>, name: &str, rect: [i32; 4]) -> Result<Self> {
+        Self::create(host, name, rect, ES_AUTOHSCROLL as u32, 512)
+    }
+    /// A box of many lines: words wrap, Enter starts a line, the wheel scrolls, up to
+    /// `limit` characters. Keep both [`Self::hwnd`] and [`Self::backing`] out of screen
+    /// reads where the text is private.
+    pub fn many_lines(
+        host: &'a mut Host<'ui>,
+        name: &str,
+        rect: [i32; 4],
+        limit: u32,
+    ) -> Result<Self> {
+        let style = (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
+        let edit = Self::create(host, name, rect, style, limit)?;
+        // SAFETY: our own new control, on its own thread.
+        unsafe { SetWindowSubclass(edit.hwnd, Some(wheel), 3, 0).ok()? };
+        Ok(edit)
+    }
+    /// The window under the edit control.
+    pub fn backing(&self) -> HWND {
+        self.backing
+    }
+    fn create(
+        host: &'a mut Host<'ui>,
+        name: &str,
+        rect: [i32; 4],
+        style: u32,
+        limit: u32,
+    ) -> Result<Self> {
         let [x, y, width, height] = rect.map(|v| (v as f32 * host.scale()).round() as i32);
         // SAFETY: this STA owns the parent and child. Strings live through synchronous calls.
         unsafe {
@@ -49,7 +77,7 @@ impl<'a, 'ui> TextBox<'a, 'ui> {
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
                 w!(""),
-                WS_VISIBLE | WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_VISIBLE | WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style),
                 0,
                 0,
                 width,
@@ -85,7 +113,7 @@ impl<'a, 'ui> TextBox<'a, 'ui> {
                 Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
-            SendMessageW(hwnd, EM_SETLIMITTEXT, Some(WPARAM(512)), None);
+            SendMessageW(hwnd, EM_SETLIMITTEXT, Some(WPARAM(limit as usize)), None);
             SetWindowSubclass(backing, Some(colors), 2, 0).ok()?;
             SetWindowSubclass(
                 hwnd,
@@ -217,11 +245,12 @@ fn delete_range(text: &[u16], mut a: usize, mut b: usize, back: bool) -> (usize,
             b = (b + 1).min(text.len())
         }
     }
+    // A surrogate pair, or a line break (CR LF), goes as one.
     let split = |i: usize| {
         i > 0
             && i < text.len()
-            && (0xd800..=0xdbff).contains(&text[i - 1])
-            && (0xdc00..=0xdfff).contains(&text[i])
+            && ((0xd800..=0xdbff).contains(&text[i - 1]) && (0xdc00..=0xdfff).contains(&text[i])
+                || text[i - 1] == 13 && text[i] == 10)
     };
     if split(a) {
         a -= 1
@@ -236,6 +265,7 @@ impl Drop for TextBox<'_, '_> {
         // SAFETY: remove our annotations before destroying the edit and freeing its font.
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(provider_proc), 1);
+            let _ = RemoveWindowSubclass(self.hwnd, Some(wheel), 3);
             let _ = RemoveWindowSubclass(self.backing, Some(colors), 2);
             let _ = UiaDisconnectProvider(&self.edit_provider);
 
@@ -258,6 +288,65 @@ fn paired_deletion() {
     }
     assert_eq!(delete_range(&text, 0, 0, true), (0, 0));
     assert_eq!(delete_range(&text, 4, 4, false), (4, 4));
+    let lines: Vec<_> = "a\r\nb".encode_utf16().collect();
+    for (at, back) in [(3, true), (1, false), (2, true), (2, false)] {
+        assert_eq!(delete_range(&lines, at, at, back), (1, 3))
+    }
+}
+#[test]
+fn many_lines_box() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let tree = crate::Node::leaf(300, 200, crate::Paint::Empty)?;
+    let mut host = ui.host(crate::Kind::Bar, &tree, 100, false)?;
+    let edit = TextBox::many_lines(&mut host, "Script", [10, 10, 200, 100], 20_000)?;
+    // SAFETY: messages and a style read on the test's own hidden controls.
+    unsafe {
+        let style = GetWindowLongW(edit.hwnd(), GWL_STYLE) as u32;
+        assert!(style & ES_MULTILINE as u32 != 0 && style & ES_AUTOHSCROLL as u32 == 0);
+        assert_eq!(
+            SendMessageW(edit.hwnd(), EM_GETLIMITTEXT, None, None).0,
+            20_000
+        );
+        let text = windows::core::HSTRING::from("line\r\n".repeat(60));
+        SetWindowTextW(edit.hwnd(), &text)?;
+        let first = || SendMessageW(edit.hwnd(), EM_GETFIRSTVISIBLELINE, None, None).0;
+        assert_eq!(first(), 0);
+        // One notch towards the reader.
+        let down = WPARAM(((-(WHEEL_DELTA as i32)) << 16) as u32 as usize);
+        SendMessageW(edit.hwnd(), WM_MOUSEWHEEL, Some(down), None);
+        assert_eq!(first(), 3, "the wheel scrolls");
+        // A slow touchpad swipe: steps of a sixth of a notch, half a line each.
+        let step = WPARAM(((-20i32) << 16) as u32 as usize);
+        for _ in 0..4 {
+            SendMessageW(edit.hwnd(), WM_MOUSEWHEEL, Some(step), None);
+        }
+        assert_eq!(first(), 5, "small steps add up");
+        assert!(!IsWindowVisible(edit.backing()).as_bool());
+    }
+    Ok(())
+}
+unsafe extern "system" fn wheel(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: line scrolling of our own edit control.
+    unsafe {
+        if msg == WM_MOUSEWHEEL {
+            // Three lines a notch. A touchpad's steps under a line are kept until they make one.
+            thread_local!(static REST: std::cell::Cell<i32> = const { std::cell::Cell::new(0) });
+            let turned = (w.0 >> 16) as u16 as i16;
+            let total = REST.get() + i32::from(turned) * 3;
+            REST.set(total % WHEEL_DELTA as i32);
+            let lines = -(total / WHEEL_DELTA as i32);
+            SendMessageW(hwnd, EM_LINESCROLL, None, Some(LPARAM(lines as isize)));
+            return LRESULT(0);
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
 }
 
 #[implement(IRawElementProviderSimple)]
@@ -402,26 +491,78 @@ pub(crate) const ACCESSIBLE_LATER: u32 = WM_APP + 0x48;
 /// message queue, after the compositor has committed this frame: moving, showing or
 /// creating child windows costs ~0.4 ms each (a page change ~10 ms) and must not
 /// delay the first frame. A newer call replaces a queued one.
+///
+/// `scrolled`: how far (px) the rows under a node id have moved up. What has left its
+/// viewport is cut to it, down to size 0, so it never lies over what is above.
 pub(crate) fn elements(
     out: &Elements,
     parent: HWND,
     tree: &crate::Node,
     s: f32,
     margin: u32,
+    scrolled: &dyn Fn(usize) -> Option<f32>,
 ) -> Result<()> {
-    fn walk(list: &mut Vec<Entry>, n: &crate::Node, s: f32, x: u32, y: u32) {
-        let (dx, dy) = n.origin();
-        let (x, y) = (x + dx, y + dy);
-        if let Some((name, role)) = &n.accessible {
-            let rect = [x, y, n.size().0, n.size().1].map(|v| (v as f32 * s).round() as i32);
-            list.push((name.clone(), *role, rect));
-        }
-        for child in n.children() {
-            walk(list, child, s, x, y)
+    // Positions add up in DIP; `up` (scroll) and `clip` are px. Boxes are left, top, width,
+    // height in DIP and left, top, right, bottom in px.
+    struct Walk<'a> {
+        list: Vec<Entry>,
+        index: usize,
+        s: f32,
+        scrolled: &'a dyn Fn(usize) -> Option<f32>,
+    }
+    impl Walk<'_> {
+        fn node(
+            &mut self,
+            n: &crate::Node,
+            [x, y]: [u32; 2],
+            mut up: i32,
+            mut clip: Option<[i32; 4]>,
+            above: [i32; 4],
+        ) {
+            let id = n.id(self.index);
+            self.index += 1;
+            let (dx, dy) = n.origin();
+            let (x, y) = (x + dx, y + dy);
+            if let Some(moved) = (self.scrolled)(id) {
+                up += moved.round() as i32;
+                // The viewport is the parent, within any viewport round it.
+                let [l, t, r, b] = clip.unwrap_or(above);
+                clip = Some([
+                    l.max(above[0]),
+                    t.max(above[1]),
+                    r.min(above[2]),
+                    b.min(above[3]),
+                ]);
+            }
+            let [left, top, w, h] =
+                [x, y, n.size().0, n.size().1].map(|v| (v as f32 * self.s).round() as i32);
+            let top = top - up;
+            let own = [left, top, left + w, top + h];
+            if let Some((name, role)) = &n.accessible {
+                let [mut l, mut t, mut r, mut b] = own;
+                if let Some(c) = clip {
+                    (l, t, r, b) = (l.max(c[0]), t.max(c[1]), r.min(c[2]), b.min(c[3]));
+                }
+                let rect = if r > l && b > t {
+                    [l, t, r - l, b - t]
+                } else {
+                    [left, top, 0, 0]
+                };
+                self.list.push((name.clone(), *role, rect));
+            }
+            for child in n.children() {
+                self.node(child, [x, y], up, clip, own)
+            }
         }
     }
-    let mut list = Vec::new();
-    walk(&mut list, tree, s, margin, margin);
+    let mut walk = Walk {
+        list: Vec::new(),
+        index: 0,
+        s,
+        scrolled,
+    };
+    walk.node(tree, [margin, margin], 0, None, [0, 0, i32::MAX, i32::MAX]);
+    let list = walk.list;
     let queued = PENDING.with_borrow_mut(|p| p.insert(parent.0 as usize, (out.clone(), list)));
     // SAFETY: a payload-free private message to our own window.
     let posted = || unsafe { PostMessageW(Some(parent), ACCESSIBLE_LATER, WPARAM(0), LPARAM(0)) };

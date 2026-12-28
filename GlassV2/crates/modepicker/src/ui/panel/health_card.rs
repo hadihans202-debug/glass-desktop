@@ -105,6 +105,8 @@ mod tests {
         let ui = Ui::new_proof()?;
         let mut m = model(false);
         m.view = View::Session;
+        // (Room for both cards: nothing scrolls.)
+        m.max_h = 1300;
         let shown = |m: &Model| -> Result<(u32, usize)> {
             let mut high = 0;
             let mut id = 0;

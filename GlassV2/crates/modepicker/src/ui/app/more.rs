@@ -25,6 +25,8 @@ pub(super) enum Done {
     /// The RTX driver's version, and the shader caches' size when it changed.
     Driver(Option<String>, u64),
     Optimized(u64),
+    /// What used the battery run that began then.
+    RunUse(i64, glass_sys::battery_use::Found),
     Shaders(u64),
     Wifi(bool, bool, Option<String>),
     Search(Option<String>),
@@ -64,6 +66,8 @@ pub(super) struct More {
     pub(super) store: core::State,
     pub(super) gate: Gate,
     watch: Watch,
+    /// "Pause charging when very hot" (`feature_heatpause`).
+    pub(super) heat: x::HeatRest,
     gpu: GpuWatch,
     tick: Instant,
     awake: Option<(Awake, Option<os::DiskRate>)>,
@@ -134,6 +138,7 @@ impl More {
             store,
             gate,
             watch: Watch::new(hw::now_ms()),
+            heat: x::HeatRest::default(),
             gpu: GpuWatch::default(),
             tick: Instant::now(),
             awake: None,
@@ -234,6 +239,15 @@ impl App<'_> {
     }
 
     pub(super) fn resolve_motion(&mut self, supply_changed: bool) {
+        // (In preview this PC's own Glass settings stay out of it.)
+        if !self.preview {
+            let own = self.more.store.values().get("reduce_motion").cloned();
+            let values = &mut self.model.more.settings.values;
+            match reduced(&glass_sys::settings_text(), own) {
+                Some(v) => values.insert("reduce_motion".into(), v),
+                None => values.remove("reduce_motion"),
+            };
+        }
         let s = &self.model.more.settings;
         let windows = glass_ui::windows_motion().unwrap_or(true);
         let area = |id: &str| {
@@ -474,6 +488,10 @@ impl App<'_> {
     /// Every step: sound updates, waiting alerts, count-up, the charging pulse.
     pub(super) fn more_step(&mut self) -> Result<()> {
         self.volume_step();
+        if !self.model.more.v2.calm.is_empty() {
+            let game = self.in_game();
+            self.calm_step(glass_sys::desktop::front_window(), game);
+        }
         let update = self.more.controls.as_ref().and_then(|c| c.try_take());
         // The row was hidden on the click: a fresh read brings it back.
         if update.as_ref().is_some_and(|u| disconnect_failed(&u.done)) {
@@ -572,7 +590,9 @@ impl App<'_> {
         let Some((p, from)) = &self.model.more.count else {
             return Ok(());
         };
-        let Some(s) = self.panel.as_mut().filter(|s| s.closing.is_none()) else {
+        // (Mid-turn the cells are the old page's, the numbers the new one's.)
+        let still = self.turning.is_none();
+        let Some(s) = (self.panel.as_mut()).filter(|s| s.closing.is_none() && still) else {
             return Ok(());
         };
         let mut stale = false;
@@ -582,7 +602,11 @@ impl App<'_> {
                 continue;
             }
             // Fixed-width labels: a new digit repaints the sprite only.
-            let label = panel::count_label(self.ui, t, i, &text)?;
+            let label = if is_live(self.model.view) {
+                panel::live_graph::number_label(self.ui, t, &text)?
+            } else {
+                panel::count_label(self.ui, t, i, &text)?
+            };
             stale |= s.host.replace(*key, label).is_err();
             self.more.count_shown[i] = text;
         }
@@ -655,19 +679,21 @@ impl App<'_> {
         }
         self.more.silent += 1;
     }
+    /// Another page opened: a live page's number counts up from zero, nothing else runs on.
+    pub(super) fn count_page(&mut self, v: View) {
+        (self.more.count, self.model.more.count) = (None, None);
+        if is_live(v) {
+            self.count_from(None);
+        }
+    }
     /// V1 count-up: from zero when the panel opens (`None`), else from the numbers shown before.
-    pub(super) fn count_from(&mut self, before: Option<[(String, String); 4]>) {
+    pub(super) fn count_from(&mut self, before: Option<[String; 4]>) {
         let s = &self.model.more.settings;
         // Off with the switch, and on battery-simple or reduce motion (numbers just change).
         let on = s.get("anim_numbers") != Some("0") && self.motion.live;
-        let now: Vec<String> = stat_cells(&self.model)
-            .iter()
-            .map(|c| c.0.clone())
-            .collect();
-        let from: [String; 4] = match &before {
-            None => std::array::from_fn(|_| "0".to_owned()),
-            Some(b) => std::array::from_fn(|i| b[i].0.clone()),
-        };
+        let now = counted(&self.model);
+        let rises = before.is_none();
+        let from = before.unwrap_or_else(|| std::array::from_fn(|_| "0".to_owned()));
         if !on || from.iter().zip(&now).all(|(a, b)| a == b) {
             return;
         }
@@ -675,7 +701,7 @@ impl App<'_> {
             .1
             .parse::<f32>()
             .unwrap_or(1.);
-        let ms = if before.is_none() { 400. } else { 280. } / speed;
+        let ms = if rises { 400. } else { 280. } / speed;
         self.more.count = Some((Instant::now(), ms));
         self.more.count_shown =
             std::array::from_fn(|i| crate::extras::count_text(&from[i], &now[i], 0.));
@@ -711,6 +737,21 @@ impl App<'_> {
             uptime_ms: os::uptime_ms(),
         };
         let settings = self.model.more.settings.clone();
+        let status = &self.model.status;
+        let heat = x::Heat {
+            now,
+            temp: sense.temp,
+            pct: sense.pct,
+            ac: sense.ac,
+            limit: status.limit,
+            held: status.held(),
+            paused: status.heat_pause,
+            on: settings.feature("heatpause"),
+        };
+        // Only a change is sent: a command makes the worker walk the processes.
+        if let Some(on) = self.more.heat.look(&heat) {
+            self.send(Cmd::HeatPause(on));
+        }
         // Glass' 20-minute eye breaks replace the 2-hour card: never two reminders for one thing.
         let eyes = || {
             let text = glass_sys::settings_text();
@@ -960,6 +1001,7 @@ impl App<'_> {
             }
             Done::Ended(label, ok) => {
                 if !ok {
+                    self.sound(Chime::Error);
                     self.show_card(card::end_failed(&label))?;
                 }
             }
@@ -1047,6 +1089,7 @@ impl App<'_> {
             }
             Done::Nothing => {}
             Done::V2(g) => self.v2_back(g)?,
+            Done::RunUse(at, found) => self.run_used(at, found)?,
             Done::SoundApps(found) => {
                 for (pid, name, img) in found {
                     if let Some(n) = name {
@@ -1416,6 +1459,7 @@ impl App<'_> {
                 self.dismiss();
                 self.more.timeout = None;
                 if gate.allow() && !os::hibernate(gate) {
+                    self.sound(Chime::Error);
                     self.show_card(card::hibernate_failed())?;
                 }
             }
@@ -1701,11 +1745,23 @@ impl App<'_> {
             let gate = self.more.gate;
             self.job(move || {
                 os::set_tweak(gate, w.key, !on);
-                Done::Tweaks(os::read_tweaks())
+                let now = os::read_tweaks();
+                if gate.allow() {
+                    // What Windows says now, not what was asked.
+                    glass_sys::sounds::play(match now.get(w.key) {
+                        Some(is) if *is == on => Chime::Error,
+                        _ if on => Chime::ToggleOff,
+                        _ => Chime::ToggleOn,
+                    });
+                }
+                Done::Tweaks(now)
             });
         } else if let Some((k, val)) = s.toggled(&w, seg) {
             self.more.store.set(&k, &val);
             s.values.insert(k.clone(), val.clone());
+            if matches!(w.kind, x::Kind::Feature(_) | x::Kind::Anim) {
+                self.toggle_sound(val == "1");
+            }
             self.more_motion();
             let mode = self.model.status.mode();
             match k.as_str() {
@@ -1722,6 +1778,7 @@ impl App<'_> {
                 "feature_winaccent" => self.restore_accent(),
                 "feature_dim" if val == "0" => self.more.dim = None,
                 "feature_slash" => self.lid_picks(),
+                "feature_heatpause" if val == "0" => self.send(Cmd::HeatPause(false)),
                 _ => {}
             }
         }
@@ -1772,6 +1829,26 @@ enum SearchKey {
     /// A terminal with nothing copied.
     CopyFirst,
     Run,
+}
+
+/// The "Reduce motion" in force: Glass Settings' switch counts here too, else ModePicker's own.
+fn reduced(glass: &str, own: Option<String>) -> Option<String> {
+    match glass_sys::quick::value(glass, "reduce_motion") {
+        Some("1" | "true" | "on") => Some("1".into()),
+        _ => own,
+    }
+}
+#[test]
+fn glass_reduce_motion_counts_in_modepicker_too() {
+    let fades = |glass: &str, own: Option<&str>| {
+        let v = reduced(glass, own.map(Into::into));
+        let read = |k: &str| v.as_deref().filter(|_| k == "reduce_motion");
+        Motion::resolve(Preset::Default, "popups", read, true, false, false).fade
+    };
+    assert!(fades("anim=1\nreduce_motion=1\n", None));
+    assert!(fades("reduce_motion=1", Some("0")));
+    assert!(fades("reduce_motion=0", Some("1")), "its own still counts");
+    assert!(!fades("reduce_motion=0", None) && !fades("", None));
 }
 
 /// A newer card of a kind replaces the older one held; every reminder stays.

@@ -31,6 +31,30 @@ impl<T> Call<T> for windows::core::Result<T> {
         })
     }
 }
+/// The local date and time a log line starts with. Written by the writers, never part of `line`,
+/// which is also the once-a-minute key.
+pub fn stamp() -> String {
+    stamped(&crate::preview::time())
+}
+fn stamped(t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+#[test]
+fn a_stamp_has_the_date_and_the_time() {
+    let t = windows::Win32::Foundation::SYSTEMTIME {
+        wYear: 2026,
+        wMonth: 12,
+        wDay: 28,
+        wHour: 8,
+        wMinute: 5,
+        wSecond: 3,
+        ..Default::default()
+    };
+    assert_eq!(stamped(&t), "2026-12-28 08:05:03");
+}
 const REPEAT: Duration = Duration::from_secs(60);
 /// The line to write, or None: the same one was written under a minute ago. `op` is a fixed
 /// option name and `reason` a fixed phrase, used when there is no HRESULT.

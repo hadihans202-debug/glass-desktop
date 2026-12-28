@@ -18,6 +18,25 @@ pub fn open_clipboard_history() -> bool {
     crate::controls::system::keys(&[0x5B, b'V']);
     true
 }
+/// Ctrl+V after the clipboard history put an item back: only into the window that was in front
+/// when Spotlight opened, and only while no Ctrl, Alt, Shift or Win key is held by hand.
+pub fn paste(window: isize) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if !clear() || window == 0 {
+        return false;
+    }
+    // SAFETY: plain reads of the front window and of five keys.
+    let ready = unsafe {
+        GetForegroundWindow().0 as isize == window
+            && ![0x10, 0x11, 0x12, 0x5B, 0x5C]
+                .into_iter()
+                .any(|key| GetAsyncKeyState(key) < 0)
+    };
+    if ready {
+        crate::controls::system::keys(&[0x11, b'V']);
+    }
+    ready
+}
 /// Explorer's visible copy progress window, brought forward.
 pub fn show_copy_window() -> bool {
     if !clear() {

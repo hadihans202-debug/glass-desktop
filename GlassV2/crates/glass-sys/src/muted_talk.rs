@@ -359,6 +359,42 @@ impl AppMute {
     }
 }
 
+/// How often the nudge was shown, from the HUD's process to the island's.
+static TOLD: std::sync::OnceLock<Option<crate::rest::Board>> = std::sync::OnceLock::new();
+fn told() -> Option<&'static crate::rest::Board> {
+    crate::rest::Board::shared(&TOLD, "MutedTalk")
+}
+/// The HUD, as it shows "You're muted": the island's call pill says it too.
+pub fn tell_island() {
+    if let Some(board) = told() {
+        let mut values = board.read();
+        values[0] = values[0].wrapping_add(1);
+        board.write(values);
+    }
+}
+/// Changes with each [`tell_island`].
+pub fn island_generation() -> u32 {
+    told().map_or(0, crate::rest::Board::generation)
+}
+/// `wake` runs (on a thread of its own) at each [`tell_island`].
+pub fn watch_island(wake: impl Fn() + Send + 'static) -> Option<crate::rest::Watch> {
+    told().map(|board| board.watch(wake))
+}
+#[test]
+fn the_island_hears_each_nudge() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watch = watch_island(move || {
+        let _ = tx.send(());
+    });
+    let before = island_generation();
+    for i in 1..=2 {
+        tell_island();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(island_generation(), before + i);
+    }
+    drop(watch);
+}
+
 /// The running worker; it lives as long as the process.
 pub struct Listener(Arc<Bell>);
 impl Listener {
@@ -592,6 +628,11 @@ impl Real<'_> {
             let mut meters = vec![mic.device.Activate(CLSCTX_ALL, None)?];
             for role in [eMultimedia, eCommunications] {
                 if let Ok(d) = self.devices.GetDefaultAudioEndpoint(eRender, role) {
+                    // The microphone cannot hear earbuds: their sound hides no voice.
+                    let (form, name) = crate::pilot_data::form_and_name(&d);
+                    if crate::pilot_data::headphones(form, &name) {
+                        continue;
+                    }
                     meters.extend(d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None));
                 }
             }

@@ -264,6 +264,12 @@ pub fn notice(n: &Notice, m: &Model) -> Card {
             )
             .timed(15_000, group)
         },
+        Notice::TimedGaveUp => Card::info(
+            "TIMED MODE",
+            "Could not switch back",
+            vec![ok("This mode stays on")],
+        )
+        .timed(60_000, group),
         Notice::Calibration(step) => calibration(m, *step),
         Notice::CalibrationDone { before } => {
             let after = m.stats.health_pct().map_or(-1, i32::from);
@@ -755,16 +761,12 @@ pub fn render(
     } else {
         for ch in &card.choices {
             let r = Row {
-                remove: None,
-                tries: None,
                 glyph: ch.glyph,
                 title: ch.title.clone(),
                 desc: ch.desc.clone(),
                 current: ch.current,
                 act: ch.act.clone(),
-                go: false,
-                estimate: None,
-                tag: None,
+                ..Row::default()
             };
             y += option_row(&mut c, PAD, y, width, 50, &r, true)? + 5;
         }

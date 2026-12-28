@@ -929,6 +929,28 @@ fn read_local(folder: &Path, artist: &str, title: &str, ext: &str) -> Option<Str
     (contents.len() <= 1_048_576).then_some(contents)
 }
 
+/// Worth asking the internet about: a film on a web page is no song (B106). A web player
+/// that sends no album gets no online words either; the owner's lyric folder still works.
+fn a_song(d: &Data) -> bool {
+    let id = d.media_id.to_lowercase();
+    let id = id.rsplit('\\').next().unwrap_or_default();
+    let browser = [
+        "chrome",
+        "msedge",
+        "brave",
+        "opera",
+        "vivaldi",
+        "chromium",
+        "thorium",
+        "firefox",
+        "mozilla.firefox",
+        "308046b0af4a39cb",
+    ]
+    .iter()
+    .any(|b| id.starts_with(b));
+    !d.artist.is_empty() && !(browser && d.album.is_empty())
+}
+
 /// At most one worker and one coalesced replacement. A late response cannot replace a paste.
 #[derive(Default)]
 pub struct Loader {
@@ -939,14 +961,19 @@ pub struct Loader {
 impl Loader {
     pub fn request(&mut self, opts: &Options, d: &Data) {
         self.cancel();
-        if opts.enabled && !d.title.is_empty() && (opts.folder.is_some() || !opts.order.is_empty())
-        {
+        // Nothing online (an old cached answer included) for what is no song.
+        let order = if a_song(d) {
+            opts.order.clone()
+        } else {
+            Vec::new()
+        };
+        if opts.enabled && !d.title.is_empty() && (opts.folder.is_some() || !order.is_empty()) {
             let request = Request {
                 folder: opts.folder.clone(),
                 custom: opts.custom.clone(),
                 script: opts.script.clone(),
                 album: d.album.clone(),
-                order: opts.order.clone(),
+                order,
                 cache: cache_dir(),
                 salt: opts.salt(),
                 cancelled: Default::default(),
@@ -1336,6 +1363,34 @@ mod tests {
         cache_trim(&dir);
         assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 2500);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn only_a_song_is_looked_up_online() {
+        let data = |id: &str, title: &str, artist: &str, album: &str| Data {
+            media_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            ..Data::default()
+        };
+        for (id, artist, album, song) in [
+            ("Chrome", "", "", false),
+            ("Chrome", "netflix.com", "", false),
+            ("MSEdge", "a channel", "", false),
+            (r"x\308046B0AF4A39CB", "a channel", "", false),
+            ("Chrome", "a band", "a record", true),
+            ("Spotify.exe", "a band", "", true),
+            ("4DF9E0F8.Netflix_abc!Netflix.App", "", "", false),
+        ] {
+            let d = data(id, "Netflix", artist, album);
+            assert_eq!(a_song(&d), song, "{id} {artist} {album}");
+        }
+        // With no folder to read, nothing at all is started for a film.
+        let options =
+            Options::from_values(&BTreeMap::from([("lyrics_src_folder".into(), "0".into())]));
+        let mut loader = Loader::default();
+        loader.request(&options, &data("Chrome", "Netflix", "", ""));
+        assert!(!loader.pending());
     }
     #[test]
     fn request_uses_cache_and_never_the_network_in_tests() {

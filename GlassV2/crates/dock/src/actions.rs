@@ -10,6 +10,10 @@ struct Retry {
 /// What an open menu was about, kept until a row is picked.
 pub(super) struct Ask {
     pub slot: usize,
+    /// "Colour and symbol" is up instead of the rows: the folder's look, and its usual symbol.
+    pub look: Option<(Worn, char)>,
+    /// The app has sound: what "Mute" and the volume act on.
+    pub sound: Option<sound::Own>,
     trash: bool,
     windows: Vec<AppWindow>,
     targets: Vec<menu::Target>,
@@ -238,6 +242,8 @@ impl Actions {
         let shown = FIXED.map(|f| scene.slots.iter().any(|s| s.item.key == Key::Fixed(f)));
         let mut ask = Ask {
             slot: id,
+            look: None,
+            sound: None,
             trash: slot.item.key == Key::Fixed(Fixed::Trash),
             windows: Vec::new(),
             targets: Vec::new(),
@@ -289,6 +295,9 @@ impl Actions {
             .map(|w| !dock::may_control(w.pid))
             .collect();
         menu::grey(&mut rows, &blocked);
+        if folder::identity(&slot.item.key).is_some() {
+            rows.splice(0..0, menu::folder_rows());
+        }
         Some((ask, rows))
     }
     /// A row of that menu was picked.
@@ -353,9 +362,7 @@ impl Actions {
             },
             Some(Choice::Quit) => {
                 // Each window asks to save, like closing it (V1).
-                for w in windows {
-                    let _ = w.perform(Command::Close);
-                }
+                glass_sys::mission::force::close_off_thread(windows.clone());
                 return Ok(());
             }
             Some(Choice::Keep) => {
@@ -384,7 +391,13 @@ impl Actions {
                 return Ok(());
             }
             Some(Choice::ForceQuit) => {
-                return Ok(glass_sys::preview::launch_surface("force-quit")?);
+                // Force Quit opens already asking about this app; with no window, the plain list.
+                if windows.is_empty() {
+                    glass_sys::preview::launch_surface("force-quit")?;
+                } else {
+                    glass_sys::mission::force::ask_end(windows)?;
+                }
+                return Ok(());
             }
             None => return Ok(()),
         };
@@ -490,7 +503,9 @@ impl Actions {
                     return Ok(());
                 }
             }
-            if let Err(e) = w.perform(cmd) {
+            if cmd == Command::Close {
+                glass_sys::mission::force::close_off_thread(vec![w.clone()]);
+            } else if let Err(e) = w.perform(cmd) {
                 self.flight = None;
                 return Err(e.into());
             }
@@ -524,6 +539,15 @@ impl Actions {
     }
     pub fn flying(&self) -> bool {
         self.flight.is_some()
+    }
+    /// Under a picker (B148): a window on its way down flies on. One coming back lands at once,
+    /// as its last steps read the screen and raise a window. Nothing else is started.
+    pub fn fly_on(&mut self) {
+        if let Some(flight) = &mut self.flight
+            && (flight.restores() || !flight.update().unwrap_or(false))
+        {
+            self.flight = None;
+        }
     }
     pub fn tick(&mut self, scene: &Scene) -> Duration {
         let now = Instant::now();

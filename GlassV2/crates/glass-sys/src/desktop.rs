@@ -115,6 +115,35 @@ fn glass_host(hwnd: HWND) -> bool {
         n > 0 && class[..n] == *windows::core::w!("GlassV2.Host").as_wide()
     }
 }
+/// Another Glass program's window (Spotlight, Apps, Settings) has the keyboard.
+pub fn glass_has_keys() -> bool {
+    let mut pid = 0;
+    // SAFETY: a borrowed foreground handle and a writable pid.
+    let front = unsafe {
+        let h = GetForegroundWindow();
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        h
+    };
+    pid != 0 && pid != std::process::id() && glass_host(front)
+}
+/// Another program's window lies under `[x, y, w, h]`; the desktop itself does not count.
+pub fn window_under([x, y, w, h]: [i32; 4]) -> bool {
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    stacked_at(rect, None).1.iter().any(|placed| {
+        let mut class = [0u16; 16];
+        // SAFETY: bounded read of a class name.
+        let n = unsafe { GetClassNameW(HWND(placed.0 as _), &mut class) } as usize;
+        !matches!(
+            String::from_utf16_lossy(&class[..n]).as_str(),
+            "Progman" | "WorkerW"
+        )
+    })
+}
 /// Where the windows of another Glass program (`exe`, from our own folder) show now, as
 /// [left, top, right, bottom].
 pub fn glass_windows(exe: &str) -> Vec<[i32; 4]> {
@@ -205,6 +234,9 @@ unsafe extern "system" fn changed(
     if object != 0 || child != 0 || hwnd.0.is_null() {
         return;
     }
+    if WATCHED.with_borrow(|w| w.contains(&(hwnd.0 as isize))) {
+        SEEN.fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: borrowed handles only. A destroyed window may already be gone.
     if event != EVENT_OBJECT_DESTROY && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
         return;
@@ -231,6 +263,11 @@ unsafe extern "system" fn changed(
         CHANGES.fetch_add(1, Ordering::Relaxed);
     }
 }
+thread_local! {
+    /// The windows [`WindowEvents::watch_windows`] counts on this thread.
+    static WATCHED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+static SEEN: AtomicU64 = AtomicU64::new(0);
 /// Pump messages on the subscribing thread. Resnapshot on a generation change.
 pub struct WindowEvents(Vec<HWINEVENTHOOK>);
 impl WindowEvents {
@@ -250,6 +287,54 @@ impl WindowEvents {
             &[
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            ],
+        )
+    }
+    /// Every event of `windows` alone, also those [`watch_stacking`](Self::watch_stacking)
+    /// does not hear (maximise, snap, a move by a program, closing or hiding a window behind):
+    /// [`watched`](Self::watched) counts them. Hooks only their programs; the newest call's
+    /// windows are the ones counted on this thread.
+    pub fn watch_windows(windows: &[isize]) -> Result<Self> {
+        let mut programs: Vec<u32> = windows
+            .iter()
+            .filter_map(|&w| {
+                let mut pid = 0;
+                // SAFETY: a read-only query of a borrowed handle.
+                unsafe { GetWindowThreadProcessId(HWND(w as _), Some(&mut pid)) };
+                (pid != 0).then_some(pid)
+            })
+            .collect();
+        programs.sort_unstable();
+        programs.dedup();
+        WATCHED.set(windows.to_vec());
+        let mut all = Self(Vec::new());
+        for pid in programs {
+            let mut one = Self::hooks_of(
+                pid,
+                WINEVENT_SKIPOWNPROCESS,
+                &[
+                    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+                    (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                ],
+            )?;
+            all.0.append(&mut one.0);
+        }
+        Ok(all)
+    }
+    pub fn watched(&self) -> u64 {
+        SEEN.load(Ordering::Relaxed)
+    }
+    /// One program's windows: closed, hidden, moved, resized, minimised or cloaked (all of
+    /// [`generation`](Self::generation) and [`movement`](Self::movement)).
+    pub fn watch_app(pid: u32) -> Result<Self> {
+        Self::hooks_of(
+            pid,
+            WINEVENT_SKIPOWNPROCESS,
+            &[
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
                 (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             ],
@@ -276,6 +361,10 @@ impl WindowEvents {
         Self::hooks(flags, &Self::ranges(moves))
     }
     fn hooks(flags: u32, ranges: &[(u32, u32)]) -> Result<Self> {
+        Self::hooks_of(0, flags, ranges)
+    }
+    /// `pid` 0: every program.
+    fn hooks_of(pid: u32, flags: u32, ranges: &[(u32, u32)]) -> Result<Self> {
         let mut hooks = Self(Vec::new());
         for &(first, last) in ranges {
             // SAFETY: the read-only callback updates counters. Drop cleans up partial registration.
@@ -285,7 +374,7 @@ impl WindowEvents {
                     last,
                     None,
                     Some(changed),
-                    0,
+                    pid,
                     0,
                     WINEVENT_OUTOFCONTEXT | flags,
                 )
@@ -333,6 +422,87 @@ impl Thumbnail {
                 },
             )?;
             Ok(t)
+        }
+    }
+}
+/// A window's frame as it is seen (without the invisible resize border), in screen pixels.
+pub fn frame_bounds(window: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    // SAFETY: a sized output for this attribute.
+    unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    area(r).then_some(r)
+}
+/// `part` (from the top left of a window seen at `frame` size) in the thumbnail source's own
+/// pixels, which differ for an app that is not scaled.
+fn source_part(part: RECT, frame: [i32; 2], source: [i32; 2]) -> RECT {
+    let scale = |v: i32, i: usize| {
+        (i64::from(v) * i64::from(source[i]) / i64::from(frame[i].max(1))) as i32
+    };
+    RECT {
+        left: scale(part.left, 0),
+        top: scale(part.top, 1),
+        right: scale(part.right, 0),
+        bottom: scale(part.bottom, 1),
+    }
+}
+impl Thumbnail {
+    /// A live picture of one piece of a window: `part` (from the top left of its
+    /// [`frame_bounds`]) drawn into `place` of `destination`. It starts clear: fade it in with
+    /// [`set_opacity`](Self::set_opacity). Glass reads none of its pixels.
+    pub fn piece(destination: HWND, source: HWND, place: RECT, part: RECT) -> Result<Self> {
+        if destination == source || !area(place) || !area(part) {
+            return Err(E_INVALIDARG.into());
+        }
+        // SAFETY: DWM validates both handles. Destination must be process owned.
+        let mut t = unsafe { Self(DwmRegisterThumbnail(destination, source)?, place) };
+        t.place(source, place, part)?;
+        t.set_opacity(0)?;
+        Ok(t)
+    }
+    /// The source window's size in the thumbnail's own pixels.
+    fn source_size(&self) -> Result<[i32; 2]> {
+        // SAFETY: a registration we own.
+        let size = unsafe { DwmQueryThumbnailSourceSize(self.0)? };
+        Ok([size.cx, size.cy])
+    }
+    /// Moves or resizes a [`piece`](Self::piece), or shows another part of `source` (the same
+    /// window it was made for).
+    pub fn place(&mut self, source: HWND, place: RECT, part: RECT) -> Result<()> {
+        if !area(place) || !area(part) {
+            return Err(E_INVALIDARG.into());
+        }
+        let frame = frame_bounds(source).ok_or(E_INVALIDARG)?;
+        let size = self.source_size()?;
+        let part = source_part(
+            part,
+            [frame.right - frame.left, frame.bottom - frame.top],
+            size,
+        );
+        self.1 = place;
+        // SAFETY: an owned registration; DWM copies the properties.
+        unsafe {
+            DwmUpdateThumbnailProperties(
+                self.0,
+                &DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_VISIBLE
+                        | DWM_TNP_RECTDESTINATION
+                        | DWM_TNP_RECTSOURCE
+                        | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: place,
+                    rcSource: part,
+                    fVisible: true.into(),
+                    fSourceClientAreaOnly: false.into(),
+                    ..Default::default()
+                },
+            )
         }
     }
 }
@@ -394,6 +564,158 @@ fn bounds() {
         right: 0,
         bottom: 1
     }));
+}
+
+/// Brings a window forward (restoring it), if it is still the same program's: Windows hands
+/// handles out again. Only on the owner's own click.
+pub fn bring(window: isize, owner: u32) -> bool {
+    let h = HWND(window as _);
+    let mut pid = 0;
+    // SAFETY: a borrowed handle, checked to be the same program's still.
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        // Tests never move a window of the owner.
+        if cfg!(test) || pid == 0 || pid != owner {
+            return false;
+        }
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        }
+        SetForegroundWindow(h).as_bool()
+    }
+}
+
+/// Where the Dock's glass plate stands, for what lands on it (snow), and whether the pointer
+/// is on it. The Dock is another process, so it is told through shared memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockPlate {
+    /// [left, top, right, bottom], screen pixels.
+    pub rect: [i32; 4],
+    pub pointer: bool,
+}
+static PLATE: std::sync::OnceLock<Option<crate::rest::Board>> = std::sync::OnceLock::new();
+fn plate_board() -> Option<&'static crate::rest::Board> {
+    crate::rest::Board::shared(&PLATE, "DockPlate")
+}
+/// The Dock tells its plate, or None while it is hidden or out of the way. Only a change wakes.
+pub fn set_dock_plate(plate: Option<DockPlate>) {
+    if let Some(b) = plate_board() {
+        b.write(plate.map_or([0; crate::rest::CELLS], |p| {
+            let [l, t, r, bottom] = p.rect;
+            [1, l, t, r, bottom, i32::from(p.pointer)]
+        }));
+    }
+}
+pub fn dock_plate() -> Option<DockPlate> {
+    let [shown, l, t, r, b, pointer] = plate_board()?.read();
+    (shown == 1).then_some(DockPlate {
+        rect: [l, t, r, b],
+        pointer: pointer == 1,
+    })
+}
+/// `wake` runs (on a thread of its own) after each change of [`dock_plate`].
+pub fn watch_dock_plate(wake: impl Fn() + Send + 'static) -> Option<crate::rest::Watch> {
+    plate_board().map(|b| b.watch(wake))
+}
+#[test]
+fn the_dock_plate_crosses_processes() {
+    let plate = DockPlate {
+        rect: [-10, 900, 800, 980],
+        pointer: true,
+    };
+    set_dock_plate(Some(plate));
+    assert_eq!(dock_plate(), Some(plate));
+    set_dock_plate(None);
+    assert_eq!(dock_plate(), None);
+}
+#[test]
+fn a_piece_is_cut_in_the_sources_own_pixels() {
+    let part = RECT {
+        left: 100,
+        top: 40,
+        right: 300,
+        bottom: 240,
+    };
+    assert_eq!(source_part(part, [800, 600], [800, 600]), part);
+    // An app Windows stretches: its own picture is half as large.
+    let half = source_part(part, [800, 600], [400, 300]);
+    assert_eq!(
+        (half.left, half.top, half.right, half.bottom),
+        (50, 20, 150, 120)
+    );
+    assert!(Thumbnail::piece(HWND::default(), HWND::default(), part, part).is_err());
+}
+
+#[test]
+fn only_the_watched_windows_events_are_counted() {
+    WATCHED.set(vec![5]);
+    let before = SEEN.load(Ordering::Relaxed);
+    let hear = |window: usize| {
+        // SAFETY: a destroy event's handle is never looked at.
+        unsafe {
+            changed(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_DESTROY,
+                HWND(window as _),
+                0,
+                0,
+                0,
+                0,
+            )
+        }
+    };
+    hear(6);
+    assert_eq!(SEEN.load(Ordering::Relaxed), before);
+    hear(5);
+    assert_eq!(SEEN.load(Ordering::Relaxed), before + 1);
+    WATCHED.set(Vec::new());
+}
+/// Two windows of the test's own, never shown.
+#[test]
+fn a_piece_of_an_own_hidden_window_is_registered_moved_and_refused() {
+    let window = || {
+        // SAFETY: a system class, never shown, destroyed below.
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("window")
+    };
+    let (card, app) = (window(), window());
+    let square = RECT {
+        left: 10,
+        top: 10,
+        right: 110,
+        bottom: 110,
+    };
+    assert!(Thumbnail::piece(card, card, square, square).is_err());
+    assert!(Thumbnail::piece(card, app, RECT::default(), square).is_err());
+    assert!(Thumbnail::piece(card, app, square, RECT::default()).is_err());
+    match Thumbnail::piece(card, app, square, square) {
+        Ok(mut piece) => {
+            assert!(piece.place(app, square, square).is_ok());
+            assert!(piece.set_opacity(255).is_ok());
+        }
+        // Windows may refuse a window it never drew: then no registration is left behind.
+        Err(e) => println!("hidden source refused: {e}"),
+    }
+    // SAFETY: our own two windows.
+    unsafe {
+        let _ = DestroyWindow(card);
+        let _ = DestroyWindow(app);
+    }
 }
 
 fn same_name(name: &[u16], wanted: &str) -> bool {
@@ -772,7 +1094,7 @@ fn capture_tools() {
     ));
     assert!(!capture_tool(r"C:\x\chrome.exe") && !capture_tool(""));
 }
-pub(crate) fn process_file(pid: u32) -> Result<String> {
+pub fn process_file(pid: u32) -> Result<String> {
     use windows::{Win32::System::Threading::*, core::PWSTR};
     let mut name = [0u16; 4096];
     let mut len = name.len() as u32;
@@ -935,6 +1257,18 @@ pub fn over_game() -> bool {
 pub fn front_window() -> isize {
     // SAFETY: reads a borrowed handle's value.
     unsafe { GetForegroundWindow() }.0 as isize
+}
+/// False: the window's program runs with higher rights than ours, so Windows drops the keys and
+/// wheel turns we send it. No window: true.
+pub fn takes_input(window: isize) -> bool {
+    let mut pid = 0;
+    // SAFETY: a borrowed handle's value; a read-only query.
+    unsafe { GetWindowThreadProcessId(HWND(window as _), Some(&mut pid)) };
+    window == 0 || pid == 0 || dock::may_control(pid)
+}
+#[test]
+fn no_window_takes_input() {
+    assert!(takes_input(0));
 }
 /// Item 120: a captioned window of another program has the front, not the one that had it at
 /// the click (`before`, an HWND value): the tray panel need not wait.

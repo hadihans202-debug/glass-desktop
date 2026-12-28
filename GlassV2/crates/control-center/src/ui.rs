@@ -63,6 +63,9 @@ pub enum Page {
     Tray,
     /// A new secured network's password ([`crate::state::State::join`]).
     Join,
+    /// A right click on the app's name in the bar: the glass while that app is in front
+    /// ([`crate::state::State::open_app_glass`]).
+    AppGlass,
 }
 /// Focus modes (V1 Focus.cs): the setting key and its row. "dnd" is saved as `dnd=1`.
 pub const FOCUS_MODES: [(&str, &str); 4] = [
@@ -95,6 +98,14 @@ pub enum Launch {
     Shot(glass_sys::quick::Shot),
     /// Cast (Win+K), or Project (Win+P) when true.
     Cast(bool),
+    /// Spotlight on the hotspot's covered QR card.
+    HotspotQr,
+    /// The island's camera mirror.
+    Mirror,
+    /// The teleprompter's strip, or its script when there is none yet.
+    Prompter,
+    /// Windows' own warmth slider, until it has been set once.
+    NightLight,
 }
 impl Page {
     pub fn name(self) -> &'static str {
@@ -116,6 +127,7 @@ impl Page {
             Self::Confirm => "Are you sure?",
             Self::Tray => "More icons",
             Self::Join => "Join network",
+            Self::AppGlass => "Glass over an app",
         }
     }
     pub fn source(self) -> Option<Tile> {
@@ -140,6 +152,8 @@ pub enum Level {
     /// The default microphone, on the Sound page.
     Mic,
     App(usize),
+    /// Night light's warmth, on the Display page.
+    Warmth,
 }
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -157,6 +171,8 @@ pub enum Action {
     Bluetooth,
     Mute,
     AppMute(usize),
+    /// Only this app (by its row) makes sound, or all again.
+    Only(usize),
     KeyPreview(usize),
     KeySettings,
     KeyColor(bool),
@@ -164,6 +180,12 @@ pub enum Action {
     Plans,
     Plan(usize),
     Studio(usize),
+    /// One choice inside an effect: (effect, place in `State::studio_levels`).
+    StudioLevel(usize, usize),
+    /// The Display page's refresh rate, HDR switch and scale.
+    Rate(u32),
+    Hdr,
+    Scale(u16),
     /// A network by its row's number ([`crate::links::Links::slot`]).
     Network(usize),
     /// The join page: join with the typed password; show or hide it.
@@ -206,6 +228,9 @@ pub enum Action {
     Date(Date),
     Advance(bool),
     Scroll(bool),
+    /// The bar's and the Dock's glass while `State::app_glass`'s app is in front (the bar
+    /// saves it).
+    AppGlass(glass_sys::tint::AppLook),
     None,
 }
 impl Action {
@@ -214,14 +239,20 @@ impl Action {
             Self::Wifi | Self::Bluetooth => "switches",
             Self::Studio(_) => "checkbox",
             Self::Presenter => "cc_toggles",
-            Self::Toggle(_) | Self::Appearance(_) | Self::Keyboard(_) | Self::KeepAwake(_) => {
-                "cc_toggles"
-            }
+            Self::Toggle(_)
+            | Self::Appearance(_)
+            | Self::Keyboard(_)
+            | Self::KeepAwake(_)
+            | Self::Hdr => "cc_toggles",
             Self::FocusMode(_) => "checkbox",
             Self::Scan => "wifi_search",
-            Self::Level(Level::Display) => "brightness",
+            Self::Level(Level::Display | Level::Warmth) => "brightness",
             Self::Level(_) | Self::Mute | Self::Mic => "volume",
-            Self::Plans | Self::Plan(_) => "power_plan",
+            Self::Plans
+            | Self::Plan(_)
+            | Self::Rate(_)
+            | Self::Scale(_)
+            | Self::StudioLevel(..) => "power_plan",
             Self::Open(Page::Power) => "power_mode",
             Self::Edit | Self::Pick(_) | Self::Change(..) => "settings_page",
             Self::Network(_) | Self::Device(_) => "bt_connected",
@@ -380,10 +411,14 @@ pub struct Frame {
     pub pulse: Vec<usize>,
     /// Marks that turn while their row waits for Windows.
     pub spin: Vec<usize>,
+    /// The glass drops: (the drop, the chosen word on it).
+    pub(crate) picks: Vec<(usize, usize)>,
     pub max_scroll: u32,
     pub reveal: u32,
     /// Where the scrolled rows start: everything above stays put.
     pub top: u32,
+    /// The tiles' places on the panel, not scrolled.
+    pub slots: Vec<crate::grid::Slot>,
     /// Read by the margin test only.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) boxes: Vec<(Rect, bool)>,
@@ -432,6 +467,8 @@ pub struct Canvas<'a> {
     pub hits: Vec<Hit>,
     pub pulse: Vec<usize>,
     pub spin: Vec<usize>,
+    pub(crate) picks: Vec<(usize, usize)>,
+    pub(crate) slots: Vec<crate::grid::Slot>,
     /// Every text box and plate drawn (true: plate), in panel coordinates: the margin test.
     pub(crate) boxes: Vec<(Rect, bool)>,
 }
@@ -448,6 +485,8 @@ impl<'a> Canvas<'a> {
             hits: Vec::new(),
             pulse: Vec::new(),
             spin: Vec::new(),
+            picks: Vec::new(),
+            slots: Vec::new(),
             boxes: Vec::new(),
         }
     }
@@ -515,6 +554,18 @@ impl<'a> Canvas<'a> {
             r.y + r.h.saturating_sub(h) / 2,
             node,
         );
+        Ok(())
+    }
+    /// The mark that turns while something is waited for, in the middle of `r` (`key + 1` turns
+    /// inside its layer, so the layer can fade in and out).
+    pub(crate) fn waiting(&mut self, key: usize, r: Rect) -> Result<()> {
+        let ring = self.ui.symbol('\u{e895}', 14., self.theme.ink)?;
+        let (w, h) = ring.size();
+        let ring =
+            Node::leaf(w, h, Paint::Empty)?.with_children(vec![(0, 0, ring.keyed(key + 1))])?;
+        let (x, y) = (r.w.saturating_sub(w) / 2, r.h.saturating_sub(h) / 2);
+        self.node(key, r.x + x, r.y + y, ring);
+        self.spin.push(key + 1);
         Ok(())
     }
     pub fn target(
@@ -726,9 +777,11 @@ impl<'a> Canvas<'a> {
             hits: self.hits,
             pulse: self.pulse,
             spin: self.spin,
+            picks: self.picks,
             max_scroll,
             reveal: 0,
             top: crate::render::TOP,
+            slots: self.slots,
             boxes: self.boxes,
         })
     }

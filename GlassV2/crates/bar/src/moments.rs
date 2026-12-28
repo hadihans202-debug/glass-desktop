@@ -81,6 +81,10 @@ pub(crate) enum Moment {
     Iris,
     /// Another graphics mode: the chip turns over.
     Chip,
+    /// An AI helper needs the owner: its whole mark bounces once.
+    Nudge,
+    /// Headphones out: the music's bars fall flat, one after another.
+    Flat,
 }
 use Moment::*;
 
@@ -158,12 +162,22 @@ impl Moment {
             Kind::Undo if draw::trashed(item) => return None,
             Kind::Undo => SetDown,
             Kind::Rain => Cloud,
+            Kind::Unplugged => Flat,
+            // (At work its ring turns: `Effects::helper`.)
+            Kind::Ai => match item.glyph {
+                '\u{e8c9}' => Nudge,
+                '\u{e73e}' => Tick,
+                _ => return None,
+            },
+            Kind::Closing if item.progress.is_some() => Dial,
+            Kind::Closing => Sway,
             Kind::Notice => match item.glyph {
                 '\u{eb5e}' => Flicker,
                 '\u{e701}' => Signal,
+                '\u{e73e}' => Tick,
                 _ => Sunrise,
             },
-            Kind::Music | Kind::Port | Kind::Friday | Kind::Idle => return None,
+            Kind::Music | Kind::Port | Kind::Friday | Kind::Speak | Kind::Idle => return None,
         })
     }
     fn toast(item: &Item) -> Option<Self> {
@@ -446,6 +460,19 @@ impl Moment {
                 tracks: &[(X, &[(0., -1.), (340., 1.)])],
                 ..REST
             },
+            Nudge => Act {
+                parts: Parts::Dial,
+                // (No way in from the side: its ring is turned, and would come from another one.)
+                tracks: &[(X, NUDGE), (Y, NUDGE)],
+                ..REST
+            },
+            // (They are drawn lying: 2 px high.)
+            Flat => Act {
+                parts: Parts::Row(60.),
+                pivot: FOOT,
+                tracks: &[(Y, &[(0., 6.), (110., 4.4), (330., 0.7), (420., 1.)])],
+                ..REST
+            },
         }
     }
     /// Play it on the pill or bubble whose layers start at `base`. A part that is not drawn
@@ -492,6 +519,13 @@ const BEAT: &[(f32, f32)] = &[
     (370., 1.25),
     (520., 1.),
 ];
+const NUDGE: &[(f32, f32)] = &[
+    (0., 0.8),
+    (130., 1.22),
+    (260., 0.92),
+    (380., 1.05),
+    (480., 1.),
+];
 const STAMP: &[(f32, f32)] = &[(0., 1.7), (140., 0.88), (260., 1.)];
 const LIGHT: &[(f32, f32)] = &[(0., 0.15), (200., 1.45), (380., 1.)];
 const SIGNAL: &[(f32, f32)] = &[(0., 0.2), (300., 1.15), (430., 1.)];
@@ -500,7 +534,7 @@ const IRIS: &[(f32, f32)] = &[(0., 0.1), (240., 1.12), (360., 1.)];
 
 /// One property of layer `key` through `frames` (ms, value), `delay` ms late: until then it
 /// waits at the first value.
-fn keyframes(
+pub(crate) fn keyframes(
     host: &Host,
     key: usize,
     name: &str,
@@ -634,6 +668,13 @@ mod tests {
             (Signal, live(net(true))),
             (Sunrise, deck(&|d| d.greet(&data(), 500, NOW))),
             (Crank, fixture("job")),
+            (Flat, fixture("headphones_out")),
+            (
+                Nudge,
+                deck(&|d| {
+                    d.ai(glass_sys::ai_door::Say::parse("needs_you x"), NOW);
+                }),
+            ),
             (
                 Sway,
                 deck(&|d| {
@@ -677,6 +718,33 @@ mod tests {
             Some((r, _)) => (draw::toast_glyph() - 2, *r),
             None => (draw::island_base(), p.music),
         }
+    }
+    /// Its button is a real one, in the pill, and only while the pill has room for it.
+    #[test]
+    fn the_headphones_pill_has_its_words_and_resume() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let deck = Deck::preview("headphones_out", 0);
+        let (mut p, node, _) = shown(&ui, &settings(), &deck, &data())?;
+        let id = draw::resume_at(&p).ok_or("no Resume")?;
+        let [x, y, w, h] = node.rect_of(id).ok_or("not drawn")?;
+        let r = p.music;
+        assert!(x >= r.x && x + w <= r.end(), "in the pill");
+        assert!(y >= r.y && y + h <= r.y + r.h && w >= 50);
+        let words = node.rect_of(draw::island_base() + 3).ok_or("words")?;
+        assert!(words[0] + words[2] <= x, "the words end before it");
+        p.music.w = 60;
+        assert_eq!(draw::resume_at(&p), None);
+        let (p, ..) = shown(&ui, &settings(), &Deck::preview("job", 0), &data())?;
+        assert_eq!(draw::resume_at(&p), None);
+        if let Some(dir) = std::env::var_os("GLASS_PICTURES") {
+            glass_ui::diagnostics::png(
+                &std::path::Path::new(&dir).join("headphones-out.png"),
+                node.size().0 * 2,
+                node.size().1 * 2,
+                ui.offscreen(&node, 200)?,
+            )?;
+        }
+        Ok(())
     }
     #[test]
     fn every_moment_is_short_its_own_and_ends_at_rest() {

@@ -1,98 +1,29 @@
 //! The lid light (ASUS Slash), one pattern for each moment: the owner's choices, which one is
 //! right now, and when to write it. Free of Windows: `hw::slash_write` does the writing.
 use crate::extras::Settings;
+pub use glass_core::lid_look::{BRIGHT, FULL, Look, NAMES, parse};
+use glass_sys::picker_link;
 
-/// G-Helper's names, in `hw::SLASH_MODES` order. Also what a choice is stored as.
-pub const NAMES: [&str; 19] = [
-    "Bounce",
-    "Slash",
-    "Loading",
-    "Bit Stream",
-    "Transmission",
-    "Flow",
-    "Flux",
-    "Phantom",
-    "Spectrum",
-    "Hazard",
-    "Interfacing",
-    "Ramp",
-    "Game Over",
-    "Start",
-    "Buzzer",
-    "Static",
-    "FX1",
-    "FX2",
-    "FX3",
-];
-/// The strip takes brightness 1-3 and a wait of 0-5 s between two runs of a pattern.
-pub const BRIGHT: [&str; 3] = ["Low", "Medium", "High"];
 pub const PAUSES: [&str; 6] = ["None", "1 s", "2 s", "3 s", "4 s", "5 s"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Look {
-    Off,
-    /// `pattern` indexes [`NAMES`].
-    Show {
-        pattern: u8,
-        brightness: u8,
-        pause: u8,
-    },
-}
-impl Look {
-    pub fn new(pattern: u8) -> Self {
-        Self::Show {
-            pattern,
-            brightness: 3,
-            pause: 0,
-        }
-    }
-    pub fn store(self) -> String {
-        match self {
-            Self::Off => "off".into(),
-            Self::Show {
-                pattern,
-                brightness,
-                pause,
-            } => format!("{}:{brightness}:{pause}", NAMES[usize::from(pattern)]),
-        }
-    }
-    /// "Flow · High · waits 2 s"
-    pub fn words(self) -> String {
-        match self {
-            Self::Off => "Off".into(),
-            Self::Show {
-                pattern,
-                brightness,
-                pause,
-            } => {
-                let mut s = format!(
-                    "{} · {}",
-                    NAMES[usize::from(pattern)],
-                    BRIGHT[usize::from(brightness) - 1]
-                );
-                if pause > 0 {
-                    s.push_str(&format!(" · waits {pause} s"));
-                }
-                s
-            }
-        }
-    }
-}
-/// A stored choice; None for something unreadable, and for the "keep" that "No change" once
-/// wrote: it stores nothing now.
-pub fn parse(v: &str) -> Option<Look> {
-    if v == "off" {
-        return Some(Look::Off);
-    }
-    let mut p = v.split(':');
-    let name = p.next()?;
-    let pattern = NAMES.iter().position(|n| *n == name)? as u8;
-    let brightness = p.next()?.parse().ok().filter(|b| (1..=3).contains(b))?;
-    let pause = p.next()?.parse().ok().filter(|b| *b <= 5)?;
-    p.next().is_none().then_some(Look::Show {
-        pattern,
+/// "Fills up", with nothing in it yet.
+pub fn bar(brightness: u8) -> Look {
+    Look::Bar {
+        level: 0,
         brightness,
-        pause,
+    }
+}
+/// The bar's steps for a share of the whole: the last one only when it is all done.
+pub fn level28(share: f32) -> u8 {
+    (share.clamp(0., 1.) * f32::from(FULL)).floor() as u8
+}
+/// What each of the strip's segments gets for a level, in the order the strip takes them: its
+/// last byte is the first segment. The one being filled gets brighter in 4 steps.
+pub fn segments(level: u8, brightness: u8) -> [u8; 7] {
+    let full = u16::from(brightness.clamp(1, 3)) * 0x55;
+    std::array::from_fn(|i| {
+        let steps = level.saturating_sub((6 - i as u8) * 4).min(4);
+        (full * u16::from(steps) / 4) as u8
     })
 }
 
@@ -105,6 +36,8 @@ pub enum Moment {
     Game,
     Music,
     Closed,
+    Timing,
+    Loading,
     Plugged,
     Unplugged,
     Timer,
@@ -112,13 +45,21 @@ pub enum Moment {
     Warning,
     Downloads,
 }
-pub const STATES: usize = 6;
-pub const COUNT: usize = 12;
+pub const STATES: usize = 8;
+pub const COUNT: usize = 14;
+impl Moment {
+    /// It has a level to fill the strip with.
+    pub fn fills(self) -> bool {
+        matches!(self, Self::Charging | Self::Timing | Self::Loading)
+    }
+}
 /// Which state wins when several are true, the strongest first.
 const ORDER: [Moment; STATES] = [
     Moment::Closed,
     Moment::Low,
     Moment::Game,
+    Moment::Timing,
+    Moment::Loading,
     Moment::Music,
     Moment::Charging,
     Moment::Normal,
@@ -200,6 +141,22 @@ pub const MOMENTS: [Info; COUNT] = [
         None,
     ),
     info(
+        Moment::Timing,
+        "lid_timing",
+        '\u{e916}',
+        "A timer is running",
+        "As long as a Glass timer counts down.",
+        None,
+    ),
+    info(
+        Moment::Loading,
+        "lid_loading",
+        '\u{e896}',
+        "A download is running",
+        "Until the downloads Glass sees are done.",
+        None,
+    ),
+    info(
         Moment::Plugged,
         "lid_plug",
         '\u{e945}',
@@ -251,18 +208,28 @@ pub const MOMENTS: [Info; COUNT] = [
 
 /// What each moment shows; None = no change.
 pub type Picks = [Option<Look>; COUNT];
-/// `on`: G-Helper's own light is on. The flashes nobody chose need that (as they always did):
+/// `on`: G-Helper's own light is on. The looks nobody chose need that (as they always did):
 /// someone who turned the lid off gets no light he did not ask for.
 pub fn picks(s: &Settings, on: bool) -> Picks {
     std::array::from_fn(|i| chosen(s, i).or_else(|| usual(i, on)))
 }
 /// What was chosen for a moment; None = "No change", nothing is stored.
 pub fn chosen(s: &Settings, moment: usize) -> Option<Look> {
-    s.get(MOMENTS[moment].key).and_then(parse)
+    let fills = MOMENTS[moment].moment.fills();
+    s.get(MOMENTS[moment].key)
+        .and_then(parse)
+        .filter(|l| fills || !matches!(l, Look::Bar { .. }))
 }
 /// What a moment shows with nothing chosen for it.
 pub fn usual(moment: usize, on: bool) -> Option<Look> {
-    MOMENTS[moment].was.filter(|_| on).map(Look::new)
+    let m = &MOMENTS[moment];
+    if !on {
+        None
+    } else if m.moment.fills() {
+        Some(bar(3))
+    } else {
+        m.was.map(Look::new)
+    }
 }
 
 /// What G-Helper's settings say about the strip.
@@ -309,6 +276,81 @@ pub fn charging(ac: bool, pct: Option<u8>, stop: i32) -> bool {
     ac && pct.is_none_or(|p| i32::from(p) + 1 < stop)
 }
 
+/// What the bar's process said is running (`picker_link::LID`). Every number is checked here.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Work {
+    timer: Option<Timer>,
+    /// Its level, and when it was last heard of.
+    download: Option<(u8, u64)>,
+}
+#[derive(Clone, Copy, Debug)]
+struct Timer {
+    /// ms left when it was told, and the whole time.
+    left: u64,
+    total: u64,
+    at: u64,
+    paused: bool,
+}
+/// The bar says when a kind of work is over, and repeats a download at least every 30 s. This
+/// is only for a bar that is gone.
+const GONE_MS: u64 = 300_000;
+impl Work {
+    pub fn hear(&mut self, kind: usize, value: isize, now: u64) {
+        match kind {
+            picker_link::TIMER | picker_link::PAUSED => {
+                let (left, total) = picker_link::unpair(value);
+                if total > 0 && left <= total {
+                    self.timer = Some(Timer {
+                        left: u64::from(left) * 1000,
+                        total: u64::from(total) * 1000,
+                        at: now,
+                        paused: kind == picker_link::PAUSED,
+                    });
+                }
+            }
+            picker_link::DOWNLOAD => {
+                if let Some(level) = u8::try_from(value).ok().filter(|l| *l <= FULL) {
+                    self.download = Some((level, now));
+                }
+            }
+            _ => match kind.checked_sub(picker_link::ENDED) {
+                Some(picker_link::TIMER | picker_link::PAUSED) => self.timer = None,
+                Some(picker_link::DOWNLOAD) => self.download = None,
+                _ => {}
+            },
+        }
+    }
+    /// How full a running (or paused) timer is.
+    pub fn timer(&mut self, now: u64) -> Option<u8> {
+        let gone = |t: &Timer| now.saturating_sub(t.at) > t.left + GONE_MS;
+        self.timer = self.timer.filter(|t| t.paused || !gone(t));
+        self.timer.map(|t| t.level(now))
+    }
+    pub fn download(&mut self, now: u64) -> Option<u8> {
+        let gone = |at: u64| now.saturating_sub(at) > GONE_MS;
+        self.download = self.download.filter(|d| !gone(d.1));
+        self.download.map(|d| d.0)
+    }
+    /// When the timer's bar takes its next step.
+    pub fn due(&self, now: u64) -> Option<u64> {
+        let t = self.timer.filter(|t| !t.paused)?;
+        let next = u64::from(t.level(now)) + 1;
+        let at = (next * t.total).div_ceil(u64::from(FULL));
+        (next <= u64::from(FULL)).then(|| t.at + at - (t.total - t.left))
+    }
+}
+impl Timer {
+    fn level(&self, now: u64) -> u8 {
+        let ran = if self.paused {
+            0
+        } else {
+            now.saturating_sub(self.at)
+        };
+        let done = self.total - self.left.saturating_sub(ran);
+        (done * u64::from(FULL) / self.total) as u8
+    }
+}
+
 pub const FLASH_MS: u64 = 6000;
 pub const TRY_MS: u64 = 3000;
 /// Two writes are at least this far apart.
@@ -319,6 +361,9 @@ const TRIES: u8 = 3;
 #[derive(Clone, Debug, Default)]
 pub struct Lid {
     states: [bool; STATES],
+    /// How full a bar is for each state, and in a trial.
+    levels: [u8; STATES],
+    tried: u8,
     flash: Option<(usize, u64)>,
     trial: Option<(usize, Look, u64)>,
     /// Our look on the strip; None = G-Helper's.
@@ -327,8 +372,10 @@ pub struct Lid {
     stale: Option<u64>,
     /// A write failed: what the strip shows is not known.
     dirty: bool,
-    /// The write out now.
+    /// The write out now, and whether the strip has to be set up for it first: a bar on top of
+    /// our own bar is only its seven bytes.
     out: Option<Option<Look>>,
+    setup: bool,
     last: Option<u64>,
     failed: Option<(Option<Look>, u8)>,
     was_blocked: bool,
@@ -338,6 +385,16 @@ impl Lid {
         if let Some(s) = self.states.get_mut(m as usize) {
             *s = on;
         }
+    }
+    /// How full the strip is in a state that fills it.
+    pub fn level(&mut self, m: Moment, level: u8) {
+        if let Some(l) = self.levels.get_mut(m as usize) {
+            *l = level.min(FULL);
+        }
+    }
+    /// The write [`Self::next`] just asked for needs the strip set up first.
+    pub fn setup(&self) -> bool {
+        self.setup
     }
     /// A write now would have to wait this long.
     fn wait(&self, now: u64) -> u64 {
@@ -358,7 +415,13 @@ impl Lid {
     pub fn try_out(&mut self, moment: usize, look: Look, now: u64) {
         // Asked by hand: a strip that did not answer is asked again.
         self.failed = None;
-        self.trial = Some((moment, look, now + self.wait(now) + TRY_MS));
+        // A bar goes from empty to full in that time, and then stands full for a moment.
+        let full = if matches!(look, Look::Bar { .. }) {
+            GAP_MS
+        } else {
+            0
+        };
+        self.trial = Some((moment, look, now + self.wait(now) + TRY_MS + full));
     }
     pub fn stale(&mut self, at: u64) {
         self.stale = Some(at);
@@ -369,17 +432,22 @@ impl Lid {
     }
     /// The look for now and the moment it comes from. None: G-Helper's own look.
     pub fn wanted(&self, picks: &Picks) -> Option<(usize, Look)> {
+        let filled = |look, level| match look {
+            Look::Bar { brightness, .. } => Look::Bar { level, brightness },
+            _ => look,
+        };
         if let Some((m, look, _)) = self.trial {
-            return Some((m, look));
+            return Some((m, filled(look, self.tried)));
         }
         let flash = self.flash.iter().map(|f| f.0);
         let states = ORDER
             .iter()
             .map(|m| *m as usize)
             .filter(|m| *m == Moment::Normal as usize || self.states[*m]);
-        flash
-            .chain(states)
-            .find_map(|m| picks[m].map(|look| (m, look)))
+        flash.chain(states).find_map(|m| {
+            let level = self.levels.get(m).copied().unwrap_or(0);
+            picks[m].map(|look| (m, filled(look, level)))
+        })
     }
     /// What to write now, if anything: `Some(None)` puts G-Helper's look back. The answer goes to
     /// [`Self::wrote`]. `on`: the master switch.
@@ -392,6 +460,11 @@ impl Lid {
     ) -> Option<Option<Look>> {
         self.flash = self.flash.filter(|f| on && now < f.1);
         self.trial = self.trial.filter(|t| on && now < t.2);
+        if let Some((.., end)) = self.trial {
+            // One step for each second there is a write.
+            let ran = (now + TRY_MS + GAP_MS).saturating_sub(end) / GAP_MS;
+            self.tried = (u64::from(FULL) * ran * GAP_MS / TRY_MS).min(FULL.into()) as u8;
+        }
         if blocked {
             self.was_blocked = true;
             return None;
@@ -419,6 +492,7 @@ impl Lid {
             (self.stale, self.failed) = (None, None);
         }
         self.last = Some(now);
+        self.setup = redo || !matches!(self.shown, Some(Look::Bar { .. }));
         self.out = Some(want);
         Some(want)
     }
@@ -667,35 +741,109 @@ mod tests {
     }
 
     #[test]
-    fn choices_are_stored_by_name_and_junk_is_the_usual_one() {
-        for pattern in 0..NAMES.len() as u8 {
-            let l = Look::Show {
-                pattern,
+    fn the_bar_fills_its_segments_one_after_the_other() {
+        assert_eq!(segments(0, 3), [0; 7]);
+        assert_eq!(segments(1, 3), [0, 0, 0, 0, 0, 0, 63]);
+        assert_eq!(segments(14, 1), [0, 0, 0, 42, 85, 85, 85]);
+        assert_eq!(segments(27, 2), [127, 170, 170, 170, 170, 170, 170]);
+        assert_eq!(segments(FULL, 3), [255; 7]);
+        assert_eq!([0., 0.5, 0.999, 1., 7.].map(level28), [0, 14, 27, 28, 28]);
+    }
+
+    /// The strip follows a level, at most once a second, and is set up only when something else
+    /// was on it.
+    #[test]
+    fn a_running_bar_writes_a_step_when_there_is_one() {
+        let mut picks = all();
+        let at = Moment::Loading as usize;
+        picks[at] = Some(bar(2));
+        let level = |level| {
+            Some(Some(Look::Bar {
+                level,
                 brightness: 2,
-                pause: 4,
-            };
-            assert_eq!(parse(&l.store()), Some(l));
-        }
-        assert_eq!(parse(&Look::Off.store()), Some(Look::Off));
-        for bad in [
-            "",
-            "keep",
-            "flow",
-            "Flow",
-            "Flow:0:0",
-            "Flow:4:0",
-            "Flow:1:6",
-            "Flow:1:1:1",
-            "Nope:1:1",
-        ] {
-            assert_eq!(parse(bad), None, "{bad:?}");
-        }
+            }))
+        };
+        let mut lid = Lid::default();
+        lid.state(Moment::Loading, true);
+        lid.level(Moment::Loading, 3);
+        let step = |lid: &mut Lid, now| {
+            let w = lid.next(now, &picks, true, false);
+            lid.wrote(true, now);
+            (w, w.is_some() && lid.setup())
+        };
+        assert_eq!(step(&mut lid, 0), (level(3), true));
+        assert_eq!(step(&mut lid, 5000), (None, false), "the same level");
+        lid.level(Moment::Loading, 4);
+        assert_eq!(step(&mut lid, 5010), (level(4), false), "only the segments");
+        lid.level(Moment::Loading, 9);
+        assert_eq!(step(&mut lid, 5500), (None, false), "too soon");
+        assert_eq!(step(&mut lid, 6010), (level(9), false));
+        // A flash over it, and after sleep: the strip is set up again.
+        lid.flash(Moment::Timer, &picks, 8000);
+        assert_eq!(step(&mut lid, 8000).0, Some(picks[Moment::Timer as usize]));
+        assert_eq!(step(&mut lid, 8000 + FLASH_MS), (level(9), true));
+        lid.stale(20_000);
+        assert_eq!(step(&mut lid, 20_000), (level(9), true));
+        // A write that failed.
+        lid.level(Moment::Loading, 10);
+        assert_eq!(lid.next(30_000, &picks, true, false), level(10));
+        lid.wrote(false, 30_000);
+        assert_eq!(step(&mut lid, 31_000), (level(10), true));
+    }
+
+    #[test]
+    fn trying_a_bar_runs_it_from_empty_to_full() {
+        let mut f = Fake::default();
+        f.lid.try_out(Moment::Charging as usize, bar(3), 0);
+        f.run(&NONE, true, false, 9000);
+        let levels: Vec<_> = (f.told().into_iter())
+            .map(|w| match w {
+                Some(Look::Bar { level, .. }) => Some(level),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(levels, [Some(0), Some(9), Some(18), Some(28), None]);
+    }
+
+    #[test]
+    fn a_timer_steps_by_itself_and_bad_numbers_are_refused() {
+        use picker_link::{DOWNLOAD, ENDED, PAUSED, TIMER, pair};
+        let mut w = Work::default();
+        w.hear(TIMER, pair(5, 0), 0);
+        w.hear(TIMER, pair(61, 60), 0);
+        w.hear(DOWNLOAD, 29, 0);
+        w.hear(DOWNLOAD, -1, 0);
+        w.hear(77, 5, 0);
+        assert_eq!((w.timer(0), w.download(0), w.due(0)), (None, None, None));
+        // 28 s in all, half of them gone: a step each second.
+        w.hear(TIMER, pair(14, 28), 1000);
+        assert_eq!(w.timer(1000), Some(14));
+        assert_eq!(w.due(1000), Some(2000));
+        assert_eq!((w.timer(1999), w.timer(2000)), (Some(14), Some(15)));
+        assert_eq!((w.timer(15_000), w.due(15_000)), (Some(28), None));
+        w.hear(PAUSED, pair(7, 28), 5000);
+        assert_eq!((w.timer(900_000), w.due(900_000)), (Some(21), None));
+        w.hear(ENDED + TIMER, 0, 900_000);
+        assert_eq!(w.timer(900_000), None);
+        // A slow download stays; one whose bar is gone does not.
+        w.hear(DOWNLOAD, 12, 0);
+        assert_eq!(w.download(120_000), Some(12));
+        assert_eq!(w.download(GONE_MS + 1), None);
+        w.hear(DOWNLOAD, 13, 0);
+        w.hear(ENDED + DOWNLOAD, 0, 10);
+        assert_eq!(w.download(20), None);
+    }
+
+    #[test]
+    fn choices_are_stored_by_name_and_junk_is_the_usual_one() {
         let mut s = Settings::default();
         s.values.insert("lid_plug".into(), "junk".into());
         s.values.insert("lid_unplug".into(), "keep".into());
         s.values.insert("lid_game".into(), "Flow:1:0".into());
+        s.values.insert("lid_low".into(), "bar:3".into());
         let name = |l: Option<Look>| match l {
             Some(Look::Show { pattern, .. }) => NAMES[usize::from(pattern)],
+            Some(Look::Bar { .. }) => "bar",
             _ => "",
         };
         // The flashes from before the choosers, unless G-Helper's light is off.
@@ -706,7 +854,14 @@ mod tests {
         want[Moment::Warning as usize] = "Hazard";
         want[Moment::Downloads as usize] = "Bit Stream";
         want[Moment::Game as usize] = "Flow";
+        for m in [Moment::Charging, Moment::Timing, Moment::Loading] {
+            want[m as usize] = "bar";
+        }
         assert_eq!(p, want);
+        // One picked for Charging before there was a bar stays.
+        s.values.insert("lid_charging".into(), "Ramp:3:0".into());
+        assert_eq!(name(picks(&s, true)[Moment::Charging as usize]), "Ramp");
+        s.values.remove("lid_charging");
         let dark = picks(&s, false);
         assert_eq!(dark.iter().flatten().count(), 1, "only the chosen one");
     }

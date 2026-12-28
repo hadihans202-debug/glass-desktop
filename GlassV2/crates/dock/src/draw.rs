@@ -22,6 +22,21 @@ pub(super) const SPLIT: usize = 9 * SEPARATOR;
 /// Key bases of the download bar on an icon: its track, and in it the fill (size known) or the
 /// sliding segment. Two layers, so a loop leaves with the segment it moves.
 const BAR: usize = 5 * SEPARATOR;
+/// Key bases of what a folder's look adds to its tile (`folder::LAYERS` of them).
+pub(super) const WORN: usize = 10 * SEPARATOR;
+/// The key of layer `n` of a look on the tile `id`.
+pub(super) fn worn(id: usize) -> impl Fn(usize) -> usize {
+    move |n| WORN + n * SEPARATOR + id
+}
+/// The side of a tile's coloured face, in a tile of `n` DIP.
+pub(super) fn face(n: u32) -> u32 {
+    n - 4
+}
+/// Key bases of the speaker on an icon (sound.rs): heard, and muted. `CHIP` on top: the layer
+/// inside, which pops.
+pub(super) const PLAYS: usize = (10 + folder::LAYERS) * SEPARATOR;
+pub(super) const MUTED: usize = PLAYS + SEPARATOR;
+pub(super) const CHIP: usize = 2 * SEPARATOR;
 pub(super) const FILL: usize = 6 * SEPARATOR;
 pub(super) const SLIDE: usize = 7 * SEPARATOR;
 pub(super) struct Frame {
@@ -44,7 +59,7 @@ fn center(size: u32, node: Node) -> (u32, u32, Node) {
     let (w, h) = node.size();
     (size.saturating_sub(w) / 2, size.saturating_sub(h) / 2, node)
 }
-fn symbol(key: &Key) -> (char, u32) {
+pub(super) fn symbol(key: &Key) -> (char, u32) {
     match key {
         Key::Fixed(Fixed::Apps) => ('\u{e71d}', 0xff5964cb),
         Key::Fixed(Fixed::Mission) => ('\u{e7c4}', 0xff2376cd),
@@ -239,7 +254,7 @@ fn download_bar(id: usize, w: u32, known: Option<f32>) -> Result<Node> {
 }
 /// `on`: the plate's tone. An icon as light (or dark) as it gets its own contact shadow.
 fn tile(ui: &Ui, s: &Slot, n: u32, tint: u32, on: glass_ui::Tone) -> Result<Node> {
-    let inner = n - 4;
+    let inner = face(n);
     let art = if let Some(img) = &s.image {
         let lifted = glass_ui::lift_icon(&img.pixels, img.width as usize, img.height as usize, on);
         let m = img.width.max(img.height);
@@ -254,9 +269,24 @@ fn tile(ui: &Ui, s: &Slot, n: u32, tint: u32, on: glass_ui::Tone) -> Result<Node
         )?
     } else {
         let (code, color) = symbol(&s.item.key);
-        let icon = ui.symbol(code, inner as f32 * 0.57, 0xffffffff)?;
-        rect(inner, inner, color, inner as f32 * 0.26, Some(0x55ffffff))?
-            .with_children(vec![center(inner, icon.keyed(s.id + 3))])?
+        let (size, radius) = (inner as f32 * 0.57, inner as f32 * 0.26);
+        let mut on_face = vec![];
+        if s.look.symbol().is_none() {
+            let icon = ui.symbol(code, size, 0xffffffff)?.keyed(s.id + 3);
+            on_face.push(center(inner, folder::fading(icon)));
+        }
+        on_face.extend(folder::worn(
+            ui,
+            s.look,
+            (inner, radius),
+            (size, 0xffffffff),
+            s.turn,
+            worn(s.id),
+        )?);
+        let color = folder::colour(s.look).unwrap_or(color);
+        rect(inner, inner, color, radius, Some(0x55ffffff))?
+            .tint_duration(folder::MELT)
+            .with_children(on_face)?
     };
     let mut parts = vec![];
     if matches!(s.item.key, Key::App(_)) {
@@ -275,6 +305,36 @@ fn tile(ui: &Ui, s: &Slot, n: u32, tint: u32, on: glass_ui::Tone) -> Result<Node
             n - size,
             n - size,
             download_disc(size, tint)?.keyed(s.id + 7),
+        ));
+    }
+    if let Some(chip) = sound::chip(ui, s.sound, s.id)? {
+        parts.push((0, 0, chip));
+    }
+    if s.calm {
+        let g = ui.symbol('\u{ec0a}', 11., 0xff062816)?;
+        let (w, h) = g.size();
+        let leaf = rect(18, 18, 0xff22d47b, 9., Some(0x55ffffff))?.with_children(vec![(
+            18u32.saturating_sub(w) / 2,
+            18u32.saturating_sub(h) / 2,
+            g.keyed(s.id + 9),
+        )])?;
+        parts.push((
+            0,
+            n - 18,
+            leaf.keyed(s.id + 8)
+                .entering(Appear {
+                    ms: 520.,
+                    offset: [20., -22.],
+                    scale: 0.5,
+                    curve: glass_ui::Curve::Enter,
+                    ..Appear::ENTER
+                })
+                .leaving(Appear {
+                    ms: 260.,
+                    offset: [16., 10.],
+                    scale: 0.7,
+                    ..Appear::EXIT
+                }),
         ));
     }
     if s.badge > 0 {
@@ -684,8 +744,12 @@ fn a_white_icon_is_lifted_off_a_light_plate() -> Result<()> {
             pixels: white.clone(),
         }),
         badge: 0,
+        calm: false,
         downloading: false,
         bar: None,
+        sound: Default::default(),
+        look: Default::default(),
+        turn: 0,
         name: String::new(),
     };
     let drawn = |on| -> Result<bool> {
@@ -697,5 +761,14 @@ fn a_white_icon_is_lifted_off_a_light_plate() -> Result<()> {
         Ok(find(&node, &white))
     };
     assert!(drawn(Tone::Light)? && !drawn(Tone::Dark)?);
+    // A calmed app wears its leaf, and only then.
+    let leaf = |calm| -> Result<bool> {
+        let slot = Slot {
+            calm,
+            ..slot.clone()
+        };
+        Ok(tile(&ui, &slot, 52, 0, Tone::Dark)?.rect_of(2008).is_some())
+    };
+    assert!(leaf(true)? && !leaf(false)?);
     Ok(())
 }

@@ -395,6 +395,10 @@ function Repair-Desktop {
         $f = New-Object System.Windows.Forms.Form
         try { [GlassSwitch]::NudgeWorkArea($f.Handle) } finally { $f.Dispose() }
     }
+    # What --restore could not unmute (the app is closed) only V2 can undo, and Windows keeps the mute.
+    if (Test-Path -LiteralPath (Join-Path $Ctx.V2Data 'Settings\glass-v2-app-sound.txt')) {
+        Write-Warning 'An app that V2 muted was closed, so it is still muted: open it, then unmute it in the Volume mixer (Settings > System > Sound).'
+    }
 }
 
 # ---------- game safety ----------

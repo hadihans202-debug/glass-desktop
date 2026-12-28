@@ -117,6 +117,15 @@ fn render(
     c.finish(W, H, 15., 0)
 }
 
+/// In the middle, a fifth of the way down. `w`: with the shadow.
+pub(super) fn origin(wa: windows::Win32::Foundation::RECT, w: u32, s: f32) -> [i32; 2] {
+    let px = |v: u32| (v as f32 * s).round() as i32;
+    [
+        (wa.left + wa.right - px(w)) / 2,
+        wa.top + (wa.bottom - wa.top) / 5 - px(OUTER),
+    ]
+}
+
 fn run(list: &[Snippet], recent: &[String], mut t: Theme) -> Result<Option<Snippet>> {
     let _live = LiveGlass::on();
     let ui = Ui::new()?;
@@ -127,12 +136,7 @@ fn run(list: &[Snippet], recent: &[String], mut t: Theme) -> Result<Option<Snipp
     let mut f = render(&ui, t, list, &shown, &query, sel, hover)?;
     let mut host = ui.host(Kind::Popup, &f.tree, 0, false)?;
     let s = host.scale();
-    let px = |v: u32| (v as f32 * s).round() as i32;
-    let wa = glass_sys::desktop::work_area()?;
-    let at = [
-        (wa.left + wa.right) / 2 - px(W) / 2,
-        wa.top + (wa.bottom - wa.top) / 5,
-    ];
+    let at = origin(glass_sys::desktop::work_area()?, f.tree.size().0, s);
     host.place(at, 0., 0)?;
     t = t.toned(tone_behind(t, &f, s, at));
     f = render(&ui, t, list, &shown, &query, sel, hover)?;

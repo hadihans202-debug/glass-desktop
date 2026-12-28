@@ -236,11 +236,12 @@ fn finish(end: Result<(), Why>) {
 /// ask for one, else "". False = a job is already running (the island shows it). Any other refusal
 /// shows on the island like a failed job.
 pub fn start(tool: Tool, files: Vec<PathBuf>, typed: &str) -> bool {
-    if tool == Tool::Cover {
+    if matches!(tool, Tool::Cover | Tool::Sharper) {
         // A window, not a job; the island only says why there is none.
-        let opened = files
-            .first()
-            .map_or(Err(Why::Broken), |f| super::cover::open(f));
+        let opened = files.first().map_or(Err(Why::Broken), |f| match tool {
+            Tool::Sharper => super::sharpen::open(f),
+            _ => super::cover::open(f),
+        });
         if opened.is_err() && begin(tool, 1) {
             finish(opened);
         }
@@ -396,6 +397,37 @@ pub fn stills(path: PathBuf, typed: &str, newer: &mut dyn FnMut() -> bool) -> Op
     ask(&mut cmd, &request, &mut || {
         held().or_else(|| newer().then_some(Why::Stopped))
     })
+}
+/// The helper behind [`super::lift::file`]: like [`stills`], not on the island. A job at work
+/// comes first.
+pub(super) fn lifted(
+    path: PathBuf,
+    outline: String,
+    newer: &mut dyn FnMut() -> bool,
+) -> Result<PathBuf, Why> {
+    if view().is_some_and(|v| v.end.is_none()) {
+        return Err(Why::Working);
+    }
+    let request = Request {
+        tool: Tool::Lift,
+        files: vec![path],
+        typed: outline,
+    };
+    let (mut cmd, mut held) = helper(Tool::Lift)?;
+    let (mut made, mut skipped) = (None, None);
+    talk(
+        &mut cmd,
+        &request,
+        Duration::ZERO,
+        request.tool.stall(),
+        &mut || held().or_else(|| newer().then_some(Why::Stopped)),
+        &mut |reply| match reply {
+            Reply::Made(p) => made = Some(p),
+            Reply::Skip(why) => skipped = Some(why),
+            _ => {}
+        },
+    )?;
+    made.ok_or(skipped.unwrap_or(Why::Broken))
 }
 fn ask(
     cmd: &mut Command,

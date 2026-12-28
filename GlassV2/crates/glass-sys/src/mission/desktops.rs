@@ -123,7 +123,7 @@ impl Strip {
         let (ids, current) = order()?;
         let shell = manager().ok()?;
         let mut windows = vec![];
-        let mut verified = false;
+        let (mut verified, mut wrong) = (false, false);
         for w in crate::desktop::windows().ok()? {
             if w.minimized || w.pid == std::process::id() {
                 continue;
@@ -140,12 +140,15 @@ impl Strip {
                 let Some(desktop) = ids.iter().position(|v| *v == id) else {
                     continue;
                 };
-                if desktop == current
-                    && shell
-                        .IsWindowOnCurrentVirtualDesktop(w.hwnd)
-                        .is_ok_and(|v| v.as_bool())
+                if shell
+                    .IsWindowOnCurrentVirtualDesktop(w.hwnd)
+                    .is_ok_and(|v| v.as_bool())
                 {
-                    verified = true
+                    if desktop == current {
+                        verified = true
+                    } else {
+                        wrong = true
+                    }
                 }
                 if !GetMonitorInfoW(
                     MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST),
@@ -182,7 +185,7 @@ impl Strip {
                 });
             }
         }
-        verified.then_some(Self {
+        agrees(verified, wrong).then_some(Self {
             ids,
             current,
             windows,
@@ -190,61 +193,46 @@ impl Strip {
     }
     /// The only allowed commands are the standard Windows desktop shortcuts.
     /// Public MoveWindowToDesktop is not a foreign-window migration interface.
-    pub fn choose(&self, owner: HWND, index: usize) -> Result<()> {
+    /// Call it after Mission Control is hidden: Windows keeps no desktop for a tool window.
+    pub fn choose(&self, index: usize) -> Result<()> {
         let Some((ids, current)) = order() else {
             return Err(E_INVALIDARG.into());
         };
         if current != self.current || ids != self.ids || index > ids.len() || index == current {
             return Err(E_INVALIDARG.into());
         }
-        let mut keys = vec![];
-        let mut push = |key, up, extended| {
-            let mut flags = if up {
-                KEYEVENTF_KEYUP
-            } else {
-                Default::default()
-            };
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY
-            }
-            keys.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: key,
-                        dwFlags: flags,
-                        ..Default::default()
+        let chord = chord(ids.len(), current, index);
+        let keys: Vec<_> = chord
+            .iter()
+            .map(|&(key, up, extended)| {
+                let mut flags = if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                };
+                if extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: key,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
                     },
-                },
-            });
-        };
-        let add = index == ids.len();
-        let key = if add {
-            VK_D
-        } else if index < current {
-            VK_LEFT
-        } else {
-            VK_RIGHT
-        };
-        push(VK_LWIN, false, true);
-        push(VK_CONTROL, false, false);
-        for _ in 0..if add { 1 } else { index.abs_diff(current) } {
-            push(key, false, !add);
-            push(key, true, !add)
-        }
-        push(VK_CONTROL, true, false);
-        push(VK_LWIN, true, true);
-        // SAFETY: validate ownership, current desktop, focus and physical modifiers
-        // immediately before one balanced batch. Never hold keys across a sleep.
+                }
+            })
+            .collect();
+        // SAFETY: check the physical modifiers and keys immediately before one balanced batch
+        // of by-value inputs. Never hold keys across a sleep.
         unsafe {
-            let mut pid = 0;
-            GetWindowThreadProcessId(owner, Some(&mut pid));
-            if pid != std::process::id()
-                || manager()?.GetWindowDesktopId(owner)? != ids[current]
-                || GetForegroundWindow() != owner
-                || ![VK_LWIN, VK_RWIN, VK_MENU, VK_SHIFT, VK_CONTROL, key]
-                    .iter()
-                    .all(|k| GetAsyncKeyState(i32::from(k.0)) >= 0)
+            if !chord
+                .iter()
+                .map(|c| c.0)
+                .chain([VK_RWIN, VK_MENU, VK_SHIFT])
+                .all(|k| GetAsyncKeyState(i32::from(k.0)) >= 0)
             {
                 return Err(E_ACCESSDENIED.into());
             }
@@ -255,7 +243,48 @@ impl Strip {
         Ok(())
     }
 }
+/// The strip is hidden only when the order is proven wrong (a window listed elsewhere is on
+/// this desktop), not on an empty desktop, where nothing can prove it.
+fn agrees(verified: bool, wrong: bool) -> bool {
+    verified || !wrong
+}
+/// Win+Ctrl+Left/Right, one arrow per step, or Win+Ctrl+D for `index == count` (New desktop):
+/// (key, up, extended).
+fn chord(count: usize, current: usize, index: usize) -> Vec<(VIRTUAL_KEY, bool, bool)> {
+    let add = index == count;
+    let key = if add {
+        VK_D
+    } else if index < current {
+        VK_LEFT
+    } else {
+        VK_RIGHT
+    };
+    let mut keys = vec![(VK_LWIN, false, true), (VK_CONTROL, false, false)];
+    for _ in 0..if add { 1 } else { index.abs_diff(current) } {
+        keys.extend([(key, false, !add), (key, true, !add)]);
+    }
+    keys.extend([(VK_CONTROL, true, false), (VK_LWIN, true, true)]);
+    keys
+}
 
+#[test]
+fn an_empty_desktop_keeps_the_strip() {
+    assert!(agrees(false, false), "no window can prove anything");
+    assert!(agrees(true, true));
+    assert!(!agrees(false, true));
+}
+#[test]
+fn new_desktop_is_win_ctrl_d_and_a_jump_is_one_arrow_a_step() {
+    let pressed = |keys: Vec<(VIRTUAL_KEY, bool, bool)>| -> Vec<VIRTUAL_KEY> {
+        keys.into_iter().filter(|k| !k.1).map(|k| k.0).collect()
+    };
+    assert_eq!(pressed(chord(2, 0, 2)), [VK_LWIN, VK_CONTROL, VK_D]);
+    assert_eq!(
+        pressed(chord(3, 2, 0)),
+        [VK_LWIN, VK_CONTROL, VK_LEFT, VK_LEFT]
+    );
+    assert_eq!(chord(3, 0, 1).len(), 6, "every key goes up again");
+}
 #[test]
 fn rejects_stale_ambiguous_and_zero_ids() {
     let a = GUID::from_u128(1);

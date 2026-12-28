@@ -73,7 +73,7 @@ pub fn of_exe(exe: &str) -> Option<String> {
         return None;
     }
     if own_exe(exe) {
-        return Some("Glass".into());
+        return Some(own_name(exe).into());
     }
     // Its file description says "Windows Explorer"; Start, the Dock and Apps say "File Explorer".
     if exe.to_lowercase().ends_with("\\explorer.exe") {
@@ -106,8 +106,23 @@ pub fn own_exe(exe: &str) -> bool {
     });
     !ME.is_empty() && exe.to_lowercase() == *ME
 }
+/// What this build's own exe is called: ModePicker ships as its own exe, the rest is Glass.
+fn own_name(exe: &str) -> &'static str {
+    let picker = std::path::Path::new(exe)
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ModePickerV2"));
+    if picker { "ModePicker" } else { "Glass" }
+}
 /// The Start name of the package behind an id the Shell does not list. Needs COM.
 fn package_name(id: &str) -> Option<String> {
+    start_package(id).map(|(_, name)| name)
+}
+/// A package family's Start logo, by the id Start really lists (not always "!App"). Needs COM.
+pub fn package_icon(family: &str) -> Option<Image> {
+    crate::pilot_data::app_icon(&start_package(family)?.0).ok()
+}
+/// The Start entry (AUMID, name) behind a packaged id.
+fn start_package(id: &str) -> Option<(String, String)> {
     type Entries = Option<(Instant, Vec<(String, String)>)>;
     static ENTRIES: Mutex<Entries> = Mutex::new(None);
     let mut cache = ENTRIES.lock().ok()?;
@@ -117,7 +132,7 @@ fn package_name(id: &str) -> Option<String> {
     {
         *cache = Some((Instant::now(), start_entries()?));
     }
-    package_entry(id, &cache.as_ref()?.1).map(str::to_owned)
+    package_entry(id, &cache.as_ref()?.1).cloned()
 }
 const ENTRIES_TTL: Duration = Duration::from_secs(60);
 /// Start's packaged apps as (AUMID, name).
@@ -282,7 +297,7 @@ pub fn bare_family(name: &str) -> bool {
 }
 /// The installed app a packaged AUMID, family name or WindowsApps exe belongs to, out of
 /// `entries` (AUMID, Start name).
-fn package_entry<'a>(id: &str, entries: &'a [(String, String)]) -> Option<&'a str> {
+fn package_entry<'a>(id: &str, entries: &'a [(String, String)]) -> Option<&'a (String, String)> {
     let id = id.to_lowercase();
     let hint = if id.contains('\\') {
         match id.split_once("\\windowsapps\\") {
@@ -310,11 +325,11 @@ fn package_entry<'a>(id: &str, entries: &'a [(String, String)]) -> Option<&'a st
         .collect();
     // A package with several apps: its main one, else no guess.
     match found.as_slice() {
-        [only] => Some(&only.1),
+        [only] => Some(only),
         many => many
             .iter()
             .find(|(aumid, _)| aumid.ends_with("!App"))
-            .map(|(_, name)| name.as_str()),
+            .copied(),
     }
 }
 #[test]
@@ -326,8 +341,15 @@ fn a_package_is_named_as_start_names_it() {
         ("Two.Apps_8wekyb3d8bbwe!one", "One"),
         ("Two.Apps_8wekyb3d8bbwe!two", "Two"),
         ("Chrome", "Google Chrome"),
+        ("Claude_pzs8sxrjxfjjc!Claude", "Claude"),
     ]
     .map(|(a, b)| (a.to_owned(), b.to_owned()));
+    let name = |id| package_entry(id, &entries).map(|(_, name)| name.as_str());
+    // Not every package's app is "!App": its icon needs the id Start lists.
+    assert_eq!(
+        package_entry("Claude_pzs8sxrjxfjjc", &entries).map(|(id, _)| id.as_str()),
+        Some("Claude_pzs8sxrjxfjjc!Claude")
+    );
     for id in [
         "microsoft.yourphone",
         "microsoft.yourphone.start",
@@ -336,9 +358,9 @@ fn a_package_is_named_as_start_names_it() {
         r"c:\program files\windowsapps\microsoft.yourphone_1.2.3.0_x64__8wekyb3d8bbwe\phoneexperiencehost.exe",
         r"C:\Apps\Microsoft.YourPhone.exe",
     ] {
-        assert_eq!(package_entry(id, &entries), Some("Phone Link"), "{id}");
+        assert_eq!(name(id), Some("Phone Link"), "{id}");
     }
-    assert_eq!(package_entry("microsoft.xbox", &entries), Some("Xbox"));
+    assert_eq!(name("microsoft.xbox"), Some("Xbox"));
     for id in [
         "two.apps",
         "microsoft.your",
@@ -346,7 +368,7 @@ fn a_package_is_named_as_start_names_it() {
         "other.app",
         r"C:\Tools\editor.exe",
     ] {
-        assert_eq!(package_entry(id, &entries), None, "{id}");
+        assert_eq!(name(id), None, "{id}");
     }
 }
 #[test]
@@ -378,6 +400,12 @@ fn our_own_exe_is_glass() {
         .as_deref(),
         Some("Glass")
     );
+}
+
+#[test]
+fn modepickers_own_exe_is_modepicker() {
+    assert_eq!(own_name(r"C:\x\modepickerv2.EXE"), "ModePicker");
+    assert_eq!(own_name(r"C:\x\GlassV2.exe"), "Glass");
 }
 
 #[test]

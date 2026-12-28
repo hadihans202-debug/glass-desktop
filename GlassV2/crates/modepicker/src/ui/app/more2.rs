@@ -6,10 +6,12 @@
 //! tests). Notes and snippets are never logged and never reach the AI layer.
 use super::more::Done;
 use super::*;
+use crate::extras::calm::{self, Book, Live, Never};
 use crate::extras::live;
 use crate::extras::os;
 use crate::extras::v2::{self, AWAKE_FOR, AwakeRun, Clean, Net, QUIET, Until};
 use crate::extras::{self as x, HOTKEYS, Hotkey};
+use crate::lid::{Look, NAMES};
 use crate::ui::pages2 as p2;
 use glass_sys::space::{Said, Scan};
 use std::collections::BTreeMap;
@@ -27,14 +29,23 @@ pub(super) enum Got {
     /// (Wi-Fi joined, internet, signal %).
     Wireless(bool, bool, Option<u8>),
     Paused(String, bool, bool),
+    /// The calmed apps, the ones that may be (None: not looked at), the one asked about and
+    /// whether Windows let it.
+    Calm(Vec<String>, Option<Vec<String>>, Option<(String, bool)>),
     Trimmed(Option<(u64, u64)>),
     Eq(bool, Option<usize>),
     EqSet(usize, bool),
     Clips(bool),
     SnippetUsed(String),
+    /// Apps' own icons, by exe name (lowercase).
+    Icons(Vec<(String, glass_sys::pilot_data::Image)>),
     /// A word from the look at C: (its number, what it says).
     Space(u64, glass_sys::space::Said),
+    /// The screen as it is, for a game's own rate.
+    Panel(crate::planner::Panel),
 }
+/// The rate from before a game's own, saved before it is set: a crash is undone at the next start.
+const GAME_HZ: &str = "game_hz_back";
 
 #[derive(Default)]
 pub(in crate::ui) struct State {
@@ -45,10 +56,24 @@ pub(in crate::ui) struct State {
     net: v2::NetWatch,
     hz_restore: Arc<std::sync::Mutex<Option<(String, i32)>>>,
     hz_generation: Arc<std::sync::atomic::AtomicUsize>,
+    /// What a game brought along (`picker_link::GAME`): on the charger, on battery. Both 0: none.
+    pub(super) game: (u32, u32),
+    /// That and the power source, as the screen's rate last followed them.
+    game_rated: Option<((u32, u32), bool)>,
     recording: Option<Hotkey>,
     notes_seen: Option<SystemTime>,
     keys: Vec<(Hotkey, bool)>,
     trim_name: Option<String>,
+    pub(super) calm: Arc<std::sync::Mutex<Book>>,
+    calm_busy: bool,
+    /// Calm (true) and Undo presses not answered yet, by exe name (lowercase): the page shows
+    /// them as done already.
+    calm_asked: Vec<(String, bool)>,
+    /// The apps whose icon was asked for.
+    icons_asked: std::collections::HashSet<String>,
+    calm_game: bool,
+    /// The window in front at the last look, while an app is calmed.
+    calm_front: isize,
 }
 
 impl App<'_> {
@@ -76,6 +101,7 @@ impl App<'_> {
         }
         self.keys_register();
         self.load_notes();
+        self.calm_recover();
     }
     pub(super) fn v2_stop(&mut self) {
         os::unregister_hotkeys(self.hwnd, &self.more.v2.keys);
@@ -84,7 +110,144 @@ impl App<'_> {
         for name in std::mem::take(&mut self.model.more.v2.paused) {
             live::pause(self.more.gate, &name, false, "");
         }
+        calm_book(&self.more.v2.calm).close(&Live(self.more.gate), &Never::now(String::new()));
+        self.model.more.v2.calm.clear();
         live::hold_awake(self.more.gate, false, false);
+    }
+
+    // ---- Calm a background app ----
+
+    /// Apps left calm by a run that did not end properly go back first.
+    fn calm_recover(&mut self) {
+        let gate = self.more.gate;
+        if !gate.allow() {
+            return;
+        }
+        let text = calm::record().and_then(|p| std::fs::read_to_string(p).ok());
+        let Some(text) = text.filter(|t| !t.is_empty()) else {
+            return;
+        };
+        *calm_book(&self.more.v2.calm) = Book::left(&text);
+        let book = self.more.v2.calm.clone();
+        self.v2_job(move || {
+            let mut b = calm_book(&book);
+            b.undo(&Live(gate), &Never::now(active_app()), "");
+            Got::Calm(b.names(), None, None)
+        });
+    }
+    /// The Apps page is open (or a game began): what the calmed apps started, and who may be calmed.
+    pub(super) fn calm_look(&mut self) {
+        self.icon_look();
+        if std::mem::replace(&mut self.more.v2.calm_busy, true) {
+            return;
+        }
+        let (gate, book) = (self.more.gate, self.more.v2.calm.clone());
+        let apps = self.model.stats.apps.as_ref().map(|a| a.value.clone());
+        let more = self.model.more.v2.apps_more;
+        self.v2_job(move || {
+            let never = Never::now(active_app());
+            let mut b = calm_book(&book);
+            b.look(&Live(gate), &never);
+            let mut offer = apps.map_or(Vec::new(), |a| {
+                let mut a = (*a).clone();
+                if !more {
+                    a.open.clear(); // not on the page
+                }
+                calm::offered(&a, &never)
+            });
+            // No button that would do nothing.
+            let all = os::running();
+            offer.retain(|n| b.can_calm(&Live(gate), &never, n, &os::named(&all, n)));
+            Got::Calm(b.names(), Some(offer), None)
+        });
+    }
+    /// The apps the page lists (exe names, lowercase) from the top down, and whether each stands
+    /// under "More apps".
+    pub(super) fn apps_shown(&self) -> Vec<(String, bool)> {
+        let (x, view) = (&self.model.more.v2, self.model.view);
+        let Some(apps) = &self.model.stats.apps else {
+            return Vec::new();
+        };
+        if view != View::Apps {
+            let shown = panel::live_graph::listed(&apps.value, view, &x.held_live);
+            return (shown.iter().map(|h| (h.name.to_lowercase(), false))).collect();
+        }
+        let [top, more] = p2::listed_apps(x, &apps.value);
+        let more = more.into_iter().filter(|_| x.apps_more).map(|u| (u, true));
+        (top.into_iter().map(|u| (u, false)).chain(more))
+            .map(|(u, under)| (u.name.to_lowercase(), under))
+            .collect()
+    }
+    /// The page's list of apps keeps its order from now on, newcomers since the last hold too.
+    fn keep_order(&mut self) {
+        let (v, eco) = (self.model.view, self.model.status.gpu() == core::ECO);
+        let x = &mut self.model.more.v2;
+        let Some(a) = &self.model.stats.apps else {
+            return;
+        };
+        if is_live(v) {
+            let mut now = panel::live_graph::listed(&a.value, v, &x.held_live);
+            // (In Eco the page leaves out what an old reading still says is on the RTX.)
+            if v == View::Gpu && eco {
+                let busy = &a.value.gpu_busy;
+                now.retain(|h| (busy.iter().chain(&x.held_live)).any(|b| b.name == h.name));
+            }
+            x.held_live = now;
+        } else {
+            x.held = Some(p2::listed_apps(x, &a.value));
+        }
+    }
+    /// A list of apps keeps its order while the pointer is on the panel. Called where new numbers
+    /// come, so that a row never leaves its place from under a click.
+    pub(super) fn hold_apps(&mut self) {
+        let open = self.panel.as_ref().filter(|p| p.closing.is_none());
+        let on = open.is_some_and(|p| p.hover.is_some() || p.pointer().is_some());
+        if on && (self.model.view == View::Apps || is_live(self.model.view)) {
+            self.keep_order();
+        } else {
+            self.model.more.v2.held = None;
+            self.model.more.v2.held_live.clear();
+        }
+    }
+    /// New numbers came to a list that stood in `order`: the apps that pass others go out where
+    /// they were and come in at their new place, so no two texts slide through each other.
+    pub(super) fn pass_apps(&mut self, order: &[(String, bool)]) {
+        for name in v2::passing(order, &self.apps_shown()) {
+            let passed = &mut self.model.more.v2.passed;
+            if !passed.remove(&name) {
+                passed.insert(name);
+            }
+        }
+    }
+    /// A page lists apps it has no icon of yet: read once each, off the UI thread.
+    pub(super) fn icon_look(&mut self) {
+        if self.in_game() {
+            return;
+        }
+        let new: Vec<_> = (self.apps_shown().into_iter())
+            .filter_map(|(n, _)| self.more.v2.icons_asked.insert(n.clone()).then_some(n))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        self.v2_job(move || {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+            // SAFETY: this job's own thread; the shell reads need COM.
+            let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let all = os::running();
+            let icon = |n: String| {
+                let pid = *os::named(&all, &n).first()?;
+                // It runs for many apps and carries the package of the one that started it.
+                let picture = if n == "msedgewebview2" {
+                    let file = glass_sys::desktop::process_file(pid).ok()?;
+                    glass_sys::pilot_data::icon(&file).ok()
+                } else {
+                    crate::stats::app_look(pid).1
+                };
+                Some((n, picture?))
+            };
+            Got::Icons(new.into_iter().filter_map(icon).collect())
+        });
     }
 
     // ---- Hotkeys ----
@@ -340,6 +503,7 @@ impl App<'_> {
                     .copied()
             })
             .flatten();
+        let own = self.own_game().0;
         let restore = self.more.v2.hz_restore.clone();
         let generation = self.more.v2.hz_generation.clone();
         let ticket = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -355,6 +519,10 @@ impl App<'_> {
                 return;
             }
             let Some(panel) = os::panel() else { return };
+            // The plan that comes along with a game leaves the game's own rate alone.
+            if low.is_some() && panel.rates.contains(&own) {
+                return;
+            }
             let managed = crate::hw::config_value("screen_auto").as_deref() == Some("1");
             let target = if low == Some(true) {
                 if game || hw::game_screen() {
@@ -362,7 +530,7 @@ impl App<'_> {
                 }
                 x::sixty(Some(&panel))
             } else if auto && !managed {
-                v2::want_hz(&panel, ac, game, rule)
+                v2::want_hz(&panel, ac, game, rule, own)
             } else if low == Some(false) {
                 restore_rate(&panel, saved.as_ref(), ac)
             } else {
@@ -386,6 +554,80 @@ impl App<'_> {
         });
     }
 
+    /// The rate (0: as always) and the lid look the running game brought along, for the power
+    /// source there is now. The numbers come from another program: an unknown look is none.
+    pub(super) fn own_game(&self) -> (i32, Option<Look>) {
+        let (on_charger, on_battery) = self.more.v2.game;
+        let side = if self.model.ac() {
+            on_charger
+        } else {
+            on_battery
+        };
+        let (hz, lid) = glass_sys::picker_link::game_unpair(side);
+        let look = match usize::from(lid) {
+            0 => None,
+            1 => Some(Look::Off),
+            n => (n - 2 < NAMES.len()).then(|| Look::new(lid as u8 - 2)),
+        };
+        (i32::from(hz), look)
+    }
+    /// Every pass of the loop: the screen follows a game's own rate when the game comes, when the
+    /// charger does, and back when the game is gone.
+    pub(super) fn game_step(&mut self) {
+        let now = (self.more.v2.game, self.model.ac());
+        let (none, owed) = (now.0 == (0, 0), self.more.store.get(GAME_HZ).is_some());
+        // (Told it is over with the game still there: the screen does not blink in it.)
+        if self.more.v2.game_rated == Some(now) || none && owed && self.model.status.game {
+            return;
+        }
+        self.more.v2.game_rated = Some(now);
+        if self.more.gate.allow() && (!none || owed) {
+            let (back, wake) = (self.back_tx.clone(), self.wake);
+            std::thread::spawn(move || {
+                if let Some(p) = os::panel() {
+                    let _ = back.send(Back::More(Done::V2(Got::Panel(p))));
+                    wake.now();
+                }
+            });
+        }
+    }
+    fn game_rate(&mut self, p: &crate::planner::Panel) {
+        let back = self.more.store.get(GAME_HZ).and_then(v2::game_back);
+        let (set, keep) = v2::game_hz(p, self.own_game().0, back);
+        match keep {
+            Some((device, before, own)) => {
+                let text = format!("{before}|{own}|{device}");
+                self.more.store.set(GAME_HZ, text);
+            }
+            None => self.more.store.remove(GAME_HZ),
+        }
+        if let Some(hz) = set {
+            let (gate, writes) = (self.more.gate, self.more.v2.hz_restore.clone());
+            std::thread::spawn(move || {
+                let _one = writes.lock();
+                os::set_refresh(gate, hz)
+            });
+        }
+    }
+
+    /// Every pass of the loop while an app is calmed, so a program opened from it is not slow
+    /// for long: a look when another window (`front`) comes to the front, or a game begins.
+    pub(super) fn calm_step(&mut self, front: isize, game: bool) {
+        let began = game && !self.more.v2.calm_game;
+        self.more.v2.calm_game = game;
+        // (While a look runs the change waits for the next pass.)
+        if self.model.more.v2.calm.is_empty() || self.more.v2.calm_busy {
+            return;
+        }
+        let moved = !game && front != 0 && front != self.more.v2.calm_front;
+        if moved {
+            self.more.v2.calm_front = front;
+        }
+        if began || moved {
+            self.calm_look();
+        }
+    }
+
     pub(super) fn v2_tick(&mut self, now: u64, pulse: u64, game: bool) -> Result<()> {
         let (ac, pct) = (self.model.ac(), self.model.percent().map(i32::from));
         // Stay awake: timed runs end; auto looks again.
@@ -407,7 +649,8 @@ impl App<'_> {
                         / (now.saturating_sub(t) as f64 / 1000.).max(1.)
                 });
                 let video = || hw::game_screen() && os::playing();
-                Got::Auto(v2::auto_reason(live::call_now, video, mbps, ac, pct), bytes)
+                let call = glass_sys::sounds::call_now;
+                Got::Auto(v2::auto_reason(call, video, mbps, ac, pct), bytes)
             });
         } else if self.more.v2.auto_on {
             self.more.v2.auto_on = false;
@@ -507,6 +750,7 @@ impl App<'_> {
             View::Hotkeys => {
                 self.keys_register();
             }
+            View::Apps => self.calm_look(),
             _ => {}
         }
         let _ = gate;
@@ -599,6 +843,10 @@ impl App<'_> {
         let now = hw::now_ms();
         match g {
             Got::Space(id, said) => return self.space_heard(id, said),
+            Got::Panel(p) => {
+                self.game_rate(&p);
+                return Ok(());
+            }
             Got::Auto(why, bytes) => {
                 self.more.v2.net_last = Some((now, bytes));
                 let on = why.is_some();
@@ -650,6 +898,33 @@ impl App<'_> {
             Got::Paused(name, on, ok_) => {
                 paused_after(&mut self.model.more.v2.paused, &name, on, ok_);
                 self.show_card(p2::paused(&name, on, ok_))?;
+            }
+            Got::Calm(names, offer, answered) => {
+                let (s, x) = (&mut self.more.v2, &mut self.model.more.v2);
+                if let Some((name, _)) = &answered {
+                    s.calm_asked.retain(|a| a.0 != name.to_lowercase());
+                }
+                let was = (std::mem::replace(&mut x.calm, names), x.calm_offer.clone());
+                if let Some(o) = offer {
+                    x.calm_offer = o;
+                    s.calm_busy = false;
+                }
+                // A look from before a press must not turn its button back.
+                for (name, on) in &s.calm_asked {
+                    calm_shown(x, name, *on);
+                }
+                let same = was.0 == x.calm && was.1 == x.calm_offer;
+                match answered {
+                    Some((name, false)) => self.show_card(p2::paused(&name, true, false))?,
+                    _ if same => return Ok(()),
+                    _ => {}
+                }
+            }
+            Got::Icons(new) => {
+                self.model.more.v2.app_icons.extend(new);
+                if self.model.view != View::Apps && !is_live(self.model.view) {
+                    return Ok(());
+                }
             }
             Got::Trimmed(r) => {
                 let (b, a) = r.unwrap_or((0, 0));
@@ -749,6 +1024,7 @@ impl App<'_> {
                     .settings
                     .values
                     .insert((*k).to_owned(), v.into());
+                self.toggle_sound(on);
                 if *k == "awake_screen" {
                     self.apply_awake();
                 } else if *k == "autohz" {
@@ -813,7 +1089,7 @@ impl App<'_> {
                     self.close_panel();
                 }
             }
-            Act::SpaceName => {}
+            Act::SpaceName | Act::GraphTouch => {}
             Act::NoteFlip(line, pin) => {
                 let (line, pin) = (*line, *pin);
                 self.notes_write(|f| v2::note_flip(f, line, pin));
@@ -908,7 +1184,14 @@ impl App<'_> {
             Act::AppsSort => {
                 let s = &mut self.model.more.v2.apps_by_battery;
                 *s = !*s;
+                self.model.more.v2.held = None;
                 self.redraw_panel()?;
+            }
+            Act::AppsMore => {
+                let s = &mut self.model.more.v2.apps_more;
+                *s = !*s;
+                self.redraw_panel()?;
+                self.calm_look();
             }
             Act::AppTreeAsk(name) => {
                 let label = self
@@ -938,6 +1221,33 @@ impl App<'_> {
                 self.v2_job(move || {
                     let ok_ = live::pause(gate, &name, on, &front);
                     Got::Paused(name, on, ok_)
+                });
+            }
+            Act::AppCalm(name, on) => {
+                let (name, on, book) = (name.clone(), *on, self.more.v2.calm.clone());
+                let low = name.to_lowercase();
+                // The button has just turned into the other one: a double click is one press.
+                if self.more.v2.calm_asked.iter().any(|a| a.0 == low) {
+                    return Ok(true);
+                }
+                self.keep_order();
+                calm_shown(&mut self.model.more.v2, &low, on);
+                self.more.v2.calm_asked.push((low, on));
+                self.redraw_panel()?;
+                self.v2_job(move || {
+                    let (os_, never) = (Live(gate), Never::now(active_app()));
+                    let roots = if on {
+                        os::pids_named(&name)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut b = calm_book(&book);
+                    let ok_ = if on {
+                        b.calm(&os_, &never, &name, &roots)
+                    } else {
+                        b.undo(&os_, &never, &name)
+                    };
+                    Got::Calm(b.names(), None, Some((name, ok_)))
                 });
             }
             Act::AppTree(name) => {
@@ -1067,6 +1377,18 @@ fn restore_only_owned_low_power_rate() {
     assert_eq!(restore_rate(&p, Some(&saved), true), None);
 }
 
+fn calm_book(b: &std::sync::Mutex<Book>) -> std::sync::MutexGuard<'_, Book> {
+    b.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The page shows `name` (lowercase) calmed, or with its Calm button again. Both lists stay sorted.
+fn calm_shown(x: &mut v2::Shown, name: &str, on: bool) {
+    x.calm.retain(|c| c != name);
+    let list = if on { &mut x.calm } else { &mut x.calm_offer };
+    if let Err(at) = list.binary_search_by(|n| n.as_str().cmp(name)) {
+        list.insert(at, name.to_owned());
+    }
+}
 /// The paused list after a pause (`on`) or resume that worked or not.
 fn paused_after(list: &mut Vec<String>, name: &str, on: bool, ok: bool) {
     list.retain(|x| !x.eq_ignore_ascii_case(name));
@@ -1125,6 +1447,98 @@ mod tests {
         assert!(note.is_some_and(|n| !n.contains("opened") && n.contains("after the game")));
         assert_eq!(after_fix(true, said.clone(), false), (true, said.clone()));
         assert_eq!(after_fix(false, None, true), (false, None));
+    }
+
+    /// Closing ModePicker closes the book of calmed apps: nothing is calmed after that.
+    #[test]
+    fn quitting_puts_calmed_apps_back() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = glass_ui::Ui::new_proof()?;
+        let mut app = super::super::tests::closing_home(&ui);
+        // Numbers no process has: nothing real is read or changed.
+        *calm_book(&app.more.v2.calm) = Book::left("4294967292 1 1 32 0 0\n");
+        app.model.more.v2.calm = vec!["no-such-app".into()];
+        app.v2_stop();
+        assert!(app.model.more.v2.calm.is_empty());
+        let mut book = calm_book(&app.more.v2.calm);
+        assert!(!format!("{book:?}").contains("4294967292"));
+        assert!(!book.calm(&Live(app.more.gate), &Never::default(), "late", &[]));
+        assert!(format!("{book:?}").contains("closed: true"));
+        Ok(())
+    }
+
+    /// One look at a time, and only its own answer lets the next one start.
+    #[test]
+    fn a_click_keeps_the_offers_and_a_look_renews_them()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = glass_ui::Ui::new_proof()?;
+        let mut app = super::super::tests::closing_home(&ui);
+        app.more.v2.calm_busy = true;
+        app.v2_back(Got::Calm(vec![], Some(vec!["chat".into()]), None))?;
+        assert!(!app.more.v2.calm_busy);
+        assert_eq!(app.model.more.v2.calm_offer, ["chat"]);
+        app.more.v2.calm_busy = true;
+        app.v2_back(Got::Calm(vec!["chat".into()], None, None))?;
+        assert!(app.more.v2.calm_busy, "the look still runs");
+        assert_eq!(app.model.more.v2.calm, ["chat"]);
+        assert_eq!(app.model.more.v2.calm_offer, ["chat"]);
+        Ok(())
+    }
+
+    /// Live the button answered only when the worker did, and a look from before the press turned
+    /// it back.
+    #[test]
+    fn a_calm_press_shows_at_once_and_counts_once()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = glass_ui::Ui::new_proof()?;
+        let mut app = super::super::tests::closing_home(&ui);
+        // (An app that does not run: nothing real is read or changed.)
+        let name = "No-Such-App".to_owned();
+        let low = name.to_lowercase();
+        app.v2_act(&Act::AppCalm(name.clone(), true))?;
+        assert_eq!(app.model.more.v2.calm, std::slice::from_ref(&low));
+        app.v2_back(Got::Calm(vec![], Some(vec![]), None))?;
+        assert_eq!(
+            app.model.more.v2.calm,
+            std::slice::from_ref(&low),
+            "an older look"
+        );
+        app.v2_act(&Act::AppCalm(name.clone(), false))?;
+        assert_eq!(app.more.v2.calm_asked, [(low.clone(), true)]);
+        // (A hidden window can't show the card that says no.)
+        let _ = app.v2_back(Got::Calm(vec![], None, Some((name.clone(), false))));
+        assert!(app.model.more.v2.calm.is_empty() && app.more.v2.calm_asked.is_empty());
+        // Undo: the button is Calm again, whatever an older look says.
+        app.v2_back(Got::Calm(vec![low.clone()], None, None))?;
+        app.v2_act(&Act::AppCalm(name.clone(), false))?;
+        app.v2_back(Got::Calm(vec![low.clone()], Some(vec![]), None))?;
+        assert!(app.model.more.v2.calm.is_empty());
+        assert_eq!(app.model.more.v2.calm_offer, [low]);
+        app.v2_back(Got::Calm(vec![], None, Some((name, true))))?;
+        assert!(app.more.v2.calm_asked.is_empty());
+        Ok(())
+    }
+
+    /// A front window that changed is looked at on this pass, not on the 30 s tick.
+    #[test]
+    fn a_changed_front_window_starts_a_look_while_an_app_is_calm()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = glass_ui::Ui::new_proof()?;
+        let mut app = super::super::tests::closing_home(&ui);
+        app.calm_step(5, false);
+        assert!(!app.more.v2.calm_busy, "nothing is calm");
+        app.model.more.v2.calm = vec!["chat".into()];
+        app.calm_step(5, false);
+        assert!(app.more.v2.calm_busy);
+        app.more.v2.calm_busy = false;
+        app.calm_step(5, false);
+        assert!(!app.more.v2.calm_busy, "the same window");
+        // A change while a look runs is not lost.
+        app.more.v2.calm_busy = true;
+        app.calm_step(6, false);
+        app.more.v2.calm_busy = false;
+        app.calm_step(6, false);
+        assert!(app.more.v2.calm_busy);
+        Ok(())
     }
 
     /// Only the running walk's end lets the next tap on the Cleanup tab start another.

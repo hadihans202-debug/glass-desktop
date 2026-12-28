@@ -11,6 +11,7 @@ mod store;
 mod view;
 use glass_sys::error_log::Call;
 use glass_ui::TypeEnd;
+use glass_ui::fade::Fade;
 use glass_ui::{
     Appear, Curve, Event, Host, Input, Kind, Motion, Node, Paint, Preset, Scroll, Transform, Ui,
 };
@@ -29,6 +30,9 @@ const WINDOW: plate::Plate = plate::Plate("Glass Settings");
 /// The one glass slider's key (glass-sys tint.rs): 100 most liquid, 0 frosted.
 const LIQUID: &str = "glass_liquid";
 const V1: &str = r"C:\Program Files\G14 Tools\ModePicker\Glass\glass-settings.txt";
+fn v1() -> Option<&'static Path> {
+    Some(Path::new(V1)).filter(|p| p.is_file())
+}
 /// Native window chrome the foundation doesn't offer: a normal (not topmost, Alt-Tab) window,
 /// its title, and moving it while the panel is dragged.
 mod chrome {
@@ -220,9 +224,87 @@ const CLOSE_FX: Appear = Appear {
     scale: 0.96,
     ..Appear::EXIT
 };
+/// How long anything takes to leave or come with Reduce motion, in ms.
+const FADE: f32 = 150.;
 /// The longest a field's value may be typed or pasted.
 const FIELD_LIMIT: usize = 4096;
 const LOOKING: &str = "Looking up\u{2026}";
+/// How long Spotlight's ask for one option counts, in ms: this window's start takes well under it.
+const ASK_LIVES: i64 = 10_000;
+/// The lit row's two beats, in ms: the page slides in first.
+const BEATS: f32 = 1200.;
+/// Light 150 ms Out, back 250 ms, light again 150 ms, away 400 ms: (part of `BEATS`, opacity).
+fn beats() -> Vec<(f32, f32)> {
+    let mut at = 250.;
+    let mut keys = vec![(0., 0.), (at / BEATS, 0.)];
+    for (ms, from, to, curve) in [
+        (150., 0., 1., Curve::Out),
+        (250., 1., 0.2, Curve::Standard),
+        (150., 0.2, 1., Curve::Out),
+        (400., 1., 0., Curve::Standard),
+    ] {
+        for step in 1..=8 {
+            let t = step as f32 / 8.;
+            let value = from + (to - from) * curve.at(t);
+            keys.push((((at + ms * t) / BEATS).min(1.), value));
+        }
+        at += ms;
+    }
+    keys
+}
+/// One option of this window, for Spotlight.
+pub struct Setting {
+    pub key: &'static str,
+    pub title: &'static str,
+    /// Its page's name and tile glyph.
+    pub page: &'static str,
+    pub icon: char,
+    pub caption: &'static str,
+}
+/// The options `query` finds, best first; none the window itself would hide on this PC, and no
+/// whole pages. Opening one: `settings_page`, `settings_page_ask` (unix ms) and
+/// `settings_row_ask` (its key) in one write, then the window.
+pub fn find(query: &str, max: usize) -> Vec<Setting> {
+    let mut store = Store::peek(&glass_sys::settings_text());
+    if glass_sys::companion::installed().is_some() {
+        store.show(store::GRAB, "1".into());
+    }
+    if let Some(level) = glass_sys::quick::keyboard_light(true) {
+        store.show("keyboard_light", level.to_string());
+    }
+    find_in(query, max, &store)
+}
+fn find_in(query: &str, max: usize, store: &Store) -> Vec<Setting> {
+    catalog::search(query)
+        .into_iter()
+        .filter(|f| f.section != catalog::PAGE)
+        .map(|f| (&catalog::pages()[f.page], catalog::row(f)))
+        .filter(|(_, r)| !r.key.is_empty() && !hidden(r, store))
+        .take(max)
+        .map(|(page, r)| Setting {
+            key: r.key,
+            title: r.title,
+            page: page.name,
+            icon: page.glyph,
+            caption: r.caption,
+        })
+        .collect()
+}
+/// Why "Try it" would bring no snow and no rain (desktop-extras weather.rs `tick`).
+fn stays_dry(on: bool, saver: bool) -> Option<&'static str> {
+    match (on, saver) {
+        (false, _) => Some("Turn on Rain and snow first"),
+        (_, true) => Some("Not in Energy Saver"),
+        _ => None,
+    }
+}
+#[test]
+fn try_it_says_why_nothing_falls() {
+    assert!(stays_dry(false, false).is_some_and(|w| w.starts_with("Turn on")));
+    assert!(stays_dry(false, true).is_some_and(|w| w.starts_with("Turn on")));
+    assert!(stays_dry(true, true).is_some_and(|w| w.contains("Energy Saver")));
+    assert_eq!(stays_dry(true, false), None);
+}
 /// The buttons that show something outside this window. False: Glass isn't running to do it.
 fn open_elsewhere(key: &str, store: &Store) -> bool {
     let explorer = |what: &std::ffi::OsStr| {
@@ -235,8 +317,22 @@ fn open_elsewhere(key: &str, store: &Store) -> bool {
         "win_notifications" => explorer("ms-settings:notifications".as_ref()),
         // The Notification Center shows it on its normal banner path.
         "sample_banner" => glass_sys::preview::ask("sample-banner").unwrap_or(false),
-        "show_whats_new" => std::env::current_exe()
-            .and_then(|exe| std::process::Command::new(exe).arg("--whats-new").spawn())
+        "show_whats_new" | "depth_subject" => std::env::current_exe()
+            .and_then(|exe| {
+                let what = if key == "depth_subject" {
+                    "--wall-subject"
+                } else {
+                    "--whats-new"
+                };
+                std::process::Command::new(exe).arg(what).spawn()
+            })
+            .is_ok(),
+        // The wallpaper part of the running shell lets it snow, then rain.
+        "weather_try" => desktop_extras::try_weather().unwrap_or(false),
+        "prompter_edit" => glass_sys::preview::launch_surface("prompter-edit").is_ok(),
+        "open_modepicker" => std::env::current_exe()
+            .map(|exe| exe.with_file_name("ModePickerV2.exe"))
+            .and_then(|exe| std::process::Command::new(exe).spawn())
             .is_ok(),
         "lyrics_open" => {
             // The bar's own default folder (bar/src/lyrics.rs).
@@ -255,6 +351,22 @@ fn open_elsewhere(key: &str, store: &Store) -> bool {
                 .is_none_or(|f| explorer(f.as_os_str()))
         }
         _ => true,
+    }
+}
+/// The soft tick of a switch. "Glass sounds" itself is silent off; on, it is heard once it is
+/// saved, for the sound asks the file.
+fn toggle_sound(key: &str, on: bool) {
+    use glass_sys::sounds::{Sound, play};
+    match (key, on) {
+        ("glass_sounds", false) => {}
+        ("glass_sounds", true) => {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                play(Sound::ToggleOn);
+            });
+        }
+        (_, true) => play(Sound::ToggleOn),
+        (_, false) => play(Sound::ToggleOff),
     }
 }
 /// A slider row's unit, for its live value label.
@@ -284,6 +396,7 @@ fn press_target(h: Hit) -> (usize, f32) {
         Action::Page(_) | Action::Edit(_) | Action::Open(_) => (h.id, 0.98),
         Action::Button(_) | Action::Close => (h.id, 0.96),
         Action::Set("glass_colour", _) => (h.id, 0.9),
+        Action::Set(catalog::SCENE, _) => (h.id, 0.96),
         // A segment's hit is an empty leaf 12 ids after its label (view.rs Choice).
         Action::Set(..) => (h.id - 12, 0.96),
         Action::Toggle(_, _, true) => (h.id, 0.9),
@@ -309,6 +422,10 @@ struct App<'a> {
     host: Host<'a>,
     input: Input,
     scroll: Scroll,
+    /// The page's rows melt at its top and bottom edge.
+    fade: Option<Fade>,
+    /// The viewport `scroll` moves (`View::list`).
+    list: usize,
     targets: Vec<usize>,
     pressed: Option<Hit>,
     /// A control pressed with Enter/Space: held until the key is up.
@@ -340,6 +457,9 @@ struct App<'a> {
     verified: bool,
     return_query: Option<String>,
     flash_until: Option<Instant>,
+    /// The wallpaper tiles' pictures as they are made, one after another; asked for once.
+    stills: Option<std::sync::mpsc::Receiver<(usize, Still)>>,
+    stills_asked: bool,
     /// When the sidebar pill has reached the picked name (`View::riding`).
     ride: Option<Instant>,
     /// What is behind the window, as a colour (`Tone::ground`): it picks dark or light and
@@ -404,7 +524,8 @@ impl<'a> App<'a> {
                 })?
             }
         };
-        let scroll = Scroll::attach(&host, VIEW, ROWS)?;
+        let [list, rows] = view.list();
+        let scroll = Scroll::attach(&host, list, rows)?;
         let (regions, targets) = frame.regions();
         host.regions(&regions)?;
         // The host keeps the tree; holding a second copy only costs memory.
@@ -422,6 +543,8 @@ impl<'a> App<'a> {
             host,
             input,
             scroll,
+            fade: None,
+            list,
             targets,
             pressed: None,
             keyed: None,
@@ -441,6 +564,8 @@ impl<'a> App<'a> {
             verified: false,
             return_query: None,
             flash_until: None,
+            stills: None,
+            stills_asked: false,
             ride: None,
             tone,
             wall: tone,
@@ -462,6 +587,7 @@ impl<'a> App<'a> {
         if app.host.scale() != 1. {
             app.rebuild(None)?;
         }
+        app.soft_edge();
         Ok(app)
     }
     /// One look at what is behind, before the first frame shows; the rim picture is cut from the
@@ -550,7 +676,7 @@ impl<'a> App<'a> {
             scale: 1.,
             ..Appear::ENTER
         };
-        for id in PREVIEW {
+        for id in [Some(PREVIEW), self.frame.link].into_iter().flatten() {
             if self.host.layer(id).is_ok() {
                 // An animated rebuild has already begun the default entrance: carried on from
                 // there, before it was ever drawn, the picture came at full strength.
@@ -558,31 +684,124 @@ impl<'a> App<'a> {
                 self.host.transition(id, come, false, m)?;
             }
         }
-        Ok(())
+        self.show_asked()
+    }
+    /// Spotlight opened this window for one option: it is lit once the page stands. An ask from
+    /// an earlier opening is only cleared.
+    fn show_asked(&mut self) -> Result<()> {
+        let fresh = self
+            .store
+            .get("settings_page_ask")
+            .and_then(|at| at.parse().ok())
+            .is_some_and(|at: i64| (0..ASK_LIVES).contains(&(glass_core::unix_ms() as i64 - at)));
+        match self.take_row_ask() {
+            Some(row) if fresh => self.show_row(row),
+            _ => Ok(()),
+        }
+    }
+    /// The option Spotlight asked for, once: a later opening must not light it again.
+    fn take_row_ask(&mut self) -> Option<catalog::Found> {
+        let key = self.store.get("settings_row_ask").unwrap_or_default();
+        if key.is_empty() {
+            return None;
+        }
+        let found = catalog::find_row(key).filter(|&f| !hidden(catalog::row(f), &self.store));
+        self.store.set("settings_row_ask", "");
+        found
+    }
+    /// Turns to a row's page, brings the row into view and lights it.
+    fn show_row(&mut self, f: catalog::Found) -> Result<()> {
+        self.view.field = false;
+        self.view.setup = None;
+        let id = view::row_id(f);
+        self.view.flash = Some(id);
+        self.flash_until = Some(Instant::now() + Duration::from_millis(1200));
+        self.page(f.page, self.motion(Preset::Snappy, "settings_page"))?;
+        if let Some(hit) = self
+            .frame
+            .hits
+            .iter()
+            .find(|h| h.scroll && (id..id + 40).contains(&h.id))
+        {
+            let (top, bottom) = (hit.r[1].saturating_sub(16), hit.r[1] + hit.r[3] + 16);
+            // page() just began a list at its top.
+            self.scroll_to(top, bottom, Some(0.))?;
+        }
+        self.pulse(id + 34)
+    }
+    /// Two soft beats of the lit row's own layer, once, on the compositor. Reduce motion: a
+    /// steady light.
+    fn pulse(&self, light: usize) -> Result<()> {
+        use windows::core::h;
+        let m = self.motion(Preset::Snappy, "settings_page");
+        if m.instant || m.fade {
+            return Ok(());
+        }
+        let Ok(layer) = self.host.layer(light) else {
+            return Ok(());
+        };
+        self.host.seed(light, 1., 0.)?;
+        let c = layer.Compositor()?;
+        let line = c.CreateLinearEasingFunction()?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        for (at, value) in beats() {
+            a.InsertKeyFrameWithEasingFunction(at, value, &line)?;
+        }
+        a.SetDuration(windows::Foundation::TimeSpan {
+            Duration: (BEATS * 10_000.) as i64,
+        })?;
+        Ok(layer.StartAnimation(h!("Opacity"), &a)?)
+    }
+    /// The first-run setup at `step`, on that step's page; past the last one, back on About.
+    fn setup(&mut self, step: usize) -> Result<()> {
+        let steps = &catalog::SETUP;
+        self.view.setup = (step < steps.len()).then_some(step);
+        let name = steps.get(step).map_or("About", |s| s.page);
+        let page = catalog::pages().iter().position(|p| p.name == name);
+        let m = self.motion(Preset::Snappy, "settings_page");
+        self.page(page.unwrap_or(0), m)
+    }
+    /// The moving wallpaper's scenes as they look now, drawn one after another on a thread of
+    /// their own; each fades into its tile (`tick`).
+    fn ask_stills(&mut self) {
+        if !self.live
+            || self.stills_asked
+            || self.view.bare
+            || catalog::pages()[self.view.page].name != "Desktop and Widgets"
+            || glass_sys::desktop::game_holds_screen()
+        {
+            return;
+        }
+        self.stills_asked = true;
+        let Some(catalog::Ctl::Choice(scenes, _)) =
+            catalog::find_row(catalog::SCENE).map(|f| &catalog::row(f).ctl)
+        else {
+            return;
+        };
+        let scale = self.host.scale();
+        let size = TILE.map(|v| (v as f32 * scale).round() as u32);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = glass_sys::preview::wake();
+        self.stills = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("scene-stills".into())
+            .spawn(move || {
+                for (i, (_, scene)) in scenes.iter().enumerate() {
+                    let bgra = desktop_extras::wall_still(scene, size);
+                    if tx.send((i, preview::still(bgra, size, scale))).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            });
     }
     /// Shows the white names only where the pill is, wherever its spring has it.
     fn ride_clip(&self) -> Result<()> {
-        use windows::core::h;
-        let Ok(names) = self.host.layer(RIDE) else {
+        if self.host.layer(RIDE).is_err() {
             return Ok(());
-        };
-        self.host.seed(RIDE, 1., 1.)?;
-        let pill = self.host.layer(SEL)?;
-        let c = names.Compositor()?;
-        let clip = c.CreateInsetClip()?;
-        for (inset, follow) in [
-            (h!("TopInset"), h!("pill.Offset.Y - names.Offset.Y")),
-            (
-                h!("BottomInset"),
-                h!("names.Offset.Y + names.Size.Y - pill.Offset.Y - pill.Size.Y"),
-            ),
-        ] {
-            let e = c.CreateExpressionAnimationWithExpression(follow)?;
-            e.SetReferenceParameter(h!("pill"), pill)?;
-            e.SetReferenceParameter(h!("names"), names)?;
-            clip.StartAnimation(inset, &e)?;
         }
-        Ok(names.SetClip(&clip)?)
+        self.host.seed(RIDE, 1., 1.)?;
+        Ok(self.host.clip_to_layer(RIDE, SEL)?)
     }
     /// The Appearance preview's cards lift apart from one stack; nothing without them. Simple
     /// motion (battery) and Reduce motion only fade them in where they are.
@@ -597,15 +816,13 @@ impl<'a> App<'a> {
         }
         Ok(())
     }
-    /// Close: 150 ms leave fade to 0.96 with the queue pumped until the compositor reports it done, then hide.
+    /// Close: 150 ms leave to 0.96, the words before the glass, with the queue pumped until the compositor reports it done, then hide.
     fn close(&mut self) -> Result<()> {
         // Closed in the middle of a drag: the value every surface shows is the one kept.
         self.commit()?;
         if self.host.visible() {
             let m = self.motion(Preset::Snappy, "settings_page");
-            let done = self
-                .host
-                .batched(|h| h.transition(ROOT, CLOSE_FX, true, m))?;
+            let done = self.host.batched(|h| h.leave(ROOT, CLOSE_FX, m))?;
             while !done.finished() {
                 while self.input.poll(&mut self.host, &[])?.is_some() {}
                 Input::wait(&self.host, done.left())?;
@@ -642,7 +859,8 @@ impl<'a> App<'a> {
     // render the wallpaper again or edit any setting.
     fn preview_hover(&mut self) -> Result<()> {
         let [x, y] = self.input.position();
-        let next = if self.view.hover == Some(298_001)
+        let next = if self.view.hover.is_some()
+            && self.view.hover == self.frame.link
             && self.store.on("magnify", true)
             && !self.store.on("reduce_motion", false)
         {
@@ -809,10 +1027,23 @@ impl<'a> App<'a> {
         self.targets = targets;
         let rescaled = self.host.scale() != self.scale;
         self.scale = self.host.scale();
-        if rescaled || (f.height, f.view) != (self.frame.height, self.frame.view) {
+        let [list, rows] = self.view.list();
+        let relisted = self.list != list;
+        if relisted {
+            // Another list: its own scroll, from its top. The old one keeps the old scroll.
+            self.scroll = Scroll::attach(&self.host, list, rows)?;
+            self.list = list;
+            if let Some(m) = motion.filter(|m| !m.fade || m.instant) {
+                self.enter_list(&f, m)?;
+            }
+        } else if rescaled || (f.height, f.view) != (self.frame.height, self.frame.view) {
             let at = self.scroll.position()?;
-            self.scroll.resize(&self.host, VIEW, ROWS)?;
+            self.scroll.resize(&self.host, list, rows)?;
             self.scroll.drag_to(at)?;
+        }
+        self.soft_edge();
+        if let Some(m) = motion.filter(|m| m.fade && !m.instant) {
+            self.enter_faded(&f, relisted, m)?;
         }
         self.frame = f;
         if self.view.riding.is_some() {
@@ -823,6 +1054,110 @@ impl<'a> App<'a> {
         if motion.is_none() && !turned {
             self.tint_glass();
         }
+        Ok(())
+    }
+    /// Keeps the soft edges on the list that shows, made again only when it changed. After the
+    /// scroll: attaching that sets the list's plain clip.
+    fn soft_edge(&mut self) {
+        let [list, rows] = self.view.list();
+        if !(self.fade.as_ref()).is_some_and(|f| f.fits(&self.host, list, rows)) {
+            // The old one goes first: dropping it gives its list the clip back.
+            self.fade = None;
+            self.fade = Fade::attach(&self.host, list, rows, 16.).ok();
+        }
+    }
+    /// The glass drop and the words under it, when `h` picks another segment than the one shown.
+    fn drop_for(&self, h: Hit) -> Option<[usize; 2]> {
+        let Action::Set(key, value) = h.action else {
+            return None;
+        };
+        let speeds: &'static [_] = &catalog::SPEEDS;
+        let (options, def) = catalog::pages()
+            .iter()
+            .flat_map(|p| p.sections)
+            .flat_map(|s| s.rows)
+            .find_map(|r| match r.ctl {
+                // Those two are a list and picture tiles.
+                _ if matches!(r.key, "keep_awake" | catalog::SCENE) => None,
+                catalog::Ctl::Choice(options, def) if r.key == key => Some((options, def)),
+                catalog::Ctl::Anim(speed) if speed == key => Some((speeds, "1")),
+                _ => None,
+            })?;
+        let at = |value: &str| options.iter().position(|o| o.1 == value);
+        let shown = (self.view.island_preview)
+            .filter(|_| key == "bar_island_look")
+            .or_else(|| self.store.get(key));
+        let was = shown.and_then(at).or_else(|| at(def)).unwrap_or(0);
+        let i = at(value)?;
+        // view.rs: the drop comes first, then the words, 12 before their segments.
+        (i != was).then(|| [h.id - 13 - i, h.id - 12])
+    }
+    /// The drop lifts while it glides to the new pick, and the words under it grow for a moment.
+    fn hop(&self, drop: Option<[usize; 2]>) -> Result<()> {
+        if let Some([pill, word]) = drop {
+            let lift = self.motion(Preset::Snappy, "switches");
+            self.host.swell(pill, [1.12, 1.18], lift)?;
+            let grow = self.motion(Preset::Press, "switches");
+            self.host.swell(word, [1.06, 1.06], grow)?;
+        }
+        Ok(())
+    }
+    /// A page's rows come in one after the other, once what stood in their place is gone.
+    fn enter_list(&self, f: &Frame, m: Motion) -> Result<()> {
+        // A smaller picture: the rows and the link stand where the old, larger one still fades.
+        let gone = preview::GO.delay + preview::GO.ms * 0.75;
+        let wait = if f.top < self.frame.top { gone } else { 0. };
+        if let Some(link) = f.link.filter(|_| wait > 0.) {
+            let held = self.host.held(link);
+            let come = Appear {
+                delay: (wait - held).max(0.),
+                ..LINK_IN
+            };
+            // Its default entrance has begun: carried on from there it stood at full strength.
+            self.host.seed(link, 1., 0.)?;
+            self.host.transition(link, come, false, m)?;
+        }
+        if self.view.slide != 0. {
+            let wait = wait.max(self.host.held(self.list));
+            for &(id, y) in &f.list {
+                let come = row_in(y, self.view.slide, wait);
+                self.host.transition(id, come, false, m)?;
+            }
+        }
+        Ok(())
+    }
+    /// Reduce motion: the page that comes, or the link's other words, fade in once the old ones
+    /// have faded out. The engine drops every delay there, so both stood over each other.
+    fn enter_faded(&self, f: &Frame, relisted: bool, m: Motion) -> Result<()> {
+        let turned = relisted || f.parts[0] != self.frame.parts[0];
+        let page = (f.parts.iter().copied())
+            .filter(|id| !self.frame.parts.contains(id))
+            .chain(relisted.then_some(self.list))
+            .filter(|_| turned);
+        // Words of a new link come with it.
+        let hint = (f.hint).filter(|_| f.link == self.frame.link && f.hint != self.frame.hint);
+        // A plain fade with nothing moving, but one that may wait.
+        let m = Motion { fade: false, ..m };
+        for id in page.chain(hint) {
+            let come = Appear {
+                ms: FADE,
+                delay: (FADE - self.host.held(id)).max(0.),
+                scale: 1.,
+                ..Appear::ENTER
+            };
+            // Its default entrance has begun: carried on from there it stood at full strength.
+            self.host.seed(id, 1., 0.)?;
+            self.host.transition(id, come, false, m)?;
+        }
+        Ok(())
+    }
+    /// Another list in the page's place, from its top.
+    fn relist(&mut self) -> Result<()> {
+        if self.scroll.position()? > 0. {
+            self.view.turn += 1;
+        }
+        self.rebuild(Some(self.motion(Preset::Snappy, "settings_page")))?;
+        self.scroll.drag_to(0.).call("settings.scroll")?;
         Ok(())
     }
     /// The panel, its cards and the glass preview's plates at the value now, in place.
@@ -989,7 +1324,11 @@ impl<'a> App<'a> {
                 self.return_query = None;
                 self.view.query.clear();
                 self.view.field = false;
-                self.page(page, self.motion(Preset::Snappy, "settings_page"))
+                self.view.setup = None;
+                match self.take_row_ask() {
+                    Some(row) => self.show_row(row),
+                    None => self.page(page, self.motion(Preset::Snappy, "settings_page")),
+                }
             }
             None => self.rebuild(None),
         }
@@ -1010,6 +1349,7 @@ impl<'a> App<'a> {
         self.view.focus = None;
         self.view.broken = false;
         // Old rows leave (100 ms, 8 px); new rows slide 16 px in with a 30 ms stagger.
+        self.view.turn += 1;
         self.view.slide = if page >= old { 1. } else { -1. };
         // Clicked again on the way: the pill turns round from where it is.
         let (first, last) = self.view.riding.unwrap_or((old, old));
@@ -1025,7 +1365,6 @@ impl<'a> App<'a> {
         if !self.view.broken {
             self.store.set("settings_page", catalog::pages()[page].name);
         }
-        self.scroll.drag_to(0.).call("settings.scroll")?;
         Ok(())
     }
     /// Ends a field edit: saved, or dropped (Esc). A secret's draft is wiped either way.
@@ -1268,8 +1607,9 @@ impl<'a> App<'a> {
                 let searching = !self.view.query.is_empty();
                 self.view.query.clear();
                 self.view.field = false;
+                let setup = self.view.setup.take().is_some();
                 // A click on a page that could not be shown tries it again.
-                if i != self.view.page || searching || self.view.broken {
+                if i != self.view.page || searching || setup || self.view.broken {
                     self.page(i, self.motion(Preset::Snappy, "settings_page"))?;
                 }
             }
@@ -1279,20 +1619,23 @@ impl<'a> App<'a> {
                 {
                     self.view.query = q;
                     self.stale = true;
-                    self.scroll.drag_to(0.)?;
+                    self.view.field = true;
+                    self.relist()?;
+                    return Ok(true);
                 }
                 self.view.field = true;
                 self.rebuild(Some(self.motion(Preset::Snappy, "settings_page")))?;
             }
             Action::Clear => {
                 self.view.query.clear();
-                self.rebuild(Some(self.motion(Preset::Snappy, "settings_page")))?;
-                self.scroll.drag_to(0.)?;
+                self.relist()?;
             }
             Action::Set("bar_island_look", value) => {
+                let drop = self.drop_for(h);
                 let old = self.store.get("bar_island_look").unwrap_or("default");
                 self.view.island_preview = (old != value).then_some(value);
                 self.rebuild(Some(self.motion(Preset::Snappy, "switches")))?;
+                self.hop(drop)?;
             }
             Action::Button("island_apply") => {
                 if let Some(next) = self.view.island_preview.take() {
@@ -1330,7 +1673,16 @@ impl<'a> App<'a> {
                 }
                 self.rebuild(Some(self.motion(Preset::Default, "switches")))?;
             }
+            // A tile is a wish to see it: the moving wallpaper goes on with it. The ring glides.
+            Action::Set(catalog::SCENE, value) => {
+                self.store.set(catalog::SCENE, value);
+                if !self.store.on("velvet_wallpaper", false) {
+                    self.store.set("velvet_wallpaper", "1");
+                }
+                self.rebuild(Some(self.motion(Preset::Snappy, "switches")))?;
+            }
             Action::Set(key, value) => {
+                let drop = self.drop_for(h);
                 self.view.awake_open = false;
                 self.store.set(key, value);
                 // Same-material fills crossfade inside animate_tree; the pill glides by FLIP.
@@ -1340,10 +1692,14 @@ impl<'a> App<'a> {
                     "switches"
                 };
                 self.rebuild(Some(self.motion(Preset::Default, id)))?;
+                self.hop(drop)?;
             }
             Action::Toggle(key, def, check) => {
                 let on = !self.store.on(key, def);
                 self.store.set(key, if on { "1" } else { "0" });
+                if self.live {
+                    toggle_sound(key, on);
+                }
                 if self.live && key == "autostart" {
                     let before = self.autostart.take();
                     self.autostart = Some(apply::autostart(Some(on), before));
@@ -1398,13 +1754,55 @@ impl<'a> App<'a> {
                         self.rebuild(Some(self.motion(Preset::Snappy, "switches")))?;
                         return Ok(true);
                     }
+                    // The hook lines of "Ask on the island": the first click shows them, the
+                    // second copies them. Glass never writes a helper's own settings.
+                    "ai_ask_lines" => {
+                        if self.view.armed.take().is_none() {
+                            self.view.note = None;
+                            self.view.armed = Some(key);
+                        } else {
+                            let copied = !self.live
+                                || glass_sys::app_actions::copy_text(&extra::ask_lines());
+                            self.view.note = Some((
+                                key,
+                                if copied {
+                                    "Copied. Restart Claude Code after you add it"
+                                } else {
+                                    "Not copied. The clipboard is busy, try again"
+                                },
+                            ));
+                        }
+                        self.rebuild(Some(self.motion(Preset::Snappy, "switches")))?;
+                        return Ok(true);
+                    }
                     // Windows of another part or of Windows itself: never over a game.
                     "open_focus" | "edit_widgets" | "win_notifications" | "lyrics_open"
-                    | "show_whats_new" | "sample_banner"
+                    | "show_whats_new" | "sample_banner" | "depth_subject" | "weather_try"
+                    | "prompter_edit" | "open_modepicker"
                         if self.live && !glass_sys::desktop::game_holds_screen() =>
                     {
-                        self.view.note = (!open_elsewhere(key, &self.store))
-                            .then_some((key, "Glass isn\u{2019}t running"));
+                        let dry = (key == "weather_try").then(|| {
+                            let on = self.store.on("window_weather", true);
+                            stays_dry(on, glass_sys::status::power().is_ok_and(|p| p.saver))
+                        });
+                        self.view.note = match dry.flatten() {
+                            Some(why) => Some((key, why)),
+                            None => (!open_elsewhere(key, &self.store))
+                                .then_some((key, "Glass isn\u{2019}t running")),
+                        };
+                    }
+                    "show_setup" => {
+                        self.setup(0)?;
+                        return Ok(true);
+                    }
+                    "setup_next" => {
+                        self.setup(self.view.setup.map_or(0, |step| step + 1))?;
+                        return Ok(true);
+                    }
+                    // Another process holds the copies: a new time tells it to forget them.
+                    "spotlight_clips_clear" => {
+                        self.store.set(key, &glass_core::unix_ms().to_string());
+                        self.view.note = Some((key, "Cleared"));
                     }
                     "lyrics_folder_browse" | "lyrics_script_browse" => {
                         if self.picker.is_none()
@@ -1529,25 +1927,12 @@ impl<'a> App<'a> {
             Action::Open(f) if f.section == catalog::PAGE => {
                 self.return_query = Some(std::mem::take(&mut self.view.query));
                 self.view.field = false;
+                self.view.setup = None;
                 self.page(f.page, self.motion(Preset::Snappy, "settings_page"))?;
             }
             Action::Open(f) => {
                 self.return_query = Some(std::mem::take(&mut self.view.query));
-                self.view.field = false;
-                let id = view::row_id(f);
-                self.view.flash = Some(id);
-                self.flash_until = Some(Instant::now() + Duration::from_millis(1200));
-                self.page(f.page, self.motion(Preset::Snappy, "settings_page"))?;
-                if let Some(hit) = self
-                    .frame
-                    .hits
-                    .iter()
-                    .find(|h| h.scroll && (id..id + 40).contains(&h.id))
-                {
-                    let (top, bottom) = (hit.r[1].saturating_sub(16), hit.r[1] + hit.r[3] + 16);
-                    // page() just reset the scroll to the top.
-                    self.scroll_to(top, bottom, Some(0.))?;
-                }
+                self.show_row(f)?;
             }
         }
         Ok(true)
@@ -1643,8 +2028,7 @@ impl<'a> App<'a> {
         }
         self.view.field = true;
         self.view.focus = None;
-        self.rebuild(Some(self.motion(Preset::Snappy, "settings_page")))?;
-        self.scroll.drag_to(0.)?;
+        self.relist()?;
         Ok(true)
     }
     /// Returns false to close the window.
@@ -1772,8 +2156,7 @@ impl<'a> App<'a> {
                     self.view.field = true;
                     self.view.flash = None;
                     self.flash_until = None;
-                    self.rebuild(Some(self.motion(Preset::Snappy, "settings_page")))?;
-                    self.scroll.drag_to(0.)?;
+                    self.relist()?;
                     return Ok(true);
                 }
                 if !self.host.visible() || self.view.query.is_empty() {
@@ -1807,10 +2190,11 @@ impl<'a> App<'a> {
             Some(_) => Duration::from_millis(30),
             None => Duration::from_secs(2),
         };
-        // The shell marks a refused panel shortcut with a named event (glass keys.rs).
+        // The shell marks a refused shortcut with a named event (glass keys.rs).
         if self.live && catalog::pages()[self.view.page].name == "Keyboard Shortcuts" {
-            let taken = ["control", "center"]
-                .map(|name| glass_sys::preview::ask(&format!("key-taken-{name}")).unwrap_or(false));
+            let taken = view::TOLD.map(|(_, name, _)| {
+                glass_sys::preview::ask(&format!("key-taken-{name}")).unwrap_or(false)
+            });
             if taken != self.view.keys_taken {
                 self.view.keys_taken = taken;
                 self.rebuild(None)?;
@@ -1876,6 +2260,7 @@ impl<'a> App<'a> {
                 result => {
                     self.keyboard = None;
                     if !result.unwrap_or(false) {
+                        glass_sys::sounds::play(glass_sys::sounds::Sound::Error);
                         self.view.note = Some(("keyboard_light", "Not changed. Try again."));
                         facts::fill(&mut self.store, self.live);
                         self.rebuild(None)?;
@@ -1972,7 +2357,21 @@ impl<'a> App<'a> {
             }
         }
         if self.store.failed.load(Ordering::Relaxed) != self.warned {
+            if self.live && !self.warned {
+                glass_sys::sounds::play(glass_sys::sounds::Sound::Error);
+            }
             self.rebuild(None)?;
+        }
+        // The thread wakes the window for each picture, so nothing waits here in between.
+        self.ask_stills();
+        if let Some(rx) = &self.stills {
+            let made: Vec<_> = rx.try_iter().collect();
+            if !made.is_empty() {
+                for (i, still) in made {
+                    self.view.stills[i] = Some(still);
+                }
+                self.rebuild(Some(self.motion(Preset::Snappy, "settings_page")))?;
+            }
         }
         // Once, while idle: build the Menu Bar page so its first visit costs one frame of work.
         if !self.warm {
@@ -2163,7 +2562,9 @@ pub fn plate(ui: &Ui, show: bool, stopped: &dyn Fn() -> bool) -> Result<()> {
     result
 }
 fn plate_here(ui: &Ui, show: bool, stopped: &dyn Fn() -> bool) -> Result<()> {
-    let store = Store::open(&profile().ok_or("no profile")?, None)?;
+    // V1's file too, as in the window's own process: without it a value only V1 has showed as the
+    // default here, then jumped.
+    let store = Store::open(&profile().ok_or("no profile")?, v1())?;
     // Not `live` while it is built: that also asks Windows for what only the pages show.
     let mut app = App::new(ui, store, glass_ui::Tone::windows().ground(), false, true)?;
     // This process has its fonts and its device: the words come with the glass.
@@ -2595,7 +2996,7 @@ fn check() -> Result<()> {
     for delta in [
         -120, -120, -120, -120, -120, -120, 120, 120, 120, 120, 120, 120,
     ] {
-        app.event(Event::Wheel(VIEW, delta))?;
+        app.event(Event::Wheel(app.list, delta))?;
         settle(&mut app, 250)?;
     }
     settle(&mut app, 500)?;
@@ -2759,10 +3160,9 @@ pub fn run(args: &[String]) -> Result<()> {
             // The full one-time V1 import first: this window's own import keeps only its page
             // keys, which would leave out apps_*, reminders and others the shell reads.
             let _ = glass_core::shared();
-            let v1 = Path::new(V1);
             // A big panel: one still picture of what is behind it, taken as it opens.
             let previous = glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::PANEL));
-            let result = open(&root, v1.is_file().then_some(v1), true);
+            let result = open(&root, v1(), true);
             glass_sys::tint::draw_as(previous);
             result?
         }
@@ -3486,6 +3886,129 @@ fn removing_all_calendars_needs_a_second_click() -> Result<()> {
     let _ = std::fs::remove_dir_all(root);
     Ok(())
 }
+/// The first click shows the whole hook lines, the second copies them; nothing is saved.
+#[test]
+fn the_hook_lines_show_before_they_are_copied() -> Result<()> {
+    let root = fixture_root("ask-lines")?;
+    let ui = Ui::new()?;
+    let mut app = row_app(&ui, &root, "Island and Live Activities")?;
+    let lines = |a: &Action| *a == Action::Button("ai_ask_lines");
+    let height = app.frame.height;
+    click(&mut app, lines)?;
+    assert_eq!(app.view.armed, Some("ai_ask_lines"));
+    assert!(app.view.note.is_none() && app.frame.height > height);
+    click(&mut app, lines)?;
+    assert_eq!(app.view.armed, None);
+    let note = app.view.note.ok_or("a note")?;
+    assert!(note.0 == "ai_ask_lines" && note.1.starts_with("Copied"));
+    // Shown again, then left: the question is taken back.
+    click(&mut app, lines)?;
+    assert!(app.view.armed.is_some() && app.view.note.is_none());
+    blank_click(&mut app)?;
+    assert_eq!(app.view.armed, None);
+    assert_eq!(app.store.get("ai_ask_lines"), None);
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// Only another pick lifts the drop: its layers are the ones on screen, for a choice, a speed
+/// and the bar's look, and not for the Keep awake list or the wallpaper tiles.
+#[test]
+fn a_drop_hops_only_to_another_segment() -> Result<()> {
+    let root = fixture_root("drop-hops")?;
+    let ui = Ui::new()?;
+    let mut app = row_app(&ui, &root, "Battery and Power")?;
+    let hit = |app: &App, action: Action| -> Result<Hit> {
+        let found = app.frame.hits.iter().copied().find(|h| h.action == action);
+        Ok(found.ok_or("segment")?)
+    };
+    // The pill slides over the hover plate and under the words.
+    fn siblings(n: &Node, id: usize) -> Option<&[Node]> {
+        if n.children().iter().any(|c| c.key() == Some(id)) {
+            return Some(n.children());
+        }
+        n.children().iter().find_map(|c| siblings(c, id))
+    }
+    let over_hover = |app: &App, action: Action| -> Result<()> {
+        let h = hit(app, action)?;
+        let [pill, word] = app.drop_for(h).ok_or("a hop")?;
+        let tree = view::frame(app.ui, app.theme, &app.store, &app.view, false)?.tree;
+        let row = siblings(&tree, pill).ok_or("row")?;
+        let at = |id| row.iter().position(|n| n.key() == Some(id));
+        let [plate, pill, word] = [h.id, pill, word].map(at);
+        assert!(
+            plate.is_some() && plate < pill && pill < word,
+            "{action:?}: {plate:?} {pill:?} {word:?}"
+        );
+        Ok(())
+    };
+    let small = Action::Set("memory", "small");
+    assert_eq!(
+        app.drop_for(hit(&app, Action::Set("memory", "fast"))?),
+        None
+    );
+    over_hover(&app, small)?;
+    let h = hit(&app, small)?;
+    let [pill, word] = app.drop_for(h).ok_or("a hop")?;
+    assert_eq!((pill, word), (h.id - 15, h.id - 12));
+    app.act(h)?;
+    assert_eq!(app.store.get("memory"), Some("small"));
+    assert_eq!(app.drop_for(hit(&app, small)?), None, "it stands there");
+    click(&mut app, |a| *a == Action::Button("awake_menu"))?;
+    let awake = hit(&app, Action::Set("keep_awake", "hour"))?;
+    assert_eq!(app.drop_for(awake), None);
+    let layers = |app: &App, page: &str, action: Action| -> Result<()> {
+        let h = hit(app, action)?;
+        for id in app.drop_for(h).ok_or_else(|| format!("{page}: a hop"))? {
+            app.host.layer(id)?;
+        }
+        Ok(())
+    };
+    for (page, action) in [
+        ("Animations", Action::Set("anim_menus_speed", "1.35")),
+        ("Menu Bar", Action::Set("bar_island_look", "outlined")),
+    ] {
+        let at = catalog::pages().iter().position(|p| p.name == page);
+        app.page(at.ok_or("page")?, instant())?;
+        layers(&app, page, action)?;
+        over_hover(&app, action)?;
+        let h = hit(&app, action)?;
+        app.act(h)?;
+        assert_eq!(app.drop_for(hit(&app, action)?), None, "{page}");
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// Rows melt at the edges of every long page, and a change on the page keeps the same edge.
+#[test]
+fn every_long_page_has_soft_edges() -> Result<()> {
+    let root = fixture_root("soft-edges")?;
+    let ui = Ui::new()?;
+    let mut app = row_app(&ui, &root, "Island and Live Activities")?;
+    let soft = |app: &App| app.fade.as_ref().map_or(0., Fade::inset);
+    assert_eq!(soft(&app), 16. * app.host.scale());
+    click(&mut app, |a| matches!(a, Action::Toggle("ai_ask", ..)))?;
+    assert_eq!(app.store.get("ai_ask"), Some("1"));
+    assert_eq!(soft(&app), 16. * app.host.scale());
+    let [list, rows] = app.view.list();
+    assert!(
+        app.fade
+            .as_ref()
+            .is_some_and(|f| f.fits(&app.host, list, rows))
+    );
+    let at = catalog::pages().iter().position(|p| p.name == "Appearance");
+    app.page(at.ok_or("page")?, instant())?;
+    let [list, rows] = app.view.list();
+    assert!(
+        app.fade
+            .as_ref()
+            .is_some_and(|f| f.fits(&app.host, list, rows))
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
 #[test]
 fn enter_on_a_saved_secrets_empty_box_asks_before_removing() -> Result<()> {
     // extra.rs `secret_saved` calls this made-up name saved; only the first Enter is pressed.
@@ -3884,6 +4407,322 @@ fn spotlight_turns_the_page_of_an_open_window() -> Result<()> {
     Ok(())
 }
 #[test]
+fn spotlight_lights_one_row_once() -> Result<()> {
+    let root = fixture_root("asked-row")?;
+    let file = Store::dir(&root).join(store::FILE);
+    let ui = Ui::new()?;
+    let mut app = App::new(&ui, Store::open(&root, None)?, 0x192033, false, false)?;
+    let page = |name: &str| catalog::pages().iter().position(|p| p.name == name);
+    let id = |key: &str| catalog::find_row(key).map(view::row_id);
+    let ask = |page: &str, at: u64, row: &str| {
+        let text =
+            format!("settings_page={page}\r\nsettings_page_ask={at}\r\nsettings_row_ask={row}\r\n");
+        std::fs::write(&file, text)
+    };
+    ask("Appearance", 1, "glass_liquid")?;
+    app.reread()?;
+    assert_eq!(Some(app.view.page), page("Appearance"));
+    assert_eq!(app.view.flash, id("glass_liquid"));
+    assert_eq!(app.store.get("settings_row_ask"), Some(""), "taken once");
+    let light = id("glass_liquid").ok_or("row")? + 34;
+    assert!(app.host.layer(light).is_ok());
+    // Its end: the light is taken away, whatever the beats did.
+    app.flash_until = Some(Instant::now());
+    app.tick()?;
+    assert_eq!(app.view.flash, None);
+    // A plain page after it, a key no row has, and a row hidden here: the page only.
+    for (at, row) in [(2, ""), (3, "no_such_row"), (4, "depth_clock")] {
+        // The window's own page is written first, as it is by the time he asks again.
+        std::thread::sleep(Duration::from_millis(300));
+        ask("Dock", at, row)?;
+        app.reread()?;
+        assert_eq!((Some(app.view.page), app.view.flash), (page("Dock"), None));
+        app.page(0, instant())?;
+    }
+    drop(app);
+    // A fresh window: only an ask of the last seconds counts, and an old one is forgotten.
+    for (age, lit) in [(500, true), (60_000, false)] {
+        ask("Dock", glass_core::unix_ms() - age, "dock_size")?;
+        let mut app = App::new(&ui, Store::open(&root, None)?, 0x192033, false, false)?;
+        app.show_asked()?;
+        assert_eq!(app.view.flash.is_some(), lit, "{age}");
+        assert_eq!(app.store.get("settings_row_ask"), Some(""));
+        app.view.flash = None;
+        app.show_asked()?;
+        assert_eq!(app.view.flash, None, "opened again: nothing lights");
+    }
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+#[test]
+fn the_lit_row_beats_twice_and_ends_dark() {
+    let keys = beats();
+    assert_eq!((keys[0], keys[keys.len() - 1]), ((0., 0.), (1., 0.)));
+    assert!(keys.windows(2).all(|k| k[0].0 < k[1].0), "in order");
+    let tops = keys
+        .windows(3)
+        .filter(|k| k[1].1 > k[0].1 && k[1].1 > k[2].1);
+    assert_eq!(tops.count(), 2);
+}
+#[test]
+fn find_gives_spotlight_real_shown_rows() {
+    let mut store = Store::peek("");
+    let first = |q: &str, s: &Store| find_in(q, 14, s).first().map(|f| (f.key, f.page));
+    assert_eq!(first("blur", &store), Some(("glass_liquid", "Appearance")));
+    assert_eq!(
+        first("lyrics", &store),
+        Some(("lyrics", "Island and Live Activities"))
+    );
+    assert_eq!(first("ruby", &store), Some(("glass_colour", "Appearance")));
+    assert_eq!(first("24-hour", &store), Some(("bar_24h", "Menu Bar")));
+    assert!(find_in("zzz", 14, &store).is_empty());
+    assert_eq!(find_in("dock", 3, &store).len(), 3);
+    // Hidden here, shown with its scene.
+    let clock = |s: &Store| find_in("clock in the picture", 14, s).len();
+    assert_eq!(clock(&store), 0);
+    store.show(catalog::SCENE, "depth".into());
+    assert_eq!(clock(&store), 1);
+    for r in catalog::pages()
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|s| s.rows)
+        .filter(|r| !hidden(r, &store))
+    {
+        for f in find_in(r.title, 40, &store) {
+            let at = catalog::find_row(f.key).expect("a real row");
+            assert!(!f.title.is_empty());
+            assert!(page_names().any(|p| p == f.page), "{}", f.key);
+            assert!(view::row_id(at) >= 10_000);
+        }
+    }
+}
+#[test]
+fn a_wallpaper_tile_turns_it_on_and_changes_the_rows() -> Result<()> {
+    let root = fixture_root("tiles")?;
+    let ui = Ui::new()?;
+    let mut app = row_app(&ui, &root, "Desktop and Widgets")?;
+    assert!(has(&app, "velvet_apply") && !has(&app, "depth_subject"));
+    let id = |i: usize| catalog::find_row(catalog::SCENE).map(|f| view::row_id(f) + i);
+    let picture = id(9 + 1).ok_or("tile")?;
+    assert!(app.host.layer(picture).is_err(), "a plain tile until then");
+    let size = [TILE[0], TILE[1]];
+    let bgra = vec![255; (size[0] * size[1] * 4) as usize];
+    let made = preview::still(Some(bgra), size, 1.);
+    assert_eq!((made.bgra[3], made.size), (0, size), "round corners");
+    app.view.stills[1] = Some(made);
+    assert_eq!(view::no_picture(&app.view, "depth"), None);
+    app.rebuild(Some(app.motion(Preset::Snappy, "settings_page")))?;
+    assert!(app.host.layer(picture).is_ok());
+    click(&mut app, |a| *a == Action::Set(catalog::SCENE, "depth"))?;
+    assert_eq!(app.store.get(catalog::SCENE), Some("depth"));
+    assert_eq!(app.store.get("velvet_wallpaper"), Some("1"));
+    assert!(!has(&app, "velvet_apply") && has(&app, "depth_subject"));
+    // "Reset this page" leaves the desktop's picture alone.
+    let reset = view::page_defaults(&app.store, app.view.page);
+    assert!(
+        reset
+            .iter()
+            .all(|r| ![catalog::SCENE, "velvet_wallpaper"].contains(&r.0))
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// A scene that cannot be drawn shows a sign on its tile, and picked it says why.
+#[test]
+fn a_tile_without_a_picture_says_so() -> Result<()> {
+    let root = fixture_root("no-picture")?;
+    let ui = Ui::new()?;
+    let mut app = row_app(&ui, &root, "Desktop and Widgets")?;
+    let row = catalog::find_row(catalog::SCENE).ok_or("scenes")?;
+    let look = |app: &App| -> Result<Vec<u8>> {
+        let f = view::frame(app.ui, app.theme, &app.store, &app.view, false)?;
+        Ok(app.ui.offscreen(&f.tree, 100)?)
+    };
+    for (i, scene) in ["velvet", "depth"].into_iter().enumerate() {
+        app.store.show(catalog::SCENE, scene.into());
+        app.view.stills = Default::default();
+        app.rebuild(None)?;
+        let tile = view::row_id(row) + 9 + i;
+        assert!(app.host.layer(tile).is_err(), "{scene}: still being drawn");
+        assert_eq!(view::no_picture(&app.view, scene), None);
+        app.view.stills[i] = Some(preview::still(None, TILE, 2.));
+        app.rebuild(Some(app.motion(Preset::Snappy, "settings_page")))?;
+        assert!(app.host.layer(tile).is_ok(), "{scene}: a sign");
+        assert!(view::no_picture(&app.view, scene).is_some());
+        assert_eq!(view::no_picture(&app.view, "aurora"), None);
+        // The words are on the page for the picked scene only (the whole page, not its top).
+        app.view.tall = true;
+        let cut = view::CUT.load(Ordering::Relaxed);
+        let picked = look(&app)?;
+        assert_eq!(view::CUT.load(Ordering::Relaxed), cut, "{scene}: whole");
+        app.store.show(catalog::SCENE, "aurora".into());
+        let other = look(&app)?;
+        app.view.stills[i] = None;
+        assert!(other != look(&app)?, "{scene}: the sign");
+        app.store.show(catalog::SCENE, scene.into());
+        assert!(picked != look(&app)?);
+        app.view.tall = false;
+    }
+    // The thread that draws them tells of those it could not draw.
+    let source = include_str!("lib.rs");
+    let ask = source.split("fn ask_stills(&mut self)").nth(1);
+    let ask = ask.and_then(|s| s.split("fn ride_clip").next());
+    assert!(ask.is_some_and(|s| !s.contains("continue;")));
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// Closing takes the words out before the glass (`Host::leave`), which needs a layer for each.
+#[test]
+fn closing_takes_the_words_first() -> Result<()> {
+    let root = fixture_root("close")?;
+    let ui = Ui::new_proof()?;
+    let app = App::new(&ui, Store::open(&root, None)?, 0x192033, false, false)?;
+    for page in 0..catalog::pages().len() {
+        let v = View {
+            page,
+            ..Default::default()
+        };
+        let tree = view::frame(app.ui, app.theme, &app.store, &v, false)?.tree;
+        let mut plates = tree.children().iter();
+        let plate = plates.find(|n| n.key() == Some(PANEL)).ok_or("plate")?;
+        assert!(!plate.children().is_empty());
+        assert!(plate.children().iter().all(|n| n.key().is_some()));
+    }
+    let source = include_str!("lib.rs");
+    let close = source.split("fn close(&mut self)").nth(1);
+    let close = close.and_then(|s| s.split("fn hover").next());
+    assert!(close.is_some_and(|s| s.contains("h.leave(ROOT, CLOSE_FX")));
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+#[test]
+fn first_run_setup_walks_its_pages_and_comes_back() -> Result<()> {
+    let root = fixture_root("setup")?;
+    let ui = Ui::new()?;
+    let mut app = row_app(&ui, &root, "About")?;
+    let next = |a: &Action| *a == Action::Button("setup_next");
+    let name = |app: &App| catalog::pages()[app.view.page].name;
+    click(&mut app, |a| *a == Action::Button("show_setup"))?;
+    for step in &catalog::SETUP {
+        assert_eq!(name(&app), step.page);
+        assert!(!app.view.broken, "{}", step.page);
+        let page = app.frame.hits.iter().filter(|h| h.scroll);
+        let other = page.filter(|h| {
+            !next(&h.action)
+                && h.action != Action::Button("open_modepicker")
+                && !matches!(h.action, Action::Set(key, _) if key == step.key)
+        });
+        assert_eq!(other.count(), 0, "{}: only its question", step.page);
+        if step.key == "dock_position" {
+            click(&mut app, |a| *a == Action::Set("dock_position", "left"))?;
+            assert_eq!(app.store.get("dock_position"), Some("left"));
+            assert!(app.view.setup.is_some(), "a choice stays on the step");
+        }
+        click(&mut app, next)?;
+    }
+    assert_eq!((name(&app), app.view.setup), ("About", None));
+    // Another page, or the step's own, on the left leaves it.
+    click(&mut app, |a| *a == Action::Button("show_setup"))?;
+    let here = app.view.page;
+    click(&mut app, |a| *a == Action::Page(here))?;
+    assert_eq!((app.view.page, app.view.setup), (here, None));
+    assert!(app.frame.hits.iter().all(|h| !next(&h.action)));
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// The wallpaper tiles with the real scenes, and the setup's steps, over a bright and a dark
+/// wallpaper: `GLASS_R5_PICTURES=<dir>`. Hidden; nothing from this PC but the scenes' own art.
+#[test]
+fn round_five_pictures() -> Result<()> {
+    let Some(dir) = std::env::var_os("GLASS_R5_PICTURES").map(PathBuf::from) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(&dir)?;
+    let ui = Ui::new_proof()?;
+    let root = fixture_root("r5-pictures")?;
+    let mut s = Store::open(&root, None)?;
+    facts::fill(&mut s, false);
+    let page = |name: &str| catalog::pages().iter().position(|p| p.name == name);
+    let size = TILE.map(|v| v * 2);
+    let mut made: Vec<Option<Still>> = vec![];
+    for scene in [
+        "velvet",
+        "depth",
+        "sky",
+        "aurora",
+        "drift",
+        "ocean",
+        "fireflies",
+    ] {
+        // The photo scene would show this PC's own wallpaper.
+        let art = (scene != "depth").then(|| desktop_extras::wall_still(scene, size));
+        made.push(art.map(|b| preview::still(b, size, 2.)));
+    }
+    let drawn = made.iter().flatten().filter(|s| s.size[0] > 0).count();
+    println!("scenes drawn: {drawn}");
+    let shot = |s: &Store, name: &str, v: View, tone: u32| -> Result<()> {
+        let tree = frame(&ui, Theme::new(s, tone), s, &v, false)?.tree;
+        let (w, h) = tree.size();
+        let ground = Paint::Rect {
+            argb: 0xff00_0000 | tone,
+            radius: 0.,
+            border: None,
+        };
+        let tree = Node::leaf(w, h, ground)?.with_children(vec![(0, 0, tree)])?;
+        // A picture holds 8192 pixels at most.
+        let k = if h > 4096 { 1 } else { 2 };
+        let px = ui.offscreen(&tree, 100 * k)?;
+        glass_ui::diagnostics::png(&dir.join(name), w * k, h * k, px)?;
+        Ok(())
+    };
+    let stills: [Option<Still>; SCENES] = made.try_into().unwrap_or_default();
+    for (tone, wall) in [(0xe9d8b8, "bright"), (0x1b2436, "dark")] {
+        for (scene, name) in [("aurora", "tiles"), ("depth", "tiles-depth")] {
+            s.set(catalog::SCENE, scene);
+            let v = View {
+                page: page("Desktop and Widgets").ok_or("page")?,
+                percent: 200,
+                tall: true,
+                stills: stills.clone(),
+                ..Default::default()
+            };
+            shot(&s, &format!("{wall}-{name}.png"), v, tone)?;
+        }
+        for (i, step) in catalog::SETUP.iter().enumerate() {
+            let v = View {
+                page: page(step.page).ok_or("page")?,
+                percent: 200,
+                setup: Some(i),
+                ..Default::default()
+            };
+            shot(&s, &format!("{wall}-setup-{}.png", i + 1), v, tone)?;
+        }
+        for name in [
+            "Appearance",
+            "Keyboard Shortcuts",
+            "Spotlight",
+            "General",
+            "Island and Live Activities",
+        ] {
+            let v = View {
+                page: page(name).ok_or("page")?,
+                percent: 200,
+                tall: true,
+                ..Default::default()
+            };
+            let slug = name.to_lowercase().replace(' ', "-");
+            shot(&s, &format!("{wall}-page-{slug}.png"), v, tone)?;
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+#[test]
 fn a_glass_drag_is_live_and_written_only_when_it_ends() -> Result<()> {
     use glass_sys::tint;
     let _turn = one_glass();
@@ -4094,6 +4933,190 @@ fn a_new_pages_preview_crossfades_with_its_dock() -> Result<()> {
     let _ = std::fs::remove_dir_all(root);
     Ok(())
 }
+/// The page you leave fades from where it was scrolled: its first rows never come back.
+#[test]
+fn a_scrolled_page_leaves_from_where_it_is() -> Result<()> {
+    let _turn = one_glass();
+    let root = fixture_root("scrolled-leave")?;
+    let ui = Ui::new_proof()?;
+    let mut app = row_app(&ui, &root, "Menu Bar")?;
+    app.rebuild(None)?;
+    let mut o = glass_ui::diagnostics::Observer::proof(&app.host)?;
+    let area = [M + CX, M + app.frame.top, CW, app.frame.view];
+    let first = frames(&mut o, area, 300)?.pop().ok_or("a frame")?;
+    app.scroll.drag_to(400.)?;
+    let scrolled = frames(&mut o, area, 300)?.pop().ok_or("a frame")?;
+    let far = |a: &[u8], b: &[u8]| -> f32 {
+        (a.iter().zip(b))
+            .map(|(a, b)| f32::from(a.abs_diff(*b)))
+            .sum()
+    };
+    let all = far(&scrolled, &first);
+    // To a page, and to the results of a search: both lists start at their top.
+    let games = (catalog::pages().iter().position(|p| p.name == "Games")).ok_or("page")?;
+    for typed in [false, true] {
+        if typed {
+            app = row_app(&ui, &root, "Menu Bar")?;
+            app.rebuild(None)?;
+            o = glass_ui::diagnostics::Observer::proof(&app.host)?;
+            app.scroll.drag_to(400.)?;
+            frames(&mut o, area, 300)?;
+            app.typed('z' as u16)?;
+        } else {
+            app.page(games, app.motion(Preset::Snappy, "settings_page"))?;
+        }
+        let way = frames(&mut o, area, 500)?;
+        assert_eq!(app.scroll.position()?, 0.);
+        let near = (way.iter().map(|px| far(px, &first) / all)).fold(f32::MAX, f32::min);
+        let still = (way.iter()).filter(|px| (0.02..0.45).contains(&(far(px, &scrolled) / all)));
+        eprintln!(
+            "typed {typed}: nearest to its top {near}, {} fading",
+            still.clone().count()
+        );
+        assert!(
+            near > 0.3,
+            "typed {typed}: the page jumped to its top, {near}"
+        );
+        assert!(still.count() > 0, "typed {typed}: it went at once");
+    }
+    // Results scrolled, one letter more: the old rows stay where they are while they fade, in a
+    // layer of their own.
+    app = row_app(&ui, &root, "Menu Bar")?;
+    app.rebuild(None)?;
+    let mut o = glass_ui::diagnostics::Observer::proof(&app.host)?;
+    app.typed('a' as u16)?;
+    frames(&mut o, area, 300)?;
+    app.scroll.drag_to(200.)?;
+    frames(&mut o, area, 300)?;
+    assert!(app.scroll.position()? > 0.);
+    let row = |turn: usize| view::RESULT + turn % 8 * 100_000;
+    let turn = app.view.turn;
+    assert!(app.host.layer(row(turn)).is_ok());
+    app.typed('n' as u16)?;
+    assert_eq!(app.view.turn, turn + 1);
+    assert!(app.host.layer(row(turn)).is_err() && app.host.layer(row(turn + 1)).is_ok());
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// From a large picture to a small one: no row can be read on the old picture.
+#[test]
+fn rows_wait_for_the_large_picture_to_leave() -> Result<()> {
+    let _turn = one_glass();
+    let root = fixture_root("large-to-small")?;
+    let ui = Ui::new_proof()?;
+    let mut app = row_app(&ui, &root, "Screenshots")?;
+    app.rebuild(None)?;
+    let mut o = glass_ui::diagnostics::Observer::proof(&app.host)?;
+    let bottom = app.frame.top - 16;
+    let all = [M + CX, M + TOP, CW, 300];
+    frames(&mut o, all, 300)?;
+    let menu = (catalog::pages().iter().position(|p| p.name == "Menu Bar")).ok_or("page")?;
+    app.page(menu, app.motion(Preset::Snappy, "settings_page"))?;
+    let way = frames(&mut o, all, 800)?;
+    assert!(app.frame.top + 20 < bottom, "the rows moved into its place");
+    let green = |px: &[u8], x: u32, y: u32| f32::from(px[((y * CW + x) * 4 + 1) as usize]);
+    // The old picture on its left edge, clear of every row; and the first words in its place.
+    let edge = bottom - TOP - 12;
+    let picture = |px: &Vec<u8>| green(px, 3, edge);
+    let (from, to) = (picture(&way[0]), picture(way.last().ok_or("a frame")?));
+    assert!((from - to).abs() > 20., "{from} to {to}");
+    let words = |px: &Vec<u8>| {
+        let row = |y| (16..40).map(move |x| green(px, x, y));
+        (app.frame.top + 8 - TOP..bottom - TOP)
+            .map(|y| row(y).fold(0., f32::max) - row(y).fold(255., f32::min))
+            .fold(0., f32::max)
+    };
+    let last = words(way.last().ok_or("a frame")?);
+    let over = (way.iter())
+        .map(|px| ((picture(px) - to) / (from - to), words(px) / last))
+        .filter(|(old, _)| *old > 0.35)
+        .map(|(_, words)| words)
+        .fold(0., f32::max);
+    eprintln!("words {over} of {last} over the old picture");
+    assert!(over < 0.35, "words {over} over the old picture");
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+/// A page change with full motion and with Windows' animations off (a remote session does that):
+/// the old page's title, rows and picture are nearly gone before the new ones can be read.
+#[test]
+fn the_old_page_goes_before_the_new_can_be_read() -> Result<()> {
+    let _turn = one_glass();
+    let root = fixture_root("page-order")?;
+    let ui = Ui::new_proof()?;
+    // What stands out from the bare strip at the left, in groups of `wide` pixels, as far
+    // as `to` pixels across.
+    let ink = |px: &[u8], lines: std::ops::Range<usize>, [wide, to]: [usize; 2]| -> Vec<f32> {
+        (px.as_chunks::<{ (CW as usize + 10) * 4 }>()
+            .0
+            .iter()
+            .take(lines.end))
+        .skip(lines.start)
+        .flat_map(|line| {
+            let off = |p: &[u8; 4]| {
+                (0..3)
+                    .map(|c| u32::from(p[c].abs_diff(line[c])))
+                    .sum::<u32>()
+            };
+            (line[..to * 4].chunks_exact(wide * 4))
+                .map(move |part| part.as_chunks().0.iter().map(off).sum::<u32>() as f32)
+        })
+        .collect()
+    };
+    let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+    let mut late = vec![];
+    for windows in [true, false] {
+        for [from, to] in [
+            ["Screenshots", "Menu Bar"],
+            ["Menu Bar", "Island and Live Activities"],
+            ["Menu Bar", "Notifications"],
+        ] {
+            let mut app = row_app(&ui, &root, from)?;
+            app.windows = windows;
+            app.rebuild(None)?;
+            let mut o = glass_ui::diagnostics::Observer::proof(&app.host)?;
+            // From the bare strip left of the page; the lower part from the higher list's top.
+            let area = [M + CX - 10, M + 16, CW + 10, 380];
+            let still = frames(&mut o, area, 300)?.pop().ok_or("a frame")?;
+            let old_top = app.frame.top;
+            let page = (catalog::pages().iter().position(|p| p.name == to)).ok_or("page")?;
+            app.page(page, app.motion(Preset::Snappy, "settings_page"))?;
+            let way = frames(&mut o, area, 1000)?;
+            let list = old_top.min(app.frame.top) as usize - 16;
+            // Rows slide sideways, so a whole line of them counts as one; two titles stand on the
+            // same lines, so theirs are taken apart, without the buttons beside them.
+            for (part, lines, wide) in [
+                ("title", 0..32, [2, 340]),
+                ("list", list..list + 160, [CW as usize + 10; 2]),
+            ] {
+                let cut = |px: &[u8]| ink(px, lines.clone(), wide);
+                let (old, new) = (cut(&still), cut(way.last().ok_or("a frame")?));
+                let (oo, nn, on) = (dot(&old, &old), dot(&new, &new), dot(&old, &new));
+                // How much of each page is in a frame: least squares over the lines.
+                let share = |px: &Vec<u8>| {
+                    let now = cut(px);
+                    let (o, n, d) = (dot(&now, &old), dot(&now, &new), oo * nn - on * on);
+                    [(o * nn - n * on) / d, (n * oo - o * on) / d]
+                };
+                let coming = way.iter().filter(|px| (0.1..0.9).contains(&share(px)[1]));
+                assert!(coming.count() > 0, "{from} to {to}, {part}: at once");
+                let over = (way.iter().map(share))
+                    .filter(|[old, _]| *old > 0.1)
+                    .map(|[_, new]| new)
+                    .fold(0., f32::max);
+                eprintln!("{from} to {to}, windows {windows}, {part}: new {over} over the old");
+                if over > 0.2 {
+                    late.push(format!("{from} to {to}, windows {windows}, {part}: {over}"));
+                }
+            }
+        }
+    }
+    assert!(late.is_empty(), "both readable at once: {late:#?}");
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
 /// The same on every page with a preview, not only on Appearance, and the link's two wordings are
 /// never drawn over each other.
 #[test]
@@ -4102,14 +5125,17 @@ fn the_other_backdrop_fades_on_every_page() -> Result<()> {
     let root = fixture_root("backdrop-pages")?;
     let ui = Ui::new_proof()?;
     let pages = ["Screenshots", "Menu Bar", "Island and Live Activities"];
-    for page in pages {
+    for (page, windows) in pages.into_iter().flat_map(|p| [(p, true), (p, false)]) {
         let mut app = row_app(&ui, &root, page)?;
+        app.windows = windows;
         app.rebuild(None)?;
         let mut o = glass_ui::diagnostics::Observer::proof(&app.host)?;
         let tree = view::frame(app.ui, app.theme, &app.store, &app.view, false)?.tree;
-        let [x, y, w, h] = tree.rect_of(PREVIEW[0]).ok_or("a preview")?;
+        let [x, y, w, h] = tree.rect_of(PREVIEW).ok_or("a preview")?;
         // A strip of bare wallpaper low in the picture, then the whole link under it.
-        let link = tree.rect_of(PREVIEW[1]).ok_or("a link")?;
+        let link = tree
+            .rect_of(app.frame.link.ok_or("a link")?)
+            .ok_or("a link")?;
         let area = [
             x + w / 2 - 30,
             y + h - 8,
@@ -4377,6 +5403,8 @@ fn a_row_the_facts_bring_moves_the_others() -> Result<()> {
     let root = fixture_root("late-row")?;
     let ui = Ui::new_proof()?;
     let mut app = row_app(&ui, &root, "General")?;
+    // Reduce motion moves nothing, and a remote session turns Windows' animations off.
+    app.windows = true;
     app.view.bare = true;
     app.rebuild(None)?;
     let rows = |app: &App| -> Vec<[u32; 4]> {
@@ -4417,7 +5445,7 @@ fn the_late_preview_fades_in() -> Result<()> {
         app.view.bare = false;
         let tree = view::frame(app.ui, app.theme, &app.store, &app.view, false)?.tree;
         app.view.bare = true;
-        let [x, y, w, h] = tree.rect_of(PREVIEW[0]).ok_or("preview")?;
+        let [x, y, w, h] = tree.rect_of(PREVIEW).ok_or("preview")?;
         // Wallpaper in the middle of the left half.
         let spot = [x + w / 4, y + h / 2, 4, 4];
         let mut way = frames(&mut o, spot, 300)?;
@@ -4465,7 +5493,7 @@ fn the_window_opens_before_its_page_is_built() -> Result<()> {
     app.tick()?;
     assert!(!app.view.plate && app.view.bare);
     assert!(app.host.layer(side_id(3)).is_ok() && !app.frame.hits.is_empty());
-    assert!(app.host.layer(PREVIEW[0]).is_err());
+    assert!(app.host.layer(PREVIEW).is_err());
     let rows = |app: &App| -> Vec<_> {
         let page = app.frame.hits.iter().filter(|h| h.scroll);
         page.map(|h| (h.id, h.r)).collect()
@@ -4479,7 +5507,7 @@ fn the_window_opens_before_its_page_is_built() -> Result<()> {
     let bare = seen.last().ok_or("frame")?;
     assert!(bare.iter().any(|&v| v > 0), "the frame shows by itself");
     app.tick()?;
-    assert!(!app.view.bare && app.host.layer(PREVIEW[0]).is_ok());
+    assert!(!app.view.bare && app.host.layer(PREVIEW).is_ok());
     assert!(
         first.rect_of(view::BLANK).is_some(),
         "the picture's place is filled from the first frame"
@@ -4542,6 +5570,13 @@ fn the_plate_is_the_windows_first_frame() -> Result<()> {
         let wordy = at.find(wordy).ok_or("words")?;
         assert!(wordy < at.find(shown).ok_or("shown")?);
     }
+    // Both read V1's file for what only it has: the plate showed Glow 14 px where the window has 9.
+    let here = shell.split_once("\nfn fixture_root(").ok_or("end")?.0;
+    let window_store = body("pub fn run(args")
+        .split_once("\n#[test]")
+        .ok_or("run")?
+        .0;
+    assert!(here.contains("v1())") && window_store.contains("open(&root, v1(), true)"));
     assert!(!plate.host.visible() && !window.host.visible());
     let hwnd = plate.host.hwnd();
     assert!(!plate::ask_aside(hwnd, true), "only a plate answers");

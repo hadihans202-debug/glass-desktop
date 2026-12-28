@@ -61,6 +61,10 @@ impl Meter {
     pub fn open_communications() -> Option<Self> {
         Self::spawn(eCapture, eCommunications)
     }
+    /// The default microphone, for the hold-to-speak bars while it listens.
+    pub fn open_microphone() -> Option<Self> {
+        Self::spawn(eCapture, eConsole)
+    }
     fn spawn(flow: EDataFlow, role: ERole) -> Option<Self> {
         let (request, rx) = mpsc::sync_channel(1);
         let level = Arc::new(AtomicU32::new(EMPTY));

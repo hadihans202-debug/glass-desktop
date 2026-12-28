@@ -2,6 +2,9 @@
 pub use crate::wifi::renew_alias;
 use crate::{app_menus, panel_data};
 use std::io;
+// shortcut: declared here because lib.rs belongs to another writer; move it there.
+#[path = "studio_levels.rs"]
+pub mod studio_levels;
 pub mod system;
 pub mod tray;
 pub use system::{Open, Power, Toggle};
@@ -90,6 +93,10 @@ pub enum Command {
     Bluetooth(bool),
     PowerPlan(u8),
     Studio(u8, bool),
+    /// One choice of a Studio Effect ([`studio_levels::Level::flags`]; 0 is off).
+    StudioLevel(u8, u64),
+    /// The Display page's rate, HDR, scale or night light warmth.
+    Display(crate::display::Change),
     ConnectWifi(String),
     /// Join a network by name (SSID) with its key ("" for an open one); the key goes only into
     /// Windows' WLAN profile.
@@ -211,6 +218,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex, OnceLock,
+        atomic::{AtomicU8, Ordering::Relaxed},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
@@ -246,6 +254,8 @@ impl Command {
             Volume(v) | Brightness(v) | AppVolume(_, v) | MicVolume(v) => *v <= 100,
             VolumeStep(v) | BrightnessStep(v) => (-100..=100).contains(v),
             Studio(i, _) => *i < 4,
+            StudioLevel(i, flags) => studio_levels::valid(*i, *flags),
+            Display(change) => change.valid(),
             PowerPlan(id) => *id <= 4,
             JoinWifi(name, key) => {
                 !name.is_empty() && name.len() <= 96 && !name.contains('\0') && key.0.len() <= 128
@@ -278,6 +288,9 @@ impl Command {
             | Bluetooth(_)
             | NetTool(self::Tool::FlushDns | self::Tool::RenewIp | self::Tool::ResetWinsock)
             | PowerPlan(_) => Lane::Slow,
+            // The warmth slider follows the finger; the screen's own changes take seconds.
+            Display(crate::display::Change::Warmth(_)) => Lane::Fast,
+            Display(_) => Lane::Slow,
             Toggle(t, _) if t.slow() => Lane::Slow,
             _ => Lane::Fast,
         }
@@ -300,9 +313,15 @@ impl Command {
     fn is_default(&self) -> bool {
         matches!(self, Self::DefaultOutput(_) | Self::DefaultInput(_))
     }
+    /// Windows' real state is read back after this one, whether it took or not.
+    fn reads_system(&self) -> bool {
+        matches!(self, Self::Toggle(..) | Self::Display(_))
+    }
     fn replaces(&self, other: &Self) -> bool {
         use Command::*;
         match (self, other) {
+            // The same kind of change: only the last one.
+            (Display(a), Display(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
             (Volume(_), Volume(_) | VolumeStep(_))
             | (Brightness(_), Brightness(_) | BrightnessStep(_))
             | (
@@ -510,6 +529,7 @@ impl Worker {
             spawn("glass-panel", move || {
                 if s.take_studio() {
                     let _ = panel_data::studio(None);
+                    studio_levels::mark_read();
                 }
                 let (data, targets) = panel_data::read();
                 publish_read(
@@ -933,7 +953,9 @@ fn apply(
         ConnectDevice(id) => crate::bluetooth::connect(id, true, permit),
         DisconnectDevice(id) => crate::bluetooth::connect(id, false, permit),
         PairDevice(id) => crate::bluetooth::pair(id, permit),
-        Studio(index, on) => panel_data::studio(Some((*index, *on, permit))).map(|_| ()),
+        Studio(index, on) => panel_data::studio(Some((*index, *on, None, permit))).map(|_| ()),
+        StudioLevel(index, flags) => studio_levels::set(*index, *flags, permit),
+        Display(change) => crate::display::set(*change, &|| permit.check()),
         Toggle(t, on) => system::apply(*t, *on, permit),
         Power(p) => system::power(*p, permit),
         Open(o) => system::open(o, permit),
@@ -979,10 +1001,27 @@ fn apply(
 /// its install folder; it pairs the GPU as V1 did), else G-Helper's own hotkey directly (the keys
 /// ModePicker V2 sends), else V1's ModePicker.exe. Blocks until the chosen path answers.
 pub fn set_power_mode(slot: u8) -> bool {
+    set_power(slot, None)
+}
+/// ModePicker V2's arguments: `--mode <slot>`, and `--gpu <0 Eco | 1 Standard>` (G-Helper's own
+/// numbers) when the GPU is chosen instead of paired with the mode.
+fn mode_args(slot: u8, gpu: Option<u8>) -> Vec<String> {
+    let mut args = vec!["--mode".into(), slot.to_string()];
+    if let Some(gpu) = gpu {
+        args.extend(["--gpu".into(), gpu.to_string()]);
+    }
+    args
+}
+/// [`set_power_mode`] with a chosen GPU mode, sent as one request. Only ModePicker V2 can do
+/// that: without it, false.
+pub fn set_power(slot: u8, gpu: Option<u8>) -> bool {
     use std::os::windows::process::CommandExt;
+    if gpu.is_some_and(|g| g > 1) {
+        return false;
+    }
     let run = |exe: &std::path::Path| {
         std::process::Command::new(exe)
-            .args(["--mode", &slot.to_string()])
+            .args(mode_args(slot, gpu))
             .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
             .status()
             .is_ok_and(|s| s.success())
@@ -1083,8 +1122,14 @@ fn media(
                 SetForegroundWindow(h).as_bool()
             }
         }
-        Media::Previous => within(s.TrySkipPreviousAsync()?, transport)?,
-        Media::Next => within(s.TrySkipNextAsync()?, transport)?,
+        Media::Previous => {
+            skipping(action);
+            within(s.TrySkipPreviousAsync()?, transport)?
+        }
+        Media::Next => {
+            skipping(action);
+            within(s.TrySkipNextAsync()?, transport)?
+        }
         Media::Toggle => within(s.TryTogglePlayPauseAsync()?, transport)?,
         Media::Seek(value) | Media::SeekMs(value) => {
             let unit = if matches!(action, Media::SeekMs(_)) {
@@ -1140,10 +1185,26 @@ pub(crate) fn within<T: windows_core::RuntimeType + 'static>(
     }
     op.GetResults()
 }
+/// The last Previous or Next any Glass button sent: 0 none, 1 next, 2 previous.
+static SKIP: AtomicU8 = AtomicU8::new(0);
+/// Which way the last skip went, once: true for Previous. The island slides that way.
+pub fn take_skip() -> Option<bool> {
+    match SKIP.swap(0, Relaxed) {
+        0 => None,
+        way => Some(way == 2),
+    }
+}
+/// Noted before Windows is asked: the new song can be reported before the call returns.
+fn skipping(action: Media) {
+    match action {
+        Media::Next => SKIP.store(1, Relaxed),
+        Media::Previous => SKIP.store(2, Relaxed),
+        _ => {}
+    }
+}
 const ASK: Duration = Duration::from_secs(3);
 fn radio(kind: RadioKind, on: bool, permit: &Permit) -> windows::core::Result<()> {
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    use std::sync::atomic::Ordering::Relaxed;
     if !ASKED.load(Relaxed) {
         // Only a clear "no" stops here (privacy setting); an error still lets SetStateAsync answer.
         match Radio::RequestAccessAsync().and_then(|op| within(op, ASK)) {
@@ -1234,7 +1295,7 @@ fn actions(s: &Shared, wake: &dyn Fn(), refresh: &[SyncSender<()>; 2], lane: Lan
         // The bar's level follows Windows' own events; a read per notch would be waste.
         // A switch Windows refused is read back too: the old device may be gone.
         changed |= result.is_ok() && !cmd.is_step() || cmd.is_default();
-        switched |= matches!(cmd, Command::Toggle(..));
+        switched |= cmd.reads_system();
         if result.is_ok()
             && matches!(cmd, Command::Wifi(true) | Command::Bluetooth(true))
             && let Some(radios) = s.radios.get()
@@ -1956,4 +2017,35 @@ fn sound_device_commands_are_checked_and_queued() {
         queue.take(Lane::Fast).is_none(),
         "aimed at the old microphone"
     );
+}
+
+#[test]
+fn display_and_studio_choices_are_checked_queued_and_read_back() {
+    use crate::display::Change;
+    let rate = Command::Display(Change::Rate(60));
+    let warm = Command::Display(Change::Warmth(40));
+    assert!(rate.valid() && warm.valid());
+    assert!(!Command::Display(Change::Scale(180)).valid());
+    assert!(Command::StudioLevel(0, 5).valid() && !Command::StudioLevel(0, 1 << 40).valid());
+    assert!(rate.lane() == Lane::Slow && warm.lane() == Lane::Fast);
+    assert!(rate.replaces(&Command::Display(Change::Rate(120))));
+    assert!(!rate.replaces(&warm));
+    // What actions() reads to ask Windows again.
+    assert!(rate.reads_system() && warm.reads_system());
+    assert!(!Command::Volume(1).reads_system());
+    // A game or full screen holds them back like every switch.
+    assert!(!over_fullscreen(&rate));
+    assert_eq!(mode_args(2, None), ["--mode", "2"]);
+    assert_eq!(mode_args(0, Some(1)), ["--mode", "0", "--gpu", "1"]);
+    assert!(!set_power(0, Some(2)), "Ultimate needs a restart");
+}
+#[test]
+fn a_skip_remembers_its_way_once() {
+    skipping(Media::Previous);
+    assert_eq!(take_skip(), Some(true));
+    assert_eq!(take_skip(), None);
+    skipping(Media::Previous);
+    skipping(Media::Next);
+    skipping(Media::Toggle);
+    assert_eq!(take_skip(), Some(false));
 }

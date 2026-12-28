@@ -1,5 +1,5 @@
 //! Event-triggered transitions. Sampled loops run entirely in the compositor.
-use crate::{Curve, Host, Motion, Transform, motion::constant};
+use crate::{Curve, Host, Motion, Node, Paint, Transform, motion::constant, native::locate};
 use windows::{
     Foundation::TimeSpan,
     UI::Composition::{AnimationIterationBehavior, CompositionEasingFunction},
@@ -18,6 +18,9 @@ pub enum Loop {
     /// Text caret: on 0.5 s, off 0.5 s with 100 ms fades. Calling `cycle` again
     /// restarts it visible (after each key press).
     Blink,
+    /// `Blink`'s times as a solid layer that grows up from its bottom edge and sinks again,
+    /// never see-through (a second colour over a music bar). Stopped, the layer is whole.
+    Grow,
     /// A gentle up-and-down bob of ±2 DIP (download arrow). It moves the layer's
     /// "Shift" translation, so layout and FLIP keep its offset.
     Bob,
@@ -72,7 +75,7 @@ impl Loop {
     /// Spec period in seconds; `Host::cycle` takes the surface's own.
     pub fn period(self) -> f32 {
         match self {
-            Self::Height | Self::Blink => 1.,
+            Self::Height | Self::Blink | Self::Grow => 1.,
             Self::Pulse => 1.6,
             Self::Ripple | Self::Bob | Self::Slide => 1.2,
             Self::Sweep | Self::Wobble => 2.,
@@ -142,10 +145,12 @@ pub(crate) fn appear(
     from_current: bool,
     motion: Motion,
     s: f32,
+    pivot: Option<[f32; 2]>,
 ) -> Result<TimeSpan> {
     let c = v.Compositor()?;
     let still = motion.fade;
-    let delay = if still { 0. } else { a.delay.max(0.) };
+    // (Reduce motion: the caller passes only the wait for what is leaving, never a stagger.)
+    let delay = a.delay.max(0.);
     let ms = if still { 150. } else { a.ms };
     let total = time(delay + ms, motion);
     let hold = delay / (delay + ms);
@@ -153,8 +158,14 @@ pub(crate) fn appear(
     let current = from_current || out;
     let fade = c.CreateScalarKeyFrameAnimation()?;
     if current {
-        if hold > 0. {
-            fade.InsertExpressionKeyFrame(hold, h!("this.StartingValue"))?;
+        // A drop going back stays whole until it has arrived (`Node::leaving_about`).
+        let whole = if out && pivot.is_some() && !still {
+            hold + (1. - hold) * 0.6
+        } else {
+            hold
+        };
+        if whole > 0. {
+            fade.InsertExpressionKeyFrame(whole, h!("this.StartingValue"))?;
         }
     } else {
         fade.InsertKeyFrame(0., 0.)?;
@@ -193,12 +204,185 @@ pub(crate) fn appear(
     let one = Vector3::new(1., 1., 1.);
     if !still && (a.scale != 1. || v.Scale()? != one) {
         let size = v.Size()?;
-        v.SetCenterPoint(Vector3::new(size.X / 2., size.Y / 2., 0.))?;
+        let [x, y] = pivot.unwrap_or([0.5, 0.5]);
+        v.SetCenterPoint(Vector3::new(size.X * x, size.Y * y, 0.))?;
         let small = Vector3::new(a.scale, a.scale, 1.);
         let (from, to) = if out { (one, small) } else { (small, one) };
         vectors(&v.cast()?, h!("Scale"), from, to)?;
     }
     Ok(total)
+}
+/// Shares of a `Host::leave`: the words are gone by the first, the glass starts at the second.
+const WORDS_GONE: f32 = 0.5;
+const GLASS_WAITS: f32 = 1. / 3.;
+/// The layers inside `node` that carry words. A child with a material (or the plate's shadow)
+/// is glass, and its own children are the words; a clear frame round one glass child is that
+/// glass; every other child is words. A layer that is the plate itself carries only words
+/// (all but its shadow). None: no glass
+/// here (switched off), so there is nothing to see through.
+fn words(node: &Node) -> Option<Vec<usize>> {
+    let glass = |n: &Node| n.material.is_some();
+    // The layer is the plate itself: whatever it carries is words.
+    if glass(node) {
+        return Some(
+            (node.children.iter())
+                .filter(|c| !matches!(c.paint, Paint::Shadow { .. }))
+                .map(|c| c.id(0))
+                .collect(),
+        );
+    }
+    if !(node.children.iter()).any(|c| glass(c) || c.children.iter().any(glass)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for c in &node.children {
+        let c = match &c.children[..] {
+            [plate] if !glass(c) && glass(plate) => plate,
+            _ => c,
+        };
+        if glass(c) || matches!(c.paint, Paint::Shadow { .. }) {
+            out.extend(c.children.iter().map(|w| w.id(0)));
+        } else {
+            out.push(c.id(0));
+        }
+    }
+    Some(out)
+}
+/// The words and the page behind them are never both half there.
+#[test]
+fn closing_words_are_gone_before_the_page_shows_through() {
+    for ms in 1..=1000 {
+        let t = ms as f32 / 1000.;
+        let words = 1. - Curve::Leave.at((t / WORDS_GONE).clamp(0., 1.));
+        let page = Curve::Leave.at(((t - GLASS_WAITS) / (1. - GLASS_WAITS)).clamp(0., 1.));
+        assert!(words.min(page) < 0.1, "{t}: {words} {page}");
+    }
+}
+/// A clear frame round a plate (room for its rim) is glass: the rows are the words.
+#[test]
+fn a_frame_round_a_plate_is_not_a_word() -> Result<()> {
+    let leaf = |key| Ok::<_, windows::core::Error>(Node::leaf(10, 10, Paint::Empty)?.keyed(key));
+    let plate = leaf(3)?
+        .material(crate::Material::default())
+        .with_children(vec![(0, 0, leaf(4)?)])?;
+    let frame = leaf(2)?.with_children(vec![(0, 0, plate)])?;
+    let body = leaf(1)?.with_children(vec![(0, 0, frame), (0, 0, leaf(5)?)])?;
+    assert_eq!(words(&body), Some(vec![4, 5]));
+    Ok(())
+}
+/// `roll_from` starts where it is told, the same way each time, and `clip_to_layer` shows a
+/// layer only where its sibling is.
+#[test]
+fn a_roll_from_repeats_and_a_clip_follows_its_cover() -> Result<()> {
+    use crate::{Kind, Node, Paint};
+    let ui = crate::Ui::new_proof()?;
+    let white = |w| {
+        let paint = Paint::Rect {
+            argb: u32::MAX,
+            radius: 0.,
+            border: None,
+        };
+        Node::leaf(w, 40, paint)
+    };
+    let tree = Node::leaf(260, 200, Paint::Empty)?
+        .keyed(1)
+        .transparent()
+        .with_children(vec![
+            (50, 50, white(40)?.keyed(2)),
+            (80, 120, Node::leaf(40, 40, Paint::Empty)?.keyed(3)),
+            (30, 120, white(200)?.keyed(4)),
+        ])?;
+    let host = ui.host(Kind::Bar, &tree, 100, false)?;
+    let mut shot = Shot::new(&host)?;
+    shot.run(&host, 150)?;
+    assert_eq!(shot.width(140.), 200);
+    host.clip_to_layer(99, 3)?;
+    host.clip_to_layer(4, 3)?;
+    shot.run(&host, 150)?;
+    assert_eq!(shot.width(140.), 40);
+    assert!(shot.at(100., 140.)[3] > 128);
+    let left = |shot: &Shot| (0..shot.w).find(|&x| shot.at(x as f32, 70.)[3] > 128);
+    for again in 0..2 {
+        host.roll_from(2, Axis::X, [40., 0.], 0.4, Curve::Linear, 60)?;
+        let mut far = 0;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(600) {
+            crate::Input::pump(&mut [])?;
+            crate::Input::wait(&host, std::time::Duration::from_millis(3))?;
+            if shot.take()? {
+                far = far.max(left(&shot).unwrap_or(0));
+            }
+        }
+        assert!(far > 75, "roll {again} started at {far}");
+        assert_eq!(left(&shot), Some(50));
+    }
+    Ok(())
+}
+/// `leave` picks the words, and every way back stands them up again at the opacity they had.
+#[test]
+fn a_leaving_layer_gives_up_its_words_and_gets_them_back() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let white = |w, h, key| -> Result<Node> {
+        let paint = Paint::Rect {
+            argb: u32::MAX,
+            radius: 8.,
+            border: None,
+        };
+        Ok(Node::leaf(w, h, paint)?.keyed(key))
+    };
+    let tree = |glass: bool| -> Result<Node> {
+        let mut plate = white(100, 100, 3)?;
+        if glass {
+            plate = plate.material(crate::Material::default());
+        }
+        let plate = plate.with_children(vec![(10, 10, white(20, 10, 4)?)])?;
+        let body = Node::leaf(100, 100, Paint::Empty)?
+            .keyed(2)
+            .with_children(vec![
+                (0, 0, plate),
+                (10, 40, white(20, 10, 5)?),
+                (10, 60, white(20, 10, 6)?),
+            ])?;
+        Node::leaf(100, 100, Paint::Empty)?
+            .keyed(1)
+            .with_children(vec![(0, 0, body)])
+    };
+    let m = Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let body = tree(true)?.children.remove(0);
+    assert_eq!(words(&body), Some(vec![4, 5, 6]));
+    assert_eq!(words(&tree(false)?.children.remove(0)), None);
+    // A layer that is the plate itself: its children are the words.
+    let plate = white(100, 100, 2)?
+        .material(crate::Material::default())
+        .with_children(vec![
+            (10, 10, white(20, 10, 4)?),
+            (10, 40, white(20, 10, 5)?),
+        ])?;
+    assert_eq!(words(&plate), Some(vec![4, 5]));
+    let host = ui.host(crate::Kind::Bar, &tree(true)?, 100, false)?;
+    // Layer 6 is a spare, hidden: it must not come back with the words.
+    host.seed(6, 1., 0.)?;
+    for m in [m, Motion { fade: true, ..m }] {
+        host.leave(2, Appear::EXIT, m)?;
+        assert_eq!(*host.words.borrow(), (2, vec![4, 5]));
+        host.transition(2, Appear::ENTER, false, m)?;
+        assert!(host.words.borrow().1.is_empty());
+    }
+    host.leave(2, Appear::EXIT, m)?;
+    host.park();
+    assert!(host.words.borrow().1.is_empty());
+    assert_eq!(host.layer(4)?.Opacity()?, 1.);
+    host.leave(2, Appear::EXIT, m)?;
+    host.seed(2, 1., 1.)?;
+    assert!(host.words.borrow().1.is_empty());
+    assert_eq!(host.layer(6)?.Opacity()?, 0.);
+    Ok(())
 }
 /// Keys per period and whether the compositor interpolates between them.
 /// shortcut: 48 linear keys per period; use analytic expressions if a curve shows facets.
@@ -226,7 +410,7 @@ fn value(kind: Loop, t: f32) -> f32 {
             let t = t.rem_euclid(1.) * (BREATH + REST) / BREATH;
             1. - 0.45 * (std::f32::consts::PI * t.min(1.)).sin().max(0.)
         }
-        Loop::Blink => {
+        Loop::Blink | Loop::Grow => {
             let t = t.rem_euclid(1.);
             ((0.55 - t) / 0.1)
                 .clamp(0., 1.)
@@ -356,14 +540,19 @@ impl Host<'_> {
             }
             return swap(self);
         }
-        // shortcut: a swap within a running turn does not turn again (the new face is
-        // simply painted on the turning layer); queue one if skipping looks wrong.
-        if state.is_some_and(|t| t.turning.is_some_and(|end| now < end)) {
-            return swap(self);
-        }
-        let old = layer.Children()?.First()?.Current()?;
+        let left = state
+            .and_then(|t| t.turning)
+            .and_then(|end| end.checked_duration_since(now));
+        // The bottom face is the newest; early in a running turn the one on top still shows.
+        let painted = layer.Children()?.First()?.Current()?;
+        let half = time(TURN_MS, motion).Duration as u128 * 100 / 2;
+        let old = if left.is_some_and(|d| d.as_nanos() > half) {
+            (layer.Children()?.into_iter().last()).unwrap_or_else(|| painted.clone())
+        } else {
+            painted.clone()
+        };
         swap(self)?;
-        if self.layer(id).ok() != Some(&layer) || layer.Children()?.First()?.Current()? == old {
+        if self.layer(id).ok() != Some(&layer) || layer.Children()?.First()?.Current()? == painted {
             return Ok(());
         }
         let new = layer.Children()?.First()?.Current()?;
@@ -382,7 +571,10 @@ impl Host<'_> {
         const HALF: f32 = 0.5;
         const PAST: f32 = 0.500_001;
         let angle = c.CreateScalarKeyFrameAnimation()?;
-        angle.InsertKeyFrame(0., 0.)?;
+        // A turn taken over goes on from the angle it has.
+        if left.is_none() {
+            angle.InsertKeyFrame(0., 0.)?;
+        }
         angle.InsertKeyFrameWithEasingFunction(HALF, edge, &Curve::Leave.easing(&c)?)?;
         angle.InsertKeyFrame(PAST, -edge)?;
         angle.InsertKeyFrameWithEasingFunction(1., 0., &Curve::Out.easing(&c)?)?;
@@ -550,23 +742,42 @@ impl Host<'_> {
         let v = self.layer(id)?;
         let key = windows::core::HSTRING::from(key);
         let opacity = key == *h!("Opacity");
-        let c = v.Compositor()?;
-        if motion.instant || ms == 0. || (motion.fade && !opacity) {
-            // A sub-frame keyframe replaces a running one without a stale base value.
-            let a = c.CreateScalarKeyFrameAnimation()?;
-            a.InsertKeyFrame(0., to)?;
-            a.InsertKeyFrame(1., to)?;
-            a.SetDuration(TimeSpan { Duration: 10_000 })?;
-            return v.StartAnimation(&key, &a);
+        if opacity {
+            self.leaving(v, to == 0.);
+            self.rests.borrow_mut().insert(id, to);
         }
-        let a = c.CreateScalarKeyFrameAnimation()?;
-        a.InsertKeyFrameWithEasingFunction(1., to, &curve.easing(&c)?)?;
-        a.SetDuration(if motion.fade {
+        let c = v.Compositor()?;
+        let at_once = motion.instant || ms == 0. || (motion.fade && !opacity);
+        let duration = if at_once {
+            TimeSpan { Duration: 10_000 }
+        } else if motion.fade {
             motion.fade_duration()
         } else {
             time(ms, motion)
-        })?;
+        };
+        // On its way out: an update that drops the node before it lands leaves it this fade.
+        if opacity && to == 0. {
+            let takes = std::time::Duration::from_nanos(duration.Duration as u64 * 100);
+            (self.settling.borrow_mut()).insert((id, false), std::time::Instant::now() + takes);
+        }
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        if at_once {
+            // A sub-frame keyframe replaces a running one without a stale base value.
+            a.InsertKeyFrame(0., to)?;
+            a.InsertKeyFrame(1., to)?;
+        } else {
+            a.InsertKeyFrameWithEasingFunction(1., to, &curve.easing(&c)?)?;
+        }
+        a.SetDuration(duration)?;
         v.StartAnimation(&key, &a)
+    }
+    /// Turns the layer about its middle to `turns` half circles (a swap button's arrows).
+    pub fn half_turns(&self, id: usize, turns: u32, motion: Motion) -> Result<()> {
+        let v = self.layer(id)?;
+        let size = v.Size()?;
+        v.SetCenterPoint(Vector3::new(size.X / 2., size.Y / 2., 0.))?;
+        let to = turns as f32 * std::f32::consts::PI;
+        self.ease(id, "RotationAngle", to, 260., Curve::Standard, motion)
     }
     /// Fade-only list stagger: 30 ms per index, at most 8 steps. Use
     /// `transition` for a rise, a start scale or another spacing.
@@ -592,13 +803,24 @@ impl Host<'_> {
     /// whatever it lands on to leave (see `handoff`), so callers add no delay for that.
     pub fn transition(&self, id: usize, mut a: Appear, out: bool, motion: Motion) -> Result<()> {
         let v = self.layer(id)?;
-        if !out {
-            a.delay += self.holds.get(&id).copied().unwrap_or(0.);
+        self.leaving(v, out);
+        // Reduce motion drops stagger and wave delays; old words still leave before new ones.
+        if motion.fade {
+            a.delay = if out { 0. } else { self.held(id) };
+        } else if !out {
+            a.delay += self.held(id);
         }
         if !(0.01..=2.).contains(&a.scale) || !a.offset.iter().all(|x| x.is_finite()) {
             return Err(E_INVALIDARG.into());
         }
+        self.rests
+            .borrow_mut()
+            .insert(id, if out { 0. } else { 1. });
+        if !out && self.words.borrow().0 == id {
+            self.words_in(a, motion)?;
+        }
         if motion.instant || a.ms <= 0. || !a.ms.is_finite() {
+            self.waits.borrow_mut().remove(&id);
             self.settling.borrow_mut().remove(&(id, false));
             v.StopAnimation(h!("Opacity"))?;
             v.SetOpacity(if out { 0. } else { 1. })?;
@@ -622,12 +844,39 @@ impl Host<'_> {
             .borrow()
             .get(&(id, false))
             .is_some_and(|end| *end > now);
-        let total = appear(v, a, out, moving, motion, self.scale())?;
+        // One that is on screen already is seen through its delay.
+        let hidden = !moving || self.waits.borrow().get(&id).is_some_and(|end| *end > now);
+        if !out && a.delay > 0. && hidden {
+            let wait = time(a.delay, motion).Duration as u64 * 100;
+            let end = now + std::time::Duration::from_nanos(wait);
+            self.waits.borrow_mut().insert(id, end);
+        } else {
+            self.waits.borrow_mut().remove(&id);
+        }
+        let total = appear(v, a, out, moving, motion, self.scale(), None)?;
         self.settling.borrow_mut().insert(
             (id, false),
             now + std::time::Duration::from_nanos(total.Duration as u64 * 100),
         );
         Ok(())
+    }
+    /// Out of the way and back in 300 ms: `dy` DIP off its place from about 15 % to 40 % of
+    /// the time, so two layers that trade places do not cross each other's line.
+    pub fn hop(&self, id: usize, dy: f32, motion: Motion) -> Result<()> {
+        if !dy.is_finite() {
+            return Err(E_INVALIDARG.into());
+        }
+        let layer = self.layer(id)?;
+        if motion.instant || motion.fade {
+            return Ok(());
+        }
+        let hop = layer.Compositor()?.CreateScalarKeyFrameAnimation()?;
+        // No key at 0: it starts from where the layer is.
+        hop.InsertKeyFrame(0.15, dy * self.scale())?;
+        hop.InsertKeyFrame(0.4, dy * self.scale())?;
+        hop.InsertKeyFrame(1., 0.)?;
+        hop.SetDuration(time(300., motion))?;
+        shift(layer)?.StartAnimation(h!("Shift.Y"), &hop)
     }
     /// Spring a layer in from `from` (DIP, relative to where layout put it) to its
     /// place. It moves the layer's "Shift" translation, never its layout `Offset`, so
@@ -690,11 +939,83 @@ impl Host<'_> {
         }
         let layer = self.layer(id)?;
         // The seed wins over a default entrance started by the same update.
+        self.waits.borrow_mut().remove(&id);
         self.settling.borrow_mut().remove(&(id, false));
         layer.StopAnimation(h!("Scale"))?;
         layer.StopAnimation(h!("Opacity"))?;
         layer.SetScale(Vector3::new(scale, scale, 1.))?;
-        layer.SetOpacity(opacity)
+        layer.SetOpacity(opacity)?;
+        self.rests.borrow_mut().insert(id, opacity);
+        if self.words.borrow().0 == id {
+            self.words_back();
+        }
+        Ok(())
+    }
+    /// Close layer `id` in two steps over `out.ms`: its words fade first, then its glass leaves
+    /// by `out`, so a sharp page never shows through words still readable. Without glass it is a
+    /// plain `transition`. Coming back (`transition` in, `seed`, `park`) brings the words back.
+    pub fn leave(&self, id: usize, mut out: Appear, mut motion: Motion) -> Result<()> {
+        let words = locate(&self.tree, id, &mut 0).and_then(|(node, _)| words(node));
+        let Some(mut words) = words.filter(|_| !motion.instant && out.ms > 0.) else {
+            return self.transition(id, out, true, motion);
+        };
+        if motion.fade {
+            out = Appear {
+                ms: 150.,
+                offset: [0., 0.],
+                scale: 1.,
+                ..out
+            };
+            // As a plain fade, or `appear` drops the glass's wait.
+            motion.fade = false;
+        }
+        // What is hidden already is no word, and must not be "brought back".
+        words.retain(|w| self.layer(*w).is_ok() && self.rest(*w) > 0.);
+        for &w in &words {
+            let v = self.layer(w)?;
+            let c = v.Compositor()?;
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrameWithEasingFunction(1., 0., &Curve::Leave.easing(&c)?)?;
+            fade.SetDuration(time(out.ms * WORDS_GONE, motion))?;
+            v.StartAnimation(h!("Opacity"), &fade)?;
+        }
+        out.delay = out.ms * GLASS_WAITS;
+        out.ms -= out.delay;
+        self.transition(id, out, true, motion)?;
+        self.words.replace((id, words));
+        Ok(())
+    }
+    fn rest(&self, id: usize) -> f32 {
+        self.rests.borrow().get(&id).copied().unwrap_or(1.)
+    }
+    /// The words `leave` took out fade in again from where they are, beside their layer.
+    fn words_in(&self, a: Appear, motion: Motion) -> Result<()> {
+        if motion.instant || a.ms <= 0. || !a.ms.is_finite() {
+            self.words_back();
+            return Ok(());
+        }
+        let (_, words) = self.words.take();
+        for w in words {
+            let Ok(v) = self.layer(w) else {
+                continue;
+            };
+            let c = v.Compositor()?;
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrameWithEasingFunction(1., self.rest(w), &a.curve.easing(&c)?)?;
+            fade.SetDuration(time(if motion.fade { 150. } else { a.ms }, motion))?;
+            v.StartAnimation(h!("Opacity"), &fade)?;
+        }
+        Ok(())
+    }
+    /// The words `leave` took out stand again, at once (nobody sees the window).
+    pub(crate) fn words_back(&self) {
+        let (_, words) = self.words.take();
+        for w in words {
+            if let Ok(v) = self.layer(w) {
+                let _ = v.StopAnimation(h!("Opacity"));
+                let _ = v.SetOpacity(self.rest(w));
+            }
+        }
     }
 
     /// Scale a bottom-anchored meter independently of its existing Scale.Y loop.
@@ -729,7 +1050,7 @@ impl Host<'_> {
         }
         let layer = self.layer(id)?;
         let c = layer.Compositor()?;
-        let height = kind == Loop::Height;
+        let height = matches!(kind, Loop::Height | Loop::Grow);
         let wobble = kind == Loop::Wobble;
         let ripple = kind == Loop::Ripple;
         let bob = kind == Loop::Bob;
@@ -760,6 +1081,10 @@ impl Host<'_> {
         let period = TimeSpan {
             Duration: (seconds * 10_000_000.) as i64,
         };
+        if !on && kind == Loop::Grow {
+            layer.StopAnimation(h!("Scale.Y"))?;
+            return layer.SetScale(Vector3::new(1., 1., 1.));
+        }
         if !on {
             let rest = c.CreateScalarKeyFrameAnimation()?;
             let ease = Curve::Out.easing(&c)?;
@@ -906,6 +1231,189 @@ impl Host<'_> {
         layer.SetCenterPoint(Vector3::new(size.X * pivot[0], size.Y * pivot[1], 0.))?;
         Transform::new(layer)
     }
+    /// Move a layer's "Shift" along `axis` from where it is to `to_dip`, over `seconds` (a
+    /// script takes minutes: `ease` ends at 10 s). Layout and FLIP keep `Offset`. 0 s: there
+    /// at once. A linear roll on battery steps at `fps` (30 or 60) instead of the display's
+    /// rate. Nothing runs on this thread while it rolls; it moves under Reduce motion too.
+    pub fn roll(
+        &self,
+        id: usize,
+        axis: Axis,
+        to_dip: f32,
+        seconds: f32,
+        curve: Curve,
+        fps: u32,
+    ) -> Result<()> {
+        self.roll_on(id, axis, (None, to_dip), seconds, curve, fps)
+    }
+    /// `roll` over `span`: it starts at `span[0]`, not where the layer is, so the same call
+    /// rolls the same stretch again.
+    pub fn roll_from(
+        &self,
+        id: usize,
+        axis: Axis,
+        span: [f32; 2],
+        seconds: f32,
+        curve: Curve,
+        fps: u32,
+    ) -> Result<()> {
+        self.roll_on(id, axis, (Some(span[0]), span[1]), seconds, curve, fps)
+    }
+    fn roll_on(
+        &self,
+        id: usize,
+        axis: Axis,
+        (from, to_dip): (Option<f32>, f32),
+        seconds: f32,
+        curve: Curve,
+        fps: u32,
+    ) -> Result<()> {
+        if from.is_some_and(|x| !x.is_finite())
+            || !to_dip.is_finite()
+            || !(0. ..=3600.).contains(&seconds)
+            || !matches!(fps, 30 | 60)
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        crate::motion::touch(false);
+        let v = self.layer(id)?;
+        let props = shift(v)?;
+        let key = match axis {
+            Axis::X => h!("Shift.X"),
+            Axis::Y => h!("Shift.Y"),
+        };
+        let to = to_dip * self.scale();
+        if seconds == 0. {
+            return constant(&props.cast()?, key, to);
+        }
+        let c = v.Compositor()?;
+        // (Stepped only when linear: a short eased stop is over before it costs anything.)
+        let ease: CompositionEasingFunction =
+            if curve == Curve::Linear && !crate::liquid::on_mains() {
+                let steps = ((seconds * fps as f32).round() as i32).max(1);
+                c.CreateStepEasingFunctionWithStepCount(steps)?.cast()?
+            } else {
+                curve.easing(&c)?
+            };
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        if let Some(from) = from {
+            a.InsertKeyFrame(0., from * self.scale())?;
+        }
+        a.InsertKeyFrameWithEasingFunction(1., to, &ease)?;
+        a.SetDuration(TimeSpan {
+            Duration: (f64::from(seconds) * 1e7) as i64,
+        })?;
+        props.StartAnimation(key, &a)
+    }
+    /// Shows layer `id` only where its sibling `cover` is, wherever a spring has that one:
+    /// words in a second ink over a gliding pill. A remount drops the clip: call after every
+    /// apply. Without `id` there is nothing to clip.
+    pub fn clip_to_layer(&self, id: usize, cover: usize) -> Result<()> {
+        let Ok(names) = self.layer(id) else {
+            return Ok(());
+        };
+        let pill = self.layer(cover)?;
+        let c = names.Compositor()?;
+        let clip = c.CreateInsetClip()?;
+        for (inset, follow) in [
+            (h!("LeftInset"), h!("cover.Offset.X - names.Offset.X")),
+            (
+                h!("RightInset"),
+                h!("names.Offset.X + names.Size.X - cover.Offset.X - cover.Size.X"),
+            ),
+            (h!("TopInset"), h!("cover.Offset.Y - names.Offset.Y")),
+            (
+                h!("BottomInset"),
+                h!("names.Offset.Y + names.Size.Y - cover.Offset.Y - cover.Size.Y"),
+            ),
+        ] {
+            let e = c.CreateExpressionAnimationWithExpression(follow)?;
+            e.SetReferenceParameter(h!("cover"), pill)?;
+            e.SetReferenceParameter(h!("names"), names)?;
+            clip.StartAnimation(inset, &e)?;
+        }
+        names.SetClip(&clip)
+    }
+    /// Put a layer `px` device pixels from its layout place, at once (a tile under the
+    /// finger). `arrive` brings it home.
+    pub fn carry(&self, id: usize, px: [f32; 2]) -> Result<()> {
+        if !px.iter().all(|x| x.is_finite()) {
+            return Err(E_INVALIDARG.into());
+        }
+        let props = shift(self.layer(id)?)?;
+        self.settling.borrow_mut().remove(&(id, true));
+        for key in [h!("Shift"), h!("Shift.X"), h!("Shift.Y")] {
+            props.StopAnimation(key)?;
+        }
+        props.InsertVector3(h!("Shift"), Vector3::new(px[0], px[1], 0.))
+    }
+    /// Drops that melt together. `id` is a clip one picture wide whose only child holds
+    /// `frames` pictures side by side, one for each gap from `gap[0]` to `gap[1]` DIP. The
+    /// compositor picks the picture from the real gap between the shown right edge of `of`
+    /// (the island) and the shown left edge of `follows` (the drop); all three are siblings.
+    /// A gap over `reach` DIP shows the last picture (the empty one). The strip takes the
+    /// drop's opacity and hangs on the island's edge while that springs.
+    /// Seed `id` at opacity 0 and call this after every new tree or remount: a remount drops
+    /// the clip.
+    pub fn film(
+        &self,
+        id: usize,
+        of: usize,
+        follows: usize,
+        frames: usize,
+        [first, last]: [f32; 2],
+        reach: f32,
+    ) -> Result<()> {
+        if frames < 2 || !(first.is_finite() && last > first && reach.is_finite()) {
+            return Err(E_INVALIDARG.into());
+        }
+        fn find(n: &crate::Node, key: usize) -> Option<&crate::Node> {
+            if n.key() == Some(key) {
+                return Some(n);
+            }
+            n.children().iter().find_map(|c| find(c, key))
+        }
+        let frame = self.layer(id)?;
+        let strip: windows::UI::Composition::Visual = frame.Children()?.First()?.Current()?;
+        let (a, b) = (self.layer(of)?, self.layer(follows)?);
+        let c = frame.Compositor()?;
+        let s = self.scale();
+        let node = find(&self.tree, of).ok_or(E_INVALIDARG)?;
+        let rest = (node.x as f32 * s).round() + (node.width as f32 * s).round();
+        // Windows applies the matrix (the shift) before the scale: the scale shrinks it too.
+        let edge = "(a.Offset.X + a.TransformMatrix._41 * a.Scale.X \
+                    + a.CenterPoint.X * (1 - a.Scale.X) + a.Size.X * a.Scale.X)";
+        let at = format!(
+            "(b.Offset.X + b.TransformMatrix._41 * b.Scale.X \
+             + b.CenterPoint.X * (1 - b.Scale.X) - {edge})"
+        );
+        let run = |expression: &str| -> Result<_> {
+            let e = c.CreateExpressionAnimationWithExpression(&windows::core::HSTRING::from(
+                expression,
+            ))?;
+            e.SetReferenceParameter(h!("a"), a)?;
+            e.SetReferenceParameter(h!("b"), b)?;
+            Ok(e)
+        };
+        frame.SetClip(&c.CreateInsetClip()?)?;
+        let pick = run(&format!(
+            "0 - w * ({at} > reach ? n : Floor(Clamp(({at} - first) / step, 0, n) + 0.5))"
+        ))?;
+        for (key, value) in [
+            (h!("w"), frame.Size()?.X),
+            (h!("n"), (frames - 1) as f32),
+            (h!("first"), first * s),
+            (h!("step"), (last - first) * s / (frames - 1) as f32),
+            (h!("reach"), reach * s),
+        ] {
+            pick.SetScalarParameter(key, value)?;
+        }
+        strip.StartAnimation(h!("Offset.X"), &pick)?;
+        let hang = run(&format!("{edge} - rest"))?;
+        hang.SetScalarParameter(h!("rest"), rest)?;
+        shift(frame)?.StartAnimation(h!("Shift.X"), &hang)?;
+        frame.StartAnimation(h!("Opacity"), &run("b.Opacity")?)
+    }
 }
 #[test]
 fn smooth_loop() {
@@ -940,38 +1448,70 @@ impl Exit {
     pub(crate) fn finished(&self) -> bool {
         self.layer.lock().is_ok_and(|v| v.is_none())
     }
+    /// The leaving layer, while it is still in its parent.
+    pub(crate) fn held(&self) -> Option<ContainerVisual> {
+        self.layer.lock().ok()?.clone()
+    }
     /// Take the layer back before its exit lands. None once it has been removed.
     pub(crate) fn revive(&self) -> Option<ContainerVisual> {
         let _ = self.batch.RemoveCompleted(self.token);
-        self.layer.lock().ok().and_then(|mut v| v.take())
+        (self.layer.lock().ok().and_then(|mut v| v.take()))
+            // Closed with the page that left around it: the key mounts a fresh layer.
+            .filter(|v| v.Parent().is_ok())
     }
     pub(crate) fn new(
         v: &ContainerVisual,
         a: Option<Appear>,
+        pivot: Option<[f32; 2]>,
         motion: Motion,
         s: f32,
     ) -> Result<Self> {
         let c = v.Compositor()?;
+        Self::landing(v, || {
+            if let Some(mut a) = a {
+                if motion.fade {
+                    a.delay = 0.;
+                }
+                appear(v, a, true, true, motion, s, pivot).map(|_| ())
+            } else {
+                let fade = c.CreateScalarKeyFrameAnimation()?;
+                if !motion.fade {
+                    fade.InsertKeyFrame(0.74, 1.)?
+                }
+                fade.InsertKeyFrame(1., 0.)?;
+                fade.SetDuration(if motion.fade {
+                    motion.fade_duration()
+                } else {
+                    TimeSpan {
+                        Duration: (motion.preset.params().0 * 10_000_000. / motion.speed) as i64,
+                    }
+                })?;
+                v.StartAnimation(h!("Opacity"), &fade)
+            }
+        })
+    }
+    /// The layer's own way out goes on untouched; it is taken off once `left` is over.
+    pub(crate) fn after(v: &ContainerVisual, left: std::time::Duration) -> Result<Self> {
+        Self::landing(v, || {
+            let props = v.Properties()?;
+            props.InsertScalar(h!("Leaving"), 0.)?;
+            let wait = v.Compositor()?.CreateScalarKeyFrameAnimation()?;
+            wait.InsertKeyFrame(1., 1.)?;
+            // `left` is counted from the call, not from the compositor's commit.
+            let span = left + std::time::Duration::from_millis(20);
+            wait.SetDuration(TimeSpan {
+                Duration: (span.as_nanos() / 100) as i64,
+            })?;
+            props.StartAnimation(h!("Leaving"), &wait)
+        })
+    }
+    /// Takes `v` off when what `start` begins has landed.
+    fn landing(v: &ContainerVisual, start: impl FnOnce() -> Result<()>) -> Result<Self> {
+        let c = v.Compositor()?;
         let layer = Arc::new(Mutex::new(Some(v.clone())));
         let item = layer.clone();
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        let start = if let Some(a) = a {
-            appear(v, a, true, true, motion, s).map(|_| ())
-        } else {
-            let fade = c.CreateScalarKeyFrameAnimation()?;
-            if !motion.fade {
-                fade.InsertKeyFrame(0.74, 1.)?
-            }
-            fade.InsertKeyFrame(1., 0.)?;
-            fade.SetDuration(if motion.fade {
-                motion.fade_duration()
-            } else {
-                TimeSpan {
-                    Duration: (motion.preset.params().0 * 10_000_000. / motion.speed) as i64,
-                }
-            })?;
-            v.StartAnimation(h!("Opacity"), &fade)
-        };
+        let start = start();
         let token = batch.Completed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
             if let Some(v) = item.lock().ok().and_then(|mut v| v.take()) {
                 detach(&v);
@@ -1132,7 +1672,11 @@ impl Host<'_> {
             return Err(E_INVALIDARG.into());
         }
         let layer = self.layer(id)?;
-        let visual = layer.Children()?.First()?.Current()?;
+        // (A redrawn label keeps its fading old words underneath: grow the new ones.)
+        let visual = match self.labels.get(&id) {
+            Some(label) => label.clone(),
+            None => layer.Children()?.First()?.Current()?,
+        };
         let c = layer.Compositor()?;
         if motion.instant || motion.fade {
             visual.StopAnimation(h!("Scale"))?;
@@ -1745,6 +2289,190 @@ fn appear_exit_and_retarget_frames() -> Result<()> {
         assert!((took - ms).abs() <= 2, "{index}: {took}");
         watch(&host, 450)?;
     }
+    // A layer sent out whose node is then dropped goes once: never back, never solid again.
+    // `true` slides it out (`transition`), `false` fades it (`ease`).
+    let send = |host: &crate::Host, slide: bool| {
+        if slide {
+            let out = Appear {
+                ms: 180.,
+                offset: [30., 0.],
+                scale: 1.,
+                ..Appear::EXIT
+            };
+            host.transition(3, out, true, m)
+        } else {
+            host.ease(3, "Opacity", 0., 180., Curve::Leave, m)
+        }
+    };
+    let once = |seen: &[(u8, i32, u8)], what: &str| {
+        let (mut low, mut far) = (255_u8, 0);
+        for &(_, x, a) in seen {
+            if x < 0 {
+                low = 0;
+                continue;
+            }
+            assert!(
+                x >= far && a <= low.saturating_add(12),
+                "{what}: it came back: {seen:?}"
+            );
+            (low, far) = (low.min(a), x);
+        }
+        assert_eq!(seen.last().map(|s| s.1), Some(-1), "{what}: {seen:?}");
+    };
+    // 110 ms: still on its way. 300 ms: landed before its node is dropped.
+    for (slide, before) in [(true, 110), (false, 110), (true, 300), (false, 300)] {
+        host.animate_tree(tree(Some(white(3)?))?, m)?;
+        watch(&host, 400)?;
+        send(&host, slide)?;
+        let mut seen = watch(&host, before)?;
+        host.animate_tree(tree(None)?, m)?;
+        seen.extend(watch(&host, 400)?);
+        once(&seen, &format!("slide {slide}, dropped after {before} ms"));
+        assert!(host.departing.values().all(|e| e.finished()));
+    }
+    // The key comes back while it is on its way out: it rests whole in its place.
+    host.animate_tree(tree(Some(white(3)?))?, m)?;
+    watch(&host, 400)?;
+    send(&host, true)?;
+    watch(&host, 60)?;
+    host.animate_tree(tree(None)?, m)?;
+    watch(&host, 30)?;
+    host.animate_tree(tree(Some(white(3)?))?, m)?;
+    let seen = watch(&host, 500)?;
+    assert_eq!(
+        seen.last().map(|s| (s.1, s.2 > 250)),
+        Some((100, true)),
+        "{seen:?}"
+    );
+    Ok(())
+}
+
+/// Hidden compositor proof: a drop that leaves about its neighbour's side goes back into it,
+/// whole until it is nearly there, and never steps away from it first.
+#[test]
+fn a_drop_melts_back_into_its_neighbour() -> Result<()> {
+    use crate::{Input, Kind, Node, Paint, Preset, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let ui = crate::Ui::new_proof()?;
+    let dot = |w, argb, key| -> Result<Node> {
+        let paint = Paint::Rect {
+            argb,
+            radius: 14.,
+            border: None,
+        };
+        Ok(Node::leaf(w, 28, paint)?.keyed(key))
+    };
+    let small = Appear {
+        ms: 220.,
+        scale: 0.35,
+        curve: Curve::Leave,
+        ..Appear::EXIT
+    };
+    // A black pill to x 110 and a white drop from x 115.
+    let tree = |drop: bool| -> Result<Node> {
+        let mut kids = vec![(10, 10, dot(100, 0xff00_0000, 2)?)];
+        if drop {
+            let white = dot(28, u32::MAX, 3)?.leaving_about(small, [-0.35, 0.5]);
+            kids.push((115, 10, white));
+        }
+        Node::leaf(200, 48, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(kids)
+    };
+    let m = Motion {
+        preset: Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let mut host = ui.host(Kind::Bar, &tree(true)?, 100, false)?;
+    let mut observer = Observer::proof(&host)?;
+    let path = std::env::temp_dir().join("glass-ui-melt-proof.png");
+    // (ms since the start, the drop's left edge, its brightest pixel)
+    let mut watch = |host: &crate::Host, ms: u64| -> Result<Vec<(u128, usize, u8)>> {
+        let mut out = vec![];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(3))?;
+            observer.inspect_bar(&path, |w, _, px| {
+                let row = &px[(24 * w * 4) as usize..(25 * w * 4) as usize];
+                let red = |x: usize| row[x * 4 + 2];
+                if let Some(left) = (0..w as usize).find(|&x| red(x) > 40) {
+                    let most = (left..w as usize).map(red).max().unwrap_or(0);
+                    out.push((start.elapsed().as_millis(), left, most));
+                }
+            })?;
+        }
+        Ok(out)
+    };
+    let rest = watch(&host, 200)?;
+    assert_eq!(rest.last().map(|s| s.1), Some(115), "{rest:?}");
+    host.animate_tree(tree(false)?, m)?;
+    let seen = watch(&host, 500)?;
+    assert!(seen.iter().all(|s| s.1 <= 115), "stepped away: {seen:?}");
+    assert!(
+        seen.last().is_some_and(|s| s.1 <= 111),
+        "faded out beside the pill: {seen:?}"
+    );
+    assert!(
+        seen.iter().filter(|s| s.0 < 100).all(|s| s.2 >= 240),
+        "faded on the way: {seen:?}"
+    );
+    assert!(host.departing.values().all(|e| e.finished()));
+    Ok(())
+}
+
+/// Hidden compositor proof: a layer hops off its line and comes back; Reduce motion stays put.
+#[test]
+fn a_hop_leaves_the_line_and_returns() -> Result<()> {
+    use crate::{Input, Kind, Node, Paint, Preset, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let ui = crate::Ui::new_proof()?;
+    let paint = Paint::Rect {
+        argb: u32::MAX,
+        radius: 0.,
+        border: None,
+    };
+    let tree = Node::leaf(40, 80, Paint::Empty)?
+        .transparent()
+        .with_children(vec![(10, 40, Node::leaf(20, 20, paint)?.keyed(2))])?;
+    let host = ui.host(Kind::Bar, &tree, 100, false)?;
+    let mut observer = Observer::proof(&host)?;
+    // The first lit row, frame by frame.
+    let mut watch = || -> Result<Vec<u32>> {
+        let mut out = vec![];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(600) {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(3))?;
+            observer.inspect_bar(
+                &std::env::temp_dir().join("glass-ui-hop-proof.png"),
+                |w, h, px| {
+                    out.extend((0..h).find(|y| px[((y * w + 20) * 4 + 3) as usize] > 128));
+                },
+            )?;
+        }
+        Ok(out)
+    };
+    watch()?;
+    let m = Motion {
+        preset: Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    host.hop(2, -30., Motion { fade: true, ..m })?;
+    // (Nothing moves, so there may be no new frame at all; the hop below proves frames come.)
+    assert!(watch()?.iter().all(|&y| y == 40), "Reduce motion moved it");
+    host.hop(2, -30., m)?;
+    let seen = watch()?;
+    assert!(seen.iter().any(|&y| y <= 13), "no hop: {seen:?}");
+    assert_eq!(seen.last(), Some(&40), "{seen:?}");
+    assert!(host.hop(99, 1., m).is_err() && host.hop(2, f32::NAN, m).is_err());
     Ok(())
 }
 
@@ -1960,17 +2688,7 @@ impl Host<'_> {
         geo.SetCenter(centre)?;
         geo.SetRadius(Vector2::new(radius, radius))?;
         shape.SetStrokeThickness(stroke)?;
-        // The ellipse path runs anticlockwise from 3 o'clock: reflect it about the
-        // diagonal through the centre, so it runs clockwise from 12.
-        let k = centre.X + centre.Y;
-        shape.SetTransformMatrix(windows_numerics::Matrix3x2 {
-            M11: 0.,
-            M12: -1.,
-            M21: -1.,
-            M22: 0.,
-            M31: k,
-            M32: k,
-        })?;
+        // (Composition's ellipse path already runs clockwise from 12: no transform)
         if !fresh && (*progress != r.progress || motion.instant && geo.TrimEnd()? != r.progress) {
             glide(
                 &geo.cast()?,
@@ -2351,13 +3069,14 @@ fn completion_and_glide_frames() -> Result<()> {
         ms,
         curve: Curve::Linear,
     };
-    host.ring(4, ring(0.25, 0.), m)?;
+    host.ring(4, ring(0.75, 0.), m)?;
     host.clip_to(3, 0., 0., Curve::Linear, m)?;
     let f = *watch(&host, 120, &never)?.last().expect("frames");
     assert!(f.0 == 0 && f.1 == 0, "empty fill, clipped rect: {f:?}");
+    // Three quarters: a quarter looks the same from 3 o'clock backwards.
     assert!(
-        f.3 > 128 && f.2 < 64 && f.4 < 64,
-        "quarter ring from 12 o'clock: {f:?}"
+        f.3 > 128 && f.4 > 128 && f.2 < 64,
+        "clockwise from 12 o'clock: {f:?}"
     );
     // One batch, three glides: Done lands when they do, well before the fallback.
     let start = Instant::now();
@@ -2416,6 +3135,14 @@ fn completion_and_glide_frames() -> Result<()> {
     assert!(seen.iter().any(|f| f.5 > 240) && seen.iter().any(|f| f.5 < 15));
     host.cycle(3, Loop::Blink, 0., 1., 15, false)?;
     watch(&host, 260, &never)?;
+    // The same times as a colour that grows: the layer is there or gone, never a mix of both.
+    host.cycle(3, Loop::Grow, 0., 1., 15, true)?;
+    let seen = watch(&host, 1100, &never)?;
+    let mixed = seen.iter().filter(|f| (20..230).contains(&f.5)).count();
+    assert!(seen.iter().any(|f| f.5 > 240) && seen.iter().any(|f| f.5 < 15));
+    assert!(mixed <= 4, "see-through on the way: {mixed} {seen:?}");
+    host.cycle(3, Loop::Grow, 0., 1., 15, false)?;
+    watch(&host, 100, &never)?;
     host.pop(3, 0.6, Preset::Bouncy, m)?;
     let seen = watch(&host, 700, &never)?;
     assert!(seen.first().is_some_and(|f| f.1 < 90) && seen.last().is_some_and(|f| f.1 >= 99));
@@ -3049,11 +3776,15 @@ fn turn_swaps_faces_on_the_compositor() -> Result<()> {
         seen.iter().all(|s| s.0 == 100),
         "turned for nothing: {seen:?}"
     );
-    // A second swap while turning: it keeps turning and never shows a blank face.
+    // A second swap while turning: it keeps turning, changes to the newest face edge on and
+    // never shows a blank one.
     host.turn(2, Axis::Y, true, m, |h| h.replace(2, face(RED)?))?;
     let mut seen = watch(&mut shot, &host, 80)?;
     host.turn(2, Axis::Y, true, m, |h| h.replace(2, face(WHITE)?))?;
-    seen.extend(watch(&mut shot, &host, 700)?);
+    let after = watch(&mut shot, &host, 700)?;
+    let first = after.iter().find(|s| s.1 == WHITE && s.0 > 0);
+    assert!(first.is_some_and(|s| s.0 < 80), "popped: {after:?}");
+    seen.extend(after);
     assert!(
         seen.iter().all(|s| s.0 < 20 || s.1[3] == 255),
         "blank: {seen:?}"

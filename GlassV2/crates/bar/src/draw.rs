@@ -48,6 +48,10 @@ fn shrink_out(scale: f32) -> glass_ui::Appear {
         ..glass_ui::Appear::EXIT
     }
 }
+/// The size a toast comes from and goes to.
+pub(crate) const TOAST: f32 = 0.91;
+/// The neck between the island and its first bubble.
+pub(crate) const JOIN: usize = 1797;
 pub const LEFT: usize = 52;
 
 /// Each bar's own colour, inside its dark or light edge.
@@ -348,20 +352,24 @@ fn mix(a: u32, b: u32, part: u32) -> u32 {
     };
     (a & 0xff000000) | channel(16) | channel(8) | channel(0)
 }
+// At most one cover, one logo and two card sizes, even if both inputs are 16px.
+struct Cached {
+    image: Image,
+    size: u32,
+    mono: bool,
+    rounded: bool,
+    node: Node,
+}
+thread_local! {static IMAGES: std::cell::RefCell<std::collections::VecDeque<Cached>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };}
+/// Give memory back: this thread's prepared pictures go.
+pub(crate) fn forget() {
+    IMAGES.with_borrow_mut(|cache| *cache = Default::default());
+}
 pub(crate) fn image(source: Option<&Image>, size: u32, rounded: bool, mono: bool) -> Result<Node> {
     let Some(src) = source else {
         return prepare_image(None, size, rounded, mono);
     };
-    // At most one cover, one logo and two card sizes, even if both inputs are 16px.
-    struct Cached {
-        image: Image,
-        size: u32,
-        mono: bool,
-        rounded: bool,
-        node: Node,
-    }
-    thread_local! {static CACHE:std::cell::RefCell<std::collections::VecDeque<Cached>>=const{std::cell::RefCell::new(std::collections::VecDeque::new())};}
-    CACHE.with_borrow_mut(|cache| {
+    IMAGES.with_borrow_mut(|cache| {
         if let Some(old) = cache.iter().find(|old| {
             old.size == size
                 && old.mono == mono
@@ -672,7 +680,6 @@ fn battery_image(
     Ok(())
 }
 
-const GREY_HUE: f32 = 141.;
 /// Hue (degrees), saturation and lightness of an opaque colour.
 fn hsl(argb: u32) -> (f32, f32, f32) {
     let [_, r, g, b] = argb.to_be_bytes().map(|v| f32::from(v) / 255.);
@@ -705,69 +712,82 @@ fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
     let v = |v: f32| ((v + l - c / 2.).clamp(0., 1.) * 255.).round() as u32;
     0xff000000 | v(r) << 16 | v(g) << 8 | v(b)
 }
-/// Dull covers still pop: a saturation floor and a lightness window.
+/// Dull covers still pop: a saturation floor and a lightness window. A grey stays a grey.
 fn vivid(argb: u32) -> u32 {
     let (h, s, l) = hsl(argb);
-    let (h, s) = if s < 0.12 { (GREY_HUE, 0.) } else { (h, s) };
-    from_hsl(h, s.max(0.8), l.clamp(0.52, 0.66))
+    let s = if s < 0.12 { 0. } else { s.max(0.8) };
+    from_hsl(h, s, l.clamp(0.52, 0.66))
 }
 fn apart(a: f32, b: f32) -> f32 {
     let d = (a - b).rem_euclid(360.);
     d.min(360. - d)
 }
-/// Three cover colours: the track's accent, then the thumbnail's other strongest hues; a cover
-/// with fewer derives the rest.
+/// The equaliser's three colours, only ever hues the cover has: its clearly different ones (each
+/// a tenth of what is coloured in it), the accent's first. Two: the first again; one, or a grey
+/// cover: shades of it.
 // shortcut: a second small pass over the thumbnail beside glass-sys `accent`; move both there
 // when that crate is next open.
 fn palette(art: Option<&Image>, accent: u32) -> [u32; 3] {
-    let mut buckets = [[0u64; 4]; 12];
+    const BINS: usize = 36;
+    let mut bins = [[0u64; 4]; BINS];
+    let (mut seen, mut coloured) = (0, 0);
     for &[b, g, r, a] in art
         .iter()
         .flat_map(|v| v.pixels.as_chunks::<4>().0)
         .filter(|p| p[3] >= 128)
     {
+        seen += 1;
         let chroma = r.max(g).max(b) - r.min(g).min(b);
         if chroma < 24 {
             continue;
         }
+        coloured += 1;
         let hue = hsl(u32::from_be_bytes([a, r, g, b])).0;
-        let bucket = &mut buckets[(hue / 30.) as usize % 12];
-        for (sum, value) in bucket.iter_mut().zip([r, g, b, chroma]) {
+        let bin = &mut bins[(hue / 10.) as usize % BINS];
+        for (sum, value) in bin.iter_mut().zip([r, g, b, chroma]) {
             *sum += u64::from(value);
         }
     }
-    let total: u64 = buckets.iter().map(|v| v[3]).sum();
-    let mut found: Vec<(u64, u32)> = buckets
-        .iter()
-        .filter(|v| v[3] > 0 && v[3] * 20 >= total)
-        .map(|&[r, g, b, c]| {
-            // The channel sums keep their ratios: the hue of the bucket's average.
-            let top = r.max(g).max(b).max(1);
-            let v = |x: u64| (x * 220 / top) as u32;
-            (c, 0xff000000 | v(r) << 16 | v(g) << 8 | v(b))
-        })
-        .collect();
-    found.sort_by_key(|v| std::cmp::Reverse(v.0));
-    let (_, saturation, _) = hsl(accent);
-    let first = if saturation < 0.12 {
-        found.first().map_or(accent, |v| v.1)
-    } else {
-        accent
-    };
-    let mut out = vec![vivid(first)];
-    for (_, colour) in found {
-        let c = vivid(colour);
-        if out.len() < 3 && out.iter().all(|&o| apart(hsl(o).0, hsl(c).0) >= 35.) {
-            out.push(c);
+    let total: u64 = bins.iter().map(|v| v[3]).sum();
+    let mut found = Vec::new();
+    // (A speck of colour on a grey cover does not colour the bars.)
+    while found.len() < 3 && coloured * 50 >= seen && total > 0 {
+        // The strongest 30 degrees; what lies beside them is the same colour.
+        let near = |i: usize, by: usize| (0..=2 * by).map(move |n| (i + BINS - by + n) % BINS);
+        let strength = |i: usize| near(i, 1).map(|n| bins[n][3]).sum::<u64>();
+        let best = (0..BINS).max_by_key(|&i| strength(i)).unwrap_or(0);
+        // (An even rainbow has no strong one: the first is taken anyway.)
+        if !found.is_empty() && strength(best) * 10 < total {
+            break;
+        }
+        let [r, g, b] = [0, 1, 2].map(|c| near(best, 1).map(|n| bins[n][c]).sum::<u64>());
+        // The channel sums keep their ratios: the hue of the average.
+        let top = r.max(g).max(b).max(1);
+        let v = |x: u64| (x * 220 / top) as u32;
+        let colour = vivid(0xff000000 | v(r) << 16 | v(g) << 8 | v(b));
+        // (Around its own hue, which need not be the middle one of the three. The three too, or a
+        // window that keeps some of its weight could come round again.)
+        let middle = (hsl(colour).0 / 10.) as usize % BINS;
+        (near(middle, 3).chain(near(best, 1))).for_each(|n| bins[n] = [0; 4]);
+        if found.iter().all(|&o| apart(hsl(o).0, hsl(colour).0) >= 35.) {
+            found.push(colour);
         }
     }
-    let (h, s, l) = hsl(out[0]);
-    for turn in [45., -45., 90.] {
-        if out.len() < 3 && out.iter().all(|&o| apart(hsl(o).0, h + turn) >= 30.) {
-            out.push(from_hsl(h + turn, s, l));
+    let lead = hsl(accent).0;
+    if let Some(i) = found.iter().position(|&c| apart(hsl(c).0, lead) < 30.) {
+        found[..=i].rotate_right(1);
+    }
+    match found[..] {
+        [a, b, c, ..] => [a, b, c],
+        [a, b] => [a, b, a],
+        ref one => {
+            let grey = || from_hsl(0., 0., hsl(accent).2.clamp(0.52, 0.66));
+            let none = if art.is_some() { grey() } else { vivid(accent) };
+            let one = one.first().copied().unwrap_or(none);
+            let (h, s, l) = hsl(one);
+            [one, from_hsl(h, s, l - 0.12), from_hsl(h, s, l - 0.24)]
         }
     }
-    [out[0], out[out.len().min(2) - 1], out[out.len() - 1]]
 }
 /// [`palette`] of the song on show, kept for the last cover.
 pub(crate) fn cover_colours(d: &Data) -> [u32; 3] {
@@ -829,21 +849,29 @@ fn eq_bars(
     // On clear glass anything may be behind the bars: each has an edge of the tone opposite
     // to the ink, and its colour is made to stand off that edge.
     let edge = opposite(ink) & 0xffffff | 0xb8000000;
-    let colours = colours.map(|c| {
+    let mut colours = colours.map(|c| {
         readable_on(
             c,
             ink,
             [0xff000000, 0xffffffff].map(|w| glass_ui::over(edge, w)),
         )
     });
+    if colours[0] == colours[1] {
+        // Shades of one dark colour (a deep blue) were all lifted to the same one.
+        // (Away from the edge: paler under light ink, deeper under dark.)
+        let step = if config::luminance(ink) > 0.5 {
+            0.1
+        } else {
+            -0.1
+        };
+        let (h, s, l) = hsl(colours[0]);
+        colours[1] = from_hsl(h, s, l + step);
+    }
     let edge = if glass_sys::tint::solid() { 0 } else { edge };
     let heights: [u32; crate::animations::BAR_PERIODS.len()] =
         if playing { [9, 12, 14, 10, 8] } else { [2; 5] };
-    // Across the five bars: first, second, third colour, blended between.
-    let across: [u32; 5] = std::array::from_fn(|i| {
-        let from = (i / 2).min(1);
-        mix(colours[from], colours[from + 1], (i - from * 2) as u32 * 50)
-    });
+    // Across the five bars, never blended: between two hues lies one the cover does not have.
+    let across: [u32; 5] = std::array::from_fn(|i| colours[i / 2]);
     for (i, height) in heights.into_iter().enumerate() {
         let r = if expanded {
             let size = if playing { height * 3 / 2 } else { 3 };
@@ -859,7 +887,8 @@ fn eq_bars(
             shape(local, across[i], radius, None)?.keyed(EQ_CORE + i),
         )];
         if flow {
-            // Two more colours over it; their opacity loops drift the blend (animations::bar).
+            // Two more colours over it, each whole while it shows; their opacity loops let the
+            // colours travel along the bars (animations::flow).
             let layer = |n: usize, argb: u32| -> Result<(u32, u32, Node)> {
                 Ok((
                     1,
@@ -870,7 +899,7 @@ fn eq_bars(
                 ))
             };
             layers.push(layer(0, across[(i + 2) % 5])?);
-            layers.push(layer(1, (across[(i + 4) % 5] & 0xffffff) | 0xa0000000)?);
+            layers.push(layer(1, across[(i + 4) % 5])?);
         }
         let bar = shape(rect(0, 0, r.w + 2, r.h + 2), edge, radius + 1., None)?;
         scene.place(r.x - 1, r.y - 1, bar.with_children(layers)?.keyed(EQ + i))?;
@@ -900,6 +929,13 @@ fn radio_colours_follow_link_not_power_alone() {
     assert_eq!(bt(&d), INK);
     d.bluetooth = Some(false);
     assert_eq!(bt(&d), 0xff929298);
+    // Off, not connected and not yet known: the crossed-out arcs, never the heart (B118).
+    let off = |d: &Data| status_symbol(Route::Wifi, d, &s, INK).0;
+    assert_eq!(off(&d), '\u{eb5e}');
+    d.wifi_enabled = None;
+    d.linking[0] = false;
+    assert_eq!(off(&d), '\u{eb5e}');
+    assert_eq!(off(&Data::default()), '\u{eb5e}');
 }
 
 #[test]
@@ -1002,7 +1038,8 @@ pub(crate) fn status_symbol(route: Route, d: &Data, s: &Settings, ink: u32) -> (
                     _ => '\u{e701}',
                 }
             } else {
-                '\u{eb52}'
+                // The crossed-out arcs (U+EB52 is a heart).
+                '\u{eb5e}'
             },
             match (d.wifi_enabled, d.wifi) {
                 (Some(false), _) => legible(config::black(&s.options), 0xff929298, ink),
@@ -1486,24 +1523,58 @@ fn status(
 
 #[path = "activity_draw.rs"]
 mod activity_draw;
-pub(crate) use activity_draw::dots_room;
-pub(crate) use activity_draw::{PAGE, halo_key, trashed};
+pub use activity_draw::Glow;
+pub(crate) use activity_draw::SHOT_PICTURE;
+pub(crate) use activity_draw::{ASK_MIN, WASH};
+pub(crate) use activity_draw::{CHIP_ROOM, UNPLUGGED_ROOM, dots_room};
+pub(crate) use activity_draw::{FILM_GAPS, FRAMES as FILM_FRAMES};
+pub(crate) use activity_draw::{PAGE, halo_ends, halo_key, trashed};
+#[path = "ask_card.rs"]
+pub(crate) mod ask_card;
+#[path = "charge_card.rs"]
+pub(crate) mod charge_card;
 #[path = "mic_card.rs"]
 mod mic_card;
+#[path = "mirror_card.rs"]
+pub(crate) mod mirror_card;
+#[path = "phone_card.rs"]
+pub(crate) mod phone_card;
 pub(crate) use mic_card::{MIC_BUTTON, mic_card};
 #[path = "shelf_tools.rs"]
 mod shelf_tools;
 pub use shelf_tools::ShelfTools;
-pub(crate) use shelf_tools::{JOB_BUTTON, SHELF_MORE, SHELF_TOOLS, TOOL_BACK, TOOL_ROW};
+pub(crate) use shelf_tools::{
+    JOB_BUTTON, SHELF_MORE, SHELF_PHONE, SHELF_TOOLS, TOOL_BACK, TOOL_ROW,
+};
 #[cfg(test)]
 pub(crate) use shelf_tools::{job, tools_sample};
 /// The event toast's own symbol (the bolt of "Plugged in").
 pub(crate) fn toast_glyph() -> usize {
     activity_draw::base(139) + 2
 }
+/// The Resume button in the "headphones out" pill, while that pill has room for it.
+pub(crate) fn resume_at(p: &Placement) -> Option<usize> {
+    let front = p
+        .alternate()
+        .is_some_and(|i| i.kind == activities::Kind::Unplugged);
+    (front && p.music.w >= activity_draw::UNPLUGGED_MIN)
+        .then(|| activity_draw::base(Route::Song.key()) + activity_draw::RESUME)
+}
+/// The camera chip in the next meeting's pill, while that pill has room for it.
+/// (With the switch off the chip is not drawn, so nothing is there to press.)
+pub(crate) fn mirror_at(p: &Placement) -> Option<usize> {
+    let front = p
+        .alternate()
+        .is_some_and(|i| i.kind == activities::Kind::Calendar);
+    (front && p.music.w >= activity_draw::CHIP_MIN)
+        .then(|| activity_draw::base(Route::Song.key()) + activity_draw::RESUME)
+}
 /// FRIDAY's island or bubble: its layer base and whether it is a bubble.
 pub(crate) fn friday_at(p: &Placement) -> Option<(usize, &activities::Item, bool)> {
-    let is = |i: &&activities::Item| i.kind == activities::Kind::Friday;
+    // (A held key to speak wears the same island.)
+    let is = |i: &&activities::Item| {
+        matches!(i.kind, activities::Kind::Friday | activities::Kind::Speak)
+    };
     if let Some(item) = p.alternate().filter(is) {
         return Some((activity_draw::base(Route::Song.key()), item, false));
     }
@@ -1516,7 +1587,7 @@ pub(crate) fn friday_at(p: &Placement) -> Option<(usize, &activities::Item, bool
 }
 pub(crate) use activity_draw::{
     BUTTON, CLOCK_BUTTON, GYRO, GYRO_W, RING_W, ROW, SHELF_CLEAR, SHELF_ROW, SHELF_STEP, SHELF_X,
-    clock_card, friday_card, shelf_card,
+    clock_card, closing_card, count_down, friday_card, shelf_card,
 };
 /// The shelf card, while it is open and the shelf holds something or a file tool works, in front
 /// or not.
@@ -1535,12 +1606,15 @@ pub(crate) fn friday_panel(
     use crate::friday::Phase;
     // Others see the screen: her words and the ask's text stay away.
     let f = h.activities.friday_now().filter(|_| !h.presenting)?;
+    let (base, _, bubble) = friday_at(p)?;
+    // (A pill too narrow for Send and Keep local asks in the card as well; beside another
+    // pill `p.music` is not hers.)
+    let narrow = !bubble && p.music.w < ASK_MIN;
     let ask = match f.phase {
         Phase::Answer if f.open => false,
-        Phase::Ask if look.ask_card || f.wordy_ask() => true,
+        Phase::Ask if look.ask_card || f.wordy_ask() || narrow => true,
         _ => return None,
     };
-    let (base, _, bubble) = friday_at(p)?;
     if !bubble {
         return Some((Panel::Friday(Route::Song, ask), p.music));
     }
@@ -1686,7 +1760,7 @@ fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data, local: &Player, now: u6
         let x2 = gap + title.size().0 + 6;
         // A shrinking pill carries its bars over the words: they are gone first.
         let gone = glass_ui::Appear {
-            ms: 100.,
+            ms: 60.,
             scale: 1.,
             curve: glass_ui::Curve::Out,
             ..glass_ui::Appear::EXIT
@@ -1694,14 +1768,51 @@ fn music(ui: &Ui, p: &Placement, s: &Settings, d: &Data, local: &Player, now: u6
         let words = title.keyed(611).leaving(gone);
         scene.centered(rect(gap, r.y, words.size().0, r.h), words)?;
         // Alive 14: the old words, where they were, until they have left.
-        if let Some(old) = local.slide.as_ref().filter(|o| now < o.until) {
-            let was = label(ui, &old.title, true, title_width.max(72), ink)?;
-            let after = gap + was.size().0 + 14;
-            scene.centered(rect(gap, r.y, was.size().0, r.h), passing(was.keyed(617)))?;
-            if end > after + 16 && !old.artist.is_empty() {
-                let w = end - after - 4;
-                let artist = label(ui, &old.artist, false, w, secondary)?;
-                scene.centered(rect(after, r.y, w, r.h), passing(artist.keyed(619)))?;
+        // Measured in the room the old words had, not in the pill's new one (B103).
+        if let Some(old) = local.slide.as_ref().filter(|o| o.worded && now < o.until) {
+            let room = if old.room == 0 { r.w } else { old.room };
+            let was_budget = (budget + room).saturating_sub(r.w);
+            if was_budget >= 18 {
+                let old_artist = if old.artist.is_empty() {
+                    0
+                } else {
+                    label(ui, &old.artist, false, 100, ink)?.size().0 + 12
+                };
+                let limit = if old.artist.is_empty() {
+                    was_budget
+                } else {
+                    was_budget
+                        .saturating_sub(old_artist)
+                        .max(was_budget.min(72))
+                };
+                let was = label(ui, &old.title, true, limit, ink)?;
+                let (was_w, h) = (was.size().0, r.h - 2);
+                let after = gap + was_w + 14;
+                let old_end = (end + room).saturating_sub(r.w);
+                let artist = if old_end > after + 16 && !old.artist.is_empty() {
+                    let w = old_end - after - 4;
+                    let artist = label(ui, &old.artist, false, w, secondary)?;
+                    // It sat in the middle of the room left, as `d.artist` below does. With
+                    // no old width that room is the new pill's: then it stays by its title.
+                    let slot = if old.room == 0 { artist.size().0 } else { w };
+                    Some((artist, slot))
+                } else {
+                    None
+                };
+                let wide = was_w + artist.as_ref().map_or(0, |a| 14 + a.1);
+                // One strip: the old words may be wider than the new pill.
+                let mut strip = Scene::new(rect(0, 0, wide, h));
+                strip.centered(rect(0, 0, was_w, h), was.keyed(617))?;
+                if let Some((artist, slot)) = artist {
+                    strip.centered(rect(was_w + 14, 0, slot, h), artist.keyed(619))?;
+                    // And their dot, which leaves with them.
+                    let dot = label(ui, "\u{b7}", false, 6, ink)?;
+                    strip.centered(rect(was_w + 6, 0, 6, h), dot.keyed(620))?;
+                }
+                let strip = strip.finish(Node::leaf(wide, h, Paint::Empty)?.transparent())?;
+                let shown = wide.min(r.end().saturating_sub(8 + gap));
+                let frame = strip.horizontal_viewport(shown)?.keyed(621).transparent();
+                scene.place(gap, r.y + 1, passing(frame))?;
             }
         }
         if end > x2 + 24 && !d.artist.is_empty() {
@@ -1885,30 +1996,29 @@ pub fn render(
             left(ui, &p, s, d, h, ink, fill)?,
         )?;
     }
-    if let Some(side) = p.bubbles.first() {
-        // This short bridge sits behind both rims. Its opacity is owned by
-        // the compositor and returns to zero after separation.
-        let neck = rect(side.x - 9, side.y + (side.h - 10) / 2, 13, 10);
-        scene.place(
-            neck.x,
-            neck.y,
-            shape(neck, 0xff15151b, 5., None)?
-                .keyed(1797)
-                .entering(glass_ui::Appear::NONE),
-        )?;
-    }
     if p.music.w > 0 {
         let key = Route::Song.key();
+        p.glow = h.glow.turned(p.alternate().map(|item| item.color), now);
+        activity_draw::halo(&mut scene, p.music, p.glow, &s.live, key)?;
         let node = if let Some(item) = p.alternate() {
-            activity_draw::halo(&mut scene, p.music, item, &s.live, key)?;
             activity_draw::pill(ui, p.music, item, &s.live, key)?
         } else {
             music(ui, &p, s, d, &h.player, now)?
         };
+        // This short bridge sits behind both rims, in the island's own colour. Its opacity is
+        // owned by the compositor and returns to zero after separation.
+        let fill = match node.paint() {
+            Paint::Rect { argb, .. } if glass_sys::tint::solid() => Some(*argb),
+            Paint::Rect { argb, .. } => {
+                Some(argb & 0xffffff | u32::from(glass_ui::plate_alpha(glass(), false)) << 24)
+            }
+            _ => None,
+        };
+        activity_draw::join(&mut scene, p.music, crate::SIDE_GAP, fill)?;
         scene.place(p.music.x, p.music.y, node)?;
         // Alive 2: the rim in the event's colour; animations.rs fades it once.
         if let Some((color, _)) = h.activities.rim(now)
-            && crate::animations::lively(s, d, glass_ui::Preset::Default, "island").is_some()
+            && crate::animations::edge_light(s, d).is_some()
         {
             let m = p.music;
             let ring = shape(rect(0, 0, m.w, m.h), 0, m.h as f32 / 2., Some(color))?.keyed(618);
@@ -1937,10 +2047,16 @@ pub fn render(
             } else {
                 activity_draw::bubble(ui, r, &p.items[i + 1], &s.live, key)?
             }
-            .leaving(glass_ui::Appear {
-                offset: [-0.65 * r.w as f32, 0.],
-                ..shrink_out(0.52)
-            }),
+            // The drop goes back by the law it came by: it shrinks about the point it grew
+            // from, stays whole on the way and so ends inside the neck.
+            .leaving_about(
+                glass_ui::Appear {
+                    ms: 220.,
+                    curve: glass_ui::Curve::Leave,
+                    ..shrink_out(0.35)
+                },
+                [-0.35, 0.5],
+            ),
         )?;
     }
     if let Some(badge) = p.badge {
@@ -1959,11 +2075,11 @@ pub fn render(
         )?;
     }
     if let Some((r, item)) = &p.toast {
-        activity_draw::halo(&mut scene, *r, item, &s.live, 139)?;
+        activity_draw::halo(&mut scene, *r, Glow::of(item.color), &s.live, 139)?;
         scene.place(
             r.x,
             r.y,
-            activity_draw::pill(ui, *r, item, &s.live, 139)?.leaving(shrink_out(0.91)),
+            activity_draw::pill(ui, *r, item, &s.live, 139)?.leaving(shrink_out(TOAST)),
         )?;
     }
     scene.place(
@@ -1972,12 +2088,45 @@ pub fn render(
         status(ui, &p, s, d, h, ink, fill)?,
     )?;
     p.rings = activity_draw::take_rings();
+    // OLED care: black sheets over the words, seen only while the bar rests (the loop sets how
+    // much of each). On the black plate they only dim; clicks go by the layout, not by them.
+    if oled {
+        for (i, r) in rest_sheets(&p, drift).into_iter().enumerate() {
+            if let Some((r, radius)) = r {
+                scene.place(
+                    r.x,
+                    r.y,
+                    shape(rect(0, 0, r.w, r.h), 0xff000000, radius, None)?
+                        .keyed(REST + i)
+                        .transparent()
+                        .entering(glass_ui::Appear::NONE),
+                )?;
+            }
+        }
+    }
     let root = scene.finish(
         Node::leaf(p.width, p.height, Paint::Empty)?
             .keyed(1)
             .transparent(),
     )?;
     Ok((p, root))
+}
+/// The three sheets' layers: left words, right words, the island with its bubbles.
+pub(crate) const REST: usize = 5390;
+/// Where they lie, and how round. The island's stays apart from the sides'.
+fn rest_sheets(p: &Placement, drift: i32) -> [Option<(Rect, f32)>; 3] {
+    let moved = |r: Rect| Rect {
+        y: r.y.saturating_add_signed(drift),
+        ..r
+    };
+    let island = (p.music.w > 0).then(|| {
+        let right = p.bubbles.iter().map(|r| r.end()).max();
+        let end = right.unwrap_or(0).max(p.badge.map_or(0, |r| r.end()));
+        let w = end.max(p.music.end()) - p.music.x;
+        (Rect { w, ..p.music }, p.music.h as f32 / 2.)
+    });
+    let side = |r: Rect| (r.w > 0).then(|| (moved(r), 0.));
+    [side(p.left), side(p.right), island]
 }
 pub fn pictures(dir: &std::path::Path, pref: &Settings) -> Result<usize> {
     std::fs::create_dir_all(dir)?;
@@ -2198,11 +2347,30 @@ pub enum Panel {
     Shelf,
     /// The timer's or stopwatch's card under the island.
     Clock(activities::Kind),
+    /// "Shut down when done" counts down, or says why not; true: it has the keyboard.
+    Closing(bool),
+    /// The battery card under the island after a plug.
+    Charge,
+    /// The camera mirror under the island.
+    Mirror,
+    /// An AI helper asks: Allow or Deny. Never takes the keyboard.
+    Ask,
+    /// "Send a file to your phone": the code to scan.
+    Phone,
 }
 impl Panel {
     pub fn route(self) -> Route {
         match self {
-            Self::Player | Self::Song | Self::Shelf | Self::Clock(_) | Self::Call(_) => Route::Song,
+            Self::Player
+            | Self::Song
+            | Self::Charge
+            | Self::Mirror
+            | Self::Ask
+            | Self::Phone
+            | Self::Shelf
+            | Self::Clock(_)
+            | Self::Closing(_)
+            | Self::Call(_) => Route::Song,
             Self::Menu(r) | Self::Tip(r) | Self::Friday(r, _) => r,
         }
     }
@@ -2214,6 +2382,16 @@ pub fn panel(ui: &Ui, panel: Panel, s: &Settings, d: &Data, local: &Player) -> R
 }
 pub(super) const CALL_BUTTON: usize = 1090;
 pub(super) const CALL_RECT: [u32; 4] = [28, 154, 296, 42];
+/// The call card's "Teleprompter" button, there while a script is saved.
+pub(super) const PROMPT_BUTTON: usize = 5380;
+/// Where it stands: under the mute button when the card has one.
+pub(super) fn prompt_rect(mute_button: bool) -> [u32; 4] {
+    [28, if mute_button { 204 } else { 148 }, 296, 42]
+}
+/// The call card's height, without the teleprompter button's 50.
+fn call_height(mute_button: bool) -> u32 {
+    if mute_button { 204 } else { 148 }
+}
 pub(super) const VOICE_START: usize = 1100;
 pub(super) const VOICE_COUNT: usize = 29;
 #[test]
@@ -2340,7 +2518,7 @@ pub(super) fn panel_content(
     s: &Settings,
     d: &Data,
     local: &Player,
-    call: Option<(&str, &str, Option<bool>, bool)>,
+    call: Option<(&str, &str, Option<bool>, bool, bool)>,
 ) -> Result<Node> {
     let light = s.enabled(LIGHT);
     let ink = if light { 0xff1b1e26 } else { INK };
@@ -2364,16 +2542,21 @@ pub(super) fn panel_content(
         Panel::Menu(_) => (220, 80, 18.),
         Panel::Call(_) => (
             332,
-            if call.is_some_and(|v| v.2.is_some() && !v.3) {
-                204
-            } else {
-                148
-            },
+            call_height(call.is_some_and(|v| v.2.is_some() && !v.3))
+                + 50 * u32::from(call.is_some_and(|v| v.4)),
             30.,
         ),
         Panel::Song | Panel::Player => (320, if s.lyrics.enabled { 296 } else { 236 }, 26.),
         Panel::Friday(..) => return Err("FRIDAY's card draws with friday_card".into()),
-        Panel::Shelf | Panel::Clock(_) => return Err("this card draws itself".into()),
+        Panel::Shelf
+        | Panel::Clock(_)
+        | Panel::Closing(_)
+        | Panel::Charge
+        | Panel::Mirror
+        | Panel::Ask
+        | Panel::Phone => {
+            return Err("this card draws itself".into());
+        }
     };
     let b = rect(10, 10, w, h);
     let mut plate = Scene::new(b);
@@ -2395,10 +2578,29 @@ pub(super) fn panel_content(
             )?;
         }
         Panel::Call(_) => {
-            let (heading, elapsed, mute, app_muted) = call.ok_or("missing call status")?;
+            let (heading, elapsed, mute, app_muted, script) = call.ok_or("missing call status")?;
             call_body(ui, &mut plate, heading, elapsed, mute, app_muted, light)?;
+            if script {
+                let [x, y, w, h] = prompt_rect(mute.is_some() && !app_muted);
+                let ink = if light { 0xff151d26 } else { INK };
+                activity_draw::wide_button(
+                    ui,
+                    &mut plate,
+                    rect(x, y, w, h),
+                    PROMPT_BUTTON,
+                    "Teleprompter",
+                    ink,
+                )?;
+            }
         }
-        Panel::Friday(..) | Panel::Shelf | Panel::Clock(_) => {}
+        Panel::Friday(..)
+        | Panel::Shelf
+        | Panel::Clock(_)
+        | Panel::Closing(_)
+        | Panel::Charge
+        | Panel::Mirror
+        | Panel::Ask
+        | Panel::Phone => {}
         Panel::Song | Panel::Player
             if crate::listening::spotify(&d.media_id)
                 && local.listening.page != crate::listening::Page::Player =>
@@ -2501,8 +2703,8 @@ pub(super) fn panel_content(
                     "Repeat off" | "Repeat all" | "Repeat one" | "Shuffle on" | "Shuffle off" => {
                         format!("{}…", local.notice)
                     }
-                    "Next track" => "Requesting next track…".into(),
-                    "Previous track" => "Requesting previous track…".into(),
+                    "Next track" if local.slow => "Requesting next track…".into(),
+                    "Previous track" if local.slow => "Requesting previous track…".into(),
                     _ => format!("♪ {source} → {output}"),
                 }
             };
@@ -2703,6 +2905,8 @@ pub struct Player {
     pub repeat: glass_sys::controls::RepeatMode,
     pub toggle: bool,
     pub notice: &'static str,
+    /// The player has not answered a skip for a while.
+    pub slow: bool,
     pub seek: Option<u64>,
     /// A paste that failed or was only guessed, shown in the lyric area until then.
     pub lyric_note: Option<(&'static str, u64)>,
@@ -2721,6 +2925,10 @@ pub struct Slide {
     pub forward: bool,
     pub until: u64,
     pub seq: u32,
+    /// The pill showed the old words.
+    pub worded: bool,
+    /// The pill's width while it did (0: not known, the same as now).
+    pub room: u32,
 }
 /// A new cover colour (alive 9): the old one is wiped off the island until `until`.
 #[derive(Clone, Debug, PartialEq)]
@@ -2754,6 +2962,8 @@ impl Slide {
                 forward,
                 until: now.saturating_add(SWAP_MS),
                 seq,
+                worded: true,
+                room: 0,
             }
         })
     }
@@ -3997,6 +4207,26 @@ fn friday_states_fit_and_animate() -> Result<()> {
     Ok(())
 }
 
+/// A pill too narrow for Send and Keep local asks in her card instead.
+#[test]
+fn a_narrow_pill_asks_in_her_card() -> Result<()> {
+    let ui = Ui::new()?;
+    let s = Settings::default();
+    let h = Interaction {
+        activities: activities::Deck::preview("friday_ask", 0),
+        ..Default::default()
+    };
+    let d = Data::fixture(false);
+    let (mut p, _) = render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 0)?;
+    for (w, card) in [(120, true), (155, false)] {
+        p.music.w = w;
+        let panel = friday_panel(&p, &h, &s.live.friday).map(|v| v.0);
+        let want = card.then_some(Panel::Friday(Route::Song, true));
+        assert!(panel == want, "{w}");
+    }
+    Ok(())
+}
+
 #[test]
 fn friday_loops_hand_over_cleanly() -> Result<()> {
     let ui = Ui::new()?;
@@ -5081,7 +5311,7 @@ mod card_tests {
         };
         for tree in [lit, card] {
             let host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
-            crate::animations::slide(&host, true, motion)?;
+            crate::animations::slide(&host, true, true, motion)?;
             crate::animations::pour(&host, motion)?;
             crate::animations::rim(&host, motion)?;
         }
@@ -5093,35 +5323,390 @@ mod card_tests {
         Ok(())
     }
     #[test]
-    fn pill_bars_take_three_colours_from_each_cover() -> Result<()> {
+    fn pill_bars_take_only_colours_the_cover_has() -> Result<()> {
+        const WHITE: [u8; 3] = [230; 3];
+        const BLACK: [u8; 3] = [12; 3];
+        const RED: [u8; 3] = [128, 32, 32];
+        const BLUE: [u8; 3] = [32, 32, 128];
         let ui = Ui::new_proof()?;
         let s = Settings::default();
         let mut seen = Vec::new();
-        for (accent, art) in [
-            (0xff802020, [[128, 32, 32], [32, 128, 32], [32, 32, 128]]),
-            (0xff303060, [[48, 48, 96], [96, 90, 40], [70, 40, 80]]),
+        // The accent as Windows' cover gives it (None: a player that sends none), the cover,
+        // and how many different hues it has.
+        for (accent, art, hues) in [
+            (Some(0xff802020), [RED, [32, 128, 32], BLUE], 3),
+            (
+                Some(0xff303060),
+                [[48, 48, 96], [96, 90, 40], [70, 40, 80]],
+                3,
+            ),
+            (Some(0xff802020), [RED, RED, BLUE], 2),
+            (None, [RED, WHITE, BLUE], 2),
+            // Orange and blue: a mix of them is a green or a pink neither has.
+            (Some(0xffe08020), [[224, 128, 32], BLUE, BLACK], 2),
+            (Some(0xff202080), [BLUE, BLACK, BLACK], 1),
+            (None, [[90, 60, 40], [180, 120, 80], WHITE], 1),
+            (Some(0xff808080), [[128; 3], WHITE, BLACK], 0),
+            (None, [BLACK, BLACK, WHITE], 0),
         ] {
+            let hue = |c: u32| {
+                let (h, s, _) = hsl(c);
+                (s >= 0.12).then_some(h)
+            };
+            let own: Vec<f32> = art
+                .iter()
+                .filter_map(|&[r, g, b]| hue(u32::from_be_bytes([255, r, g, b])))
+                .collect();
             let mut d = Data::fixture(true);
-            (d.artwork, d.accent) = (Some(cover(art)), Some(accent));
+            (d.artwork, d.accent) = (Some(cover(art)), accent);
             let (_, n) = render(&ui, 1280, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
-            let bars = [0, 2, 4].map(|i| colour(&n, EQ_CORE + i));
-            assert!(bars[0] != bars[1] && bars[1] != bars[2] && bars[0] != bars[2]);
-            for bar in bars {
+            // Every bar and every colour that travels over it.
+            let shown: Vec<u32> = (0..5)
+                .flat_map(|i| [EQ_CORE + i, EQ_FLOW + i, EQ_FLOW + 10 + i])
+                .map(|key| colour(&n, key))
+                .collect();
+            let mut found: Vec<f32> = Vec::new();
+            for &bar in &shown {
+                assert_eq!(bar >> 24, 0xff, "a see-through bar is a mix");
+                match hue(bar) {
+                    None => assert_eq!(hues, 0, "{art:?}: grey {bar:08x}"),
+                    Some(h) => {
+                        let near = |v: &&f32| apart(**v, h) <= 4.;
+                        assert!(own.iter().any(|v| near(&v)), "{art:?}: invented {bar:08x}");
+                        if !found.iter().any(|v| near(&v)) {
+                            found.push(h);
+                        }
+                        let [_, r, g, b] = bar.to_be_bytes();
+                        assert!(r.max(g).max(b) - r.min(g).min(b) >= 60, "dull {bar:08x}");
+                    }
+                }
                 for window in [0xff000000, 0xffffffff] {
                     let under = glass_ui::over(colour(&n, EQ), window);
                     assert!(contrast(bar, under) >= 2.9, "{bar:08x}");
                 }
-                let [_, r, g, b] = bar.to_be_bytes();
-                assert!(r.max(g).max(b) - r.min(g).min(b) >= 60, "dull {bar:08x}");
             }
-            // Playing with motion on: the drifting layers sit inside each bar.
-            assert!(find(&n, EQ_FLOW).is_some() && find(&n, EQ_FLOW + 14).is_some());
+            assert_eq!(found.len(), hues, "{art:?}");
+            // One colour or none still flows: in shades.
+            assert!(shown.iter().any(|&c| c != shown[0]), "{art:?}");
+            let bars = [0, 2, 4].map(|i| colour(&n, EQ_CORE + i));
             seen.push(bars);
             d.playing = false;
             let (_, n) = render(&ui, 1280, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
             assert!(find(&n, EQ_FLOW).is_none());
         }
         assert_ne!(seen[0], seen[1]);
+        Ok(())
+    }
+    #[test]
+    fn a_blended_edge_or_a_speck_is_no_colour_of_the_cover() {
+        let art = |at: &dyn Fn(usize, usize) -> [u8; 3]| {
+            let pixels: Vec<u8> = (0..48 * 48)
+                .flat_map(|i| {
+                    let [r, g, b] = at(i % 48, i / 48);
+                    [b, g, r, 255]
+                })
+                .collect();
+            Image {
+                width: 48,
+                height: 48,
+                pixels: pixels.into(),
+            }
+        };
+        // Red runs into blue over three purple columns.
+        let edge = art(&|x, _| match x {
+            0..=22 => [160, 30, 30],
+            23..=25 => [95, 30, 95],
+            _ => [30, 30, 160],
+        });
+        let hues = palette(Some(&edge), 0xffa01e1e).map(|c| hsl(c).0);
+        assert!(apart(hues[0], 0.) < 4. && apart(hues[1], 240.) < 4. && hues[2] == hues[0]);
+        let speck = art(&|x, y| {
+            if x < 5 && y < 5 {
+                [200, 30, 30]
+            } else {
+                [90; 3]
+            }
+        });
+        assert!(
+            palette(Some(&speck), 0xffc81e1e)
+                .iter()
+                .all(|&c| hsl(c).1 == 0.)
+        );
+        // Twelve hues in equal parts: none holds a tenth, and it is no grey cover.
+        let rainbow = art(&|x, _| {
+            let wheel = [
+                [200, 40, 40],
+                [200, 120, 40],
+                [200, 200, 40],
+                [120, 200, 40],
+                [40, 200, 40],
+                [40, 200, 120],
+                [40, 200, 200],
+                [40, 120, 200],
+                [40, 40, 200],
+                [120, 40, 200],
+                [200, 40, 200],
+                [200, 40, 120],
+            ];
+            wheel[x / 4]
+        });
+        assert!(
+            palette(Some(&rainbow), 0xffc81e1e)
+                .iter()
+                .all(|&c| hsl(c).1 > 0.5)
+        );
+    }
+    /// Whatever the song is called and whatever the pill leaves out, all it shows lies inside it
+    /// and no word runs into the bars, also while an old song's words leave.
+    #[test]
+    fn everything_on_the_song_pill_lies_inside_it() -> Result<()> {
+        fn inside(n: &Node, [w, h]: [u32; 2]) {
+            for child in n.children() {
+                let ((x, y), (cw, ch)) = (child.origin(), child.size());
+                assert!(x + cw <= w && y + ch <= h, "a part reaches out of the pill");
+                inside(child, [cw, ch]);
+            }
+        }
+        let ui = Ui::new_proof()?;
+        let long = "An endless name that no pill has the room for, ever";
+        let names = [
+            "",
+            "I",
+            "Departure Lane",
+            long,
+            "\u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{643}",
+            "\u{591c}\u{306b}\u{99c6}\u{3051}\u{308b}",
+        ];
+        let mut wordy = 0;
+        for (icon, details) in [("cover", "line"), ("note", "full"), ("eq", "full")] {
+            for compact in [false, true] {
+                let mut s = Settings {
+                    compact,
+                    ..Settings::default()
+                };
+                s.options.insert("island_song_icon".into(), icon.into());
+                s.options
+                    .insert("island_song_details".into(), details.into());
+                for width in [420, 640, 700, 760, 840, 1440] {
+                    for title in &names[1..] {
+                        for artist in names {
+                            for playing in [true, false] {
+                                let mut d = Data::fixture(true);
+                                (d.title, d.artist) = (title.to_string(), artist.into());
+                                d.playing = playing;
+                                let mut h = Interaction {
+                                    peek_until: 10_000,
+                                    ..Default::default()
+                                };
+                                h.player.slide = Some(Slide {
+                                    title: long.into(),
+                                    artist: long.into(),
+                                    album: String::new(),
+                                    forward: true,
+                                    until: 9_000,
+                                    seq: 1,
+                                    worded: true,
+                                    room: 0,
+                                });
+                                let (p, n) = render(&ui, width, &s, &d, Time::SAMPLE, &h, 100)?;
+                                let Some(pill) = find(&n, Route::Song.key()) else {
+                                    continue;
+                                };
+                                assert_eq!(pill.size().0, p.music.w);
+                                inside(pill, [p.music.w, p.music.h]);
+                                let span = |k| pill.rect_of(k).map(|[x, _, w, _]| [x, x + w]);
+                                let bars = [EQ, EQ + 4].map(|k| span(k).expect("the bars"));
+                                for key in [611, 612, 613, 617, 619] {
+                                    if let Some([a, b]) = span(key) {
+                                        wordy += 1;
+                                        assert!(
+                                            b <= bars[0][0] || a >= bars[1][1],
+                                            "{key} runs into the bars at {width}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wordy > 1000, "{wordy}");
+        Ok(())
+    }
+    /// The old words leave only when the pill showed them, and the old artist stays beside its
+    /// title, not centred in the new pill's free room.
+    #[test]
+    fn old_song_words_show_only_where_they_were_read() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut d = Data::fixture(true);
+        d.title = "A much longer title than the old".into();
+        d.artist = "And a much longer artist name".into();
+        let mut h = Interaction {
+            peek_until: 10_000,
+            ..Default::default()
+        };
+        for worded in [false, true] {
+            h.player.slide = Some(Slide {
+                title: "Ab".into(),
+                artist: "Cd".into(),
+                album: String::new(),
+                forward: true,
+                until: 9_000,
+                seq: 1,
+                worded,
+                room: 0,
+            });
+            let (_, n) = render(&ui, 1440, &s, &d, Time::SAMPLE, &h, 100)?;
+            let pill = find(&n, Route::Song.key()).ok_or("no pill")?;
+            assert!(pill.rect_of(611).is_some());
+            let [old, artist] = [617, 619].map(|k| pill.rect_of(k));
+            assert_eq!([old.is_some(), artist.is_some()], [worded; 2]);
+            assert_eq!(pill.rect_of(620).is_some(), worded, "the old dot");
+            if let (Some([x, _, w, _]), Some([a, ..])) = (old, artist) {
+                assert!(a <= x + w + 15, "{a} is far past {}", x + w);
+            }
+        }
+        Ok(())
+    }
+    /// The old words stand exactly as they stood, though the new pill is much shorter (B103).
+    #[test]
+    fn old_song_words_keep_the_layout_of_the_old_pill() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let song = |title: &str| {
+            let mut d = Data::fixture(true);
+            (d.title, d.artist) = (title.into(), "Glass Tester".into());
+            d
+        };
+        let (long, short) = (song("A rather long song title here"), song("Hi"));
+        let mut h = Interaction {
+            peek_until: 10_000,
+            ..Default::default()
+        };
+        let (p, n) = render(&ui, 1440, &s, &long, Time::SAMPLE, &h, 100)?;
+        let pill = find(&n, Route::Song.key()).ok_or("no pill")?;
+        let at = |n: &Node, k| n.rect_of(k).ok_or("no words");
+        let (title, artist) = (at(pill, 611)?, at(pill, 612)?);
+        let mut slide = Slide::between(&long, &short, true, 0, 1).ok_or("a new song")?;
+        slide.room = p.music.w;
+        h.player.slide = Some(slide);
+        let (narrow, n) = render(&ui, 1440, &s, &short, Time::SAMPLE, &h, 100)?;
+        assert!(narrow.music.w + 40 < p.music.w, "the pill shrinks");
+        let pill = find(&n, Route::Song.key()).ok_or("no pill")?;
+        let (was, by) = (at(pill, 617)?, at(pill, 619)?);
+        assert_eq!(was[2], title[2], "the title kept its width");
+        let gap = |a: [u32; 4], b: [u32; 4]| i64::from(b[0]) - i64::from(a[0] + a[2]);
+        assert!(
+            (gap(was, by) - gap(title, artist)).abs() <= 1,
+            "{title:?} {artist:?} {was:?} {by:?}"
+        );
+        Ok(())
+    }
+    /// A drop going back shrinks about the point it grew from and takes no shift of its own
+    /// (the engine proves the pixels of `leaving_about`).
+    #[test]
+    fn a_drop_leaves_about_the_point_it_grew_from() {
+        let code = include_str!("draw.rs").replace('\r', "");
+        let from = &code[code
+            .find(concat!("activity_draw::bubble(ui, r, &p.items", "[i + 1]"))
+            .expect("the bubbles")..];
+        let leaving = &from[..from
+            .find(concat!("if let Some(badge)", " = p.badge"))
+            .expect("end")];
+        assert!(leaving.contains(".leaving_about(") && leaving.contains("[-0.35, 0.5]"));
+        assert!(!leaving.contains("offset:"));
+    }
+    /// A skip says "Requesting" only once the player has been slow about it.
+    #[test]
+    fn a_quick_skip_leaves_the_cards_source_line_alone() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let (s, d) = (Settings::default(), Data::fixture(true));
+        let shot = |p: &Player| -> Result<Vec<u8>> {
+            Ok(ui.offscreen(&panel(&ui, Panel::Song, &s, &d, p)?, 100)?)
+        };
+        let mut p = Player::default();
+        let plain = shot(&p)?;
+        let same = |b: Vec<u8>| plain.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+        p.notice = "Next track";
+        assert!(same(shot(&p)?), "the click alone changes no words");
+        p.slow = true;
+        assert!(!same(shot(&p)?), "a slow player says so");
+        Ok(())
+    }
+    /// Every frame of a song change on the real layers of a hidden host: the name first, its cover
+    /// (and so another colour) while the pill still moves. The rim ends where the pill does, and
+    /// no word or bar is ever past it.
+    #[test]
+    fn a_song_change_never_draws_past_the_pills_end() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let song = |title: &str, artist: &str, accent: u32| {
+            let mut d = Data::fixture(true);
+            (d.title, d.artist, d.accent) = (title.into(), artist.into(), Some(accent));
+            d.app = "A".into();
+            d
+        };
+        let songs = [
+            song("Khoj", "Ali", 0xff802020),
+            song("Departure Lane", "Talha Anjum", 0xff203080),
+            song("I", "", 0xff208030),
+            song(
+                "A name far too long for the pill",
+                "And a band as long",
+                0xff808020,
+            ),
+        ];
+        let h = Interaction {
+            peek_until: 1 << 40,
+            ..Default::default()
+        };
+        let tree = |d: &Data| render(&ui, 1100, &s, d, Time::SAMPLE, &h, 100);
+        let (mut was, first) = tree(&songs[0])?;
+        let mut host = ui.host(glass_ui::Kind::Bar, &first, 200, false)?;
+        let mut fx = crate::animations::Effects::default();
+        fx.apply(&mut host, None, &was, &s, &songs[0], &h)?;
+        let mut shot = glass_ui::diagnostics::Observer::proof(&host)?;
+        let mut ends = Vec::new();
+        for (old, new) in songs.iter().zip(&songs[1..]) {
+            let mut named = new.clone();
+            named.accent = old.accent;
+            for (d, ms) in [(&named, 90), (new, 700)] {
+                let (p, node) = tree(d)?;
+                let m = crate::animations::redraw_motion(&s, d, false, p.music != was.music);
+                host.animate_tree(node, m)?;
+                fx.apply(&mut host, Some(&was), &p, &s, d, &h)?;
+                was = p;
+                let start = std::time::Instant::now();
+                while start.elapsed() < std::time::Duration::from_millis(ms) {
+                    glass_ui::Input::pump(&mut [])?;
+                    glass_ui::Input::wait(&host, std::time::Duration::from_millis(3))?;
+                    shot.inspect_fading(None, |w, _, px| {
+                        let px = px.as_chunks::<4>().0;
+                        let mid = w as usize / 2;
+                        // The last column round the island with a pixel this light in these rows.
+                        let last = |rows: std::ops::Range<usize>, light: u8| {
+                            (mid - 420..mid + 420).rposition(|x| {
+                                let lit = |y: usize| {
+                                    px[y * w as usize + x][..3].iter().max() > Some(&light)
+                                };
+                                rows.clone().any(lit)
+                            })
+                        };
+                        let y = was.music.y as usize * 2;
+                        // The rim along the top ends 7 DIP or more before the pill's round end.
+                        ends.push((last(y..y + 3, 60), last(y + 14..y + 40, 150)));
+                    })?;
+                }
+            }
+        }
+        assert!(ends.len() > 20, "{}", ends.len());
+        assert!(
+            ends.iter()
+                .all(|(rim, shown)| shown.is_some() && *shown <= rim.map(|x| x + 14)),
+            "shown past the rim: {ends:?}"
+        );
         Ok(())
     }
     fn spotify() -> Data {
@@ -5719,11 +6304,14 @@ mod card_tests {
                 let (_, pill) =
                     render(&ui, 1280, &s, &d, Time::SAMPLE, &Interaction::default(), 0)?;
                 for n in [card, pill] {
-                    let (edge, bar) = (colour(&n, EQ), colour(&n, EQ_CORE));
-                    for window in [0xff000000, 0xffffffff] {
-                        let under = glass_ui::over(edge, window);
-                        let seen = contrast(bar, under);
-                        assert!(seen >= 2.9, "{looks} {accent:08x} {window:08x}: {seen:.2}");
+                    // (Bar 2 is the second shade of a cover with one colour.)
+                    for i in [0, 2, 4] {
+                        let (edge, bar) = (colour(&n, EQ + i), colour(&n, EQ_CORE + i));
+                        for window in [0xff000000, 0xffffffff] {
+                            let under = glass_ui::over(edge, window);
+                            let seen = contrast(bar, under);
+                            assert!(seen >= 2.9, "{looks} {accent:08x} {window:08x}: {seen:.2}");
+                        }
                     }
                 }
             }

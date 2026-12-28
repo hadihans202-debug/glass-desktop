@@ -17,7 +17,7 @@ fn save(key: &str, value: &str) -> bool {
     }
     false
 }
-fn run(name: &str, job: impl FnOnce() + Send + 'static) {
+pub(crate) fn run(name: &str, job: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(job);
 }
 /// Serialize taps per control off the UI thread. If workers start out of order,

@@ -16,21 +16,21 @@ pub const FILE: &str = "glass-v2-settings.txt";
 const COALESCE: Duration = Duration::from_millis(80);
 // Keys each V2 part reads from its own profile (bar/src/config.rs, glass-core/src/dock.rs,
 // bar/src/center/mod.rs). A mirror is written only if that part's file already exists.
-const PILOT: &str = "oled_protection bar_logo bar_search bar_status bar_cc bar_style islands bar_spacing bar_size bar_maximised bar_fullscreen bar_winkey bar_clock clock_date clock_seconds bar_24h bar_month bar_day bar_year bar_weekday bar_ampm bar_date_first bar_island_look bar_light bar_outlined bar_bubbles bar_album bar_bare bar_colour bar_light_follow bar_sound bar_scroll bar_wifi bar_bt bar_battery bar_battery_text battery_pct bar_battery_pct_at bar_battery_low bar_charge_anim bar_app_icon bar_app bar_left app_menus bar_tray bar_song bar_detail privacy_dots glass_colour glass_material iphone_style anim reduce_motion anim_live_fps bar_icon_wifi bar_icon_bt bar_icon_sound bar_battery_style cc_layout cal_week bar_idle island_song_icon island_song_colour island_song_details music_bars_sound live_style live_glow live_tint live_order live_music live_call live_recording live_friday live_privacy live_timer live_stopwatch live_download steam_downloads live_copy live_charging live_battery live_calendar live_bluetooth live_earbuds live_focus live_game live_copied live_shelf live_port live_rain live_vpn live_hotspot friday_look friday_listen friday_think friday_speak_look friday_down friday_answer friday_ask key_friday lyrics live_controls lyrics_network lyrics_order lyrics_folder lyrics_script lyrics_custom_url power_warnings presenter_auto google_calendar";
+const PILOT: &str = "oled_protection bar_logo bar_search bar_status bar_cc bar_style islands bar_spacing bar_size bar_maximised bar_fullscreen bar_winkey bar_clock clock_date clock_seconds bar_24h bar_month bar_day bar_year bar_weekday bar_ampm bar_date_first bar_island_look bar_light bar_outlined bar_bubbles bar_album bar_bare bar_colour bar_light_follow bar_sound bar_scroll bar_wifi bar_bt bar_battery bar_battery_text battery_pct bar_battery_pct_at bar_battery_low bar_charge_anim bar_app_icon bar_app bar_left app_menus bar_tray bar_song bar_detail privacy_dots glass_colour glass_material iphone_style anim reduce_motion anim_live_fps bar_icon_wifi bar_icon_bt bar_icon_sound bar_battery_style cc_layout cal_week bar_idle island_song_icon island_song_colour island_song_details music_bars_sound pause_on_headphones_out live_style live_glow live_tint live_order live_music live_call live_recording live_friday live_privacy live_timer live_stopwatch live_download steam_downloads live_copy live_charging live_battery live_calendar live_bluetooth live_earbuds live_focus live_game live_copied live_shelf live_port live_rain live_vpn live_hotspot ai_status bar_app_glass ai_ask phone_send shelf_shots friday_look friday_listen friday_think friday_speak_look friday_down friday_answer friday_ask key_friday lyrics live_controls lyrics_network lyrics_order lyrics_folder lyrics_script lyrics_custom_url power_warnings presenter_auto google_calendar hold_to_shut_down live_battery_fill mirror_chip speak_key speak_language live_speak prompter_auto spotlight_clips spotlight_clips_clear";
 const DOCK: &str = "dock_size dock_position magnify icon_color icon_color_dock_download glass_colour glass_material stack_sort anim anim_layout anim_layout_speed anim_layout_style anim_dock_magnify anim_dock_launch anim_dock_squash anim_minimize anim_minimize_dive anim_bell anim_download anim_dock_progress anim_trash anim_glass_colour anim_glass_colour_speed reduce_motion anim_follow_windows anim_battery_simple dock_fixed_apps dock_fixed_mission dock_fixed_games dock_fixed_downloads dock_fixed_control dock_fixed_trash dock_file_drop";
 const NOTIFY: &str = "dnd focus";
-const SHELL: &str = "velvet_wallpaper velvet_motion velvet_battery velvet_theme velvet_accent gfx_free_game hide_taskbar minimize_fx key_spotlight key_apps key_mission key_forcequit key_control key_center key_grab corner_tl corner_tr corner_bl corner_br wallpaper_click desktop_menu desktop_stacks";
+const SHELL: &str = "velvet_wallpaper velvet_motion velvet_battery velvet_theme velvet_accent wall_scene depth_motion depth_clock depth_box window_weather oled_rest flash_guard gfx_free_game hide_taskbar minimize_fx key_spotlight key_apps key_mission key_forcequit key_control key_center key_grab key_prompter key_pin key_pill corner_tl corner_tr corner_bl corner_br wallpaper_click desktop_menu desktop_stacks";
 /// Shown, never saved: Grab is installed, so its key has a row.
 pub const GRAB: &str = "grab_installed";
 const HUD: &str = "key_f6 screenshot_thumb";
 // Read live from the shared file by the Notification Center (bar/src/center/mod.rs `reload`).
-const CENTER: &str = "focus focus_sched_work focus_sched_sleep focus_sched_dnd focus_sched_gaming banner_secs notify_preview dim_widgets clock_rests_on_battery";
+const CENTER: &str = "focus focus_sched_work focus_sched_sleep focus_sched_dnd focus_sched_gaming banner_secs notify_preview login_code_chip message_time_chip dim_widgets clock_rests_on_battery";
 // Read from this file by the desktop widgets (glass-sys widget_data.rs, every minute) and
 // Spotlight (glass/src/search.rs, each time it opens).
 const WIDGETS: &str = "screen_time stacks_shortcuts";
-const SPOTLIGHT: &str = "spotlight_web spotlight_rates spotlight_friday spotlight_windows spotlight_reminders spotlight_note spotlight_winsettings";
+const SPOTLIGHT: &str = "spotlight_web spotlight_rates spotlight_friday spotlight_windows spotlight_reminders spotlight_note spotlight_winsettings spotlight_laptop";
 // The Games window's own file (games-window model.rs `Prefs`), read each time it opens.
-const GAMES: &str = "games_sort games_showhidden games_moments";
+const GAMES: &str = "games_sort games_showhidden games_moments games_profiles";
 // Asked of the shell in the P10 notes (p10-w2-wiring.md, "M3 asks"); written now, acted on once wired.
 const ASKED: &str = "keep_awake";
 pub fn targets(key: &str) -> [(&'static str, bool); 4] {
@@ -51,11 +51,15 @@ pub fn status(key: &str) -> &'static str {
     match key {
         // glass-sys tint.rs switches: the shell polls them, the HUD restarts, ModePicker reads
         // them as it opens a window.
-        "solid_glass" | "icon_color" | "icon_color_dock_download" => {
+        "solid_glass" | "saver_glass" | "icon_color" | "icon_color_dock_download" => {
             return "live (within a second or two)";
         }
         // The shell's 2 s loop (glass/src/eyes.rs).
         "eye_breaks" => return "live (within a second or two)",
+        // glass-sys memory.rs `keep`: the shell's parked screens look every 2 s (glass main.rs).
+        "memory" => return "live (within a second or two)",
+        // glass-sys live/sky.rs reads the weather for it; both panels ask as they open.
+        "glass_fog" => return "live (next panel opens)",
         // glass-sys file_tools: asked each time a list of actions is made.
         "file_tools" => return "live (next menu)",
         // Settings window itself (apply.rs).
@@ -67,11 +71,21 @@ pub fn status(key: &str) -> &'static str {
         // Priority rows: the stored key is `live_order`.
         k if k.starts_with("prio_") => return "live (bar reloads)",
         // The Dock re-reads its motion keys when the file changes.
-        "anim_dock_squash" | "anim_minimize_dive" => return "live (Dock, at once)",
+        "anim_dock_squash" | "anim_minimize_dive" | "dock_sound_marks" => {
+            return "live (Dock, at once)";
+        }
         // hud/src/lib.rs `Click`, re-read once a second.
         "volume_click" => return "live (next volume change)",
         // glass-sys muted_talk.rs: asked again each time the settings are saved.
         "mute_nudge" => return "live (at once)",
+        // glass-sys sounds.rs: read before each sound.
+        "glass_sounds" => return "live (at once)",
+        // glass-sys file_tools/lift.rs: asked as a picture is held.
+        "lift_subject" => return "live (next picture)",
+        // desktop-extras prompter.rs reads them as it opens.
+        "prompter_speed" | "prompter_size" => return "live (next teleprompter)",
+        // glass-ui liquid.rs `press_light_on`.
+        "press_light" => return "live (next click)",
         // desktop-extras cli.rs `shell_corners`: appearance.rs once a second, What's New at start.
         "appearance" | "appearance_battery" => return "live (shell, within a second)",
         "whats_new" => return "next shell start",
@@ -395,13 +409,12 @@ pub struct Store {
     shown: Values,
 }
 impl Store {
-    /// Read the existing profile without invoking import or starting a disk writer.
-    #[cfg(test)]
-    pub fn read_only(root: &Path) -> Self {
-        let mut store = Self {
-            root: root.to_owned(),
+    /// The settings in `text`, to look at only: no file, no import, no writer.
+    pub fn peek(text: &str) -> Self {
+        Self {
+            root: PathBuf::new(),
             v1: None,
-            values: Values::new(),
+            values: parse(text),
             latest: Default::default(),
             signal: None,
             worker: None,
@@ -409,7 +422,13 @@ impl Store {
             writes: Default::default(),
             corrupt: false,
             shown: Values::new(),
-        };
+        }
+    }
+    /// Read the existing profile without invoking import or starting a disk writer.
+    #[cfg(test)]
+    pub fn read_only(root: &Path) -> Self {
+        let mut store = Self::peek("");
+        store.root = root.to_owned();
         assert!(
             store.reload() && !store.corrupt && !store.values.is_empty(),
             "No readable Glass profile"
@@ -585,7 +604,12 @@ impl Store {
             ("Notifications", &["dnd", "focus"]),
             (
                 "Games",
-                &["games_sort", "games_showhidden", "games_moments"],
+                &[
+                    "games_sort",
+                    "games_showhidden",
+                    "games_moments",
+                    "games_profiles",
+                ],
             ),
         ] {
             if let Ok(text) = std::fs::read_to_string(self.root.join(part).join(FILE)) {

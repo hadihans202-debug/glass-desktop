@@ -46,6 +46,91 @@ pub fn power() -> Result<Power> {
     }
     Ok(power_fields(p))
 }
+/// The battery as the firmware reports it (no admin needed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    pub percent: Option<u8>,
+    pub ac: Option<bool>,
+    pub charging: bool,
+    /// Into the battery (negative: out of it). None until Windows knows.
+    pub rate_mw: Option<i32>,
+    pub now_mwh: u32,
+    pub full_mwh: u32,
+}
+fn cell_from(s: SYSTEM_BATTERY_STATE, power: Option<&Power>) -> Option<Cell> {
+    (s.BatteryPresent && s.MaxCapacity > 0).then(|| Cell {
+        percent: power.and_then(|p| p.percent),
+        ac: power.and_then(|p| p.ac),
+        charging: s.Charging,
+        rate_mw: (s.Rate != 0x8000_0000).then_some(s.Rate as i32),
+        now_mwh: s.RemainingCapacity,
+        full_mwh: s.MaxCapacity,
+    })
+}
+/// None without a battery.
+pub fn cell() -> Option<Cell> {
+    let mut s = SYSTEM_BATTERY_STATE::default();
+    // SAFETY: the output buffer is the documented structure for SystemBatteryState.
+    let read = unsafe {
+        CallNtPowerInformation(
+            SystemBatteryState,
+            None,
+            0,
+            Some((&raw mut s).cast()),
+            size_of::<SYSTEM_BATTERY_STATE>() as u32,
+        )
+    };
+    read.is_ok()
+        .then(|| cell_from(s, power().ok().as_ref()))
+        .flatten()
+}
+/// "1h 05m", or "7m".
+pub fn duration(minutes: f64) -> String {
+    let m = minutes as i64;
+    if m >= 60 {
+        format!("{}h {:02}m", m / 60, m % 60)
+    } else {
+        format!("{m}m")
+    }
+}
+/// Time until the charge limit is reached; None when unknown or already there.
+pub fn charge_eta(full_mwh: f64, now_mwh: f64, limit: i32, rate_mw: f64) -> Option<String> {
+    let to_go = full_mwh * f64::from(limit) / 100.0 - now_mwh;
+    (to_go > 0.0 && rate_mw > 0.0).then(|| duration(to_go / rate_mw * 60.0))
+}
+#[test]
+fn the_battery_record_and_the_time_to_the_limit() {
+    let mut raw = SYSTEM_BATTERY_STATE {
+        BatteryPresent: true,
+        Charging: true,
+        MaxCapacity: 70_000,
+        RemainingCapacity: 35_000,
+        Rate: 42_000,
+        ..Default::default()
+    };
+    let cell = cell_from(raw, None).expect("a battery");
+    assert_eq!(
+        (cell.rate_mw, cell.now_mwh, cell.full_mwh),
+        (Some(42_000), 35_000, 70_000)
+    );
+    raw.Rate = 0x8000_0000;
+    assert_eq!(cell_from(raw, None).and_then(|c| c.rate_mw), None);
+    raw.Rate = (-9_000i32) as u32;
+    assert_eq!(cell_from(raw, None).and_then(|c| c.rate_mw), Some(-9_000));
+    raw.BatteryPresent = false;
+    assert!(cell_from(raw, None).is_none());
+    assert_eq!(
+        charge_eta(70000.0, 35000.0, 80, 42000.0).as_deref(),
+        Some("30m")
+    );
+    assert_eq!(
+        charge_eta(70000.0, 7000.0, 80, 42000.0).as_deref(),
+        Some("1h 10m")
+    );
+    assert_eq!(charge_eta(70000.0, 57000.0, 80, 42000.0), None);
+    assert_eq!(charge_eta(70000.0, 35000.0, 60, 0.0), None);
+    let _ = cell_from(Default::default(), None);
+}
 #[derive(Clone)]
 pub struct Wireless {
     pub wlan: bool,

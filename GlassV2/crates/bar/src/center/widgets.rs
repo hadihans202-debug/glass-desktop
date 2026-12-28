@@ -55,6 +55,8 @@ pub struct Data {
     pub(super) desktop_only: bool,
     pub(super) all_piles: Vec<(&'static str, usize)>,
     pub(super) scrub: Option<(usize, usize)>,
+    /// Set only while a pulled Weather widget is drawn.
+    pub(super) day: Option<scene::Shown>,
     pub sample: bool,
     /// The paused cover may shrink and dim (motion is on).
     pub(super) breathe: bool,
@@ -316,8 +318,6 @@ fn a_board_behind_a_dark_screen_rests() -> Result<()> {
     let ui = Ui::new_proof()?;
     let mut b = Board::new(false, &Options::default())?;
     b.tick(&ui, &Options::default(), &cue::Agenda::default(), false)?;
-    b.protection.dim = true;
-    b.protection.check = Instant::now();
     b.visibility_check = Instant::now();
     assert!(b.wait() < Duration::from_secs(1));
     b.rest(true);
@@ -763,10 +763,8 @@ fn drift(elapsed: Duration) -> [i32; 2] {
 struct Protection {
     started: Instant,
     shift: [i32; 2],
-    input: Option<u32>,
-    last_active: Instant,
+    /// Dimmed: no input for three minutes (`glass_sys::rest`, worked out by the shell).
     dim: bool,
-    check: Instant,
 }
 
 impl Protection {
@@ -774,51 +772,13 @@ impl Protection {
         Self {
             started: now,
             shift: [0; 2],
-            input: None,
-            last_active: now,
             dim: false,
-            check: now,
         }
-    }
-
-    /// Whether the input time is read on this pass.
-    fn due(&self, now: Instant) -> bool {
-        // Dimmed, every wake looks: the mouse wakes it at once (battery 10).
-        self.dim || now >= self.check
-    }
-    fn update(&mut self, now: Instant, input: Option<u32>) {
-        if input.is_none() || self.input != input {
-            self.input = input;
-            self.last_active = now;
-        }
-        self.dim = now.duration_since(self.last_active) >= Duration::from_secs(180);
-        self.check = now
-            // shortcut: raw input tells the mouse only; typing shows within a second.
-            + if self.dim {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_secs(3)
-            };
     }
 }
 
 #[test]
-fn oled_drift_preserves_owner_grid_and_idle_restores_on_input() {
-    let start = Instant::now();
-    let mut state = Protection::new(start);
-    state.update(start, Some(10));
-    state.update(start + Duration::from_secs(180), Some(10));
-    assert!(state.dim);
-    // Dimmed: the mouse wakes it (raw input), so only typing needs the slow look.
-    assert!(
-        state.due(start + Duration::from_millis(180_001)),
-        "any wake looks"
-    );
-    assert_eq!(state.check, start + Duration::from_secs(181));
-    state.update(start + Duration::from_secs(181), Some(11));
-    assert!(!state.dim);
-    state.update(start + Duration::from_secs(500), None);
-    assert!(!state.dim);
+fn oled_drift_preserves_owner_grid() {
     let area = Area {
         origin: [0, 64],
         width: 1440,
@@ -883,12 +843,16 @@ pub struct Board<'a> {
     dimmed: bool,
     protection: Protection,
     /// Armed only while dimmed and on screen.
-    pointer: glass_sys::raw_input::PointerWake,
     redraw: [bool; NAMES.len()],
     last_minute: i64,
     day: i64,
     picker: Option<std::sync::mpsc::Receiver<Option<String>>>,
     drag: Option<Drag>,
+    pull: Option<scene::Pull>,
+    /// Its tile, until the still picture is back.
+    pulled: Option<usize>,
+    /// How the sky moves (`weather`), as last read.
+    sky_motion: Option<Motion>,
     // Created only during a drag. Kept in the desktop band and excluded from capture.
     placement: Option<(Host<'a>, Tile)>,
     occupied: Vec<Tile>,
@@ -1166,12 +1130,14 @@ impl<'a> Board<'a> {
             cached: Default::default(),
             dimmed: false,
             protection: Protection::new(Instant::now()),
-            pointer: glass_sys::raw_input::PointerWake::new(preview::wake()),
             redraw: [false; NAMES.len()],
             last_minute: 0,
             day: 0,
             picker: None,
             drag: None,
+            pull: None,
+            pulled: None,
+            sky_motion: None,
             placement: None,
             occupied: Vec::new(),
             last_cell: None,
@@ -1303,7 +1269,7 @@ impl<'a> Board<'a> {
         // Losing the last fullscreen/capture event must not leave the board
         // asleep until the next minute. Hidden hosts receive no input events.
         if self.suspended {
-            return Duration::from_secs(1);
+            return Duration::from_secs(10);
         }
         if self.resting && self.saving.is_none() && self.ticking.is_empty() {
             return Duration::from_secs(60);
@@ -1325,9 +1291,9 @@ impl<'a> Board<'a> {
             .map(|t| t.1)
             .chain(self.restack)
             .chain(self.flip_left())
+            .chain((self.pull.as_ref()).and_then(|p| Some(Instant::now() + p.wait()?)))
             .chain(self.glide.as_ref().map(|g| Instant::now() + g.left()))
             .chain(self.rim_at.filter(|_| self.drag.is_none()))
-            .chain((self.protection.dim && self.drag.is_none()).then_some(self.protection.check))
             .chain((!self.hosts.is_empty() && self.drag.is_none()).then_some(self.visibility_check))
             .min()
             .map_or(base, |t| {
@@ -1423,7 +1389,63 @@ impl<'a> Board<'a> {
         }
         Ok(())
     }
+    /// A sideways pull on the Weather widget slides through its hours; false: not one.
+    fn pull_to(&mut self, index: usize, [x, y]: [i32; 2]) -> bool {
+        let t = self.tiles[index];
+        let held = (self.pull.as_ref()).is_some_and(|p| p.index == index && p.held);
+        if t.kind != 1 || self.edit || self.drag.is_some() || !held && x.abs() <= y.abs() {
+            return false;
+        }
+        let Some(s) = self.hosts.get(index) else {
+            return false;
+        };
+        let dx = x as f32 / s.host.scale();
+        if self.pull.as_ref().is_none_or(|p| p.index != index) {
+            if self.flips.iter().any(|f| f.index == index) || self.data.weather_status.is_some() {
+                return false;
+            }
+            let Some(motion) = self.sky_motion else {
+                return false;
+            };
+            let size = t.extent().map(|v| v as u32);
+            let new = scene::Pull::new(index, &self.data, size, motion, preview::wake());
+            if new.is_none() {
+                return false;
+            }
+            self.pull_over();
+            self.pull = new;
+        }
+        if let Some(p) = &mut self.pull {
+            p.drag(dx, !held);
+        }
+        true
+    }
+    /// The still picture comes back on the next tick.
+    fn pull_over(&mut self) {
+        if let Some(p) = self.pull.take() {
+            self.pulled = Some(p.index);
+            self.redraw[1] = true;
+        }
+    }
+    fn slide(&mut self, ui: &'a Ui) -> Result<()> {
+        let Some(p) = &mut self.pull else {
+            return Ok(());
+        };
+        let i = p.index;
+        let on = match (self.tiles.get(i), self.hosts.get_mut(i)) {
+            (Some(&t), Some(s)) if t.kind == 1 && !self.edit && !self.dirty => {
+                p.show(ui, &mut s.host, &mut self.data, t, self.hovered == Some(i))
+            }
+            _ => Ok(false),
+        };
+        if !matches!(on, Ok(true)) {
+            self.pull_over();
+        }
+        on.map(|_| ())
+    }
     pub(super) fn drag_preview(&mut self, ui: &'a Ui) {
+        // (A failure has put the still picture back.)
+        let _ = self.slide(ui);
         // Only looks: a failure keeps the plain rim.
         let _ = self.rims();
         if let Some(motion) = self.motion
@@ -1505,8 +1527,6 @@ impl<'a> Board<'a> {
             self.dirty = true;
         }
         if hidden {
-            // Never waiting for input while a game or full screen holds the display.
-            self.pointer.disarm();
             self.settle_stack = false;
             self.restack = None;
             if self.suspended {
@@ -1558,17 +1578,10 @@ impl<'a> Board<'a> {
             && !self.tiles.is_empty()
             && !matches!(o.get("oled_protection"), "0" | "false" | "off");
         let old_dim = self.protection.dim;
-        if !enabled || self.edit || self.pop.is_some() && !self.keys_held() {
-            self.protection.update(now, None);
-        } else if self.protection.due(now) {
-            self.protection
-                .update(now, glass_ui::diagnostics::last_input().ok());
-        }
-        if self.protection.dim && self.drag.is_none() {
-            self.pointer.arm();
-        } else {
-            self.pointer.disarm();
-        }
+        self.protection.dim = enabled
+            && !self.edit
+            && (self.pop.is_none() || self.keys_held())
+            && glass_sys::rest::level() == glass_sys::rest::Level::Idle;
         let shift = if enabled && motion.live && !motion.instant && !motion.fade {
             drift(now.duration_since(self.protection.started))
         } else {
@@ -1710,6 +1723,7 @@ impl<'a> Board<'a> {
         if self.feed.is_none() && !self.tiles.is_empty() {
             self.subscribe()
         }
+        self.slide(ui)?;
         let dim = o.get("dim_widgets") == "1" && feed::dimmed(self.dimmed);
         if self.dimmed != dim {
             self.dimmed = dim;
@@ -1855,9 +1869,14 @@ impl<'a> Board<'a> {
         }
         self.data.breathe = motion.live && !motion.fade && !motion.instant;
         self.motion = Some(motion);
+        if self.dirty {
+            self.pull_over();
+        }
+        let pulled = self.pull.as_ref().map(|p| p.index);
+        let back = self.pulled.take();
         let rebuild = self.hosts.is_empty();
         for (i, t) in self.tiles.iter().copied().enumerate() {
-            if player_only && t.kind != 11 {
+            if player_only && t.kind != 11 || pulled == Some(i) {
                 continue;
             }
             let mut rows = self.data.rows(t.kind, a);
@@ -1887,7 +1906,11 @@ impl<'a> Board<'a> {
                 tile(ui, t, &self.data, a, self.edit, true)?
             };
             if let Some(s) = self.hosts.get_mut(i) {
-                s.host.animate_tree(n, motion)?;
+                if back == Some(i) {
+                    s.host.set_tree(n)?;
+                } else {
+                    s.host.animate_tree(n, motion)?;
+                }
                 if !self.dirty && sides[0] {
                     if t.kind != 11 && !self.redraw[t.kind] {
                         let refresh = o.motion("widget_refresh");
@@ -1936,6 +1959,7 @@ impl<'a> Board<'a> {
                 _ if !sides[0] => {}
                 1 => {
                     let own = o.fresh("weather");
+                    self.sky_motion = Some(own);
                     let motion = Motion {
                         live: own.live && active,
                         ..own
@@ -2543,6 +2567,16 @@ impl<'a> Board<'a> {
                 self.redraw[7] = true;
             }
         }
+        if let Event::Drag(_, x, y) = e
+            && self.pull_to(index, [x, y])
+        {
+            return;
+        }
+        if matches!(e, Event::Release(_) | Event::Cancel)
+            && let Some(p) = self.pull.as_mut().filter(|p| p.held)
+        {
+            return p.free();
+        }
         let old = matches!(e, Event::Release(_) | Event::Activate(_)).then(|| self.tiles.clone());
         match e {
             Event::Focus(id) => {
@@ -2945,7 +2979,7 @@ fn hidden_hosts_survive_and_drop_does_not_repaint() -> Result<()> {
         b.tick(&ui, &o, &a, true)?;
         assert_eq!(b.hosts[0].host.hwnd(), hwnd);
         assert!(b.parts().is_empty() && b.restack.is_none());
-        assert_eq!(b.wait(), Duration::from_secs(1));
+        assert_eq!(b.wait(), Duration::from_secs(10));
         assert!(!b.visibility_due());
         b.resume();
         assert!(b.missing_host() && !b.dirty);

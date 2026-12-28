@@ -355,14 +355,6 @@ pub(super) struct Menu {
     hover: Option<usize>,
 }
 impl Menu {
-    pub fn regions(&self, g: Geometry) -> Areas {
-        let [x, y] = self.xy;
-        let mut areas: Areas = (0..self.rows.len())
-            .map(|n| (MENU + n, [x + 4, y + 4 + n as u32 * 36, 194, 36]))
-            .collect();
-        areas.push((BACK, [0, 0, g.width(), g.height()]));
-        areas
-    }
     /// Lights the row under the pointer; true when that changed.
     pub fn light(&mut self, target: Option<usize>) -> bool {
         let row = target
@@ -370,13 +362,13 @@ impl Menu {
             .filter(|&n| n < self.rows.len());
         std::mem::replace(&mut self.hover, row) != row
     }
-    pub fn view(&self, ui: &Ui, t: Theme) -> Result<(u32, u32, Node)> {
+    /// The first row's key, how many rows there are, and the lit one.
+    pub fn walk(&self) -> (usize, usize, Option<usize>) {
+        (MENU, self.rows.len(), self.hover)
+    }
+    pub fn sheet(&self, ui: &Ui, t: Theme) -> Result<Sheet> {
         let labels: Vec<_> = self.rows.iter().map(|c| c.label()).collect();
-        Ok((
-            self.xy[0],
-            self.xy[1],
-            crate::search::sheet(ui, t, &labels, MENU, self.hover, |_| false)?,
-        ))
+        menu_sheet(ui, t, self.xy, &labels, MENU, self.hover)
     }
 }
 impl Grid {
@@ -558,16 +550,7 @@ impl Grid {
         }
         self.lib.menu = (!rows.is_empty()).then(|| Menu {
             target: k.saturating_sub(TILE),
-            xy: [
-                (x as u32).clamp(10, self.geo.width() - 212),
-                (y as u32).clamp(
-                    10,
-                    self.geo
-                        .height()
-                        .saturating_sub(rows.len() as u32 * 36 + 18)
-                        .max(10),
-                ),
-            ],
+            xy: self.inside([x as u32, y as u32], menu_size(rows.len())),
             rows,
             hover: None,
         });
@@ -946,9 +929,9 @@ fn a_menu_row_lights_under_the_pointer_and_presses() -> Result<()> {
     assert!(menu.light(Some(MENU + 1)) && menu.hover == Some(1));
     assert!(!menu.light(Some(MENU + 1)), "no new frame");
     assert!(menu.light(Some(BACK)) && menu.hover.is_none());
-    let tree = g.tree(&ui, false)?;
-    let targets: Vec<_> = g.regions().into_iter().map(|(k, _)| k).collect();
-    let gaps = glass_ui::diagnostics::press_gaps(&ui, &tree, &targets, &[])?;
-    assert_eq!(gaps, [BACK], "the engine presses every row");
+    let sheet = g.sheet(&ui)?.ok_or("no menu")?;
+    let targets: Vec<_> = sheet.areas.iter().map(|a| a.0).collect();
+    let gaps = glass_ui::diagnostics::press_gaps(&ui, &sheet.node, &targets, &[])?;
+    assert!(gaps.is_empty(), "the engine presses every row");
     Ok(())
 }

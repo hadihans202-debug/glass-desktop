@@ -135,7 +135,7 @@ const PAGES: [(&str, &str, &str); 61] = [
     (
         "Bluetooth & devices",
         "ms-settings:bluetooth",
-        "pair headphones earbuds",
+        "bt pair headphones earbuds",
     ),
     (
         "Printers & scanners",
@@ -660,6 +660,7 @@ mod tests {
             ("wifi", "ms-settings:network-wifi"),
             ("Wi-Fi", "ms-settings:network-wifi"),
             ("wi fi", "ms-settings:network-wifi"),
+            ("bt", "ms-settings:bluetooth"),
             ("blue", "ms-settings:bluetooth"),
             ("bluetoth", "ms-settings:bluetooth"),
             ("turn on bluetooth", "ms-settings:bluetooth"),

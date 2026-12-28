@@ -175,6 +175,38 @@ pub fn set_windows(light: bool) -> bool {
     ok
 }
 
+/// From sunset to sunrise at the weather city (`weather`: its latitude and longitude). With no
+/// city, the island's own rule: 19:00 to 06:00 on the clock here.
+pub(crate) fn night(unix: i64, hour: u16, weather: Option<(f64, f64)>) -> bool {
+    match weather {
+        Some((lat, lon)) => !daylight(unix, lat, lon),
+        None => !(6..19).contains(&hour),
+    }
+}
+/// [`night`] for this moment.
+pub(crate) fn night_now(s: &glass_core::Settings) -> bool {
+    let has = |k: &str| s.get(k).is_some_and(|v| v.parse::<f64>().is_ok());
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let place = (has("weather_lat") && has("weather_lon")).then(|| city(s));
+    night(unix, glass_sys::preview::time().wHour, place)
+}
+#[test]
+fn night_with_and_without_a_city() {
+    // 2026-03-20 00:00 UTC; London.
+    let midnight = 1_773_964_800;
+    let london = Some((51.5, 0.));
+    assert!(night(midnight, 12, london) && !night(midnight + 12 * 3600, 2, london));
+    assert_eq!(
+        [2, 6, 18, 19].map(|h| night(midnight, h, None)),
+        [true, false, false, true]
+    );
+    // Polar day and night: the sun never sets, or never rises.
+    let june = 1_781_913_600;
+    assert!(!night(june, 0, Some((80., 0.))) && night(midnight - 90 * 86_400, 12, Some((80., 0.))));
+}
 pub(crate) fn city(s: &glass_core::Settings) -> (f64, f64) {
     let num = |k: &str, def: f64, max: f64| {
         s.get(k)

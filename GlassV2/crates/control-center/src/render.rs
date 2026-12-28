@@ -2,10 +2,10 @@ use crate::{
     calendar::Date,
     grid::{Edit, TILES, Tile},
     links::Doing,
-    state::{Energy, State, charge_limit_text, connected_text},
+    state::{Energy, State, charge_limit_text, connected_text, paused_text},
     ui::*,
 };
-use glass_sys::controls::Tool;
+use glass_sys::{controls::Tool, tint::AppLook};
 use glass_ui::{Role, Ui};
 const X: u32 = OUTER;
 /// V1: 1 to 6 columns fitted to the icons; room for the hidden status row or the empty text.
@@ -196,7 +196,13 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
     let width = page_width(s);
     // The tray panel has no header (V1): its icons start at the plate's edge.
     let tray = s.page == Page::Tray;
-    let top = if tray { OUTER } else { TOP };
+    let top = if tray {
+        OUTER
+    } else if s.page == Page::Center && s.editing {
+        TOP + strip_height(s)
+    } else {
+        TOP
+    };
     if back {
         c.glyph_button(
             900,
@@ -210,8 +216,11 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
     let x = X + if back { 36 } else { 6 };
     let center = s.page == Page::Center;
     let logo = s.page == Page::Logo;
-    let day_title;
-    let title = if s.page == Page::Calendar && s.schedule.day.is_some() {
+    let (day_title, over);
+    let title = if s.page == Page::AppGlass {
+        over = format!("Glass over {}", s.app_glass.name);
+        over.as_str()
+    } else if s.page == Page::Calendar && s.schedule.day.is_some() {
         let d = s.calendar.selected;
         let weekday = WEEKDAYS[d.weekday() as usize];
         day_title = format!("{weekday}, {} {}", d.day, d.name());
@@ -305,17 +314,20 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
             Action::Edit,
         )?
     }
-    let room = max_h.saturating_sub(top + 18).max(210);
+    // (Edit's strip above takes its part of a low screen.)
+    let least = if top > TOP { 100 } else { 210 };
+    let room = max_h.saturating_sub(top + 18).max(least);
     let mut reveal = if s.page == Page::Center { s.scroll } else { 0 };
     let bottom = match s.page {
-        _ if s.inline() => center_page(&mut c, s, &mut reveal, room)?,
-        Page::Center => center_page(&mut c, s, &mut reveal, room)?,
+        _ if s.inline() => center_page(&mut c, s, top, &mut reveal, room)?,
+        Page::Center => center_page(&mut c, s, top, &mut reveal, room)?,
         Page::Calendar => calendar(&mut c, s, room)?.0,
         Page::Logo => logo_page(&mut c, s)?,
         Page::Recent => recent_page(&mut c, s)?,
         Page::Confirm => confirm_page(&mut c, s)?,
         Page::Tray => tray_page(&mut c, s)?,
         Page::Join => join_page(&mut c, s)?,
+        Page::AppGlass => app_glass_page(&mut c, s)?,
         _ => details(&mut c, s, TOP)?,
     };
     // The password page takes the place of the Wi-Fi page under its tile: that page's layer
@@ -336,24 +348,30 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
         && let Some(hit) = c.hits.iter().find(|h| h.id == id)
     {
         let r = hit.r;
-        c.node(
-            998,
-            r.x,
-            r.y,
+        let (color, inner) = if t.ink == 0xff1c1d23 {
+            (0xff004da8, 0xffffffff)
+        } else {
+            (0xff9ed5ff, 0xff0b0e15)
+        };
+        let radius = (r.h as f32 * 0.5).min(13.);
+        let line = |inset: u32, color: u32| {
             glass_ui::Node::leaf(
-                r.w,
-                r.h,
+                r.w - 2 * inset,
+                r.h - 2 * inset,
                 glass_ui::Paint::Rect {
                     argb: 0,
-                    radius: (r.h as f32 * 0.5).min(13.),
-                    border: Some(if t.ink == 0xff1c1d23 {
-                        0xff004da8
-                    } else {
-                        0xff9ed5ff
-                    }),
+                    radius: radius - inset as f32,
+                    border: Some(color),
                 },
-            )?,
-        );
+            )
+        };
+        // As Windows' own: 2 DIP in the ring's colour, then 1 against it, so it shows on a full
+        // slider too.
+        let ring = line(0, color)?.with_children(vec![
+            (1, 1, line(1, color)?.keyed(997)),
+            (2, 2, line(2, inner)?.keyed(996)),
+        ])?;
+        c.node(998, r.x, r.y, ring);
     }
     c.nodes = c
         .nodes
@@ -365,13 +383,41 @@ pub fn render(ui: &Ui, s: &State, mut t: Theme, max_h: u32) -> Result<Frame> {
     if scroll > 0 || s.root == Page::Center {
         // Keep the same parent across folding and unfolding, even before overflow.
         // Keep full tiles under one moving layer. The header never moves.
-        let (body, fixed): (Vec<_>, Vec<_>) = c.nodes.drain(..).partition(|(_, y, _)| *y >= top);
+        let (mut body, fixed): (Vec<_>, Vec<_>) =
+            c.nodes.drain(..).partition(|(_, y, _)| *y >= top);
         c.nodes = fixed;
+        // A tile let go goes home over the others, its plate and shadow right under it.
+        if s.editing
+            && let (None, Some((tile, ..))) = (&s.held, s.landed)
+            && let Some(slot) = c.slots.iter().find(|p| p.tile == tile)
+        {
+            let layers = tile_layers(tile);
+            body.sort_by_key(|(_, _, n)| n.key().is_some_and(|k| layers.contains(&k)));
+            let under =
+                body.partition_point(|(_, _, n)| n.key().is_none_or(|k| !layers.contains(&k)));
+            let edge = glass_ui::SHADOW_REACH;
+            // In the last row the shadow ends with the rows; the glass cuts it there anyway.
+            let deep = slot.h.min(bottom - slot.y - edge - glass_ui::SHADOW_DROP);
+            let h = (edge + slot.h).max(deep + 2 * edge + glass_ui::SHADOW_DROP);
+            let keys = [LANDED + 1, LANDED + 2];
+            let plate = glass_ui::Node::leaf(slot.w + 2 * edge, h, glass_ui::Paint::Empty)?
+                .with_children(lifted_plate(t, [slot.w, slot.h], deep, keys)?.into())?
+                .keyed(LANDED)
+                .entering(glass_ui::Appear::NONE)
+                .leaving(glass_ui::Appear {
+                    ms: 200.,
+                    offset: [0., 0.],
+                    scale: 1.,
+                    ..glass_ui::Appear::EXIT
+                });
+            body.insert(under, (slot.x - edge, slot.y - edge, plate));
+        }
         let rows = glass_ui::Node::leaf(width + 2 * OUTER, bottom - top, glass_ui::Paint::Empty)?
             .with_children(body.into_iter().map(|(x, y, n)| (x, y - top, n)).collect())?
             .keyed(ROWS);
         c.node(VIEWPORT, 0, top, rows.viewport(visible - top)?);
     }
+    held_copy(&mut c, s)?;
     let mut frame = c.finish(width, visible - OUTER, scroll)?;
     frame.reveal = reveal.min(scroll);
     frame.top = top;
@@ -616,14 +662,229 @@ fn row_extra(s: &State, i: usize) -> i32 {
         // (Kept free at once: the speed line follows a second after it connects.)
         Page::Wifi if d.networks.get(i).is_some_and(|n| n.connected) => 16,
         Page::Sound if i < d.outputs.len() => -12,
+        Page::Studio if !choices_of(s, i).is_empty() => 36,
+        // (Their room is kept until the first read says which effects have them.)
+        Page::Studio if s.studio_reading() => {
+            let some = glass_sys::controls::studio_levels::choices(i, 0, 0).len() > 2;
+            if some { 36 } else { 0 }
+        }
         _ => 0,
     }
 }
+/// The choices inside a Studio effect, when it has more than on and off.
+fn choices_of(s: &State, i: usize) -> &[glass_sys::controls::studio_levels::Level] {
+    let there = s.data.studio.get(i).is_some_and(Option::is_some);
+    let levels = s.studio_levels.get(i).filter(|l| there && l.len() > 2);
+    levels.map_or(&[], Vec::as_slice)
+}
+/// Side by side in `r`, one is lit by a glass drop that glides to another (`Effects::drops`
+/// lifts it). Keys: `key` the drop, `key + 1` the words on it, then ten for each. `best`: the
+/// one with the small dot.
+fn choices(
+    c: &mut Canvas<'_>,
+    key: usize,
+    r: Rect,
+    color: u32,
+    best: Option<usize>,
+    all: &[(String, bool, Action)],
+) -> Result<()> {
+    let n = all.len().max(1) as u32;
+    let w = (r.w - 6 * (n - 1)) / n;
+    let at = |i: usize| rect(r.x + i as u32 * (w + 6), r.y, w, r.h);
+    let round = r.h as f32 * 0.5;
+    // Its word, and the small dot of the best one.
+    let word = |c: &mut Canvas<'_>, i: usize, k: usize, ink: u32| -> Result<()> {
+        let r = at(i);
+        c.text(k, r.inset(3, 0), &all[i].0, false, ink, true)?;
+        if best == Some(i) {
+            c.shape(k + 1, rect(r.x + w / 2 - 2, r.y + 21, 4, 3), ink, 1.5)?;
+        }
+        Ok(())
+    };
+    for (i, (name, _, action)) in all.iter().enumerate() {
+        let k = key + 10 + 10 * i;
+        c.shape(k + 1, at(i), c.theme.hover, round)?;
+        let mut said = name.clone();
+        if best == Some(i) {
+            said += ", recommended";
+        }
+        // Under the drop, or its hover fill would dull the chosen one.
+        c.target(k, at(i), *action, &said, Role::Button)?;
+        word(c, i, k + 2, c.theme.ink)?;
+    }
+    let Some(chosen) = all.iter().position(|a| a.1) else {
+        return Ok(());
+    };
+    glass_drop(c, key, at(chosen), color, round)?;
+    // The words once more in the drop's ink, cut to the drop (`Effects::drops`): each changes
+    // colour where the gliding drop is, not when he clicks.
+    let (from, boxes) = (c.nodes.len(), c.boxes.len());
+    for i in 0..all.len() {
+        word(c, i, key + 16 + 10 * i, on_ink(color))?;
+    }
+    c.boxes.truncate(boxes);
+    let words = c.nodes.split_off(from).into_iter();
+    let words = words.map(|(x, y, n)| (x - r.x, y - r.y, n)).collect();
+    let strip = glass_ui::Node::leaf(r.w, r.h, glass_ui::Paint::Empty)?.with_children(words)?;
+    c.node(key + 1, r.x, r.y, strip);
+    c.picks.push((key, key + 16 + 10 * chosen));
+    Ok(())
+}
+/// The drop under the chosen one: its colour and one rim round it.
+fn glass_drop(c: &mut Canvas<'_>, key: usize, r: Rect, color: u32, radius: f32) -> Result<()> {
+    let pill = glass_ui::drop_rim(crate::ui::shape(r, color, radius)?);
+    c.node(key, r.x, r.y, pill);
+    Ok(())
+}
+/// The Display page's lines that this screen has, from the top: (which, how tall).
+fn display_rows(s: &State) -> Vec<(usize, u32)> {
+    use glass_sys::{controls::Toggle, display::Auto};
+    let mut rows = vec![];
+    let d = s.system.display.as_ref();
+    if let Some(d) = d.filter(|d| !d.rates.is_empty()) {
+        let wide = if d.rates.len() > 4 { 30 } else { 0 };
+        rows.push((0, 44 + wide + if d.auto == Auto::No { 0 } else { 20 }));
+    }
+    if d.is_some_and(|d| d.hdr.is_some()) {
+        rows.push((1, 44))
+    }
+    let night = s.system.get(Toggle::NightLight);
+    if night.is_some() {
+        rows.push((2, 44))
+    }
+    if d.is_some() && night == Some(true) {
+        rows.push((3, 44))
+    }
+    if d.and_then(|d| d.scale.as_ref())
+        .is_some_and(|s| !s.choices.is_empty())
+    {
+        rows.push((4, 44))
+    }
+    rows
+}
+fn display_page(c: &mut Canvas<'_>, s: &State, mut y: u32) -> Result<()> {
+    use glass_sys::{controls::Toggle, display::Auto};
+    let t = c.theme;
+    let d = s.system.display.as_ref();
+    for (row, h) in display_rows(s) {
+        let k = 30_000 + 100 * row;
+        let name = |c: &mut Canvas<'_>, name: &str, w: u32| {
+            c.text(k + 4, rect(32, y, w, 44), name, false, t.ink, false)
+        };
+        let switch = rect(302, y + 5, 42, 34);
+        match (row, d) {
+            (0, Some(d)) => {
+                name(c, "Refresh rate", 90)?;
+                // The eight fastest, and the one in use.
+                let skip = d.rates.len().saturating_sub(8);
+                let all: Vec<_> = (d.rates.iter().enumerate())
+                    .filter(|(i, hz)| *i >= skip || **hz == d.hz)
+                    .map(|(_, &hz)| (hz.to_string(), hz == d.hz, Action::Rate(hz)))
+                    .collect();
+                let wide = d.rates.len() > 4;
+                let at = if wide {
+                    rect(32, y + 42, 312, 26)
+                } else {
+                    chips_at(y, all.len())
+                };
+                choices(c, k + 10, at, BLUE, None, &all)?;
+                if d.auto != Auto::No {
+                    let who = if d.auto == Auto::ModePicker {
+                        "ModePicker may change this by itself"
+                    } else {
+                        "G-Helper may change this by itself"
+                    };
+                    let at = rect(32, y + h - 22, 312, 18);
+                    c.text(k + 5, at, who, false, t.muted, false)?;
+                }
+            }
+            (1, Some(d)) => {
+                name(c, "HDR", 50)?;
+                let hdr = d.hdr.unwrap_or_default();
+                if hdr.wanted && !hdr.active {
+                    right_text(c, k + 5, 292, y, 44, "On, not active now", t.muted)?;
+                }
+                c.switch(k + SWITCH, switch, Some(hdr.wanted), "HDR", Action::Hdr)?;
+            }
+            (2, _) => {
+                name(c, "Night light", 160)?;
+                let night = Toggle::NightLight;
+                c.switch(
+                    k + SWITCH,
+                    switch,
+                    s.system.get(night),
+                    "Night light",
+                    Action::Toggle(night),
+                )?;
+            }
+            (3, Some(d)) => {
+                name(c, "Warmth", 80)?;
+                if d.warmth.is_some() {
+                    let at = rect(138, y + 7, 206, 30);
+                    c.slider(k + SWITCH, at, Level::Warmth, "Warmth", d.warmth)?;
+                } else {
+                    c.button(
+                        k + SWITCH,
+                        rect(168, y + 9, 176, 26),
+                        "Set warmth in Windows",
+                        false,
+                        Action::Launch(Launch::NightLight),
+                    )?;
+                }
+            }
+            (_, Some(d)) => {
+                name(c, "Scale", 60)?;
+                let Some(scale) = &d.scale else { continue };
+                // Four round the one in use.
+                let list = &scale.choices;
+                let now = list.iter().position(|p| *p == scale.now).unwrap_or(0);
+                let from = now.saturating_sub(2).min(list.len().saturating_sub(4));
+                let list = &list[from..list.len().min(from + 4)];
+                let all: Vec<_> = (list.iter())
+                    .map(|&p| (format!("{p}%"), p == scale.now, Action::Scale(p)))
+                    .collect();
+                let best = list.iter().position(|p| *p == scale.best);
+                choices(c, k + 10, chips_at(y, all.len()), BLUE, best, &all)?;
+            }
+            _ => {}
+        }
+        y += h;
+    }
+    Ok(())
+}
+/// Up to four chips at the right end of a line.
+fn chips_at(y: u32, n: usize) -> Rect {
+    let w = 54 * n as u32 - 6 * (n as u32).min(1);
+    rect(344 - w, y + 9, w, 26)
+}
+/// A switch or slider in a line of the Display page, from its key.
+pub(crate) const SWITCH: usize = 20;
 /// In a network or device row, from its key: the turning mark while Windows works on it, and the
 /// tick once it is connected.
 pub(crate) const SPINNER: usize = 9;
 pub(crate) const TICK: usize = 11;
-/// The highlight behind the G-Helper mode in use.
+/// In an app's row on the Sound page, from its key: the layer that carries the row, and its
+/// "Only" (with the pill and the word after it).
+pub(crate) const WHOLE: usize = 40;
+pub(crate) const ONLY: usize = 20;
+/// "Only": lit, it pops in beside the name, and a click ends it.
+fn only_badge(c: &mut Canvas<'_>, key: usize, r: Rect, label: &str, row: usize) -> Result<()> {
+    let pop = glass_ui::Appear {
+        ms: 220.,
+        scale: 0.4,
+        ..glass_ui::Appear::ENTER
+    };
+    let color = c.theme.hue(BLUE);
+    let word = c.ui.label("Only", 11., 600, r.w, false, on_ink(color))?;
+    let (w, h) = word.size();
+    let at = ((r.w - w.min(r.w)) / 2, (r.h - h.min(r.h)) / 2);
+    let pill = crate::ui::shape(r, color, r.h as f32 * 0.5)?
+        .with_children(vec![(at.0, at.1, word.keyed(key + 2))])?
+        .entering(pop);
+    c.node(key + 1, r.x, r.y, pill);
+    c.target(key, r, Action::Only(row), label, Role::Button)
+}
+/// The highlight behind the G-Helper mode, or the app's glass, in use.
 pub(crate) const PICKED: usize = 2999;
 /// A colour as a soft row highlight (the selected row, in its tile's colour).
 fn soft(color: u32) -> u32 {
@@ -632,7 +893,169 @@ fn soft(color: u32) -> u32 {
 /// The layer that carries a tile, above its plate's own key.
 pub(crate) const TILE: usize = 999;
 pub(crate) fn tile_id(tile: Tile) -> usize {
-    10000 + tile as usize * 1000
+    match tile {
+        // 29000 and on are the pages' plates and rows.
+        Tile::Mirror => 5000,
+        Tile::Prompter => 6000,
+        _ => 10000 + tile as usize * 1000,
+    }
+}
+/// A key of a tile on the grid.
+pub(crate) fn tile_key(k: usize) -> bool {
+    (5_000..7_000).contains(&k) || (10_000..29_000).contains(&k)
+}
+/// Every layer of a tile in Edit: the tile, its minus and its target.
+pub(crate) fn tile_layers(tile: Tile) -> [usize; 5] {
+    let k = tile_id(tile);
+    [k + TILE, k + 90, k + 91, k + 92, k + 93]
+}
+#[test]
+fn every_tile_has_its_own_keys() {
+    let ids: std::collections::HashSet<_> = TILES.into_iter().map(tile_id).collect();
+    assert_eq!(ids.len(), TILES.len());
+    assert!((ids.iter()).all(|k| tile_key(*k) && tile_key(k + TILE)));
+}
+/// The layer of the tile on the pointer in Edit (`Host::carry`); its parts have the keys before.
+pub const HELD: usize = (1 << 25) + TILE;
+/// The plate and shadow of that tile once it is let go, in the rows right under the tile itself:
+/// they fade as it lands ([`State::settled`]) and stay, unseen, until the next change in Edit.
+pub const LANDED: usize = HELD + 1;
+/// Where the layout puts that tile.
+pub const HELD_AT: [u32; 2] = [X, TOP];
+/// Room above the first tiles in Edit: their minus stands over the corner.
+pub(crate) const BADGE_ROOM: u32 = 12;
+/// Edit's fixed part under the header: a line of tools and the tray of tiles not on the grid.
+const TRAY_ROW: u32 = 66;
+fn strip_height(s: &State) -> u32 {
+    let missing = (TILES.iter()).filter(|t| !s.grid.contains(**t)).count();
+    34 + (missing.div_ceil(5) as u32 * TRAY_ROW).max(30)
+}
+fn edit_strip(c: &mut Canvas<'_>, s: &State) -> Result<()> {
+    let (t, y) = (c.theme, TOP);
+    if let Some(tile) = s.picked {
+        for (i, (text, action)) in [
+            ("Earlier", Edit::Move(-1)),
+            ("Later", Edit::Move(1)),
+            ("Resize", Edit::Resize),
+            ("Remove", Edit::Remove),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 2 && !tile.resizable() {
+                continue;
+            }
+            c.button(
+                1000 + 10 * i,
+                rect(X + i as u32 * 86, y, 82, 26),
+                text,
+                false,
+                Action::Change(tile, action),
+            )?
+        }
+    } else {
+        let reset = Action::Change(Tile::Focus, Edit::Reset);
+        c.button(1100, rect(X, y, 64, 26), "Reset", false, reset)?;
+        let hint = match &s.held {
+            Some(h) if h.at.is_none() && h.from.is_some() => "Let go to remove it",
+            _ => "Drag to arrange",
+        };
+        c.text(1110, rect(X + 76, y, 252, 26), hint, false, t.muted, false)?;
+    }
+    let y = y + 34;
+    let missing = TILES.into_iter().filter(|t| !s.grid.contains(*t));
+    let mut none = true;
+    for (i, tile) in missing.enumerate() {
+        none = false;
+        let k = 1200 + 10 * tile as usize;
+        let i = i as u32;
+        let cell = rect(X + i % 5 * 68, y + i / 5 * TRAY_ROW, 68, 62);
+        let disc = rect(cell.x + 14, cell.y + 2, 40, 40);
+        // On the pointer: its place here stays, faint.
+        let taken = s.held.as_ref().is_some_and(|h| h.tile == tile);
+        let soft = |ink: u32| {
+            if taken {
+                ink & 0xffffff | 0x66000000
+            } else {
+                ink
+            }
+        };
+        c.disc(k + 1, disc, if taken { t.line } else { t.hover })?;
+        c.icon(k + 2, disc, glyph(tile), 16., soft(t.ink))?;
+        let name = rect(cell.x, cell.y + 43, 68, 17);
+        c.text(k + 3, name, tile.short(), false, soft(t.muted), true)?;
+        let add = Action::Change(tile, Edit::Add);
+        c.target(k, cell, add, &format!("Add {}", tile.title()), Role::Button)?;
+    }
+    if none {
+        let all = rect(X, y, 340, 22);
+        c.text(1190, all, "Every control is in use", false, t.muted, true)?;
+    }
+    Ok(())
+}
+/// The shadow and plate of a tile off the panel, in a layer `SHADOW_REACH` larger all round.
+/// The shadow is that of a plate `deep` tall. Both need a key: a layer without one can be handed
+/// on to a node of the next tree.
+fn lifted_plate(
+    t: Theme,
+    [w, h]: [u32; 2],
+    deep: u32,
+    [shadow, plate_key]: [usize; 2],
+) -> Result<[(u32, u32, glass_ui::Node); 2]> {
+    let edge = glass_ui::SHADOW_REACH;
+    let plate = glass_ui::Paint::Rect {
+        // Words of what it passes over must not read through its own.
+        argb: t.background & 0xffffff | 0xf6000000,
+        radius: 18.,
+        border: Some(0x45ffffff),
+    };
+    Ok([
+        (
+            0,
+            glass_ui::SHADOW_DROP,
+            glass_ui::Node::shadow(w, deep, 18.)?.keyed(shadow),
+        ),
+        (
+            edge,
+            edge,
+            glass_ui::Node::leaf(w, h, plate)?.keyed(plate_key),
+        ),
+    ])
+}
+/// The tile on the pointer: over everything, at [`HELD_AT`] until the bar carries it.
+fn held_copy(c: &mut Canvas<'_>, s: &State) -> Result<()> {
+    let (Some(held), Some([w, h])) = (&s.held, s.held_size()) else {
+        return Ok(());
+    };
+    let (t, k) = (c.theme, HELD - TILE);
+    let edge = glass_ui::SHADOW_REACH;
+    let at = rect(HELD_AT[0], HELD_AT[1], w, h);
+    let (from, boxes) = (c.nodes.len(), c.boxes.len());
+    let plate = lifted_plate(t, [w, h], h, [k + 998, k])?.into_iter();
+    c.editing = true;
+    tile_content(c, s, held.tile, k, at, false)?;
+    c.editing = false;
+    // (Over the others' words on purpose.)
+    c.boxes.truncate(boxes);
+    let parts = c.nodes.split_off(from).into_iter();
+    let parts = parts.map(|(x, y, n)| (x + edge - at.x, y + edge - at.y, n));
+    let all = glass_ui::Node::leaf(w + 2 * edge, h + 2 * edge + 2, glass_ui::Paint::Empty)?
+        .with_children(plate.chain(parts).collect())?
+        .entering(glass_ui::Appear::NONE)
+        // Let go over the grid, the tile itself goes on from here; over the tray it shrinks away.
+        .leaving(if held.at.is_some() {
+            glass_ui::Appear::NONE
+        } else {
+            glass_ui::Appear {
+                ms: 120.,
+                offset: [0., 0.],
+                scale: 0.6,
+                curve: glass_ui::Curve::Leave,
+                ..glass_ui::Appear::EXIT
+            }
+        });
+    c.node(HELD, at.x - edge, at.y - edge, all);
+    Ok(())
 }
 /// Windows Studio Effects in V1's order (StudioEffects.Names); Voice focus is a link.
 const STUDIO: [&str; 5] = [
@@ -786,7 +1209,15 @@ fn glyph(tile: Tile) -> char {
         Airplane => '\u{e709}',
         Hotspot => '\u{e704}',
         Presenter => '\u{e7f4}',
-        _ => '\u{ec32}',
+        Connections => '\u{e701}',
+        Display => '\u{e7f8}',
+        Sound => '\u{e767}',
+        Glass => '\u{e91b}',
+        Buttons => '\u{f0e2}',
+        Media => '\u{e8d6}',
+        Mirror => '\u{e8b8}',
+        Prompter => '\u{e7bc}',
+        Awake => '\u{ec32}',
     }
 }
 /// The Quick actions page's switches: Windows switches whose own tile is not on the grid, so
@@ -833,6 +1264,8 @@ const QUICK: [(&str, char, u32, &[&str]); 5] = [
         &["Off", "1 hour", "Plugged", "Always"],
     ),
 ];
+/// Key base of the Quick actions page's choices, clear of the rows' own keys.
+const QUICK_DROPS: usize = 41_000;
 /// Chip `j` of quick action `i`, and whether it is the current pick.
 fn quick_chip(s: &State, i: usize, j: usize) -> (Action, bool) {
     use glass_sys::quick::Shot;
@@ -908,57 +1341,21 @@ fn quick_discs_do_the_common_thing() {
     ));
     assert!(quick_chip(&s, 0, 2).1 && !quick_chip(&s, 0, 1).1);
 }
-fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Result<u32> {
+fn center_page(
+    c: &mut Canvas<'_>,
+    s: &State,
+    top: u32,
+    reveal: &mut u32,
+    room: u32,
+) -> Result<u32> {
     let t = c.theme;
-    let mut y = TOP;
+    let mut y = top;
     if s.editing {
-        if let Some(tile) = s.picked {
-            for (i, (text, action)) in [
-                ("Earlier", Edit::Move(-1)),
-                ("Later", Edit::Move(1)),
-                ("Resize", Edit::Resize),
-                ("Remove", Edit::Remove),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if i == 2 && !tile.resizable() {
-                    continue;
-                }
-                c.button(
-                    1000 + 10 * i,
-                    rect(X + i as u32 * 86, y, 82, 26),
-                    text,
-                    false,
-                    Action::Change(tile, action),
-                )?
-            }
-            y += 34;
-        } else {
-            let missing: Vec<_> = TILES.into_iter().filter(|t| !s.grid.contains(*t)).collect();
-            c.button(
-                1100,
-                rect(X, y, 64, 26),
-                "Reset",
-                false,
-                Action::Change(Tile::Focus, Edit::Reset),
-            )?;
-            y += 34;
-            let rows = missing.len().div_ceil(2) as u32;
-            for (i, tile) in missing.into_iter().enumerate() {
-                let i = i as u32;
-                c.button(
-                    1200 + 10 * i as usize,
-                    rect(X + i % 2 * 172, y + i / 2 * 34, 168, 26),
-                    &format!("+  {}", tile.title()),
-                    false,
-                    Action::Change(tile, Edit::Add),
-                )?;
-            }
-            y += rows * 34;
-        }
+        edit_strip(c, s)?;
+        y += BADGE_ROOM;
     }
-    let slots = s.grid.pack(!s.song.is_empty() || s.editing);
+    let held = s.held.as_ref().map(|h| h.tile);
+    let slots = s.shown_grid().pack(!s.song.is_empty() || s.editing);
     if slots.is_empty() {
         c.text(
             1150,
@@ -979,6 +1376,8 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
     // tile. Only rows below the selected tile move when its details unfold.
     let mut offset = 0;
     let mut split = u32::MAX;
+    // The open page's controls, for the Tab key: after its tile's row, before the tiles below.
+    let mut page = vec![];
     if s.inline()
         && let Some((anchor, below)) = fold(&slots, s.page)
     {
@@ -990,7 +1389,9 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
             .max((y + split + 104).saturating_sub(TOP + room))
             .min(anchor.y);
         let (from, top) = (c.nodes.len(), y + split);
+        let before = c.hits.len();
         let bottom = details(c, s, top)?;
+        page = c.hits.split_off(before);
         let parts = c.nodes.split_off(from);
         let parts = parts
             .into_iter()
@@ -1014,6 +1415,9 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
         c.node(plate_id(top) + 100, 0, top, drawer.leaving(out));
     }
     for slot in slots {
+        if slot.y >= split {
+            c.hits.append(&mut page);
+        }
         let tile = slot.tile;
         let k = tile_id(tile);
         let r = rect(
@@ -1025,32 +1429,57 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
         // One layer per tile, so its slider and words slide with its plate. The same layers in
         // Edit and out of it: a tile glides between its two places and is never built again.
         let from = c.nodes.len();
-        let argb = if s.editing && s.picked == Some(tile) {
-            0x660080ff
-        } else {
-            t.tile
-        };
+        let gap = held == Some(tile);
         let plate = glass_ui::Paint::Rect {
-            argb,
+            argb: if gap {
+                0
+            } else if s.editing && s.picked == Some(tile) {
+                0x660080ff
+            } else {
+                t.tile
+            },
             radius: 18.,
-            border: Some(0x45ffffff),
+            border: Some(if gap { t.line } else { 0x45ffffff }),
         };
         c.boxes.push((r, true));
+        c.slots.push(crate::grid::Slot {
+            tile,
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        });
         c.node(k, r.x, r.y, glass_ui::Node::leaf(r.w, r.h, plate)?);
-        // (nothing on a tile takes a click in Edit)
-        c.editing = s.editing;
-        tile_content(c, s, tile, k, r, false)?;
-        c.editing = false;
+        // On the pointer: only its outline stays, where it would land.
+        if !gap {
+            // (nothing on a tile takes a click in Edit)
+            c.editing = s.editing;
+            tile_content(c, s, tile, k, r, false)?;
+            c.editing = false;
+        }
+        let landed = s.landed.is_some_and(|l| l.0 == tile);
         let parts = c.nodes.split_off(from);
         let parts = parts
             .into_iter()
-            .map(|(x, y, n)| (x - r.x, y - r.y, n.leaving(c.out)))
+            .map(|(x, y, n)| {
+                let n = n.leaving(c.out);
+                // It takes over from its copy in one frame.
+                let n = if landed {
+                    n.entering(glass_ui::Appear::NONE)
+                } else {
+                    n
+                };
+                (x - r.x, y - r.y, n)
+            })
             .collect();
         let face = glass_ui::Node::leaf(r.w, r.h, glass_ui::Paint::Empty)?;
         c.node(k + TILE, r.x, r.y, face.with_children(parts)?);
         if s.editing {
             // Under the badge: the whole-tile target must not take the badge's click.
             c.target(k + 93, r, Action::Pick(tile), tile.title(), Role::Button)?;
+            if gap {
+                continue;
+            }
             // Over the tile's corner, clear of its first icon or letter (10 DIP in).
             let badge = rect(r.x - 11, r.y - 11, 24, 24);
             c.shape(k + 90, badge.inset(3, 3), t.ink, 9.)?;
@@ -1064,6 +1493,7 @@ fn center_page(c: &mut Canvas<'_>, s: &State, reveal: &mut u32, room: u32) -> Re
             )?;
         }
     }
+    c.hits.append(&mut page);
     Ok(y + rows * 72 - 8 + offset)
 }
 /// Edit: the minus takes its own click, the rest of the tile picks it, and the badge covers none
@@ -1475,8 +1905,19 @@ fn tile_content(
                 rect(
                     x + 54,
                     y + 2,
-                    r.w - if page.is_some() { 84 } else { 66 },
-                    if page.is_some() { 38 } else { 36 },
+                    // The lit hotspot keeps room for its QR button.
+                    r.w - if tile == Hotspot && active {
+                        94
+                    } else if page.is_some() {
+                        84
+                    } else {
+                        66
+                    },
+                    if page.is_some() || (tile == Hotspot && active) {
+                        38
+                    } else {
+                        36
+                    },
                 ),
                 title,
                 true,
@@ -1506,6 +1947,8 @@ fn tile_content(
                 _ if switch.is_some() && value.is_none() => "Unavailable",
                 Camera if active => "Apps can use it",
                 Camera => "Blocked",
+                Mirror => "See yourself",
+                Prompter => "Read a script",
                 Nearby if active => "My devices",
                 Saver if active && s.ac => "On battery",
                 // (A half tile has no room for what it hides.)
@@ -1534,6 +1977,8 @@ fn tile_content(
                 (Some(page), _) => Action::Open(page),
                 (None, Some(t)) if value.is_some() => Action::Toggle(t),
                 _ if tile == Presenter => Action::Presenter,
+                _ if tile == Mirror => Action::Launch(Launch::Mirror),
+                _ if tile == Prompter => Action::Launch(Launch::Prompter),
                 _ => Action::None,
             };
             // Split like macOS/V1: the disc switches it, the name and arrow open its page.
@@ -1544,7 +1989,19 @@ fn tile_content(
                 c.target(k + 6, rest, action, title, Role::Button)?;
                 c.hit(k + 7, a, quick, title, Role::Button, 18.)?
             } else {
-                c.target(k + 6, r, action, title, Role::Button)?
+                c.target(k + 6, r, action, title, Role::Button)?;
+                if tile == Hotspot && active {
+                    let b = rect(r.right() - 36, y + 18, 28, 28);
+                    c.icon(k + 5, b, '\u{ed14}', 15., t.ink)?;
+                    c.hit(
+                        k + 7,
+                        b,
+                        Action::Launch(Launch::HotspotQr),
+                        "Show the hotspot's QR code",
+                        Role::Button,
+                        14.,
+                    )?
+                }
             }
         }
     }
@@ -1841,6 +2298,61 @@ fn focus_page(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
     Ok(y + 54)
 }
 
+/// The looks an app can have, in the order of their rows.
+pub(crate) const LOOKS: [(AppLook, char, &str, &str); 4] = [
+    (
+        AppLook::Same,
+        '\u{e8fb}',
+        "Same as always",
+        "The glass you set",
+    ),
+    (AppLook::Clear, '\u{e7b3}', "Clearer", "See more through it"),
+    (
+        AppLook::Solid,
+        '\u{e73b}',
+        "More solid",
+        "See less through it",
+    ),
+    (
+        AppLook::Hidden,
+        '\u{ed1a}',
+        "Hidden",
+        "Touch the edge to see them",
+    ),
+];
+/// The bar's and the Dock's glass while one app is in front: one of four, on the drop.
+fn app_glass_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
+    let t = c.theme;
+    let mut y = TOP;
+    c.shape(plate_id(y), rect(X, y, 340, 246), t.tile, 18.)?;
+    y += 6;
+    for (i, (look, glyph, name, detail)) in LOOKS.into_iter().enumerate() {
+        let k = 30_000 + 100 * i;
+        let r = rect(24, y, 328, 50);
+        let on = look == s.app_glass.look;
+        let mut said = name.to_owned();
+        if on {
+            glass_drop(c, PICKED, r.inset(4, 3), soft(t.hue(BLUE)), 14.)?;
+            c.icon(k + 5, rect(306, y, 30, 50), '\u{e73e}', 13., t.ink)?;
+            // (Its icon: the name lies on the glass, on a halo of its own.)
+            c.picks.push((PICKED, k + 3));
+            said += ", in use";
+        }
+        list_row(c, k, y, 50, glyph, on.then_some(BLUE), name, detail)?;
+        c.target(k + 6, r, Action::AppGlass(look), &said, Role::Button)?;
+        y += 50;
+    }
+    let where_ = "For the menu bar and the Dock, while it is in front";
+    c.text(
+        2950,
+        rect(34, y + 4, 306, 30),
+        where_,
+        false,
+        t.muted,
+        false,
+    )?;
+    Ok(TOP + 246)
+}
 fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
     if s.page == Page::Focus {
         return focus_page(c, s, top);
@@ -1861,7 +2373,10 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
     // The Battery page only: V1's charge-limit line, then the apps using the most energy.
     let battery = s.page == Page::Battery;
     let limit = battery
-        .then(|| charge_limit_text(s.charge_limit, s.ac))
+        .then(|| match s.charging_paused && s.ac {
+            true => Some(paused_text(s.charge_limit)),
+            false => charge_limit_text(s.charge_limit, s.ac),
+        })
         .flatten();
     let energy = if battery {
         s.energy.lock().map(|e| e.clone()).unwrap_or_default()
@@ -1910,7 +2425,10 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
             height = 56;
             empty = "No individual outputs or apps"
         }
-        Page::Display => header = if s.inline() { 0 } else { 72 },
+        Page::Display => {
+            let rows: u32 = display_rows(s).iter().map(|r| r.1).sum();
+            header = rows + if s.inline() { 4 } else { 72 }
+        }
         Page::Power | Page::Battery => {
             header = if limit.is_some() { 84 } else { 64 };
             height = 50;
@@ -2057,22 +2575,25 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                 c.button(2130, rect(186, buttons, 158, 28), mic, false, Action::Mic)?
             }
         }
-        Page::Display if !s.inline() => {
-            c.text(
-                2200,
-                rect(32, y + 6, 240, 26),
-                "Brightness",
-                true,
-                t.ink,
-                false,
-            )?;
-            c.slider(
-                2210,
-                rect(32, y + 32, 312, 30),
-                Level::Display,
-                "Brightness",
-                d.brightness,
-            )?;
+        Page::Display => {
+            if !s.inline() {
+                c.text(
+                    2200,
+                    rect(32, y + 6, 240, 26),
+                    "Brightness",
+                    true,
+                    t.ink,
+                    false,
+                )?;
+                c.slider(
+                    2210,
+                    rect(32, y + 32, 312, 30),
+                    Level::Display,
+                    "Brightness",
+                    d.brightness,
+                )?;
+            }
+            display_page(c, s, y + if s.inline() { 4 } else { 72 })?;
         }
         Page::Buttons => {
             for (i, (name, glyph, color, chips)) in QUICK.into_iter().enumerate() {
@@ -2173,6 +2694,18 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                     name
                 };
                 c.text(k + 4, rect(76, y + 8, 256, 30), name, true, t.ink, false)?;
+                // One of them is the setting: a drop. Screenshot and Cast only run something.
+                if matches!(i, 0 | 1 | 4) {
+                    let all: Vec<_> = (chips.iter().enumerate())
+                        .map(|(j, chip)| {
+                            let (action, on) = quick_chip(s, i, j);
+                            ((*chip).to_owned(), on, action)
+                        })
+                        .collect();
+                    let key = QUICK_DROPS + 100 * i;
+                    choices(c, key, rect(76, y + 44, 268, 28), color, None, &all)?;
+                    continue;
+                }
                 let n = chips.len() as u32;
                 let w = (268 - 6 * (n - 1)) / n;
                 for (j, chip) in chips.iter().enumerate() {
@@ -2260,18 +2793,6 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
         )?;
         y += SECTION;
     }
-    if !footer.is_empty() {
-        let f = top + h - 44;
-        c.shape(2971, rect(32, f, 312, 1), t.line, 0.)?;
-        c.target(
-            2972,
-            rect(24, f + 2, 328, 40),
-            Action::Launch(Launch::Settings(s.page)),
-            footer,
-            Role::Button,
-        )?;
-        c.text(2973, rect(32, f, 312, 44), footer, false, t.ink, false)?;
-    }
     if count == 0 && !empty.is_empty() {
         c.text(2900, rect(X, y, 340, height), empty, false, t.muted, true)?;
         y += height;
@@ -2305,6 +2826,12 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
             c.shape(2152, rect(32, y, 312, 1), t.line, 0.)?;
             let heading = rect(32, y + 10, 312, 18);
             c.text(2153, heading, "Apps", true, t.muted, false)?;
+            let hint = s.only_hint();
+            if !hint.is_empty() {
+                let hint = c.ui.label(hint, 12., 400, 256, true, t.muted)?;
+                let (w, h) = hint.size();
+                c.node(2154, 344 - w, y + 10 + 18_u32.saturating_sub(h) / 2, hint);
+            }
             y += SECTION;
         }
         // A network or device keeps its number (and its layers) while the list changes round it.
@@ -2381,16 +2908,7 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                 };
                 let end = rect(314, y + (height - 22) / 2, 22, 22);
                 match link {
-                    Some((_, None)) => {
-                        // It turns inside its layer, so the layer can fade in and out.
-                        let ring = c.ui.symbol('\u{e895}', 14., t.ink)?;
-                        let (w, h) = ring.size();
-                        let ring = glass_ui::Node::leaf(w, h, glass_ui::Paint::Empty)?
-                            .with_children(vec![(0, 0, ring.keyed(k + SPINNER + 1))])?;
-                        let (x, y) = (end.x + (22 - w.min(22)) / 2, end.y + (22 - h.min(22)) / 2);
-                        c.node(k + SPINNER, x, y, ring);
-                        c.spin.push(k + SPINNER + 1);
-                    }
+                    Some((_, None)) => c.waiting(k + SPINNER, end)?,
                     Some((Doing::Connect, Some(Ok(())))) => {
                         c.icon(k + TICK, end, '\u{e73e}', 14., t.ink)?
                     }
@@ -2424,6 +2942,7 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                 let j = i - d.outputs.len();
                 let a = &d.apps[j];
                 let name = &a.name;
+                let own = c.nodes.len();
                 if let Some(img) = &a.icon {
                     c.node(k + 4, 32, y + 5, picture(img, 20)?);
                 } else {
@@ -2438,7 +2957,15 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                     a.muted.then_some(BLUE),
                     Action::AppMute(j),
                 )?;
-                c.text(k + 2, rect(60, y + 3, 192, 24), name, false, t.ink, false)?;
+                let only = s.only(j);
+                let room = if only { 146 } else { 192 };
+                c.text(k + 2, rect(60, y + 3, room, 24), name, false, t.ink, false)?;
+                if only {
+                    let label = format!(
+                        "Only {name} makes sound. Apps that start later are not muted. End"
+                    );
+                    only_badge(c, k + ONLY, rect(210, y + 5, 44, 20), &label, j)?;
+                }
                 c.text(
                     k + 3,
                     rect(252, y + 3, 56, 24),
@@ -2448,7 +2975,13 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                     true,
                 )?;
                 let track = rect(32, y + 26, 312, 26);
-                c.slider(k + 10, track, Level::App(j), name, Some(a.volume))?
+                c.slider(k + 10, track, Level::App(j), name, Some(a.volume))?;
+                // One layer, so the whole row sinks and dims as one piece (`Effects::only`).
+                let parts = c.nodes.split_off(own);
+                let parts = parts.into_iter().map(|(x, at, n)| (x - r.x, at - y, n));
+                let whole = glass_ui::Node::leaf(r.w, height, glass_ui::Paint::Empty)?
+                    .with_children(parts.collect())?;
+                c.node(k + WHOLE, r.x, y, whole);
             }
             Page::Buttons => {
                 let tile = quick_row(&s.grid)[i];
@@ -2488,6 +3021,7 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                     let detail = match d.studio[i] {
                         Some(true) => "On",
                         Some(false) => "",
+                        None if s.studio_reading() => "",
                         None => "Unavailable",
                     };
                     (
@@ -2500,16 +3034,24 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
                     )
                 };
                 let on = (state == Some(true)).then_some(color);
-                list_row(c, k, y, height, glyph, on, name, detail)?;
+                let levels = choices_of(s, i);
+                list_row(c, k, y, 50, glyph, on, name, detail)?;
                 if state.is_some() {
-                    c.target(k + 6, r, action, name, Role::CheckBox)?
+                    c.target(k + 6, Rect { h: 50, ..r }, action, name, Role::CheckBox)?
+                }
+                if !levels.is_empty() {
+                    let all: Vec<_> = (levels.iter().enumerate())
+                        .map(|(j, l)| (l.label.to_owned(), l.now, Action::StudioLevel(i, j)))
+                        .collect();
+                    let at = rect(36, y + 50, 304, 26);
+                    choices(c, k + 10, at, t.hue(color), None, &all)?;
                 }
             }
             Page::Power | Page::Battery => {
                 let plan = &d.plans[i];
                 let (color, glyph) = mode_look(&plan.name);
                 if plan.active {
-                    c.shape(PICKED, r.inset(4, 3), soft(t.hue(color)), 14.)?;
+                    glass_drop(c, PICKED, r.inset(4, 3), soft(t.hue(color)), 14.)?;
                     c.icon(k + 5, rect(306, y, 30, height), '\u{e73e}', 13., t.ink)?
                 }
                 let gpu = gpu_text(plan.id, &plan.name);
@@ -2594,25 +3136,49 @@ fn details(c: &mut Canvas<'_>, s: &State, top: u32) -> Result<u32> {
         y += SECTION;
         match &energy {
             Energy::Ready(rows) if !rows.is_empty() => {
-                for (j, (name, share)) in rows.iter().enumerate() {
+                for (j, row) in rows.iter().enumerate() {
                     let k = 36000 + j * 100;
-                    list_row(c, k, y, 44, '\u{ecaa}', None, name, "")?;
-                    right_text(c, k + 5, 336, y, 44, share, t.muted)?;
+                    if let Some(icon) = &row.icon {
+                        c.node(k + 8, 35, y + 8, picture(icon, 28)?);
+                        list_words(c, k, y, 44, &row.name, "", 180, t.muted)?;
+                    } else {
+                        list_row(c, k, y, 44, '\u{ecaa}', None, &row.name, "")?;
+                    }
+                    right_text(c, k + 5, 336, y, 44, &row.share, t.muted)?;
                     y += 44;
                 }
             }
+            Energy::Loading => {
+                // Where the first app's icon and name will be.
+                c.waiting(2965, rect(38, y + 11, 22, 22))?;
+                let words = rect(76, y, 264, 44);
+                c.text(2967, words, "Loading\u{2026}", false, t.muted, false)?;
+            }
             e => {
-                let text = if *e == Energy::Loading {
-                    "Loading\u{2026}"
-                } else {
-                    "No energy data"
+                let text = match e {
+                    Energy::NeedsHelper => NEEDS_HELPER,
+                    _ => "No energy data",
                 };
                 c.text(2964, rect(34, y, 306, 44), text, false, t.muted, false)?;
             }
         }
     }
+    // Last, so the Tab key reaches it after the rows above it.
+    if !footer.is_empty() {
+        let f = top + h - 44;
+        c.shape(2971, rect(32, f, 312, 1), t.line, 0.)?;
+        c.target(
+            2972,
+            rect(24, f + 2, 328, 40),
+            Action::Launch(Launch::Settings(s.page)),
+            footer,
+            Role::Button,
+        )?;
+        c.text(2973, rect(32, f, 312, 44), footer, false, t.ink, false)?;
+    }
     Ok(top + h)
 }
+const NEEDS_HELPER: &str = "Turn on the admin helper in ModePicker to see this";
 fn calendar(c: &mut Canvas<'_>, s: &State, room: u32) -> Result<(u32, u32)> {
     let t = c.theme;
     let cal = &s.calendar;
@@ -3618,6 +4184,8 @@ fn recent_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
 }
 /// The "Also running" line's key on the confirm card, clear of the unsaved titles.
 const RUNNING: usize = 40;
+/// The little laptop and its line, above the Confirm page's buttons.
+const LITTLE_ROOM: u32 = 86;
 fn confirm_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
     let t = c.theme;
     let p = s.confirm;
@@ -3629,7 +4197,10 @@ fn confirm_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
     };
     let two = p.plain() != p;
     let running = if s.running.is_empty() { 0 } else { 24 };
-    let h = 40 + list + running + if two { 86 } else { 48 };
+    let little = crate::lid::maker()
+        .filter(|_| s.little_lid && p.plain() == glass_sys::controls::Power::ShutDown);
+    let room = if little.is_some() { LITTLE_ROOM } else { 0 };
+    let h = 40 + list + running + if two { 86 } else { 48 } + room;
     let y = TOP;
     card(c, 0, rect(X, y, 340, h), |f, k| {
         f.text(k, rect(16, 8, 308, 26), p.what(), false, t.ink, false)?;
@@ -3667,6 +4238,20 @@ fn confirm_page(c: &mut Canvas<'_>, s: &State) -> Result<u32> {
     })?;
     // Cancel, the plain variant when an update is staged, then the action itself.
     let by = y + h - 40;
+    if let Some(make) = little {
+        // The open laptop stands under the question while a button is not held.
+        let top = by - if two { 38 } else { 0 } - LITTLE_ROOM;
+        let picture = crate::lid::picture(make().as_ref(), 0, 2.)?;
+        c.node(crate::lid::KEY, X + 122, top, picture);
+        c.text(
+            crate::lid::KEY + 1,
+            rect(X + 8, top + crate::lid::SIZE[1], 324, 18),
+            "Click, or hold until the lid closes",
+            false,
+            t.muted,
+            true,
+        )?;
+    }
     if two {
         c.button(
             30080,
@@ -3860,6 +4445,8 @@ fn battery_texts_like_v1() {
     );
     assert_eq!(charge_limit_text(Some(80), false), None);
     assert_eq!(charge_limit_text(None, true), None);
+    assert_eq!(paused_text(Some(80)), "Paused while hot \u{b7} limit 80 %");
+    assert_eq!(paused_text(None), "Paused while hot");
     let u = |exe: Option<&str>, family: Option<&str>, share| Use {
         display: None,
         exe: exe.map(Into::into),
@@ -3875,13 +4462,61 @@ fn battery_texts_like_v1() {
         u(Some(r"C:\Apps\e.exe"), None, 0.01),
     ]
     .into();
-    let rows = crate::state::energy_rows(&list);
+    let rows = crate::state::energy_rows(&list, |_| None);
     assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0], ("Claude".into(), "60 %".into()));
-    assert_eq!(rows[1], ("a".into(), "20 %".into()));
+    let row = |i: usize| (rows[i].name.as_str(), rows[i].share.as_str());
+    assert_eq!((row(0), row(1)), (("Claude", "60 %"), ("a", "20 %")));
     let mut friendly = list;
     friendly[0].display = Some("Friendly app".into());
-    assert_eq!(crate::state::energy_rows(&friendly)[1].0, "Friendly app");
+    assert_eq!(
+        crate::state::energy_rows(&friendly, |_| None)[1].name,
+        "Friendly app"
+    );
+}
+/// A rest of a hot laptop's battery is said on its page, plugged in only, also without a limit.
+#[test]
+fn the_battery_page_says_when_charging_rests() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut s = crate::fixtures::sample();
+    s.open(Page::Battery);
+    for (paused, ac, limit, line) in [
+        (true, true, Some(80), true),
+        (true, true, None, true),
+        (true, false, Some(80), false),
+        (false, true, None, false),
+    ] {
+        (s.charging_paused, s.ac, s.charge_limit) = (paused, ac, limit);
+        let f = render(&ui, &s, Theme::new(false, Default::default()), 4000)?;
+        assert_eq!(f.tree.rect_of(2320).is_some(), line, "{paused} {ac}");
+    }
+    Ok(())
+}
+/// The glass page of an app: its name in the title, the four looks, and a tick that follows the
+/// click. Nothing is sent to Windows: the bar saves it.
+#[test]
+fn an_app_s_glass_is_one_of_four() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut s = crate::fixtures::sample();
+    s.live = true;
+    s.open_app_glass("editor.exe", "Editor", AppLook::Solid);
+    assert!(s.page == Page::AppGlass && !s.back());
+    let ticks = |s: &State| -> Result<Vec<bool>> {
+        let f = render(&ui, s, Theme::new(true, Default::default()), 640)?;
+        assert_eq!(f.max_scroll, 0);
+        Ok((0..4)
+            .map(|i| f.tree.rect_of(30_005 + 100 * i).is_some())
+            .collect())
+    };
+    assert_eq!(ticks(&s)?, [false, false, true, false]);
+    for (i, look) in LOOKS.map(|l| l.0).into_iter().enumerate() {
+        let f = render(&ui, &s, Theme::new(true, Default::default()), 640)?;
+        let hit = f.find(30_006 + 100 * i).ok_or("row")?;
+        assert!(matches!(hit.action, Action::AppGlass(l) if l == look));
+        s.dispatch(hit.action, 0, |_| panic!("not a Windows switch"));
+        assert!(s.app_glass.look == look && s.app_glass.key == "editor.exe");
+        assert_eq!(ticks(&s)?, [0, 1, 2, 3].map(|j| j == i));
+    }
+    Ok(())
 }
 /// The page never waits for the slow read: Loading shows a row, Ready swaps it for the apps.
 #[test]
@@ -3892,20 +4527,46 @@ fn battery_energy_loads_without_blocking() -> Result<()> {
     s.open(Page::Battery);
     s.ac = true;
     s.charge_limit = Some(80);
+    let draw = |s: &State| render(&ui, s, Theme::new(false, Default::default()), 4000);
     let look = |s: &State| -> Result<(u32, usize)> {
-        let f = render(&ui, s, Theme::new(false, Default::default()), 4000)?;
+        let f = draw(s)?;
         Ok((f.tree.size().1, f.boxes.len()))
     };
     let idle = look(&s)?;
     *s.energy.lock().expect("lock") = Energy::Loading;
     let loading = look(&s)?;
     assert!(loading.0 > idle.0 && loading.1 > idle.1, "Loading row");
-    *s.energy.lock().expect("lock") = Energy::Ready(vec![
-        ("a".into(), "50 %".into()),
-        ("b".into(), "30 %".into()),
-    ]);
+    assert_eq!(draw(&s)?.spin, [2966], "the wait moves");
+    let row = |name: &str, icon| crate::state::EnergyRow {
+        name: name.into(),
+        share: "30 %".into(),
+        icon,
+    };
+    let own = s.data.apps[0].icon.clone();
+    assert!(own.is_some());
+    *s.energy.lock().expect("lock") = Energy::Ready(vec![row("a", own), row("b", None)]);
+    let f = draw(&s)?;
+    assert!(f.spin.is_empty());
+    // Its own icon alone; the plain symbol on its disc for an app without one.
+    let has = |key| f.tree.rect_of(key).is_some();
+    assert_eq!(
+        [8, 2, 3].map(|part| has(36000 + part)),
+        [true, false, false]
+    );
+    assert_eq!([8, 2, 3].map(|part| has(36100 + part)), [false, true, true]);
     let ready = look(&s)?;
     assert!(ready.0 > loading.0 && ready.1 > loading.1, "two app rows");
+    // Without the admin helper one row says so, whole; any other failure stays "No energy data".
+    use glass_sys::energy::Missing;
+    *s.energy.lock().expect("lock") = Energy::new(Err(Missing::NeedsHelper), |_| None);
+    assert_eq!(*s.energy.lock().expect("lock"), Energy::NeedsHelper);
+    assert_eq!(look(&s)?, loading);
+    let whole = ui.label(NEEDS_HELPER, 12., 400, 4096, true, 0xff000000)?;
+    assert!(whole.size().0 <= 306, "{:?}", whole.size());
+    assert_eq!(
+        Energy::new(Err(Missing::Failed), |_| None),
+        Energy::Ready(vec![])
+    );
     Ok(())
 }
 

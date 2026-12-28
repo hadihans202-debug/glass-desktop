@@ -1010,6 +1010,9 @@ fn window_args(name: &str) -> Option<&'static [&'static str]> {
         // Ctrl+Alt+Esc (keys.rs), never a Dock or menu launch.
         "force-quit-key" => &["--force-quit", "--over-game"],
         "games" => &["--games", "--live"],
+        "prompter" => &["--prompter"],
+        "prompter-edit" => &["--prompter-edit"],
+        "scroll-shot" => &["--scroll-shot"],
         "about" => &["--about"],
         _ => return None,
     })
@@ -1023,6 +1026,8 @@ fn windows_open_their_own_process() {
         window_args("force-quit-key"),
         Some(&["--force-quit", "--over-game"][..])
     );
+    assert_eq!(window_args("prompter"), Some(&["--prompter"][..]));
+    assert_eq!(window_args("prompter-edit"), Some(&["--prompter-edit"][..]));
     assert!(window_args("spotlight").is_none() && window_args("x").is_none());
 }
 /// Used by the live Dock, bar, hotkeys and desktop menu: a resident screen ("spotlight",

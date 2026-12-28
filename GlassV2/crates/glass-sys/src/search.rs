@@ -150,7 +150,7 @@ pub fn open_url(url: &str) -> bool {
         && execute(url)
 }
 /// `%XX` for every byte but RFC 3986 unreserved ones.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     for b in text.bytes() {
@@ -233,6 +233,35 @@ fn typed_question_is_one_shot_and_expires() {
     assert!(take_recent(&mut pending).is_none());
     pending = Some((now - std::time::Duration::from_secs(6), "expired".into()));
     assert!(take_recent(&mut pending).is_none() && pending.is_none());
+}
+static SAID: std::sync::Mutex<QuestionSlot> = std::sync::Mutex::new(None);
+/// Spoken words on their way to Spotlight: one slot in memory, read once, gone after 5 s.
+/// The caller then opens Spotlight (or leaves it open).
+pub fn say(words: &str) -> bool {
+    let words = words.trim();
+    let Ok(mut slot) = SAID.lock() else {
+        return false;
+    };
+    *slot = (!words.is_empty()).then(|| (std::time::Instant::now(), words.to_owned()));
+    slot.is_some()
+}
+/// Spotlight takes them as it opens; an open one also asks [`said_waiting`] before it toggles.
+pub fn take_said() -> Option<String> {
+    take_recent(&mut *SAID.lock().ok()?)
+}
+pub fn said_waiting() -> bool {
+    SAID.lock().is_ok_and(|s| {
+        s.as_ref()
+            .is_some_and(|(when, _)| when.elapsed().as_secs() < 5)
+    })
+}
+
+#[test]
+fn spoken_words_are_handed_over_once() {
+    assert!(!say("  ") && take_said().is_none());
+    assert!(say(" note milk ") && said_waiting());
+    assert_eq!(take_said().as_deref(), Some("note milk"));
+    assert!(!said_waiting() && take_said().is_none());
 }
 /// One line for FRIDAY: trimmed, control characters as spaces, at most her preview length.
 fn question(query: &str) -> String {
@@ -682,4 +711,442 @@ fn app_data_and_tool_folders_are_not_search_results() {
     ] {
         assert!(!listed(path), "{path}");
     }
+}
+
+/// All screens together (left, top, width, height), in pixels.
+pub fn all_screens() -> [i32; 4] {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    // SAFETY: plain system metrics.
+    unsafe {
+        [
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        ]
+    }
+}
+/// The pointer and the screen it is on (left, top, width, height), in pixels.
+pub fn pointer() -> Option<([i32; 2], [i32; 4])> {
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        UI::WindowsAndMessaging::GetCursorPos,
+    };
+    let mut p = POINT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both outputs are ours and writable; the monitor handle is only borrowed.
+    unsafe {
+        GetCursorPos(&mut p).ok()?;
+        GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info)
+            .ok()
+            .ok()?;
+    }
+    let r = info.rcMonitor;
+    Some((
+        [p.x, p.y],
+        [r.left, r.top, r.right - r.left, r.bottom - r.top],
+    ))
+}
+/// Leaves one of our own windows out of every screen read, shared screen and recording, or puts
+/// it back in. False: Windows refused, so the window must not show what needs hiding.
+pub fn keep_from_captures(hwnd: HWND, on: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let how = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    // SAFETY: a window of the calling thread; Windows checks that it is this process's.
+    unsafe { SetWindowDisplayAffinity(hwnd, how) }.is_ok()
+}
+/// The colour picker's look at the screen, on its own thread: a small square of pixels at a
+/// time, in memory only. It keeps the glass lens's rules (`glass-ui` liquid/sample.rs).
+#[derive(Default)]
+pub struct Eye {
+    full: crate::desktop::Fullscreen,
+    /// Whether a camera or a recording ran, and when that was last asked.
+    used: Option<(std::time::Instant, bool)>,
+}
+/// What stops a read.
+struct Now {
+    front: bool,
+    full: bool,
+    used: bool,
+    overlay: bool,
+    sharing: bool,
+    remote: bool,
+}
+impl Now {
+    fn may_read(&self) -> bool {
+        self.front && !(self.full || self.used || self.overlay || self.sharing || self.remote)
+    }
+}
+impl Eye {
+    fn now(&mut self) -> Now {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetSystemMetrics, SM_REMOTESESSION,
+        };
+        let fresh = |t: &std::time::Instant| t.elapsed() < std::time::Duration::from_millis(300);
+        let used = match self.used {
+            Some((at, used)) if fresh(&at) => used,
+            _ => crate::pilot_data::capture_in_use(),
+        };
+        if self.used.is_none_or(|(at, _)| !fresh(&at)) {
+            self.used = Some((std::time::Instant::now(), used));
+        }
+        // SAFETY: read-only queries.
+        let (front, remote) = unsafe {
+            (
+                !GetForegroundWindow().is_invalid(),
+                GetSystemMetrics(SM_REMOTESESSION) != 0,
+            )
+        };
+        let games = crate::desktop::owner_games();
+        Now {
+            front,
+            full: crate::desktop::game_foreground_with(&games)
+                || self.full.active(&games).unwrap_or(true),
+            used,
+            overlay: crate::desktop::capture_overlay(),
+            sharing: crate::notifications::sharing(),
+            remote,
+        }
+    }
+    /// The `side` x `side` pixels round `at` as 0xRRGGBB, row by row. None: not now (a game or a
+    /// full-screen video, a camera, a recording, a shared screen).
+    // shortcut: with HDR on, Windows hands out its SDR picture, so a bright colour can be a
+    // little off; read the display in float if that ever matters.
+    pub fn read(&mut self, at: [i32; 2], side: u32) -> Option<Vec<u32>> {
+        let side = i32::try_from(side).ok()?;
+        let rect = [at[0] - side / 2, at[1] - side / 2, side, side];
+        self.picture(rect, [side as u32; 2])
+    }
+    /// The rectangle (left, top, width, height) squeezed to `out` pixels, 64 x 64 at most, each
+    /// the average of what it covers, as 0xRRGGBB row by row. Same refusals as [`Eye::read`].
+    pub fn picture(&mut self, rect: [i32; 4], out: [u32; 2]) -> Option<Vec<u32>> {
+        if out.iter().any(|n| !(1..=64).contains(n)) || rect[2] < 1 || rect[3] < 1 {
+            return None;
+        }
+        if !self.now().may_read() {
+            return None;
+        }
+        let bytes = grab(rect, out.map(|n| n as i32))?;
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]))
+                .collect(),
+        )
+    }
+    /// The whole rectangle as BGRA bytes, one for one. It must lie on the screens. Same refusals.
+    pub fn area(&mut self, rect: [i32; 4]) -> Option<Vec<u8>> {
+        if !on_screens(rect, all_screens()) || !self.now().may_read() {
+            return None;
+        }
+        grab(rect, [rect[2], rect[3]])
+    }
+}
+/// The rectangle lies wholly on the desktop and is no larger than it.
+fn on_screens([x, y, w, h]: [i32; 4], [sx, sy, sw, sh]: [i32; 4]) -> bool {
+    w > 0
+        && h > 0
+        && x >= sx
+        && y >= sy
+        && i64::from(x) + i64::from(w) <= i64::from(sx) + i64::from(sw)
+        && i64::from(y) + i64::from(h) <= i64::from(sy) + i64::from(sh)
+}
+/// The screen's `[x, y, w, h]` as `ow` x `oh` BGRA pixels, in memory only.
+fn grab([x, y, w, h]: [i32; 4], [ow, oh]: [i32; 2]) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::*;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: ow,
+            biHeight: -oh,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: an owned top-down 32-bit bitmap of `ow` x `oh` pixels, read only while it
+    // lives; every handle taken here is given back on every way out.
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(Some(screen));
+        let mut bits = std::ptr::null_mut();
+        let mut out = None;
+        if !mem.is_invalid()
+            && let Ok(bmp) =
+                CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+        {
+            let old = SelectObject(mem, bmp.into());
+            if !old.is_invalid() {
+                let copied = if (w, h) == (ow, oh) {
+                    BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok()
+                } else {
+                    SetStretchBltMode(mem, HALFTONE);
+                    let _ = SetBrushOrgEx(mem, 0, 0, None);
+                    StretchBlt(mem, 0, 0, ow, oh, Some(screen), x, y, w, h, SRCCOPY).as_bool()
+                };
+                if !bits.is_null() && copied && GdiFlush().as_bool() {
+                    let n = ow as usize * oh as usize * 4;
+                    let px = std::slice::from_raw_parts_mut(bits.cast::<u8>(), n);
+                    out = Some(px.to_vec());
+                    // What was on the screen does not stay in the freed bitmap.
+                    px.fill(0);
+                }
+                SelectObject(mem, old);
+            }
+            let _ = DeleteObject(bmp.into());
+        }
+        if !mem.is_invalid() {
+            let _ = DeleteDC(mem);
+        }
+        ReleaseDC(None, screen);
+        out
+    }
+}
+#[test]
+fn a_read_stays_on_the_screens_and_within_its_size() {
+    let screens = [-100, 0, 2000, 1000];
+    assert!(on_screens([-100, 0, 2000, 1000], screens));
+    assert!(on_screens([50, 60, 10, 10], screens));
+    for off in [
+        [-101, 0, 10, 10],
+        [0, 0, 1901, 10],
+        [0, 995, 10, 6],
+        [0, 0, 0, 10],
+        [0, 0, i32::MAX, 1],
+    ] {
+        assert!(!on_screens(off, screens), "{off:?}");
+    }
+    // Refused by size before anything is asked or read.
+    let mut eye = Eye::default();
+    assert!(eye.picture([0, 0, 100, 100], [65, 1]).is_none());
+    assert!(eye.picture([0, 0, 0, 100], [8, 8]).is_none());
+    assert!(eye.read([0, 0], 0).is_none() && eye.read([0, 0], 65).is_none());
+    assert!(eye.area([0, 0, -1, 4]).is_none());
+}
+/// How long the flash guard's look takes. It reads this screen (in memory, nothing kept).
+#[test]
+#[ignore = "reads the owner's screen: run by hand"]
+fn one_whole_screen_look_timed() {
+    let rect = screens();
+    let mut eye = Eye::default();
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let got = eye.picture(rect, [48, 30]).is_some();
+        eprintln!("read={got} in {:?}", start.elapsed());
+    }
+}
+#[test]
+fn any_one_reason_stops_the_colour_pickers_read() {
+    let clear = || Now {
+        front: true,
+        full: false,
+        used: false,
+        overlay: false,
+        sharing: false,
+        remote: false,
+    };
+    assert!(clear().may_read());
+    for stop in [
+        |n: &mut Now| n.front = false,
+        |n: &mut Now| n.full = true,
+        |n: &mut Now| n.used = true,
+        |n: &mut Now| n.overlay = true,
+        |n: &mut Now| n.sharing = true,
+        |n: &mut Now| n.remote = true,
+    ] {
+        let mut n = clear();
+        stop(&mut n);
+        assert!(!n.may_read());
+    }
+}
+
+/// The most entries of one folder that are looked at.
+const LOOKED_AT: usize = 20_000;
+/// What lies in `dir`, newest first, without hidden and system files. The names, times and kinds
+/// come from the folder itself: no file is opened, so nothing of a cloud drive is downloaded.
+/// It can wait long for a sleeping disk or a server: call it on a thread of its own.
+pub fn inside(dir: &std::path::Path) -> std::io::Result<Vec<Hit>> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    let unseen = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+    let mut hits = vec![];
+    for entry in std::fs::read_dir(dir)?.flatten().take(LOOKED_AT) {
+        // (on Windows this is what the listing itself said)
+        let Ok(about) = entry.metadata() else {
+            continue;
+        };
+        if about.file_attributes() & unseen != 0 {
+            continue;
+        }
+        let since = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok();
+        hits.push(Hit::Item {
+            path: entry.path(),
+            // (a junction is a folder too, though not `is_dir`)
+            folder: about.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            modified: (about.modified().ok().and_then(since)).map_or(0, |d| d.as_secs() as i64),
+        });
+    }
+    newest_first(&mut hits);
+    Ok(hits)
+}
+fn newest_first(hits: &mut [Hit]) {
+    hits.sort_by_cached_key(|h| match h {
+        Hit::Item { modified, .. } => (-modified, h.name().to_lowercase()),
+        Hit::Page(..) => (0, String::new()),
+    });
+}
+#[test]
+fn a_folder_lists_its_newest_first_and_hides_what_windows_hides() {
+    let dir = std::env::temp_dir().join(format!("glass-inside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Sub")).expect("a scratch folder");
+    let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    for (name, secs) in [("old.txt", 1_000_000), ("new.txt", 4_000_000_000)] {
+        let file = std::fs::File::create(dir.join(name)).expect("a scratch file");
+        file.set_modified(at(secs)).expect("its time");
+    }
+    std::fs::write(dir.join("hidden.txt"), "").expect("a scratch file");
+    let hidden = HSTRING::from(dir.join("hidden.txt").as_path());
+    // SAFETY: a scratch file of this test.
+    unsafe {
+        use windows::Win32::Storage::FileSystem::*;
+        SetFileAttributesW(&hidden, FILE_ATTRIBUTE_HIDDEN).expect("hidden");
+    }
+    let found = inside(&dir).expect("listed");
+    let names: Vec<_> = found.iter().map(Hit::name).collect();
+    assert_eq!(names, ["new.txt", "Sub", "old.txt"]);
+    let folders = |h: &&Hit| matches!(h, Hit::Item { folder: true, .. });
+    assert_eq!(found.iter().filter(folders).count(), 1);
+    assert!(inside(&dir.join("not there")).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// All screens together (left, top, width, height), in pixels.
+pub fn screens() -> [i32; 4] {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    [
+        SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+        SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN,
+    ]
+    // SAFETY: a read-only query.
+    .map(|m| unsafe { GetSystemMetrics(m) })
+}
+type Moved<'a> = &'a mut dyn FnMut();
+/// The drag's own source. `live::drag_out` leaves it to the shell, which then draws its picture
+/// under the pointer and tells nobody where that is.
+#[windows::core::implement(windows::Win32::System::Ole::IDropSource, Agile = false)]
+struct Hand {
+    /// Emptied before `drag_copy` returns, so nothing borrowed is reached later.
+    moved: std::rc::Rc<std::cell::Cell<Option<*mut (dyn FnMut() + 'static)>>>,
+}
+/// Whether the drag goes on: Esc or another button ends it, letting go drops.
+fn goes_on(escape: bool, left: bool, others: bool) -> windows::core::HRESULT {
+    use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK};
+    match (escape || others, left) {
+        (true, _) => DRAGDROP_S_CANCEL,
+        (_, false) => DRAGDROP_S_DROP,
+        _ => S_OK,
+    }
+}
+impl windows::Win32::System::Ole::IDropSource_Impl for Hand_Impl {
+    fn QueryContinueDrag(
+        &self,
+        escape: windows::core::BOOL,
+        keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS,
+    ) -> windows::core::HRESULT {
+        use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON};
+        let down =
+            |k: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS| keys.0 & k.0 != 0;
+        goes_on(
+            escape.as_bool(),
+            down(MK_LBUTTON),
+            down(MK_RBUTTON) || down(MK_MBUTTON),
+        )
+    }
+    fn GiveFeedback(&self, _: windows::Win32::System::Ole::DROPEFFECT) -> windows::core::HRESULT {
+        // Taken out while it runs, so it is never entered twice.
+        if let Some(moved) = self.moved.take() {
+            // SAFETY: `drag_copy` is still on this thread's stack and holds the closure; it
+            // empties the cell before it returns.
+            unsafe { (*moved)() };
+            self.moved.set(Some(moved));
+        }
+        windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+/// Drags `file` out of Glass; copies only. Blocks until it is let go; `moved` runs at the start
+/// and after every move of the pointer. True: some app took it. False: cancelled, or nothing
+/// there takes files, or the file is gone (`moved` never ran then).
+// shortcut: a file on a server that is off holds this thread until Windows gives up; look the
+// item up on a worker if that is ever felt.
+pub fn drag_copy(file: &std::path::Path, moved: Moved) -> bool {
+    use windows::Win32::{
+        Foundation::DRAGDROP_S_DROP,
+        System::Ole::{
+            DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource, OleInitialize,
+            OleUninitialize,
+        },
+        UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName},
+    };
+    if !file.is_absolute() {
+        return false;
+    }
+    // SAFETY: OLE scoped to this call; the shell's own data object for the item; copy only. The
+    // closure's lifetime is only erased for the drag: the cell is emptied before this returns.
+    unsafe {
+        if OleInitialize(None).is_err() {
+            return false;
+        }
+        let moved = std::mem::transmute::<*mut dyn FnMut(), *mut (dyn FnMut() + 'static)>(moved);
+        let hook = std::rc::Rc::new(std::cell::Cell::new(Some(moved)));
+        let source: IDropSource = Hand {
+            moved: hook.clone(),
+        }
+        .into();
+        let mut effect = DROPEFFECT_NONE;
+        let dropped = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(file), None)
+            .and_then(|item| item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+            .is_ok_and(|data| {
+                DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) == DRAGDROP_S_DROP
+            });
+        hook.set(None);
+        drop(source);
+        OleUninitialize();
+        dropped && effect != DROPEFFECT_NONE
+    }
+}
+#[test]
+fn a_drag_ends_with_the_button_and_esc_calls_it_off() {
+    use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK};
+    assert_eq!(goes_on(false, true, false), S_OK);
+    assert_eq!(goes_on(false, false, false), DRAGDROP_S_DROP);
+    assert_eq!(goes_on(true, true, false), DRAGDROP_S_CANCEL);
+    assert_eq!(goes_on(false, true, true), DRAGDROP_S_CANCEL);
+    // Copy is all that is ever offered, and what is no full path is not dragged.
+    let source = include_str!("search.rs");
+    let drag = &source[source.find("pub fn drag_copy").expect("the drag")..];
+    let drag = &drag[..drag.find("#[test]").expect("its end")];
+    assert!(!drag.contains(concat!("DROPEFFECT_", "MOVE")));
+    assert!(!drag.contains(concat!("DROPEFFECT_", "LINK")));
+    assert!(!drag_copy(
+        std::path::Path::new("notes.txt"),
+        &mut || panic!("no drag")
+    ));
 }

@@ -361,6 +361,7 @@ fn run(request: &Request, ctx: &mut Ctx) -> Result<(), Why> {
         Tool::TurnRight => remade(ctx, Change::Turn { left: false }),
         Tool::Names => super::names::copies(ctx, files, &request.typed),
         Tool::CopyText => super::ocr::copy_text(ctx, &files[0]),
+        Tool::Lift => super::lift::make(ctx, &files[0], &request.typed),
         Tool::Zip => super::zip::zip(ctx, files),
         Tool::Unzip => super::unzip::unzip(ctx, files),
         // "?" cannot be part of a time: only a look, nothing is saved.

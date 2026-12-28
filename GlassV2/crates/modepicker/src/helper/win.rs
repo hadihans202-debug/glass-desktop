@@ -1,17 +1,24 @@
 //! The helper's Windows side: the pipe server (`--helper`), `--do` after a UAC prompt, the
-//! client, the jobs themselves, the allow list and the task. Except for two fixed HUD signals
+//! jobs themselves, the allow list and the task (the client's side of the pipe is
+//! `glass_sys::energy::helper`). Except for two fixed HUD signals and the energy log's two jobs
 //! from the protected sibling Glass binary, the server answers only its own
 //! exe, and only when no normal (unelevated) program of this user could change that exe or the
 //! folders on its way ([`admin_only`]); dev and preview builds are refused.
 use super::toast::{self, Toast};
-use super::{Action, DISPLAY_CLASS, Power, Rate, Svc, parse};
+use super::{Action, DISPLAY_CLASS, Power, Proc, Rate, Svc, Us, parse};
 use crate::extras::os::Gate;
 use crate::planner::sys::Key;
+pub(super) use glass_sys::energy::helper::{image_of, same, user_of_pid};
+use glass_sys::energy::{
+    HELPER_TEMP, LOG_FILE,
+    helper::{ask, pipe_name, real, sid_text, token},
+};
+use glass_sys::mission::force::{Failure, family, started_of, stop_all};
 use std::io::{Read as _, Write as _};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::{
@@ -23,18 +30,20 @@ use windows::Win32::{
         Com::*,
         IO::*,
         Pipes::*,
+        RemoteDesktop::ProcessIdToSessionId,
         SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW},
         Threading::*,
     },
     UI::{
         Shell::*,
         WindowsAndMessaging::{
-            IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-            MessageBoxW, SW_HIDE,
+            EnumWindows, GA_ROOT, GetAncestor, GetWindowThreadProcessId, IDYES, IsWindowVisible,
+            MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+            PostMessageW, SC_CLOSE, SW_HIDE, WM_SYSCOMMAND,
         },
     },
 };
-use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 
 const TASK: &str = r"GlassV2\ModePicker Helper";
 const ALLOW_FILE: &str = "admin-apps.txt";
@@ -57,11 +66,6 @@ fn sys_dir(windows: bool) -> PathBuf {
     } as usize;
     PathBuf::from(String::from_utf16_lossy(&b[..n.min(260)]))
 }
-fn real(p: &Path) -> Option<PathBuf> {
-    let r = std::fs::canonicalize(p).ok()?;
-    let s = r.to_string_lossy();
-    Some(PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s)))
-}
 pub fn own_exe() -> Option<PathBuf> {
     real(&std::env::current_exe().ok()?)
 }
@@ -73,83 +77,10 @@ fn own_dir() -> Option<PathBuf> {
     Some(own_exe()?.parent()?.to_path_buf())
 }
 
-pub(super) fn image_of(pid: u32) -> Option<PathBuf> {
-    // SAFETY: a query-only handle, closed here; the name buffer is sized and its length used.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut b = [0u16; 1024];
-        let mut n = b.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
-        let _ = CloseHandle(h);
-        ok.ok()?;
-        real(Path::new(&String::from_utf16_lossy(&b[..n as usize])))
-    }
-}
-
-fn sid_text(sid: PSID) -> Option<String> {
-    let mut s = PWSTR::null();
-    // SAFETY: a valid SID in; the string is copied, then freed once.
-    unsafe {
-        ConvertSidToStringSidW(sid, &mut s).ok()?;
-        let out = s.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
-        out
-    }
-}
-/// A process's user as an SID string, and whether it runs elevated.
-fn token_of(process: HANDLE) -> Option<(String, bool)> {
-    // SAFETY: the process's token, closed here; buffers sized by the first query.
-    unsafe {
-        let mut t = HANDLE::default();
-        OpenProcessToken(process, TOKEN_QUERY, &mut t).ok()?;
-        let mut need = 0;
-        let _ = GetTokenInformation(t, TokenUser, None, 0, &mut need);
-        let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
-        let user =
-            GetTokenInformation(t, TokenUser, Some(buf.as_mut_ptr().cast()), need, &mut need);
-        let mut e = TOKEN_ELEVATION::default();
-        let mut n = 0;
-        let elevated = GetTokenInformation(
-            t,
-            TokenElevation,
-            Some((&raw mut e).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut n,
-        )
-        .is_ok()
-            && e.TokenIsElevated != 0;
-        let _ = CloseHandle(t);
-        user.ok()?;
-        let sid = sid_text((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid)?;
-        Some((sid, elevated))
-    }
-}
-/// This process's user and elevation.
-fn token() -> Option<(String, bool)> {
-    // SAFETY: the pseudo handle of this process needs no closing.
-    token_of(unsafe { GetCurrentProcess() })
-}
 /// This process runs elevated (as admin).
 pub fn elevated() -> bool {
     token().is_some_and(|t| t.1)
 }
-/// Another process's user (the pipe's other end).
-pub(super) fn user_of_pid(pid: u32) -> Option<String> {
-    // SAFETY: a query-only handle, closed here.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let t = token_of(h);
-        let _ = CloseHandle(h);
-        Some(t?.0)
-    }
-}
-fn pipe_name() -> Option<String> {
-    Some(format!(
-        r"\\.\pipe\GlassV2.ModePicker.Helper.{}",
-        token()?.0
-    ))
-}
-
 // ---- Admin-only: what the user's normal programs can't change ----
 
 /// The signed-in user's normal token (the linked one when this runs elevated), for AccessCheck.
@@ -274,7 +205,7 @@ fn log(a: &str, ok: bool) {
 fn helper_temp() -> Option<&'static Path> {
     static T: OnceLock<Option<PathBuf>> = OnceLock::new();
     T.get_or_init(|| {
-        let d = own_dir()?.join("HelperTemp");
+        let d = own_dir()?.join(HELPER_TEMP);
         let _ = std::fs::create_dir(&d);
         admin_only(&d).then_some(d)
     })
@@ -468,6 +399,59 @@ fn power(p: Power, on: bool) -> bool {
         }
     };
     ok && run("powercfg.exe", &["/setactive", "SCHEME_CURRENT"], 30)
+}
+
+/// Counts the writes: only the latest one's timer deletes.
+static LOG_WRITES: AtomicU32 = AtomicU32::new(0);
+/// The caller asks for the delete. One that never does (killed, rate-limited, only asked for the
+/// write) must not leave the app names on disk until the helper's next start.
+const LOG_KEPT: Duration = Duration::from_secs(60);
+fn expire(file: PathBuf, after: Duration) -> std::thread::JoinHandle<()> {
+    let write = LOG_WRITES.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        if LOG_WRITES.load(Ordering::SeqCst) == write {
+            let _ = std::fs::remove_file(file);
+        }
+    })
+}
+#[test]
+fn a_log_nobody_asks_to_delete_goes_by_itself() {
+    let dir = std::env::temp_dir();
+    let file = dir.join(format!("glass-expire-{}.csv", std::process::id()));
+    std::fs::write(&file, "x").expect("write");
+    let first = expire(file.clone(), Duration::from_millis(50));
+    let second = expire(file.clone(), Duration::from_millis(300));
+    first.join().expect("timer");
+    assert!(file.exists(), "an older timer leaves a newer log");
+    second.join().expect("timer");
+    assert!(!file.exists());
+}
+/// Windows' energy log as one fixed file for the caller to read; never opened or parsed here. It
+/// can't be led elsewhere by a link: `helper_temp` is a folder only admins can add names to.
+fn write_energy_log() -> bool {
+    let Some(file) = helper_temp().map(|t| t.join(LOG_FILE)) else {
+        return false;
+    };
+    let to = file.to_string_lossy();
+    // An older timer must not delete the file while this one is being written.
+    LOG_WRITES.fetch_add(1, Ordering::SeqCst);
+    let ok = delete_energy_log()
+        && run("powercfg.exe", &["/srumutil", "/output", &to, "/csv"], 60)
+        && file.is_file();
+    if ok {
+        expire(file, LOG_KEPT);
+    } else {
+        delete_energy_log();
+    }
+    ok
+}
+/// True when the file is gone.
+fn delete_energy_log() -> bool {
+    helper_temp().is_some_and(|t| {
+        let gone = std::fs::remove_file(t.join(LOG_FILE));
+        gone.map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true)
+    })
 }
 
 // ---- C:\Windows\Temp (other users can plant files, folders and links there) ----
@@ -709,10 +693,6 @@ pub fn allowed() -> Vec<PathBuf> {
         })
         .unwrap_or_default()
 }
-pub(super) fn same(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
-}
 fn listed(p: &Path) -> bool {
     real(p).is_some_and(|r| allowed().iter().any(|a| same(a, &r)))
 }
@@ -769,6 +749,8 @@ fn install_task() -> bool {
     ok && run("schtasks.exe", &["/Run", "/TN", TASK], 30)
 }
 
+/// The answer to a written energy log: the file goes when nobody took it.
+const LOG_WRITTEN: &str = "ok log";
 /// One job, elevated. `Ok` carries a short answer ("ok", "ok <bytes>").
 fn execute(a: &Action) -> Result<String, String> {
     let ok = |b: bool| {
@@ -961,7 +943,157 @@ fn execute(a: &Action) -> Result<String, String> {
         }
         Action::HelperRemove => ok(run("schtasks.exe", &["/Delete", "/TN", TASK, "/F"], 30)),
         Action::HelperInstall => ok(install_task()),
+        Action::EnergyLog(true) => ok(write_energy_log()).map(|_| LOG_WRITTEN.into()),
+        Action::EnergyLog(false) => ok(delete_energy_log()),
+        Action::EndTask(pid, start) => end_task(*pid, *start)
+            .map(|_| "ok".into())
+            .map_err(str::to_owned),
+        Action::CloseWindow(pid, start, window) => close_one(*pid, *start, *window)
+            .map(|_| "ok".into())
+            .map_err(str::to_owned),
     }
+}
+
+// ---- Ending and closing an app ----
+
+fn session_of(pid: u32) -> Option<u32> {
+    let mut id = 0;
+    // SAFETY: writes one u32.
+    unsafe { ProcessIdToSessionId(pid, &mut id) }
+        .ok()
+        .map(|_| id)
+}
+fn us() -> Option<Us> {
+    let pid = std::process::id();
+    Some(Us {
+        pid,
+        user: token()?.0,
+        session: session_of(pid)?,
+        windows: real(&sys_dir(true))?,
+        dir: own_dir()?,
+    })
+}
+/// Critical, protected, or that can't be told.
+fn guarded(h: HANDLE) -> bool {
+    let mut critical = BOOL::default();
+    let mut level = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
+    // SAFETY: a live query handle; each call writes one sized value.
+    unsafe {
+        IsProcessCritical(h, &mut critical).is_err()
+            || critical.as_bool()
+            || GetProcessInformation(
+                h,
+                ProcessProtectionLevelInfo,
+                (&raw mut level).cast(),
+                size_of_val(&level) as u32,
+            )
+            .is_err()
+            || level.ProtectionLevel != PROTECTION_LEVEL_NONE
+    }
+}
+fn shown_window_of(h: HWND, pid: u32) -> bool {
+    let mut owner = 0;
+    // SAFETY: read-only queries of a handle that may be stale (they then say no).
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut owner)) != 0
+            && owner == pid
+            && IsWindowVisible(h).as_bool()
+            && GetAncestor(h, GA_ROOT) == h
+    }
+}
+fn has_window(pid: u32) -> bool {
+    unsafe extern "system" fn each(h: HWND, p: LPARAM) -> BOOL {
+        // SAFETY: EnumWindows is synchronous; the pair outlives it.
+        let found = unsafe { &mut *(p.0 as *mut (u32, bool)) };
+        found.1 = shown_window_of(h, found.0);
+        (!found.1).into()
+    }
+    let mut found = (pid, false);
+    // SAFETY: the callback keeps nothing. It stops early with an error that says nothing.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM((&raw mut found) as isize));
+    }
+    found.1
+}
+/// An opened process and everything [`super::refusal`] judges, read from that same handle.
+fn read_proc(
+    pid: u32,
+    rights: PROCESS_ACCESS_RIGHTS,
+    window: bool,
+) -> Result<(Node, Proc), &'static str> {
+    // SAFETY: a new handle, closed by `Node`.
+    let h = unsafe { OpenProcess(rights | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    let h = Node(h.map_err(|e| open_refusal(e.code()))?);
+    let proc = Proc {
+        pid,
+        started: started_of(h.0).ok_or("protected")?,
+        user: user_of_pid(pid),
+        session: session_of(pid),
+        image: image_of(pid),
+        critical: guarded(h.0),
+        window,
+    };
+    Ok((h, proc))
+}
+/// Why a process could not be opened: "gone" only when there is no such process. Glass shows
+/// "gone" as done, so a refusal must not pass for it.
+fn open_refusal(code: windows::core::HRESULT) -> &'static str {
+    if code == ERROR_INVALID_PARAMETER.to_hresult() {
+        "gone"
+    } else {
+        "protected"
+    }
+}
+/// Ends the app `pid` (started at `start`) belongs to. The other processes are found here, never
+/// named by the caller, and each passes the same checks. The handles pin every process from its
+/// check to its end.
+// shortcut: the confirm step is in unelevated Glass, so another program of this user could fake
+// it and end this user's own admin app; ask here (MessageBoxW, default No) if the owner wants
+// that closed at the price of a second question.
+fn end_task(pid: u32, start: u64) -> Result<(), &'static str> {
+    let us = us().ok_or("failed")?;
+    let (target, p) = read_proc(pid, PROCESS_TERMINATE, has_window(pid))?;
+    if let Some(why) = super::refusal(&p, start, true, &us) {
+        return Err(why);
+    }
+    let app = p.image.ok_or("protected")?.to_string_lossy().to_lowercase();
+    // In the family's order, the first one first, so it starts nothing again. Each is checked
+    // to be the app still: an id may have been taken over since the list was read.
+    let mut others = Vec::new();
+    let mut all: Vec<HANDLE> = Vec::new();
+    for other in family(&app, pid) {
+        if other == pid {
+            all.push(target.0);
+            continue;
+        }
+        let Ok((h, p)) = read_proc(other, PROCESS_TERMINATE, false) else {
+            continue;
+        };
+        let same = p.image.as_ref().is_some_and(|image| {
+            let image = image.to_string_lossy().to_lowercase();
+            image == app || image.ends_with(r"\msedgewebview2.exe")
+        });
+        if same && super::refusal(&p, p.started, false, &us).is_none() {
+            all.push(h.0);
+            others.push(h);
+        }
+    }
+    stop_all(&all).map_err(|why| match why {
+        Failure::StillRunning => "still running",
+        _ => "failed",
+    })
+}
+/// Posts what the window's own X posts, after the same checks.
+fn close_one(pid: u32, start: u64, window: u64) -> Result<(), &'static str> {
+    let us = us().ok_or("failed")?;
+    let h = HWND(window as usize as _);
+    let (_pinned, p) = read_proc(pid, PROCESS_ACCESS_RIGHTS(0), shown_window_of(h, pid))?;
+    if let Some(why) = super::refusal(&p, start, true, &us) {
+        return Err(why);
+    }
+    // SAFETY: a scalar system command to the checked window.
+    unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }
+        .map_err(|_| "failed")
 }
 
 /// Refused outright: tests, preview, a build the user could change.
@@ -975,6 +1107,9 @@ pub fn cli(line: &str) -> i32 {
         return 2;
     }
     match parse(line) {
+        // Only the helper writes the energy log: it is the one that deletes it again. Ending and
+        // closing apps is never asked with a UAC prompt.
+        Ok(Action::EnergyLog(true) | Action::EndTask(..) | Action::CloseWindow(..)) => 2,
         Ok(a) => {
             let r = execute(&a);
             log(a.kind(), r.is_ok());
@@ -1017,30 +1152,20 @@ fn connect(h: HANDLE, ev: HANDLE) -> bool {
         r => finish(h, &ov, r, INFINITE).is_some(),
     }
 }
-/// One line: plain (`ev` None, the client) or overlapped within 5 s (the helper).
-fn read_line(h: HANDLE, ev: Option<HANDLE>) -> Option<String> {
+/// One line within 5 s.
+fn read_line(h: HANDLE, ev: HANDLE) -> Option<String> {
     let end = Instant::now() + Duration::from_millis(PIPE_WAIT_MS.into());
     let mut buf = Vec::new();
     let mut chunk = [0u8; 256];
     while !buf.contains(&b'\n') && buf.len() <= super::MAX_LINE {
-        let n = match ev {
-            None => {
-                let mut n = 0;
-                // SAFETY: reads into a local buffer of its own length.
-                unsafe { ReadFile(h, Some(&mut chunk), Some(&mut n), None) }.ok()?;
-                n
-            }
-            Some(ev) => {
-                let ms = end.saturating_duration_since(Instant::now()).as_millis();
-                let mut ov = OVERLAPPED {
-                    hEvent: ev,
-                    ..Default::default()
-                };
-                // SAFETY: `finish` waits the read out before `chunk` and `ov` go.
-                let r = unsafe { ReadFile(h, Some(&mut chunk), None, Some(&mut ov)) };
-                finish(h, &ov, r, u32::try_from(ms).unwrap_or(0))?
-            }
+        let ms = end.saturating_duration_since(Instant::now()).as_millis();
+        let mut ov = OVERLAPPED {
+            hEvent: ev,
+            ..Default::default()
         };
+        // SAFETY: `finish` waits the read out before `chunk` and `ov` go.
+        let r = unsafe { ReadFile(h, Some(&mut chunk), None, Some(&mut ov)) };
+        let n = finish(h, &ov, r, u32::try_from(ms).unwrap_or(0))?;
         if n == 0 {
             break;
         }
@@ -1049,24 +1174,22 @@ fn read_line(h: HANDLE, ev: Option<HANDLE>) -> Option<String> {
     let end = buf.iter().position(|&b| b == b'\n')?;
     String::from_utf8(buf[..end].to_vec()).ok()
 }
-fn write_line(h: HANDLE, s: &str, ev: Option<HANDLE>) {
+/// False when the client is gone or takes nothing for 5 s.
+fn write_line(h: HANDLE, s: &str, ev: HANDLE) -> bool {
     let line = format!("{s}\n");
-    match ev {
-        // SAFETY: writes a local buffer.
-        None => unsafe {
-            let _ = WriteFile(h, Some(line.as_bytes()), None, None);
-            let _ = FlushFileBuffers(h);
-        },
-        Some(ev) => {
-            let mut ov = OVERLAPPED {
-                hEvent: ev,
-                ..Default::default()
-            };
-            // SAFETY: `finish` waits the write out before `line` and `ov` go.
-            let r = unsafe { WriteFile(h, Some(line.as_bytes()), None, Some(&mut ov)) };
-            let _ = finish(h, &ov, r, PIPE_WAIT_MS);
-        }
-    }
+    let mut ov = OVERLAPPED {
+        hEvent: ev,
+        ..Default::default()
+    };
+    // SAFETY: `finish` waits the write out before `line` and `ov` go.
+    let r = unsafe { WriteFile(h, Some(line.as_bytes()), None, Some(&mut ov)) };
+    finish(h, &ov, r, PIPE_WAIT_MS).is_some()
+}
+/// Runs one job and logs its name; the answer's line.
+fn answer(a: &Action) -> String {
+    let res = execute(a);
+    log(a.kind(), res.is_ok());
+    res.unwrap_or_else(|e| format!("err {e}"))
 }
 /// Starts a job that runs for minutes beside the pipe; one at a time.
 fn start_long(a: Action, busy: &Arc<AtomicBool>) -> String {
@@ -1126,6 +1249,8 @@ pub fn serve() -> i32 {
     let Some(ev) = ev.ok().filter(|_| !h.is_invalid()) else {
         return 4;
     };
+    // One left behind when the helper or its caller was stopped half-way.
+    delete_energy_log();
     let (mut rate, mut refused) = (Rate::default(), Rate::default());
     let long = Arc::new(AtomicBool::new(false));
     let glass = own.with_file_name("GlassV2.exe");
@@ -1144,8 +1269,15 @@ pub fn serve() -> i32 {
                 && client.as_ref().is_some_and(|c| same(c, &glass))
                 && user_of_pid(pid).as_deref() == Some(sid.as_str())
             {
-                // The general parser is never reached for Glass, only its two fixed words.
-                if let Some(on) = read_line(h, Some(ev)).as_deref().and_then(toast::command)
+                // The general parser is never reached for Glass, only its fixed words.
+                let line = read_line(h, ev).unwrap_or_default();
+                if let Some(a) = super::for_glass(&line) {
+                    if rate.take(now) {
+                        answer(&a)
+                    } else {
+                        "err busy".to_owned()
+                    }
+                } else if let Some(on) = toast::command(&line)
                     && toast.as_ref().is_some_and(|t| t.ask(pid, on))
                 {
                     "ok".to_owned()
@@ -1161,13 +1293,12 @@ pub fn serve() -> i32 {
             } else if !rate.take(now) {
                 "err busy".to_owned()
             } else {
-                match read_line(h, Some(ev)).as_deref().map(parse) {
+                match read_line(h, ev).as_deref().map(parse) {
                     Some(Ok(a)) if a.pipe_ok() && a.long() => start_long(a, &long),
                     Some(Ok(a)) if a.pipe_ok() => {
-                        let res = execute(&a);
-                        log(a.kind(), res.is_ok());
-                        bye = a == Action::HelperRemove && res.is_ok();
-                        res.unwrap_or_else(|e| format!("err {e}"))
+                        let r = answer(&a);
+                        bye = a == Action::HelperRemove && r.starts_with("ok");
+                        r
                     }
                     Some(Ok(_)) => "err ask windows".to_owned(),
                     _ => {
@@ -1176,9 +1307,11 @@ pub fn serve() -> i32 {
                     }
                 }
             };
-            write_line(h, &reply, Some(ev));
+            if !write_line(h, &reply, ev) && reply == LOG_WRITTEN {
+                delete_energy_log();
+            }
             // Up to 5 s for the client to close its end: disconnecting first drops an unread answer.
-            let _ = read_line(h, Some(ev));
+            let _ = read_line(h, ev);
         }
         // SAFETY: our own pipe instance, ready for the next client.
         unsafe {
@@ -1197,20 +1330,15 @@ pub fn serve() -> i32 {
 
 /// The helper answers on its pipe.
 pub fn running() -> bool {
-    // SAFETY: probes the name; nothing is opened.
-    pipe_name().is_some_and(|n| unsafe { WaitNamedPipeW(&HSTRING::from(n), 1) }.as_bool())
-}
-// Only an absent pipe means the optional helper is offline. A busy instance
-// or an access failure must not turn an ordinary request into another UAC prompt.
-fn pipe_unavailable(error: WIN32_ERROR) -> Option<Result<String, String>> {
-    match error {
-        ERROR_FILE_NOT_FOUND => None,
-        ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT => Some(Err("helper busy".into())),
-        _ => Some(Err("helper unavailable".into())),
-    }
+    // SAFETY: probes the name, then reads that call's own error; nothing is opened.
+    pipe_name().is_some_and(|n| unsafe {
+        // At work on another job is running too.
+        WaitNamedPipeW(&HSTRING::from(n), 1).as_bool() || GetLastError() != ERROR_FILE_NOT_FOUND
+    })
 }
 #[test]
 fn busy_helper_never_elevates_again() {
+    use glass_sys::energy::helper::pipe_unavailable;
     assert!(pipe_unavailable(ERROR_FILE_NOT_FOUND).is_none());
     for code in [ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, ERROR_ACCESS_DENIED] {
         let result = launch_result(pipe_unavailable(code), || panic!("unexpected UAC"));
@@ -1218,54 +1346,7 @@ fn busy_helper_never_elevates_again() {
     }
 }
 fn ask_pipe(a: &Action) -> Option<Result<String, String>> {
-    let name = HSTRING::from(pipe_name()?);
-    // SAFETY: waits up to 2 s for a free instance of an existing pipe.
-    if !unsafe { WaitNamedPipeW(&name, 2000) }.as_bool() {
-        // SAFETY: read the calling thread's error immediately after the failed wait.
-        return pipe_unavailable(unsafe { GetLastError() });
-    }
-    // Identification only: the helper can't act as us with our token.
-    // SAFETY: opens the pipe; the handle is closed below.
-    let h = unsafe {
-        CreateFileW(
-            &name,
-            (GENERIC_READ | GENERIC_WRITE).0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            None,
-        )
-    };
-    // The single instance can have been claimed by another caller since the wait.
-    let Ok(h) = h else {
-        return Some(Err("helper unavailable".into()));
-    };
-    let mut pid = 0;
-    // SAFETY: writes one u32.
-    let got_pid = unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.is_ok();
-    // The other end must be our own exe run by this same user, not a program (or another
-    // user's copy of ModePicker) that took the name.
-    let ours = got_pid
-        && image_of(pid)
-            .zip(own_exe())
-            .is_some_and(|(s, o)| same(&s, &o))
-        && user_of_pid(pid).is_some_and(|u| token().is_some_and(|t| t.0 == u));
-    let r = if ours {
-        write_line(h, &a.line(), None);
-        Some(match read_line(h, None) {
-            Some(l) if l.starts_with("ok") => Ok(l),
-            Some(l) => Err(l),
-            None => Err("no answer".into()),
-        })
-    } else {
-        Some(Err("not our helper".into()))
-    };
-    // SAFETY: our own handle.
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    r
+    ask(&a.line(), &own_exe()?)
 }
 
 /// Runs `exe` (with `args`) through Windows' UAC prompt and waits up to an hour.
@@ -1474,6 +1555,24 @@ pub fn cli_client(flag: &str, path: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end-task job reads what it judges: an ordinary process is not "guarded" (or every
+    /// job would be refused), and the helper itself is never a target. Nothing is ended.
+    #[test]
+    fn a_process_reads_as_it_is() {
+        // Only "no such process" may read as done.
+        assert_eq!(open_refusal(ERROR_INVALID_PARAMETER.to_hresult()), "gone");
+        assert_eq!(open_refusal(E_ACCESSDENIED), "protected");
+        let me = std::process::id();
+        let (_h, p) = read_proc(me, PROCESS_ACCESS_RIGHTS(0), has_window(me)).expect("self");
+        assert!(!p.critical && !p.window && p.image.is_some() && p.started > 0);
+        let us = us().expect("us");
+        assert_eq!(
+            super::super::refusal(&p, p.started, true, &us),
+            Some("helper")
+        );
+        assert!(!shown_window_of(HWND::default(), me));
+    }
 
     #[test]
     fn admin_only_reads_real_rights() {

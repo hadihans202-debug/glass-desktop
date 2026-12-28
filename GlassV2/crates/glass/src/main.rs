@@ -5,12 +5,17 @@ static ALLOCATOR: glass_sys::Counting = glass_sys::Counting;
 mod apps;
 mod check;
 mod churn;
+mod cleaning;
 mod comparison;
 mod eyes;
 mod frames;
 mod keys;
+mod lens;
+mod loupe;
 mod mission;
 mod perf;
+mod pill;
+mod pin;
 mod search;
 mod windows;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -18,6 +23,13 @@ fn run(args: &[String]) -> Result<()> {
     match args {
         // The file tools' helper: before any window, COM or log.
         [cmd] if cmd == "--file-job" => std::process::exit(glass_sys::file_tools::serve()),
+        // An AI helper's hook asks for Allow or Deny on the island: it never prints an error.
+        [cmd] if cmd == "--ai-ask" => std::process::exit(glass_sys::ai_ask::client()),
+        // Hold to speak: listens while the key is down, its lines go to the shell's pipe.
+        [cmd, vk, language] if cmd == "--dictate" => {
+            glass_sys::dictate::child(vk.parse()?, language);
+            Ok(())
+        }
         // The icon read-ahead's helper (apps::read_ahead): no window either.
         [cmd, px, skip] if cmd == "--read-icons" => {
             // The shell holds stdin open: this process ends when it does, however it ends.
@@ -45,7 +57,11 @@ fn run(args: &[String]) -> Result<()> {
         [cmd, arg] if cmd == "--shell" && arg == "--quit" => Ok(glass_sys::preview::Shell::quit()?),
         // Puts back what a killed shell left taken (the rollback script); never while one runs.
         [cmd] if cmd == "--restore" => match glass_sys::preview::Shell::claim()? {
-            Some(_) => Ok(glass_sys::takeover::restore()?),
+            Some(_) => {
+                // Apps a killed Glass left muted get their sound back.
+                drop(glass_sys::app_sound::AppSound::shared().restore_after_crash());
+                Ok(glass_sys::takeover::restore()?)
+            }
             None => Err("shell running".into()),
         },
         [cmd, pid] if cmd == "--shell-after" => {
@@ -112,6 +128,11 @@ fn run(args: &[String]) -> Result<()> {
         }
         // "Hide private parts" (file_tools::cover): the starter's process id; the path is on stdin.
         [cmd, pid] if cmd == "--cover" => desktop_extras::cover_window(pid.parse()?),
+        [cmd, pid] if cmd == "--sharpen" => desktop_extras::sharpen::window(pid.parse()?),
+        [cmd] if cmd == "--scroll-shot" => desktop_extras::tall::window(),
+        [cmd] if cmd == "--prompter" => desktop_extras::prompter::window(),
+        [cmd] if cmd == "--prompter-edit" => desktop_extras::prompter::script_window(),
+        [cmd] if cmd == "--wall-subject" => desktop_extras::wall_subject_window(),
         [cmd, rest @ ..] if cmd == "--games" => games_window::run(rest),
         [cmd, rest @ ..] if cmd == "--settings" => settings_window::run(rest),
         [cmd, rest @ ..] if cmd == "--hud-preview" => hud::run(rest),
@@ -210,6 +231,12 @@ fn reason(e: &(dyn std::error::Error + 'static)) -> std::borrow::Cow<'static, st
     if let Some(HudEnded(code)) = e.downcast_ref() {
         let code = code.map_or("none".into(), |c| format!("0x{:08X}", c as u32));
         return format!("HUD process ended with code {code}").into();
+    }
+    if let Some(Note(why, code)) = e.downcast_ref() {
+        return match code {
+            Some(code) => format!("{why} HRESULT 0x{:08X}", *code as u32).into(),
+            None => (*why).into(),
+        };
     }
     std::borrow::Cow::Borrowed(match e.to_string().as_str() {
         "game or fullscreen" => "stress disabled by foreground safety check",
@@ -601,6 +628,84 @@ fn shell_and_stress_require_confirmed_absence() {
     assert!(require_v1_absent(Err("permission denied")).is_err());
 }
 
+#[derive(Default)]
+struct Lid(desktop_extras::lid::Lid);
+impl bar::hold_lid::HoldLid for Lid {
+    fn press(&mut self, now: u64) {
+        self.0.press(now);
+    }
+    fn release(&mut self, now: u64) {
+        self.0.release(now);
+    }
+    fn cancel(&mut self, now: u64) {
+        self.0.cancel(now);
+    }
+    fn shut(&self, now: u64) -> bool {
+        self.0.shut(now)
+    }
+    fn moving(&self, now: u64) -> bool {
+        self.0.moving(now)
+    }
+    fn picture(&self, now: u64, scale: f32) -> ([u32; 2], Vec<u8>) {
+        self.0.picture(now, scale)
+    }
+}
+
+/// One run of a part, on a thread of its own under the part's name (the bar asks for it), its
+/// id in `id` while it runs. What a failed run left on its thread (Windows allows one dispatcher
+/// queue on each) does not reach the next one.
+fn attempt(
+    name: &str,
+    id: &std::sync::atomic::AtomicU32,
+    run: impl FnOnce() + Send,
+) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let done = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn_scoped(scope, || {
+                id.store(glass_sys::preview::thread_id(), Relaxed);
+                run();
+            })
+            // (a panic is the run's own to catch)
+            .map(|thread| drop(thread.join()))
+    });
+    id.store(0, Relaxed);
+    done
+}
+#[test]
+fn each_run_of_a_part_has_a_thread_of_its_own() -> Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let id = AtomicU32::new(0);
+    let mut threads = vec![];
+    let mut drew = vec![];
+    for first in [true, false] {
+        attempt("shell-bar", &id, || {
+            let thread = std::thread::current();
+            assert_eq!(thread.name(), Some("shell-bar"));
+            assert_eq!(id.load(Relaxed), glass_sys::preview::thread_id());
+            threads.push(thread.id());
+            // A run that leaves its dispatcher queue behind does not stop the next.
+            drew.push(match glass_ui::Ui::new_proof() {
+                Ok(ui) => {
+                    if first {
+                        std::mem::forget(ui);
+                    }
+                    true
+                }
+                Err(_) => false,
+            });
+        })?;
+        assert_eq!(id.load(Relaxed), 0, "no thread to watch between runs");
+    }
+    assert_eq!(drew, [true, true]);
+    assert!(threads.len() == 2 && threads[0] != threads[1]);
+    let main = include_str!("main.rs");
+    let shell = &main[main.find(concat!("\nfn ", "shell()")).expect("shell")..];
+    assert!(shell.contains(concat!("attempt(&name", "[2..], id,")));
+    Ok(())
+}
+
 /// Bar, Dock and the three screens in one process: one shared graphics
 /// device and one runtime instead of three (Review 22 #1). A part that ends
 /// before the shell stops restarts with backoff; the others keep running.
@@ -614,6 +719,13 @@ fn shell() -> Result<()> {
     };
     // A power mode a game still owes from before a restart; the shell keeps the process alive.
     games_window::resume_pending();
+    // Sound: unmute what a killed Glass left muted, and on the way out all it muted itself. Held here and not in
+    // the bar: a restart of one part must not take back the mutes.
+    let _sound = glass_sys::app_sound::AppSound::shared().restore_after_crash();
+    // The little laptop on Shut Down is a drawing of one laptop.
+    if glass_sys::ports::drawn_laptop() {
+        bar::hold_lid::set(|| Box::new(Lid::default()));
+    }
     // The one-time full V1 import into the shared V2 settings, before any part (or the Settings
     // window's narrower page import) can make the file without apps_*, reminders and the like.
     let _ = glass_core::shared();
@@ -622,6 +734,7 @@ fn shell() -> Result<()> {
     // And again when another process saves it.
     let _glass = glass_core::settings_dir()
         .and_then(|d| glass_sys::preview::Changes::new(&d, glass_sys::tint::load).ok());
+    bar::preview::on_note(|why, code| log_error(&["--shell-bar".into()], &Note(why, code)));
     type Part = fn(Shell) -> Result<()>;
     // The first FROZEN parts draw on their part thread and are watched by the freeze guard.
     const FROZEN: usize = 5;
@@ -666,25 +779,31 @@ fn shell() -> Result<()> {
                 .spawn(move || {
                     let mut delay = 1000;
                     while !shell.stopped() {
-                        id.store(glass_sys::preview::thread_id(), Relaxed);
                         let started = std::time::Instant::now();
-                        let result = std::panic::catch_unwind(|| part(shell));
+                        let run = attempt(&name[2..], id, || {
+                            let result = std::panic::catch_unwind(|| part(shell));
+                            if shell.stopped() {
+                                return;
+                            }
+                            let e: Box<dyn std::error::Error> = match result {
+                                Ok(Err(e)) => e,
+                                Ok(Ok(())) => "ended".into(),
+                                Err(_) => "panic".into(),
+                            };
+                            log_error(&[name.into()], e.as_ref());
+                        });
+                        if let Err(e) = run {
+                            log_error(&[name.into()], &e);
+                        }
                         if shell.stopped() {
                             break;
                         }
-                        let e: Box<dyn std::error::Error> = match result {
-                            Ok(Err(e)) => e,
-                            Ok(Ok(())) => "ended".into(),
-                            Err(_) => "panic".into(),
-                        };
-                        log_error(&[name.into()], e.as_ref());
                         // Never give up (a driver install can block a device for
                         // a while): back off 1, 2, 4 ... 60 s, reset after a good minute.
                         if started.elapsed().as_secs() >= 60 {
                             delay = 1000;
                         }
-                        // The back-off wait pumps no messages: not a freeze.
-                        id.store(0, Relaxed);
+                        // (`attempt` left no thread to watch: the wait is not a freeze)
                         if shell.wait(delay) {
                             break;
                         }
@@ -718,6 +837,7 @@ fn shell() -> Result<()> {
                     // The new shell carries the takeover on from the restore file; with none
                     // coming, the taskbar must not stay hidden with nothing running.
                     if again.is_err() {
+                        glass_sys::app_sound::AppSound::shared().restore_all();
                         let _ = glass_sys::takeover::restore();
                     }
                     std::process::exit(1);
@@ -812,7 +932,7 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
     let mut screen_time = glass_sys::screentime::Recorder::new();
     loop {
         let text = settings.text().to_owned();
-        FREE_FOR_GAME.store(free_for_game(&text), SEQ);
+        take_memory_settings(&text);
         HUD_WS.store(0, std::sync::atomic::Ordering::Relaxed);
         let seen = hud_keys(&text);
         let mut child = std::process::Command::new(std::env::current_exe()?)
@@ -837,12 +957,17 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
                         || glass_sys::desktop::game_holds_screen()
                         || glass_sys::desktop::game_foreground()
                 },
-            ) && resident_budget_used().is_some_and(|bytes| bytes > glass_sys::memory::WS_LIMIT)
-            {
-                let _ = glass_sys::memory::release_idle_heap();
-                // Do not evict executable and live UI pages if compaction sufficed.
-                if resident_budget_used().is_some_and(|bytes| bytes > glass_sys::memory::WS_LIMIT) {
-                    let _ = glass_sys::memory::trim_own_pages();
+            ) {
+                let over = || {
+                    resident_budget_used().is_some_and(|bytes| bytes > glass_sys::memory::WS_LIMIT)
+                };
+                // (Balanced and Small give back what a panel let go by age has left)
+                if over() || kept().is_some() {
+                    let _ = glass_sys::memory::release_idle_heap();
+                    // Do not evict executable and live UI pages if compaction sufficed.
+                    if over() {
+                        let _ = glass_sys::memory::trim_own_pages();
+                    }
                 }
             }
             if rest(shell) {
@@ -854,7 +979,7 @@ fn hud_process(shell: glass_sys::preview::Shell) -> Result<()> {
             }
             let now = settings.text();
             // Settings' glass levels reach every surface of the shell within this poll.
-            FREE_FOR_GAME.store(free_for_game(now), SEQ);
+            take_memory_settings(now);
             glass_sys::tint::load_levels(now);
             screen_time.step(now);
             if eyes.step(
@@ -879,6 +1004,19 @@ fn free_for_game(text: &str) -> bool {
         glass_sys::quick::value(text, "gfx_free_game"),
         Some("0" | "false" | "off")
     )
+}
+/// Settings > Memory: how many seconds a closed screen is kept ready; 0 (Fast) is no limit.
+static KEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn kept() -> Option<std::time::Duration> {
+    let secs = KEEP.load(SEQ);
+    (secs != 0).then(|| std::time::Duration::from_secs(secs))
+}
+fn take_memory_settings(text: &str) {
+    FREE_FOR_GAME.store(free_for_game(text), SEQ);
+    KEEP.store(
+        glass_sys::memory::keep(text).map_or(0, |d| d.as_secs()),
+        SEQ,
+    );
 }
 #[test]
 fn release_is_optional() {
@@ -1040,6 +1178,7 @@ fn op(args: &[String]) -> &str {
                     | "--shell-after"
                     | "--hud-preview"
                     | "--read-icons"
+                    | "--ai-ask"
                     | "--games"
                     | "--settings"
                     | "--desktop-preview"
@@ -1079,10 +1218,29 @@ fn op(args: &[String]) -> &str {
                     | "--key-control"
                     | "--key-center"
                     | "--key-grab"
+                    | "--key-pin"
+                    | "--key-prompter"
+                    | "--key-pill"
+                    | "--dictate"
+                    | "--sharpen"
+                    | "--scroll-shot"
+                    | "--prompter"
+                    | "--prompter-edit"
+                    | "--wall-subject"
             )
         })
         .unwrap_or("run")
 }
+/// Not the end of the bar: why it went or was rebuilt, or what it skipped (with the code of the
+/// call that failed), in fixed words.
+#[derive(Debug)]
+struct Note(&'static str, Option<i32>);
+impl std::fmt::Display for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Note {}
 #[derive(Debug)]
 struct HudEnded(Option<i32>);
 impl std::fmt::Display for HudEnded {
@@ -1103,7 +1261,21 @@ fn log_error(args: &[String], e: &(dyn std::error::Error + 'static)) {
         .create(true)
         .open(report(args))
     {
-        let _ = writeln!(f, "{line}");
+        let _ = writeln!(f, "{} {line}", glass_sys::error_log::stamp());
+    }
+}
+#[test]
+fn every_error_line_has_its_date_and_time() {
+    for (source, writer) in [
+        (include_str!("main.rs"), concat!("\nfn log_", "error(")),
+        (
+            include_str!("mission/screens.rs"),
+            concat!("\nfn swi", "tch("),
+        ),
+    ] {
+        let body = &source[source.find(writer).expect(writer)..];
+        let body = &body[..body.find("\n}").expect("end")];
+        assert!(body.contains("error_log::stamp()"), "{writer}");
     }
 }
 fn main() -> std::process::ExitCode {
@@ -1127,6 +1299,7 @@ fn an_error_line_names_its_process_and_the_hud_exit_code() {
         "--settings",
         "--desktop-preview",
         "--shell",
+        "--ai-ask",
     ] {
         assert_eq!(op(&[name.into()]), name);
     }
@@ -1134,6 +1307,12 @@ fn an_error_line_names_its_process_and_the_hud_exit_code() {
     assert_eq!(
         reason(&HudEnded(Some(101))),
         "HUD process ended with code 0x00000065"
+    );
+    let why = "bar hidden: screen capture";
+    assert_eq!(reason(&Note(why, None)), why);
+    assert_eq!(
+        reason(&Note("skipped: tint", Some(0x80070057_u32 as i32))),
+        "skipped: tint HRESULT 0x80070057"
     );
     // The repeat gate is the writer's.
     assert!(include_str!("main.rs").contains(concat!("glass_sys::error_log::", "line(")));
@@ -1543,10 +1722,11 @@ impl Parked {
             return grace - age;
         }
         let ws = resident_budget_used().unwrap_or(0);
-        if self.gaming() || self.evict(ws, LIVE.load(SEQ), PARKED.load(SEQ)) {
+        let left = Self::left(age, kept());
+        if left.is_zero() || self.gaming() || self.evict(ws, LIVE.load(SEQ), PARKED.load(SEQ)) {
             return std::time::Duration::ZERO;
         }
-        let poll = std::time::Duration::from_secs(2);
+        let poll = std::time::Duration::from_secs(2).min(left);
         if self.1 == 1 && ac {
             poll
         } else {
@@ -1556,8 +1736,13 @@ impl Parked {
     fn limit(age: std::time::Duration, ac: bool) -> std::time::Duration {
         std::time::Duration::from_secs(if ac { 30 } else { 0 }).saturating_sub(age)
     }
+    /// Until a closed screen of this age is let go by the Memory setting.
+    fn left(age: std::time::Duration, keep: Option<std::time::Duration>) -> std::time::Duration {
+        keep.map_or(std::time::Duration::MAX, |k| k.saturating_sub(age))
+    }
     /// Keep the device warm until opened again. Retire only under memory
-    /// pressure (Mission first, Apps last) or while a game is fullscreen.
+    /// pressure (Mission first, Apps last), while a game is fullscreen, or
+    /// past the age the Memory setting allows.
     fn wait(self, ui: &glass_ui::Ui, watch: &glass_sys::preview::Surface) -> Result<bool> {
         use glass_ui::Input;
         ui.trim_unmounted();
@@ -1577,12 +1762,15 @@ impl Parked {
                 return Ok(true);
             }
             let ws = resident_budget_used().unwrap_or(0);
-            if self.manual_release()
+            let keep = kept();
+            let left = Self::left(self.0.elapsed(), keep);
+            if left.is_zero()
+                || self.manual_release()
                 || self.gaming()
                 || self.evict(ws, LIVE.load(SEQ), PARKED.load(SEQ))
             {
                 // Retain CPU data and routes; only the graphics STA goes.
-                watch.keep_cache_until(std::time::Instant::now() + cache_grace(ws));
+                watch.keep_cache_until(std::time::Instant::now() + cache_grace(ws, keep));
                 return Ok(false);
             }
             // Yield to the next parked surface promptly while above the limit.
@@ -1592,7 +1780,7 @@ impl Parked {
                 15
             };
             let signals = watch.signals();
-            let timeout = std::time::Duration::from_secs(delay);
+            let timeout = std::time::Duration::from_secs(delay).min(left);
             if let Some(release) = &self.4 {
                 Input::wait_events(
                     None,
@@ -1618,13 +1806,31 @@ impl Parked {
         first == Some(self.1) && ws > limit
     }
 }
-// Retain first-page icons for a reversal, not for five minutes under pressure.
-fn cache_grace(ws: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(if ws > glass_sys::memory::WS_LIMIT {
+// Retain first-page icons for a reversal, not for five minutes under pressure or when the
+// Memory setting is Small (keeps less than a minute).
+fn cache_grace(ws: u64, keep: Option<std::time::Duration>) -> std::time::Duration {
+    let small = keep.is_some_and(|k| k.as_secs() < 60);
+    std::time::Duration::from_secs(if small || ws > glass_sys::memory::WS_LIMIT {
         12
     } else {
         300
     })
+}
+#[test]
+fn a_closed_screen_leaves_at_the_age_the_memory_setting_allows() {
+    use std::time::Duration;
+    let s = Duration::from_secs;
+    let keep = |text| glass_sys::memory::keep(text);
+    assert_eq!(Parked::left(s(100_000), keep("")), Duration::MAX, "Fast");
+    let balanced = keep("memory=balanced");
+    assert_eq!(Parked::left(s(590), balanced), s(10), "one exact deadline");
+    assert!(Parked::left(s(600), balanced).is_zero());
+    assert!(Parked::left(s(31), keep("memory=small")).is_zero());
+    // The icons go sooner only with Small.
+    assert_eq!(cache_grace(0, balanced), s(300));
+    assert_eq!(cache_grace(0, keep("memory=small")), s(12));
+    // The supervisor starts the HUD again for its own keys only.
+    assert_eq!(hud_keys("memory=small"), hud_keys(""));
 }
 #[test]
 fn manual_release_only_applies_to_the_current_park() {
@@ -1641,8 +1847,8 @@ fn manual_release_only_applies_to_the_current_park() {
 #[test]
 fn pressure_releases_parked_icons_after_reversal_window() {
     let limit = glass_sys::memory::WS_LIMIT;
-    assert_eq!(cache_grace(limit).as_secs(), 300);
-    assert_eq!(cache_grace(limit + 1).as_secs(), 12);
+    assert_eq!(cache_grace(limit, None).as_secs(), 300);
+    assert_eq!(cache_grace(limit + 1, None).as_secs(), 12);
 }
 const SEQ: std::sync::atomic::Ordering = std::sync::atomic::Ordering::SeqCst;
 #[test]

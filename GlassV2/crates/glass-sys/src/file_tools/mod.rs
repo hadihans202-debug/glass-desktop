@@ -23,24 +23,32 @@
 //! - **Pictures** go through [`picture`] only: turned upright, sRGB, sized by AREA, no metadata.
 //! - **Privacy.** Reasons and notes are fixed codes ([`Why`], [`Note`]); no name, path or Windows
 //!   error text is ever logged. Paths travel only over the two pipes.
+pub mod clips;
 pub mod cover;
+mod engine;
 mod gif;
 mod inflate;
 mod job;
+pub mod lift;
 mod media;
 pub mod names;
-mod ocr;
+pub(crate) mod ocr;
 mod office;
 pub mod out;
 mod pdf;
 mod pdf_jobs;
 pub mod picture;
 pub mod serve;
+pub mod sharpen;
+mod sharpen_model;
+pub mod subject;
+mod subject_model;
 mod unzip;
 mod zip;
 
 pub use job::{Stills, View, cancel, clear, set_wake, start, stills, view};
 pub(crate) use ocr::PICTURE_TEXT;
+pub use ocr::{Line, copy_words, lines};
 pub use serve::serve;
 
 use std::path::{Path, PathBuf};
@@ -75,10 +83,14 @@ pub enum Tool {
     Gif,
     /// Opens a window ([`cover`]); never a `--file-job` job.
     Cover,
+    /// The helper behind Quick Look's hold ([`lift::file`]); no menu shows it.
+    Lift,
+    /// Opens a window ([`sharpen`]); never a `--file-job` job.
+    Sharper,
 }
 impl Tool {
     /// Menu order. The place in this list is also the number on the pipe.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::Under2Mb,
         Self::Under500Kb,
         Self::Jpg,
@@ -102,6 +114,8 @@ impl Tool {
         Self::Trim,
         Self::Gif,
         Self::Cover,
+        Self::Lift,
+        Self::Sharper,
     ];
     /// Grows as each action ships.
     pub fn built(self) -> bool {
@@ -130,6 +144,8 @@ impl Tool {
                 | Self::OfficePdf
                 | Self::SearchPdf
                 | Self::Cover
+                | Self::Lift
+                | Self::Sharper
         )
     }
     /// The menu row.
@@ -158,6 +174,8 @@ impl Tool {
             Self::Trim => "Trim a clip",
             Self::Gif => "Make a GIF (first 6 seconds)",
             Self::Cover => "Hide private parts",
+            Self::Lift => "Lift the subject",
+            Self::Sharper => "Make sharper",
         }
     }
     /// Rows under one heading in a menu, so one picture does not give nine rows; `None` = its own row.
@@ -273,7 +291,7 @@ impl Tool {
                     && items.iter().any(|i| i.kind == Pdf)
             }
             Self::CopyText => one(Picture),
-            Self::Cover => one(Picture) && !items[0].gif,
+            Self::Cover | Self::Lift | Self::Sharper => one(Picture) && !items[0].gif,
             Self::PdfPictures | Self::SomePages | Self::SmallerPdf => one(Pdf),
             Self::SmallerVideo | Self::Sound | Self::Trim | Self::Gif => one(Video),
             Self::Names => items.len() > 1 && items.iter().all(|i| i.kind != Folder),
@@ -352,7 +370,7 @@ fn offered(files: &[PathBuf], office: fn(&Path) -> bool) -> Vec<Tool> {
         .collect();
     Tool::ALL
         .into_iter()
-        .filter(|t| t.built() && t.fits(&items))
+        .filter(|t| *t != Tool::Lift && t.built() && t.fits(&items))
         .filter(|t| *t != Tool::OfficePdf || files.iter().all(|f| office(f)))
         .collect()
 }
@@ -376,7 +394,7 @@ impl Pick {
 /// `open` is the heading that was picked.
 pub fn menu(tools: &[Tool], open: Option<&str>) -> Vec<Pick> {
     let mut rows = Vec::new();
-    for &tool in tools {
+    for &tool in tools.iter().filter(|t| **t != Tool::Lift) {
         let group = tool.group();
         let alone = tools.iter().filter(|t| t.group() == group).count() == 1;
         let row = match (open, group) {
@@ -496,6 +514,7 @@ codes! {
         NoPdf => "Couldn't make a PDF from this file",
         OfficeLong => "Still working in PowerPoint, try again later",
         OfficeDialog => "PowerPoint is busy with a dialog",
+        Working => "Another file job is running",
     }
 }
 impl Why {
@@ -534,7 +553,7 @@ mod tests {
     fn each_tool_fits_its_files_and_no_others() {
         use Tool::*;
         // (tool, fits, does not fit)
-        let table: [(Tool, &[&str], &[&str]); 23] = [
+        let table: [(Tool, &[&str], &[&str]); 25] = [
             (Under2Mb, &["a.JPG", "b.heic"], &["a.jpg", "b.pdf"]),
             (Under500Kb, &["a.webp"], &["a.jpg/"]),
             (Jpg, &["a.jpg", "b.png"], &["a.jpg", "b.JPEG"]),
@@ -558,6 +577,8 @@ mod tests {
             (Trim, &["a.mp4"], &["a.gif"]),
             (Gif, &["a.webm"], &[]),
             (Cover, &["a.png"], &["a.gif"]),
+            (Lift, &["a.jpg"], &["a.gif"]),
+            (Sharper, &["a.heic"], &["a.jpg", "b.jpg"]),
         ];
         for ((tool, yes, no), listed) in table.into_iter().zip(Tool::ALL) {
             assert_eq!(tool, listed, "one row per tool, in order");
@@ -575,6 +596,9 @@ mod tests {
         let first = [Under2Mb, Under500Kb, Jpg, NoLocation, TurnLeft, TurnRight];
         assert!(list.starts_with(&first) && list.contains(&CopyText));
         assert!(list.iter().all(|t| t.built()) && !list.contains(&Tool::JoinPdf));
+        // Lift is a hold in Quick Look, never a row.
+        assert!(list.contains(&Sharper) && !list.contains(&Lift));
+        assert!(!menu(&Tool::ALL, None).contains(&Pick::Tool(Lift)));
         assert!(offered(&[gone], |_| true).is_empty());
         assert!(offered(&vec![photo; MAX_FILES + 1], |_| true).is_empty());
     }

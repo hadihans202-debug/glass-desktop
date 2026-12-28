@@ -52,6 +52,9 @@ pub struct Sample {
     /// The default output is headphones or a headset (alive 18).
     pub headphones: bool,
     pub app: String,
+    /// Which app is in front, for what is kept per app: its exe's file name in lower case, or a
+    /// Store app's id. Empty for our own exe and the desktop. Never logged.
+    pub app_key: String,
     pub logo: Option<Image>,
     pub media_id: String,
     pub title: String,
@@ -1278,6 +1281,7 @@ struct Cache {
     /// The window `app` was read from (0: the desktop).
     named: isize,
     app: String,
+    app_key: String,
     logo: Option<Image>,
     track: Track,
     pending_cover: Option<Properties>,
@@ -1294,6 +1298,7 @@ impl Cache {
         if front == 0 {
             (self.front, self.logo) = (Default::default(), None);
             self.app = "Desktop".into();
+            self.app_key.clear();
             return;
         }
         let (fg, mut pid) = (HWND(front as _), 0);
@@ -1312,6 +1317,7 @@ impl Cache {
         }
         self.front = front;
         let hosted = self.front.1.as_deref();
+        self.app_key = app_key(&file, hosted);
         let stem = || {
             std::path::Path::new(&file)
                 .file_stem()
@@ -1459,6 +1465,7 @@ impl Cache {
             self.follow_front();
         }
         sample.app = self.app.clone();
+        sample.app_key = self.app_key.clone();
         sample.logo = self.logo.clone();
         if first || flags & PRIVACY != 0 {
             self.privacy = privacy();
@@ -1515,7 +1522,7 @@ const PRIVACY: u32 = 16;
 ///
 /// # Safety
 /// COM is initialized on this thread.
-unsafe fn form_and_name(device: &IMMDevice) -> (Option<u32>, String) {
+pub(crate) unsafe fn form_and_name(device: &IMMDevice) -> (Option<u32>, String) {
     use windows::Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         System::Com::{STGM_READ, StructuredStorage::*},
@@ -1549,7 +1556,7 @@ unsafe fn form_and_name(device: &IMMDevice) -> (Option<u32>, String) {
 }
 /// Windows' form factor says headphones or headset; a Bluetooth or USB pair that calls itself a
 /// speaker is told by its name.
-fn headphones(form: Option<u32>, name: &str) -> bool {
+pub(crate) fn headphones(form: Option<u32>, name: &str) -> bool {
     let kind = |k: EndpointFormFactor| form == Some(k.0 as u32);
     let name = name.to_lowercase();
     kind(Headphones)
@@ -1869,7 +1876,7 @@ pub fn file_preview(path: &std::path::Path, size: u32) -> Result<Image> {
     shell_image(&name, size as i32, SIIGBF_RESIZETOFIT)
 }
 /// Online-only (cloud) file: reading its contents would download it. Metadata only.
-fn offline(name: &HSTRING) -> bool {
+pub(crate) fn offline(name: &HSTRING) -> bool {
     use windows::Win32::Storage::FileSystem::*;
     // SAFETY: metadata only. Never request an offline file's contents.
     let attrs = unsafe { GetFileAttributesW(name) };
@@ -2341,6 +2348,27 @@ fn named_after(kind: Front, window: isize, open: impl FnOnce() -> bool) -> Optio
 /// only the window (`id`, its app id) says which app it is.
 fn hosted_app(file: &str, id: impl FnOnce() -> Option<String>) -> Option<String> {
     is_frame_host(file).then(id).flatten()
+}
+/// See [`Sample::app_key`].
+fn app_key(file: &str, hosted: Option<&str>) -> String {
+    if crate::app_names::own_exe(file) {
+        return String::new();
+    }
+    hosted.map(str::to_owned).unwrap_or_else(|| {
+        file.rsplit('\\')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    })
+}
+#[test]
+fn an_app_is_kept_by_its_file_name_or_store_id() {
+    assert_eq!(app_key(r"C:\Apps\Chrome.EXE", None), "chrome.exe");
+    let host = r"C:\Windows\System32\ApplicationFrameHost.exe";
+    assert_eq!(app_key(host, Some("Calc!App")), "Calc!App");
+    assert_eq!(app_key("", None), "");
+    let own = std::env::current_exe().expect("exe");
+    assert_eq!(app_key(&own.to_string_lossy(), None), "");
 }
 /// The one program that holds every Store app's window.
 fn is_frame_host(file: &str) -> bool {

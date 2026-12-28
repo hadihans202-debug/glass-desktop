@@ -142,7 +142,7 @@ pub(super) fn slots(sources: &[Source], query: &str, [w, h]: [u32; 2], page: usi
         }
     }
     let top = 112;
-    let bottom = if small.is_empty() { 24 } else { 140 };
+    let bottom = if small.is_empty() { 24 } else { 188 };
     let space = h.saturating_sub(top + bottom);
     let width = w.saturating_sub(48);
     let count = ((width / 156).max(1) * (space / 145).max(1)).min(40) as usize;
@@ -163,10 +163,12 @@ pub(super) fn slots(sources: &[Source], query: &str, [w, h]: [u32; 2], page: usi
         let used = cols.min(normal.len() as u32 - row * cols);
         let home = sources[index].home;
         let scale = (1. - 0.065 * j as f32).max(0.74);
-        let aspect = (home[2] as f32 / home[3].max(1) as f32).clamp(0.5, 3.);
+        // The window's own shape, however tall or wide (above zero: no division by it).
+        let aspect = (home[2] as f32 / home[3].max(1) as f32).max(0.01);
         let a = (cw.saturating_sub(32) as f32).min(ch.saturating_sub(68) as f32 * aspect) * scale;
         let b = a / aspect;
-        let a = (a as u32).max(44);
+        // (Wide enough for the close button to stay clear of the app icon.)
+        let a = (a as u32).max(62);
         let b = (b as u32).max(34);
         let x = (w - used * cw) / 2 + j % cols * cw + (cw - a) / 2;
         let y = top + row * ch + (ch - 44 - b) / 2;
@@ -181,36 +183,81 @@ pub(super) fn slots(sources: &[Source], query: &str, [w, h]: [u32; 2], page: usi
     for (i, index) in small.into_iter().enumerate() {
         cards.push(Slot {
             index,
-            bounds: [start + pitch * i as u32 + 6, h - 89, pitch - 12, 64],
+            bounds: [start + pitch * i as u32 + 6, h - 146, pitch - 12, 96],
             shelf: true,
         });
     }
     cards
 }
+/// A minimised window's picture in its shelf cell: its own shape, as large as fits, centred.
+pub(super) fn picture([x, y, w, h]: [u32; 4], [a, b]: [i32; 2]) -> [u32; 4] {
+    let (a, b) = (a.max(1), b.max(1));
+    let k = (w as f32 / a as f32).min(h as f32 / b as f32);
+    let [a, b] = [(a, w), (b, h)].map(|(v, room)| ((v as f32 * k).round() as u32).clamp(1, room));
+    [x + (w - a) / 2, y + (h - b) / 2, a, b]
+}
+/// What tile `i` is called: the window's own title where another window has the same app name,
+/// so the two are told apart. Never while others see the screen (`private`).
+fn caption(sources: &[Source], i: usize, private: bool) -> &str {
+    let s = &sources[i];
+    let twin = (sources.iter().enumerate()).any(|(j, other)| j != i && other.name == s.name);
+    if twin && !private && !s.title.is_empty() {
+        &s.title
+    } else {
+        &s.name
+    }
+}
 /// The hover parts every tile carries, clear until hovered (`Pane::light` fades them),
 /// so a hover changes no tree: lit card, shadow, close button.
 pub(super) const LIT: [usize; 3] = [7, 3, 1];
+/// A shelf cell's big icon, standing in for a picture.
+pub(super) const STAND_IN: usize = 9;
 /// `parts`: carry the hover parts (always on screen; a still picture only for the lit tile).
-fn tile(ui: &Ui, s: &Source, slot: Slot, fixture: bool, parts: bool, k: usize) -> Result<Node> {
+fn tile(
+    ui: &Ui,
+    s: &Source,
+    name: &str,
+    slot: Slot,
+    fixture: bool,
+    parts: bool,
+    k: usize,
+) -> Result<Node> {
     let [_, _, w, h] = slot.bounds;
 
     let c = ACCENTS[slot.index % 6];
-    let n = if slot.shelf { 26 } else { 30 };
-    let mut children = vec![];
-    if fixture && !slot.shelf {
-        children.push((6, 6, sample(w, h, slot.index)?.keyed(k + 4)));
-    }
-    if slot.shelf {
-        children.push((6 + (w - n) / 2, 10, badge(ui, s, n, c)?.keyed(k + 5)));
+    let n = if slot.shelf { 18 } else { 30 };
+    // On the shelf the name stands beside its small icon and leaves the end for the button.
+    let room = if slot.shelf {
+        w.saturating_sub(n + 6 + 26)
     } else {
-        children.push((6 + (w - n) / 2, 6 + h, badge(ui, s, n, c)?.keyed(k + 5)));
-    }
+        w
+    };
     let label = ui
-        .label(&s.name, 12., 600, w, false, 0xfffafbff)?
+        .label(name, 12., 600, room, false, 0xfffafbff)?
         .keyed(k + 6);
     let (lw, lh) = label.size();
-    let y = if slot.shelf { 43 } else { h + 37 };
-    children.push((6 + w.saturating_sub(lw) / 2, y, label));
+    let mut children = vec![];
+    let y = if slot.shelf {
+        // This big icon shows only while there is no picture (see `Pane::cover`).
+        let big = 36;
+        let at = (6 + (w - big) / 2, 6 + (h - big) / 2);
+        children.push((at.0, at.1, badge(ui, s, big, c)?.keyed(k + STAND_IN)));
+        if fixture {
+            let [x, y, a, b] = picture([6, 6, w, h], [s.home[2], s.home[3]]);
+            children.push((x, y, sample(a, b, slot.index)?.keyed(k + 4)));
+        }
+        children.push((6, h + 13, badge(ui, s, n, c)?.keyed(k + 5)));
+        let y = h + 13 + n.saturating_sub(lh) / 2;
+        children.push((6 + n + 6, y, label));
+        y
+    } else {
+        if fixture {
+            children.push((6, 6, sample(w, h, slot.index)?.keyed(k + 4)));
+        }
+        children.push((6 + (w - n) / 2, 6 + h, badge(ui, s, n, c)?.keyed(k + 5)));
+        children.push((6 + w.saturating_sub(lw) / 2, h + 37, label));
+        h + 37
+    };
     // The resting card stays; the lit card, shadow and close button fade in 100 ms
     // and out 200 ms (spec hover) on their own layers.
     let still = |n: Node| n.entering(glass_ui::Appear::NONE);
@@ -283,10 +330,10 @@ fn tile(ui: &Ui, s: &Source, slot: Slot, fixture: bool, parts: bool, k: usize) -
             22u32.saturating_sub(b) / 2,
             mark,
         )])?;
-        // DWM draws the live picture over everything of ours: beside the icon, under the picture,
-        // the button is seen whole.
+        // DWM draws the live picture over everything of ours: beside the icon (on the shelf at the
+        // end of the name), under the picture, the button is seen whole.
         let at = if slot.shelf {
-            (0, 0)
+            (6 + w - 22, h + 11)
         } else {
             (
                 ((w.saturating_sub(n)) / 2).saturating_sub(16).min(6),
@@ -295,9 +342,10 @@ fn tile(ui: &Ui, s: &Source, slot: Slot, fixture: bool, parts: bool, k: usize) -
         };
         children.push((at.0, at.1, still(close)));
     }
-    Ok(Node::leaf(w + 12, (y + lh + 1).max(h + 14), Paint::Empty)?
+    let end = if slot.shelf { h + 35 } else { h + 14 };
+    Ok(Node::leaf(w + 12, (y + lh + 1).max(end), Paint::Empty)?
         .keyed(k)
-        .accessible(&s.name, glass_ui::Role::Button)
+        .accessible(name, glass_ui::Role::Button)
         .with_children(children)?)
 }
 pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame> {
@@ -352,7 +400,11 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
         .keyed(5);
     let mut keys = vec![];
     if model.ribbon.enabled() && model.origin == [0, 0] {
-        nodes.push(model.ribbon.draw(ui, w, model.origin, &mut keys)?);
+        nodes.push(
+            model
+                .ribbon
+                .draw(ui, w, model.origin, wall.is_none(), &mut keys)?,
+        );
     }
     if w >= 900 || !model.ribbon.enabled() || model.origin != [0, 0] {
         nodes.push((28, 28, title));
@@ -377,13 +429,13 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
     ));
 
     if slots.iter().any(|s| s.shelf) {
-        let plate = rect(w - 32, 122, 0x89303e51, 23., Some(0x45ffffff))?
+        let plate = rect(w - 32, 170, 0x89303e51, 23., Some(0x45ffffff))?
             .keyed(8)
             .material(Material::default());
-        nodes.push((16, h - 132, plate));
+        nodes.push((16, h - 180, plate));
         nodes.push((
             34,
-            h - 124,
+            h - 172,
             ui.label("Minimized", 13., 600, 180, false, 0xffe7edff)?
                 .keyed(9),
         ));
@@ -395,26 +447,28 @@ pub(super) fn frame(ui: &Ui, model: &Model, wall: Option<&str>) -> Result<Frame>
         nodes.push(((w - text.size().0) / 2, h / 2, text));
     }
     let mut built = HashMap::new();
+    let private = glass_sys::presenter::active();
     for slot in &slots {
         let i = slot.index;
         let on = model.selected == Some(i);
         let [x, y, ..] = slot.bounds;
         let s = &model.sources[i];
         let parts = wall.is_none() || on;
+        let name = caption(&model.sources, i, private);
         let key = (
             model.id(i),
             parts,
             slot.bounds,
             slot.shelf,
             i,
-            s.name.clone(),
+            name.to_owned(),
             s.interactive,
             s.icon.is_some(),
         );
         let cached = model.tiles.borrow().get(&key).cloned();
         let node = match cached {
             Some(node) => node,
-            None => tile(ui, s, *slot, model.fixture, parts, model.id(i))?,
+            None => tile(ui, s, name, *slot, model.fixture, parts, model.id(i))?,
         };
         built.insert(key, node.clone());
         nodes.push((x - 6, y - 6, node));
@@ -486,10 +540,114 @@ mod tests {
                 bounds: [20, 20, w, 200],
                 shelf: false,
             };
-            let node = tile(&ui, &data[0], slot, false, true, ROOT + 100)?;
+            let node = tile(&ui, &data[0], &data[0].name, slot, false, true, ROOT + 100)?;
             let [x, y, close, _] = node.rect_of(ROOT + 101).expect("close button");
             assert!(y >= 6 + 200, "under the picture");
             assert!(x + close <= 6 + (w - 30) / 2, "beside the icon");
+        }
+        for w in [100, 160] {
+            let slot = Slot {
+                index: 0,
+                bounds: [20, 20, w, 96],
+                shelf: true,
+            };
+            let node = tile(&ui, &data[0], &data[0].name, slot, false, true, ROOT + 100)?;
+            let [x, y, a, b] = node.rect_of(ROOT + 101).expect("close button");
+            assert!(y >= 6 + 96, "under the picture");
+            assert!(x + a <= node.size().0 && y + b <= node.size().1);
+            let [name, _, wide, _] = node.rect_of(ROOT + 106).expect("name");
+            assert!(name + wide <= x, "the name is never under the button");
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_tall_or_wide_window_keeps_its_shape() {
+        let mut data = fixtures(6);
+        for (i, [w, h]) in [[520, 1300], [4000, 1000], [200, 1400]]
+            .into_iter()
+            .enumerate()
+        {
+            data[i].home = [0, 0, w, h];
+        }
+        let cards = slots(&data, "", [1280, 760], 0);
+        let slot = |i| cards.iter().find(|s| s.index == i).expect("slot").bounds;
+        for (i, shape) in [(0, 0.4), (1, 4.)] {
+            let [_, _, w, h] = slot(i);
+            let is = w as f32 / h as f32;
+            assert!((is / shape - 1.).abs() < 0.05, "{w} x {h}");
+        }
+        // Too thin for the smallest slot: the picture stands in it in its true shape.
+        let [x, y, w, h] = slot(2);
+        assert!(w >= 44 && x + w <= 1280 && y + h <= 760);
+        let [_, _, a, b] = picture(slot(2), [200, 1400]);
+        assert!((a as f32 / b as f32 * 7. - 1.).abs() < 0.05, "{a} x {b}");
+    }
+    #[test]
+    fn two_windows_of_one_app_are_told_apart() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut data = fixtures(3);
+        for (s, [name, title]) in data.iter_mut().zip([
+            ["GlassTest", "GT One"],
+            ["GlassTest", "GT Tall"],
+            ["Calculator", "Calculator window"],
+        ]) {
+            (s.name, s.title) = (name.into(), title.into());
+        }
+        let said = |data: &[Source], private| {
+            (0..3)
+                .map(|i| caption(data, i, private).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(&data, false), ["GT One", "GT Tall", "Calculator"]);
+        assert_eq!(said(&data, true), ["GlassTest", "GlassTest", "Calculator"]);
+        data[1].title.clear();
+        assert_eq!(said(&data, false), ["GT One", "GlassTest", "Calculator"]);
+        // A new title makes a new tile.
+        let mut model = synthetic(3);
+        model.update(data);
+        frame(&ui, &model, None)?;
+        model.sources[0].title = "GT Two".into();
+        frame(&ui, &model, None)?;
+        let now = caption(&model.sources, 0, glass_sys::presenter::active());
+        assert!(model.tiles.borrow().keys().any(|k| k.5 == now));
+        Ok(())
+    }
+    #[test]
+    fn a_shelf_picture_keeps_the_shape_of_its_window() {
+        let cell = [20, 40, 148, 96];
+        for shape in [[2560, 1440], [500, 1500], [900, 900], [4000, 400], [0, 0]] {
+            let [x, y, w, h] = picture(cell, shape);
+            assert!(x >= 20 && y >= 40 && x + w <= 168 && y + h <= 136);
+            assert!(w == 148 || h == 96, "as large as fits");
+            assert!((2 * x + w).abs_diff(2 * 20 + 148) <= 1, "centred");
+            assert!((2 * y + h).abs_diff(2 * 40 + 96) <= 1);
+            if shape[0] > 0 {
+                let (is, was) = (w as f32 / h as f32, shape[0] as f32 / shape[1] as f32);
+                assert!((is / was - 1.).abs() < 0.05, "{shape:?}: {w} x {h}");
+            }
+        }
+    }
+    /// The shelf, looked at: `GLASS_SHOTS=<folder>` keeps the picture.
+    #[test]
+    fn the_shelf_stands_on_its_plate() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut model = synthetic(9);
+        let size = model.size;
+        for s in &mut model.sources[6..] {
+            s.app.minimized = true;
+        }
+        model.sources[7].home = [0, 0, 500, 900];
+        model.selected = Some(6);
+        let frame = frame(&ui, &model, Some("dark"))?;
+        let [px, py, pw, ph] = frame.tree.rect_of(8).expect("plate");
+        for slot in frame.slots.iter().filter(|s| s.shelf) {
+            let [x, y, w, h] = (frame.tree.rect_of(model.id(slot.index))).expect("cell");
+            assert!(x >= px && y >= py && x + w <= px + pw && y + h <= py + ph);
+        }
+        if let Some(dir) = std::env::var_os("GLASS_SHOTS") {
+            let path = Path::new(&dir).join("mission-shelf.png");
+            let shot = ui.offscreen(&frame.tree, 100)?;
+            diagnostics::png(&path, size[0], size[1], shot)?;
         }
         Ok(())
     }

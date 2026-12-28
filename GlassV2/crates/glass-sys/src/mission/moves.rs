@@ -236,6 +236,10 @@ fn outcome(result: Result<bool>) -> Outcome {
         _ => Outcome::Keep,
     }
 }
+/// The window did not move: anything but a move Windows then confirmed.
+fn refuses(result: &Result<bool>) -> bool {
+    !matches!(result, Ok(true))
+}
 fn record(on: bool) {
     use std::io::Write;
     // Each Mission open builds a mover; log only real on/off transitions.
@@ -248,11 +252,17 @@ fn record(on: bool) {
         .append(true)
         .open("v2-errors.txt")
     {
-        let _ = writeln!(file, "desktop move {}", if on { "on" } else { "off" });
+        let _ = writeln!(
+            file,
+            "{} desktop move {}",
+            crate::error_log::stamp(),
+            if on { "on" } else { "off" }
+        );
     }
 }
 pub struct Mover {
     active: Arc<AtomicBool>,
+    refused: Arc<AtomicBool>,
     tx: mpsc::SyncSender<Option<Request>>,
 }
 impl Mover {
@@ -260,6 +270,8 @@ impl Mover {
         let (tx, rx) = mpsc::sync_channel(1);
         let active = Arc::new(AtomicBool::new(false));
         let enabled = active.clone();
+        let refused = Arc::new(AtomicBool::new(false));
+        let denied = refused.clone();
         std::thread::spawn(move || {
             let Some(v) = build().and_then(version) else {
                 record(false);
@@ -281,7 +293,12 @@ impl Mover {
                 loop {
                     if let Some(r) = command {
                         if let Some(ref connected) = shell {
-                            match outcome(Shell::send(connected, r)) {
+                            let result = Shell::send(connected, r);
+                            // Before any wake, so the woken caller reads it.
+                            if refuses(&result) {
+                                denied.store(true, Ordering::Release);
+                            }
+                            match outcome(result) {
                                 Outcome::Keep => wake(),
                                 Outcome::Disable => {
                                     publish(false);
@@ -292,6 +309,10 @@ impl Mover {
                                     publish(false);
                                 }
                             }
+                        } else {
+                            // Queued behind the move that lost the shell: it did not happen.
+                            denied.store(true, Ordering::Release);
+                            wake();
                         }
                     } else if shell.is_none() {
                         match Shell::connect(v) {
@@ -314,7 +335,15 @@ impl Mover {
                 CoUninitialize();
             }
         });
-        Self { active, tx }
+        Self {
+            active,
+            refused,
+            tx,
+        }
+    }
+    /// True once after a requested move did not happen.
+    pub fn take_refused(&self) -> bool {
+        self.refused.swap(false, Ordering::AcqRel)
     }
     pub fn reopen(&self) {
         if !self.available() {
@@ -324,20 +353,45 @@ impl Mover {
     pub fn available(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
-    pub fn request(&self, app: &AppWindow, owner: HWND, ids: &[GUID], from: usize, to: usize) {
+    /// True when the move was taken on; `take_refused` then tells if it did not happen.
+    pub fn request(
+        &self,
+        app: &AppWindow,
+        owner: HWND,
+        ids: &[GUID],
+        from: usize,
+        to: usize,
+    ) -> bool {
         if self.available()
             && from != to
             && let (Some(source), Some(target)) = (ids.get(from), ids.get(to))
         {
-            let _ = self.tx.try_send(Some(Request {
-                app: app.clone(),
-                owner: owner.0 as isize,
-                ids: ids.to_vec(),
-                source: *source,
-                target: *target,
-            }));
+            return self
+                .tx
+                .try_send(Some(Request {
+                    app: app.clone(),
+                    owner: owner.0 as isize,
+                    ids: ids.to_vec(),
+                    source: *source,
+                    target: *target,
+                }))
+                .is_ok();
         }
+        false
     }
+}
+#[test]
+fn only_a_confirmed_move_is_not_refused() {
+    assert!(!refuses(&Ok(true)));
+    assert!(refuses(&Ok(false)));
+    assert!(refuses(&Err(E_ACCESSDENIED.into())));
+}
+#[test]
+fn the_move_log_line_has_its_time() {
+    let source = include_str!("moves.rs");
+    let record = &source[source.find("fn record(on").expect("record")..];
+    let record = &record[..record.find("pub struct Mover").expect("end")];
+    assert!(record.contains("error_log::stamp()"));
 }
 #[test]
 fn unknown_build_disables_before_com() {

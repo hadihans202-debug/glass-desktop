@@ -665,16 +665,23 @@ pub fn end_task(gate: Gate, pid: u32, name: &str, front: &str) -> bool {
 }
 /// Pids by exe name (no ".exe"), this session only.
 pub fn pids_named(name: &str) -> Vec<u32> {
+    named(&running(), name)
+}
+/// The ones of `running` with this exe name.
+pub fn named(all: &[(u32, String)], name: &str) -> Vec<u32> {
+    let own = all.iter().filter(|p| p.1.eq_ignore_ascii_case(name));
+    own.map(|p| p.0).collect()
+}
+/// (pid, exe name without ".exe") of every process of this session.
+pub fn running() -> Vec<(u32, String)> {
     // SAFETY: no arguments.
     let mine = session(unsafe { GetCurrentProcessId() });
     let mut os = stats::Windows::default();
     os.processes()
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| {
-            p.name.trim_end_matches(".exe").eq_ignore_ascii_case(name) && session(p.pid) == mine
-        })
-        .map(|p| p.pid)
+        .filter(|p| session(p.pid) == mine)
+        .map(|p| (p.pid, p.name.trim_end_matches(".exe").to_owned()))
         .collect()
 }
 /// Pages out every app's memory but the one in front (V1 Ram.Trim); (available MB before, after).

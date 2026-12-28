@@ -5,8 +5,11 @@ use glass_core::dock::Edge;
 use std::time::{Duration, Instant};
 
 const KEEP: Duration = Duration::from_millis(800);
-/// How often the pointer is looked at while something covers the Dock.
+/// How often the pointer is looked at while something covers the Dock and it moves, or the Dock
+/// is kept up for it.
 pub(super) const POLL: Duration = Duration::from_millis(100);
+/// At rest a raw-mouse wake ends the wait at once; touch and pen send none and wait it out.
+pub(super) const REST: Duration = Duration::from_secs(1);
 /// Cover checks follow window changes, at most this often (a window being dragged).
 pub(super) const RECHECK: Duration = Duration::from_millis(100);
 

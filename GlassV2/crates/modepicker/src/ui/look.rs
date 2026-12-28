@@ -456,7 +456,7 @@ fn every_window_names_its_glass() {
     let app = include_str!("app.rs");
     let look = include_str!("look.rs");
     assert!(look.contains(concat!("GlassSurface::", "PANEL")));
-    for f in ["fn show_card(", "fn redraw_popup("] {
+    for f in ["fn raise_card(", "fn redraw_popup("] {
         let body = &app[app.find(f).expect(f)..];
         let named = body.find("look::LiveGlass::on()").expect(f);
         let drawn = body.find("card::render(").expect(f);
@@ -534,15 +534,60 @@ pub fn lag(y: i32) -> f32 {
     let left = 1. - y.clamp(0, 800) as f32 / 800.;
     240. * (1. - left * left)
 }
+/// Under a card that grows the old page goes this much faster than the wave: the new one stands
+/// round it, and old rows were still read under new ones.
+pub const GROW: f32 = 0.25;
 /// How long an old row at `y` on its card waits; the next card's top lies `down` under its own. A
 /// card that grows adds room above it: nothing goes there first, so its top row goes at once.
 fn leaves_after(y: u32, down: i32) -> f32 {
-    lag(y as i32 - down.max(0))
+    lag(y as i32 - down.max(0)) * if down < 0 { GROW } else { 1. }
+}
+/// When the plate's top edge, springing up by `room`, has passed the place `y` under the new top.
+fn edge_due(y: i32, room: i32, motion: glass_ui::Motion) -> f32 {
+    let left = y.max(0) as f32 / room.max(1) as f32;
+    let mut x = 0f32;
+    // What a spring without overshoot has left of its way.
+    while (1. + x) * (-x).exp() > left && x < 6. {
+        x += 0.05;
+    }
+    x * motion.preset.params().0 * 1000. / std::f32::consts::TAU
+}
+/// How long a new row waits on a card whose top goes up by `room`; the old page was `old` tall.
+/// The row's top lies `y` under the new top, its foot `foot` under the old one. The edge is past
+/// it first (it cut the plan card), and the old rows are gone before the new are read.
+pub fn grown_due(y: i32, foot: i32, room: i32, old: i32, motion: glass_ui::Motion) -> f32 {
+    let clear = CROSS + GROW * lag(foot.max(old.min(room)));
+    edge_due(y, room, motion).max(clear).min(CROSS + 240.)
+}
+/// A new part of a strip that widens by `room` waits until the strip's end is past it; it ends
+/// `short` of that.
+pub fn strip_due(short: u32, room: u32, motion: glass_ui::Motion) -> f32 {
+    edge_due(short as i32, room as i32, motion)
+}
+#[test]
+fn a_growing_card_is_ahead_of_its_rows() {
+    let motion = glass_ui::Motion::resolve(
+        glass_ui::Preset::Default,
+        "menus",
+        |_| None,
+        true,
+        false,
+        false,
+    );
+    let due = |y, foot| grown_due(y, foot, 400, 240, motion);
+    // Its plan card (56 under the top) waited 60 ms: the edge was still 250 DIP below it.
+    let t = due(56, -200) / 1000. * std::f32::consts::TAU / 0.35;
+    assert!(400. * (1. + t) * (-t).exp() <= 57., "the edge has passed");
+    assert!(due(14, -350) > due(56, -200) && due(56, -200) > due(300, 0));
+    // The lowest old row has all but gone, wherever the new one stands.
+    let gone = leaves_after(240, -400) + 0.75 * PAGE_OUT.ms;
+    assert!(due(390, 20) >= gone && due(300, 0) >= gone);
+    assert!(due(0, -400) + PAGE_IN.ms <= PAGE_DONE);
 }
 #[test]
 fn the_old_page_leaves_at_once_when_the_card_grows() {
     assert_eq!(leaves_after(0, -400), 0.);
-    assert_eq!(leaves_after(100, -400), lag(100));
+    assert_eq!(leaves_after(100, -400), GROW * lag(100));
     assert_eq!(
         leaves_after(300, 200),
         lag(100),
@@ -584,6 +629,15 @@ pub fn keep_leaving(rows: &[Leaving], motion: glass_ui::Motion) -> Result<()> {
         fade.InsertKeyFrameWithEasingFunction(1., 0., &ease)?;
         fade.SetDuration(ms(delay + PAGE_OUT.ms))?;
         layer.StartAnimation(h!("Opacity"), &fade)?;
+    }
+    Ok(())
+}
+/// Run after the tree changed: rows that went before their page did (`app::turn_out`) stay out of
+/// sight. The engine's own exit showed a row clicked before at full strength again.
+pub fn keep_gone(rows: &[windows::UI::Composition::ContainerVisual]) -> Result<()> {
+    for layer in rows {
+        layer.StopAnimation(windows_core::h!("Opacity"))?;
+        layer.SetOpacity(0.)?;
     }
     Ok(())
 }
@@ -684,6 +738,25 @@ impl Slider {
         (self.w * u32::from(level.min(100)) / 100).saturating_sub(7)
     }
 }
+/// The battery log's graph under the pointer (`battery_graph::touched` draws its parts).
+#[derive(Clone, Debug)]
+pub struct Touch {
+    pub hit: usize,
+    /// The plot's left edge (content coordinates) and its size, DIP.
+    pub left: u32,
+    pub size: [u32; 2],
+    /// The plot as it was drawn: what the bead looks at.
+    pub plot: (u32, std::sync::Arc<[u8]>),
+}
+/// The live graph of a page: its picture slides in by the time since the sample before.
+#[derive(Clone, Debug)]
+pub struct Slide {
+    pub key: usize,
+    pub newest: std::time::Instant,
+    /// DIP the graph moves on in a second, and how wide it is.
+    pub per_second: f32,
+    pub width: u32,
+}
 /// Parts the app animates without a full re-render (keys in this frame).
 #[derive(Clone, Debug, Default)]
 pub struct Marks {
@@ -703,8 +776,26 @@ pub struct Marks {
     pub tints: Vec<(usize, u32)>,
     /// Toggle rows: row id -> knob key (the knob stretches while pressed).
     pub knobs: Vec<(usize, usize)>,
+    /// The glass drops: the pill's key, which control it is, the chosen word's key.
+    pub drops: Vec<(usize, &'static str, usize)>,
     /// The plan card's lines and time, at rest and per hovered plan (`app::plan_hover`'s texts).
     pub preview: super::panel::Preview,
+    /// The ring of a plan with an end, on its empty layer (`app::timed_ring`).
+    pub ring: Option<(usize, glass_ui::Ring)>,
+    /// The timed row: how far its strip widens, its picks (each with how far its end is from the
+    /// strip's), and the icon that goes to its head, with how far.
+    pub room: u32,
+    pub picks: Vec<(usize, u32)>,
+    pub leads: Option<(usize, u32)>,
+    /// The battery log's pictures of a run: another run's cross-fade with them at once.
+    pub fades: Vec<usize>,
+    /// The battery log's bar of apps: a read's light, and the parts that grow in.
+    pub reading: Option<usize>,
+    pub grows: Vec<usize>,
+    /// Bars that glide to a new value (their fill's key, how full).
+    pub glides: Vec<(usize, f32)>,
+    pub touch: Option<Touch>,
+    pub slide: Option<Slide>,
     /// The plan track's icon targets (hovering one says what it would set).
     pub plan_icons: Vec<usize>,
     /// Where it went: "Looking… N of about M", swapped about once a second, and its bar.
@@ -822,7 +913,7 @@ pub fn cut_by_header(
         // The band's rows ride in one layer, placed in the viewport under the header.
         rows.clear();
         if other.scroll.map(|s| s.1) != Some(vp) {
-            rows.extend([(content, top), (vp + 2, 0), (vp + 3, 0)]);
+            rows.push((content, top));
         }
     }
     let shell = host.layer(SHELL)?;
@@ -890,9 +981,8 @@ pub(super) fn is_cut(layer: &windows::UI::Composition::ContainerVisual) -> bool 
 }
 /// The header rests: its page's rows are whole again.
 pub fn uncut_rows(host: &glass_ui::Host, frame: &Frame) -> Result<()> {
-    let band = frame.scroll.map(|(_, vp, rows)| [rows, vp + 2, vp + 3]);
     let rows = frame.marks.rows.iter().map(|r| r.0);
-    for k in rows.chain(band.into_iter().flatten()) {
+    for k in rows.chain(frame.scroll.map(|s| s.2)) {
         // (A row drawn inside another target has no layer of its own to cut.)
         if let Ok(layer) = host.layer(k)
             && is_cut(layer)
@@ -900,7 +990,126 @@ pub fn uncut_rows(host: &glass_ui::Host, frame: &Frame) -> Result<()> {
             layer.SetClip(None::<&windows::UI::Composition::CompositionClip>)?;
         }
     }
+    if let Some((_, vp, _)) = frame.scroll {
+        open_band(host, vp, 0)?;
+    }
     Ok(())
+}
+/// One segment of the small lid light strip, DIP.
+const STRIP_W: u32 = 10;
+/// A pick of the timed row.
+const PICK_IN: Appear = Appear {
+    ms: 240.,
+    delay: 0.,
+    offset: [-10., 0.],
+    scale: 0.92,
+    curve: glass_ui::Curve::Enter,
+};
+/// When each pick of a widening strip comes in: the icons that lay there are gone, the strip's
+/// end is past it, and the one before it came first.
+pub fn picks_due(frame: &Frame, motion: glass_ui::Motion) -> Vec<(usize, f32)> {
+    // The first lies on the leading icon's way: 18 DIP short of its place it is past.
+    let way = frame.marks.leads.map_or(0, |l| l.1);
+    let (room, mut due) = (frame.marks.room, strip_due(18, way, motion).max(90.) - 30.);
+    let picks = frame.marks.picks.iter();
+    let timed = picks.map(|&(k, short)| {
+        due = strip_due(short, room, motion).max(due + 30.);
+        (k, due)
+    });
+    timed.collect()
+}
+/// The timed row opened: its picks come in first to last. (The engine let the ones under the
+/// leaving icons wait and the X, with nothing under it, come first, outside the strip.) It
+/// closed: its icon is out of sight while it goes back across the words that leave.
+pub fn picks_in(
+    host: &glass_ui::Host,
+    old: &Frame,
+    next: &Frame,
+    motion: glass_ui::Motion,
+) -> Result<()> {
+    use windows_core::h;
+    if motion.instant {
+        return Ok(());
+    }
+    if old.marks.picks.is_empty() {
+        for (k, due) in picks_due(next, motion) {
+            let delay = due - host.held(k);
+            host.seed(k, if motion.fade { 1. } else { PICK_IN.scale }, 0.)?;
+            host.transition(k, Appear { delay, ..PICK_IN }, false, motion)?;
+        }
+    } else if let Some((k, _)) = old.marks.leads
+        && next.marks.picks.is_empty()
+        && !motion.fade
+        && let Ok(layer) = host.layer(k)
+    {
+        let dip = layer.Compositor()?.CreateScalarKeyFrameAnimation()?;
+        for (at, v) in [(0., 1.), (0.2, 0.), (0.5, 0.), (1., 1.)] {
+            dip.InsertKeyFrame(at, v)?;
+        }
+        dip.SetDuration(windows::Foundation::TimeSpan {
+            Duration: (10_000. * 280. / motion.speed.clamp(0.5, 2.)) as i64,
+        })?;
+        layer.StartAnimation(h!("Opacity"), &dip)?;
+    }
+    Ok(())
+}
+/// The drops of `next` whose pick is another one than in `old`: (pill, chosen word). Nothing
+/// on a page that just opened or only repainted.
+fn hopped(old: &Marks, next: &Marks) -> Vec<(usize, usize)> {
+    let moved = |&(pill, of, word): &(usize, &str, usize)| {
+        let was = old
+            .drops
+            .iter()
+            .any(|d| (d.0, d.1) == (pill, of) && d.2 != word);
+        was.then_some((pill, word))
+    };
+    next.drops.iter().filter_map(moved).collect()
+}
+/// A new pick: its drop lifts while it slides (snappy) and the word on it grows a little
+/// (press). Reduce motion fades; with animations off nothing moves.
+pub fn drop_hops(
+    host: &glass_ui::Host,
+    old: &Frame,
+    next: &Frame,
+    motion: glass_ui::Motion,
+) -> Result<()> {
+    let with = |preset| glass_ui::Motion { preset, ..motion };
+    for (pill, word) in hopped(&old.marks, &next.marks) {
+        host.swell(pill, [1.12, 1.18], with(glass_ui::Preset::Snappy))?;
+        host.swell(word, [1.06, 1.06], with(glass_ui::Preset::Press))?;
+    }
+    Ok(())
+}
+#[test]
+fn a_drop_hops_only_when_its_pick_changes() {
+    let at = |word| Marks {
+        drops: vec![(7, "tabs", word)],
+        ..Marks::default()
+    };
+    assert_eq!(hopped(&at(9), &at(11)), [(7, 11)]);
+    assert!(hopped(&at(9), &at(9)).is_empty(), "a repaint");
+    assert!(hopped(&Marks::default(), &at(9)).is_empty(), "just opened");
+    let other = Marks {
+        drops: vec![(7, "kb_1", 11)],
+        ..Marks::default()
+    };
+    assert!(hopped(&at(9), &other).is_empty(), "another control");
+}
+/// The band of a card that gets shorter by `by` (DIP) takes its new height at once, while its
+/// rows still slide there: until they stand it shows that much more at its foot.
+pub fn open_band(host: &glass_ui::Host, vp: usize, by: u32) -> Result<()> {
+    use windows::UI::Composition::InsetClip;
+    use windows_core::Interface;
+    let band = host.layer(vp)?;
+    // The soft edges' inset (`Fade`) stays: their strips draw those rows.
+    let soft = (band.Clip())
+        .and_then(|c| c.cast::<InsetClip>())
+        .and_then(|c| c.TopInset())
+        .unwrap_or(0.);
+    let clip = band.Compositor()?.CreateInsetClip()?;
+    clip.SetTopInset(soft)?;
+    clip.SetBottomInset(soft - by as f32 * host.scale())?;
+    Ok(band.SetClip(&clip)?)
 }
 
 /// Binds the card's content to the card's animated shape (the engine clips SHELL to a geometry
@@ -992,6 +1201,9 @@ pub struct Canvas<'a> {
     pub marks: Marks,
     /// The fixed header's height: below it a page taller than `limit` scrolls (0 = never).
     pub head: u32,
+    /// What is under the header is a scrolling band even while it all fits: a page whose rows come
+    /// and go keeps them in one parent (one that began or stopped to scroll flew them in askew).
+    pub band: bool,
     /// The tallest the card may be (the work area less its margins).
     pub limit: u32,
     base: usize,
@@ -1016,6 +1228,7 @@ impl<'a> Canvas<'a> {
             hovers: Vec::new(),
             marks: Marks::default(),
             head: 0,
+            band: false,
             limit: u32::MAX,
             base,
             #[cfg(test)]
@@ -1111,6 +1324,21 @@ impl<'a> Canvas<'a> {
         self.put(key, x, y, n);
         Ok(())
     }
+    /// The solid pill under the chosen option, with a glass drop's rims; returns its key.
+    pub fn drop_pill(&mut self, [x, y, w, h]: [u32; 4], radius: f32) -> Result<usize> {
+        let n = Node::leaf(
+            w.max(1),
+            h.max(1),
+            Paint::Rect {
+                argb: self.t.segment,
+                radius,
+                border: None,
+            },
+        )?;
+        let k = self.key();
+        self.put(k, x, y, glass_ui::drop_rim(n));
+        Ok(k)
+    }
     /// A track with a fill from the left (`fill_track` can move it later).
     pub fn bar(
         &mut self,
@@ -1133,6 +1361,17 @@ impl<'a> Canvas<'a> {
         .filled(value.clamp(0., 1.))?;
         self.put(k, x, y, n);
         Ok(k)
+    }
+    /// The lid light's 7 segments, 4 of `level`'s steps each; a new level glides in.
+    pub fn strip(&mut self, x: u32, y: u32, level: u8) -> Result<()> {
+        for i in 0..7u32 {
+            let part = level.saturating_sub(4 * i as u8).min(4);
+            let value = f32::from(part) / 4.;
+            let at = [x + i * (STRIP_W + 2), y, STRIP_W, 4];
+            let fill = self.bar(at, self.t.card_on, self.t.text, value)?;
+            self.marks.glides.push((fill, value));
+        }
+        Ok(())
     }
     pub fn label(&self, s: &str, f: Font, max: u32, argb: u32) -> Result<Node> {
         #[cfg(test)]
@@ -1340,6 +1579,40 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+    /// The green leaf of a calmed app: it drifts down onto the icon, and blows off it.
+    pub fn leaf(&mut self, [x, y]: [u32; 2], key: usize) -> Result<()> {
+        const D: u32 = 18;
+        let back = Node::leaf(
+            D,
+            D,
+            Paint::Rect {
+                argb: self.t.hue(GREEN),
+                radius: D as f32 / 2.,
+                border: Some(0x55ffffff),
+            },
+        )?;
+        let g = self.ui.symbol('\u{ec0a}', 11., 0xff06_2816)?;
+        let (gw, gh) = g.size();
+        let at = |s: u32| D.saturating_sub(s) / 2;
+        let n = Node::leaf(D, D, Paint::Empty)?
+            .with_children(vec![(0, 0, back), (at(gw), at(gh), g)])?
+            .entering(Appear {
+                ms: 520.,
+                delay: 0.,
+                offset: [20., -22.],
+                scale: 0.5,
+                curve: glass_ui::Curve::Enter,
+            })
+            .leaving(Appear {
+                ms: 260.,
+                delay: 0.,
+                offset: [16., 10.],
+                scale: 0.7,
+                curve: glass_ui::Curve::Leave,
+            });
+        self.put(key, x, y, n);
+        Ok(())
+    }
     /// A click target over what is drawn under it; `id` from `key()` taken before drawing.
     pub fn hit(
         &mut self,
@@ -1359,9 +1632,32 @@ impl<'a> Canvas<'a> {
         });
         Ok(())
     }
+    /// The target just added is the next of a strip's picks, its end `short` of the strip's
+    /// (`picks_in` times them).
+    pub fn one_by_one(&mut self, short: u32) {
+        if self.page_out.is_some() {
+            return; // it leaves with its page
+        }
+        self.marks
+            .picks
+            .push((self.nodes.last().map_or(0, |n| n.2), short));
+        if let Some((x, y, k, node)) = self.nodes.pop() {
+            let node = node.entering(PICK_IN).leaving(Appear {
+                ms: 120.,
+                delay: 0.,
+                offset: [-6., 0.],
+                scale: 0.96,
+                curve: glass_ui::Curve::Leave,
+            });
+            self.nodes.push((x, y, k, node));
+        }
+    }
     /// What was drawn inside the area since `id` came from `key()`, as one node.
-    fn gather(&mut self, id: usize, [x, y, w, h]: [u32; 4]) -> Result<Node> {
-        let n = Node::leaf(w.max(1), h.max(1), Paint::Empty)?;
+    fn gather(&mut self, id: usize, area: [u32; 4]) -> Result<Node> {
+        self.gather_on(id, area, Paint::Empty)
+    }
+    fn gather_on(&mut self, id: usize, [x, y, w, h]: [u32; 4], under: Paint) -> Result<Node> {
+        let n = Node::leaf(w.max(1), h.max(1), under)?;
         let (w, h) = n.size();
         let mut cut = self.nodes.len();
         while let Some((nx, ny, k, node)) = cut.checked_sub(1).map(|i| &self.nodes[i]) {
@@ -1388,6 +1684,45 @@ impl<'a> Canvas<'a> {
         let n = self.gather(id, [x, y, w, h])?;
         self.put(id, x, y, n);
         Ok(())
+    }
+    /// `group` on a card of its own, which cuts it while the card changes size.
+    pub fn card(
+        &mut self,
+        id: usize,
+        [x, y, w, h]: [u32; 4],
+        argb: u32,
+        radius: f32,
+        border: Option<u32>,
+    ) -> Result<()> {
+        let fill = Paint::Rect {
+            argb,
+            radius,
+            border,
+        };
+        let n = self.gather_on(id, [x, y, w, h], fill)?;
+        self.put(id, x, y, n);
+        Ok(())
+    }
+    /// The node just drawn, on `key` instead and with its own way in and out.
+    pub fn swaps(&mut self, key: usize, enter: Appear, leave: Appear) {
+        let out = self.page_out.is_some();
+        if let Some((.., k, node)) = self.nodes.last_mut() {
+            *k = key;
+            *node = node.clone().keyed(key);
+            if !out {
+                *node = node.clone().entering(enter).leaving(leave);
+            }
+        }
+    }
+    /// The words just drawn are other words under another `key`: the old ones are gone before the
+    /// new ones show (under one key the engine fades them over each other).
+    pub fn word(&mut self, key: usize) {
+        let still = |a| Appear { scale: 1., ..a };
+        let enter = Appear {
+            delay: 30.,
+            ..still(Appear::ENTER)
+        };
+        self.swaps(key, enter, still(Appear::EXIT));
     }
     pub fn image(&mut self, [x, y, w, h]: [u32; 4], pw: u32, ph: u32, bgra: Vec<u8>) -> Result<()> {
         let k = self.key();
@@ -1453,15 +1788,16 @@ impl<'a> Canvas<'a> {
         let mut body = Vec::new();
         let mut band = Vec::new();
         let mut scroll = None;
+        let banded = h < full || self.band;
         for (x, y, k, n) in self.nodes {
             self.marks.rows.push((k, y));
-            if h < full && y >= self.head {
+            if banded && y >= self.head {
                 band.push((x, y - self.head, n));
             } else {
                 body.push((x + cx, y + cy, n));
             }
         }
-        if h < full {
+        if banded {
             let (vp, rows) = (SCROLL + 4 * self.base, SCROLL + 4 * self.base + 1);
             let content = Node::leaf(w, full - self.head, Paint::Empty)?
                 .with_children(band)?
@@ -1475,15 +1811,6 @@ impl<'a> Canvas<'a> {
                 cy + self.head,
                 leaving(content.viewport(h - self.head)?.keyed(vp)),
             ));
-            // Soft edges: rows fade out under the header and towards the bottom.
-            // Between the plate's round corners: a strip that reached the edge stuck out square.
-            let inset = radius.ceil() as u32;
-            for (i, y) in [(0, cy + self.head), (1, cy + h - FADE)] {
-                let edge = fade(w - 2 * inset, self.t, i == 0)?.keyed(vp + EDGE + i);
-                let edge = Node::leaf(w - 2 * inset, FADE, Paint::Empty)?
-                    .with_children(vec![(0, 0, edge)])?;
-                body.push((cx + inset, y, leaving(edge.keyed(vp + 2 + i))));
-            }
             scroll = Some((cy + self.head, vp, rows));
         }
         nodes.push((
@@ -1526,62 +1853,10 @@ impl<'a> Canvas<'a> {
 
 /// The scrolling band's keys: viewport and content per view (`SCROLL + 4 * base`).
 const SCROLL: usize = 2_000_000;
-/// The soft edge of a scrolling band, and the room rows keep from it at rest.
+/// The room rows keep from the edges of a scrolling band at rest.
 pub const FADE: u32 = 12;
-/// A strip's picture, inside the node that enters and leaves with the page.
-const EDGE: usize = 4;
-/// Each soft edge shows only while rows go on past it, on the compositor: at rest at the top
-/// there is no line under the header.
-pub fn scroll_edges(host: &glass_ui::Host, scroll: Option<(u32, usize, usize)>) -> Result<()> {
-    use windows_core::h;
-    let Some((_, vp, rows)) = scroll else {
-        return Ok(());
-    };
-    let content = host.layer(rows)?;
-    let limit = (content.Size()?.Y - host.layer(vp)?.Size()?.Y).max(0.);
-    for (i, past) in [
-        (0, h!("Clamp(-rows.Offset.Y / reach, 0, 1)")),
-        (1, h!("Clamp((limit + rows.Offset.Y) / reach, 0, 1)")),
-    ] {
-        let edge = host.layer(vp + EDGE + i)?;
-        let show = edge
-            .Compositor()?
-            .CreateExpressionAnimationWithExpression(past)?;
-        show.SetReferenceParameter(h!("rows"), content)?;
-        show.SetScalarParameter(h!("reach"), FADE as f32 * host.scale())?;
-        show.SetScalarParameter(h!("limit"), limit)?;
-        edge.StartAnimation(h!("Opacity"), &show)?;
-    }
-    Ok(())
-}
-/// A strip of the plate's colour fading to clear (`down`: from the top edge), stretched to `w`.
-/// On glass no stronger than the plate's own tint: more is a dark band over a light window.
-fn fade(w: u32, t: Theme, down: bool) -> Result<Node> {
-    let bg = t.bg;
-    let n = 2 * FADE;
-    let a = if t.material.is_some() {
-        f32::from(glass_ui::plate_alpha(glass(), false)) / 255.
-    } else {
-        1.
-    };
-    let bgra: Vec<u8> = (0..n)
-        .flat_map(|i| {
-            let t = (i as f32 + 0.5) / n as f32;
-            let k = a * (if down { 1. - t } else { t }).powf(1.4);
-            let ch = |s: u32| (((bg >> s) & 255) as f32 * k).round() as u8;
-            [ch(0), ch(8), ch(16), (k * 255.).round() as u8]
-        })
-        .collect();
-    Ok(Node::leaf(
-        w,
-        FADE,
-        Paint::Image {
-            width: 1,
-            height: n,
-            bgra: bgra.into(),
-        },
-    )?)
-}
+/// How high its rows melt at an edge with more beyond it (`Input::soft_edges`, DIP).
+pub const SOFT: f32 = 16.;
 
 /// An anti-aliased polyline (and optional fill under it and dots) as premultiplied BGRA, drawn
 /// at `ss` pixels per DIP so it stays sharp at 150 %. `pts` are DIP inside `w` x `h`, x ascending.

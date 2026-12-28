@@ -1,6 +1,8 @@
 //! One landscape. Sun, moon and stars sit behind the ridgeline, weather in front.
 use super::*;
 use widget_data::Forecast;
+mod day;
+pub(super) use day::{Pull, Shown};
 
 impl ForecastTime for Forecast {
     fn offset_at(&self, time: i64) -> i64 {
@@ -145,8 +147,8 @@ fn landscape(w: u32, h: u32, sky: Sky, snow: bool) -> Result<Node> {
         Ok(image)
     })
 }
-fn mountain(u: f32, v: f32, s: Sky, snow: bool) -> u32 {
-    let ridge = range(
+fn ridge(u: f32) -> f32 {
+    range(
         u,
         &[
             (0., 0.37),
@@ -160,7 +162,59 @@ fn mountain(u: f32, v: f32, s: Sky, snow: bool) -> u32 {
             (0.9, 0.40),
             (1., 0.26),
         ],
-    );
+    )
+}
+/// Ground at one point: by night, by day, and what the low sun paints it with, how much.
+#[derive(Clone, Copy)]
+struct Ground {
+    night: u32,
+    day: u32,
+    low: u32,
+    warm: f32,
+    water: bool,
+}
+impl Ground {
+    fn new(night: u32, day: u32) -> Self {
+        Self {
+            night,
+            day,
+            low: 0,
+            warm: 0.,
+            water: false,
+        }
+    }
+    fn at(self, light: f32, warmth: f32) -> u32 {
+        mix(
+            mix(self.night, self.day, light),
+            self.low,
+            warmth * self.warm,
+        )
+    }
+}
+/// It all sinks into the dark at the foot, under the hours.
+fn sunk(color: u32, v: f32) -> u32 {
+    mix(color, 0x07162f, (v - 0.58).max(0.) * 1.73)
+}
+/// The mountains at the back. None: sky.
+fn far(u: f32, v: f32, snow: bool) -> Option<Ground> {
+    let ridge = ridge(u);
+    (v > ridge).then(|| {
+        if snow && v < ridge + 0.048 {
+            Ground::new(0x435172, 0xe6effc)
+        } else {
+            Ground {
+                low: 0xe68883,
+                warm: 0.45,
+                ..Ground::new(0x283259, 0x7094b4)
+            }
+        }
+    })
+}
+/// What stands in front of them: hills, lake, trees and the hut.
+fn near(u: f32, v: f32, snow: bool) -> Option<Ground> {
+    if v <= ridge(u) {
+        return None;
+    }
     let front = range(
         u,
         &[
@@ -173,65 +227,71 @@ fn mountain(u: f32, v: f32, s: Sky, snow: bool) -> u32 {
             (1., 0.32),
         ],
     );
-    let lit = |night, day| mix(night, day, s.light);
-    let mut color = if v >= 0.61 {
-        let wave = hash((v * 380.).floor() as u32 * 100 + (u * 16.) as u32);
-        let water = mix(lit(0x252f56, 0x7ab6c6), 0x071837, (v - 0.61) * 2.55);
-        let glow = if s.night { s.moon } else { s.sun };
-        let t = ease((0.45 - glow[1]) * 6.)
-            * (1. - (u - glow[0]).abs() * 7.).max(0.)
-            * (wave % 100) as f32
-            / 250.;
-        mix(
-            water,
-            if s.night { 0xa4cbff } else { 0xffcb8c },
-            t * (1. - (v - 0.61) * 2.),
-        )
-    } else if v > front {
-        mix(lit(0x182443, 0x34567a), 0xffb693, s.warmth * 0.24)
-    } else if v > ridge {
-        if snow && v < ridge + 0.048 {
-            lit(0x435172, 0xe6effc)
-        } else {
-            mix(lit(0x283259, 0x7094b4), 0xe68883, s.warmth * 0.45)
-        }
+    let mut ground = if v >= 0.61 {
+        let deep = |c| mix(c, 0x071837, (v - 0.61) * 2.55);
+        Some(Ground {
+            water: true,
+            ..Ground::new(deep(0x252f56), deep(0x7ab6c6))
+        })
     } else {
-        return 0;
+        (v > front).then(|| Ground {
+            low: 0xffb693,
+            warm: 0.24,
+            ..Ground::new(0x182443, 0x34567a)
+        })
     };
     let shore = if u < 0.4 {
         0.40 + u * 0.61
     } else {
         0.61 - (u - 0.58) * 0.27
     };
-    let trunk = (u * 83.) as u32;
-    let peak = (hash(trunk) % 70) as f32 / 540.;
-    let branch = (1. - ((u * 83.).fract() - 0.5).abs() * 2.).max(0.);
+    let trunk = (u * 83.).floor();
+    let peak = (hash(trunk as i32 as u32) % 70) as f32 / 540.;
+    let branch = (1. - (u * 83. - trunk - 0.5).abs() * 2.).max(0.);
     if v < 0.625 && (u < 0.34 || u > 0.61) && v > shore - peak * branch {
-        color = lit(0x0a142b, 0x163851);
+        ground = Some(Ground::new(0x0a142b, 0x163851));
     }
     let x = (u - 0.735).abs();
     if x < 0.051 && (0.475..0.559).contains(&v) {
-        color = lit(0x382434, 0x884c39);
-        if (0.493..0.531).contains(&v) && (0.014..0.034).contains(&x) {
-            color = mix(0xfffdeaa5, 0xffdfb888, s.light)
-        }
+        let window = (0.493..0.531).contains(&v) && (0.014..0.034).contains(&x);
+        ground = Some(if window {
+            Ground::new(0xfffdeaa5, 0xffdfb888)
+        } else {
+            Ground::new(0x382434, 0x884c39)
+        });
     }
     if x < 0.067 && v > 0.421 + x * 0.91 && v < 0.484 {
-        color = if snow {
-            lit(0x52627e, 0xf9fbff)
+        ground = Some(if snow {
+            Ground::new(0x52627e, 0xf9fbff)
         } else {
-            0xff24243c
-        }
+            Ground::new(0xff24243c, 0xff24243c)
+        });
     }
-    mix(color, 0x07162f, (v - 0.58).max(0.) * 1.73)
+    ground
 }
-fn precip(code: i32) -> u8 {
-    match code {
-        71..=77 | 85 | 86 => 2,
-        51..=67 | 80..=82 | 95..=99 => 1,
-        _ => 0,
+/// How bright the lake shines under a sun or moon at `centre` across, without its height.
+fn shine(u: f32, v: f32, centre: f32) -> f32 {
+    let wave = hash((v * 380.).floor() as u32 * 100 + (u * 16.) as u32);
+    (1. - (u - centre).abs() * 7.).max(0.) * (wave % 100) as f32 / 250. * (1. - (v - 0.61) * 2.)
+}
+/// How much of it there is with the sun or moon this high.
+fn shines(height: f32) -> f32 {
+    ease((0.45 - height) * 6.)
+}
+const SHINE: [u32; 2] = [0xffcb8c, 0xa4cbff];
+fn mountain(u: f32, v: f32, s: Sky, snow: bool) -> u32 {
+    let Some(ground) = near(u, v, snow).or_else(|| far(u, v, snow)) else {
+        return 0;
+    };
+    let mut color = ground.at(s.light, s.warmth);
+    if ground.water {
+        let glow = if s.night { s.moon } else { s.sun };
+        let t = shines(glow[1]) * shine(u, v, glow[0]);
+        color = mix(color, SHINE[usize::from(s.night)], t);
     }
+    sunk(color, v)
 }
+use glass_sys::widget_data::wet as precip;
 fn glyph(code: i32, night: bool) -> char {
     match precip(code) {
         2 => '❄',
@@ -290,6 +350,90 @@ fn far_rain(w: u32, h: u32, snow: bool) -> Result<Node> {
         }
     })
 }
+/// The sky's colours at one height ([night, noon, low sun]), joined by `at`.
+fn air(w: u32, h: u32, at: impl Fn([u32; 3]) -> u32) -> Result<Node> {
+    texture(w, h, 58, 72, |u, v| {
+        let color = at([
+            mix(0x081335, 0x515790, v * 1.6),
+            mix(0x166fcc, 0xbbe8fc, v * 1.8),
+            mix(0x685892, 0xffaf72, v * 2.1),
+        ]);
+        mix(color, 0x132944, 0.43 * ease((0.52 - u) * 2.))
+    })
+}
+fn stars(w: u32, h: u32, dark: f32) -> Result<Node> {
+    raster(w, h, |x, y| {
+        let n = hash((y * h as f32) as u32 * w + (x * w as f32) as u32);
+        if n % 650 < 2 {
+            opacity(0xffffffff, dark * 0.96)
+        } else {
+            0
+        }
+    })
+}
+/// One cloud bank gathers over the sun as cover rises. Keep a separate,
+/// smaller foreground icon so the weather stays legible after sunset.
+fn cloud_bank(w: u32, h: u32, amount: f32) -> Result<Node> {
+    texture(w, h, 100, 78, |x, y| {
+        let edge = 0.30 + 0.05 * (x * 14.).sin() + 0.03 * (x * 33.).cos();
+        opacity(
+            mix(0x374e70, 0xbad0df, ease(y * 2.)),
+            amount * ease((edge - y) * 5. + 0.5),
+        )
+    })
+}
+/// Two clouds give the sky depth: a small dim one behind the sun or moon, a bigger one in
+/// front. They step 8 DIP at a time, so a minute's sunlight rarely moves them mid-drift,
+/// and stay right of the text.
+fn beside(s: Sky, [w, h]: [u32; 2], cw: u32, right: f32, down: f32) -> (u32, u32) {
+    let pos = if s.night { s.moon } else { s.sun };
+    let step = |v: f32| (v.max(0.) / 8.) as u32 * 8;
+    let x = step(w as f32 * pos[0] - cw as f32 * right);
+    let y = step(h as f32 * pos[1] - cw as f32 * down);
+    (x.max(96).min(w - cw), y)
+}
+fn rain_sheet(w: u32, h: u32, wet: u8) -> Result<Node> {
+    raster(w, h, |x, y| {
+        let a = x * w as f32;
+        let b = y * h as f32;
+        let x = if wet == 1 { a + b * 0.26 } else { a };
+        let cell = (x / 15.) as u32;
+        let salt = hash(cell);
+        let yy = (b + (salt % 127) as f32).rem_euclid(h as f32 / 4.);
+        let xx = (x + (salt % 7) as f32).rem_euclid(15.);
+        if wet == 1 && xx < 0.85 && yy < 10. {
+            opacity(0xffe8faff, yy / 19.)
+        } else if wet == 2 && (xx - 4.).hypot(yy - 3.) < 1.45 {
+            0xbfc2d5e4
+        } else {
+            0
+        }
+    })
+}
+/// The four drops (or flakes) under the icon cloud, keyed from `key` on.
+fn drops(p: &mut Parts, w: u32, cw: u32, wet: u8, key: usize) -> Result<()> {
+    let (tall, color) = if wet == 2 {
+        (3, 0xffffffff)
+    } else {
+        (8, 0xff8ddfff)
+    };
+    for i in 0..4 {
+        let x = w - cw - 9 + i * cw / 5;
+        let y = 14 + cw / 2 + (i % 2) * 5;
+        p.push((x, y, rect(3, tall, color, 1.5)?.keyed(key + i as usize)));
+    }
+    Ok(())
+}
+/// Behind the words and the hours.
+fn shade(w: u32, h: u32) -> Result<Node> {
+    texture(w, h, 60, 60, |x, y| {
+        opacity(
+            0xff071328,
+            (0.64 * ease((0.6 - x) * 2.)).max(0.89 * ease((y - 0.54) * 3.3)),
+        )
+    })
+}
+const SHADE: usize = 214;
 fn coverage(f: &Forecast, code: i32) -> u8 {
     f.cover.max(if precip(code) > 0 { 90 } else { 0 })
 }
@@ -354,7 +498,6 @@ pub(super) fn draw(
     h: u32,
 ) -> Result<()> {
     let (f, now, code) = conditions(d);
-    let selected = f.outlook.iter().find(|row| d.selected_day == Some(row.0));
     let s = Sky::at(&f, now - now.rem_euclid(60));
     if !d.sample && f.current.is_none() && f.hours.is_empty() {
         label(ui, p, 15, 14, &rows[0], 14., w - 50, WHITE, 10)?;
@@ -372,40 +515,21 @@ pub(super) fn draw(
     }
     let wet = precip(code);
     let cover = coverage(&f, code) as f32 / 100.;
+    let pulled = d.day.as_ref();
     // "Colourful icons" off: a plain card, no painted sky.
-    if glass_sys::tint::colourful() {
-        let sky = texture(w, h, 58, 72, |u, v| {
-            let noon = mix(0x166fcc, 0xbbe8fc, v * 1.8);
-            let twilight = mix(0x685892, 0xffaf72, v * 2.1);
-            let base = mix(mix(0x081335, 0x515790, v * 1.6), noon, s.light);
-            let color = mix(base, twilight, s.warmth);
-            mix(color, 0x132944, 0.43 * ease((0.52 - u) * 2.))
+    if let Some(layers) = pulled.and_then(|p| p.layers.as_ref()) {
+        p.extend(layers.iter().cloned());
+    } else if glass_sys::tint::colourful() {
+        let sky = air(w, h, |[night, noon, twilight]| {
+            mix(mix(night, noon, s.light), twilight, s.warmth)
         })?;
         p.push((0, 0, sky.keyed(200)));
-        let stars = raster(w, h, |x, y| {
-            let n = hash((y * h as f32) as u32 * w + (x * w as f32) as u32);
-            if n % 650 < 2 {
-                opacity(0xffffffff, (1. - s.light) * 0.96)
-            } else {
-                0
-            }
-        })?;
-        p.push((0, 0, stars.keyed(201)));
+        p.push((0, 0, stars(w, h, 1. - s.light)?.keyed(201)));
         let side = (h * 28 / 100).min(w / 3);
-        // Two clouds give the sky depth: a small dim one behind the sun or moon, a bigger one in
-        // front. They step 8 DIP at a time, so a minute's sunlight rarely moves them mid-drift,
-        // and stay right of the text.
         let clouded = code >= 2 || wet > 0;
-        let near = |cw: u32, right: f32, down: f32| {
-            let pos = if s.night { s.moon } else { s.sun };
-            let step = |v: f32| (v.max(0.) / 8.) as u32 * 8;
-            let x = step(w as f32 * pos[0] - cw as f32 * right);
-            let y = step(h as f32 * pos[1] - cw as f32 * down);
-            (x.max(96).min(w - cw), y)
-        };
         if clouded {
             let cw = w / 6;
-            let (x, y) = near(cw, 0.9, 0.5);
+            let (x, y) = beside(s, [w, h], cw, 0.9, 0.5);
             p.push((x, y, cloud(cw, 0.5)?.keyed(FAR_CLOUD)));
         }
         for (i, pos) in [s.sun, s.moon].into_iter().enumerate() {
@@ -420,28 +544,17 @@ pub(super) fn draw(
         }
         if clouded {
             let cw = w / 4;
-            let (x, y) = near(cw, 0.6, 0.05);
+            let (x, y) = beside(s, [w, h], cw, 0.6, 0.05);
             p.push((x, y, cloud(cw, 1.)?.keyed(NEAR_CLOUD)));
         }
-        // One cloud bank gathers over the sun as cover rises. Keep a separate,
-        // smaller foreground icon so the weather stays legible after sunset.
-        let cloud_bank = |amount: f32| {
-            texture(w, h, 100, 78, |x, y| {
-                let edge = 0.30 + 0.05 * (x * 14.).sin() + 0.03 * (x * 33.).cos();
-                opacity(
-                    mix(0x374e70, 0xbad0df, ease(y * 2.)),
-                    amount * ease((edge - y) * 5. + 0.5),
-                )
-            })
-        };
-        p.push((0, 0, cloud_bank(cover)?.keyed(204)));
+        p.push((0, 0, cloud_bank(w, h, cover)?.keyed(204)));
         if let Some(old) = d.prior_cover
             && old > coverage(&f, code)
         {
             p.push((
                 0,
                 0,
-                cloud_bank((old as f32 / 100. - cover) / (1. - cover))?.keyed(215),
+                cloud_bank(w, h, (old as f32 / 100. - cover) / (1. - cover))?.keyed(215),
             ));
         }
         // shortcut: far rain on the large tile only (about 1.1 MB at 200%), until memory allows more.
@@ -451,22 +564,7 @@ pub(super) fn draw(
         p.push((0, 0, landscape(w, h, s, wet == 2)?.keyed(205)));
         if wet > 0 {
             // A wrapped texture plus a second copy crossing the seam. No UI tick per drop.
-            let sheet = raster(w, h, |x, y| {
-                let a = x * w as f32;
-                let b = y * h as f32;
-                let x = if wet == 1 { a + b * 0.26 } else { a };
-                let cell = (x / 15.) as u32;
-                let salt = hash(cell);
-                let yy = (b + (salt % 127) as f32).rem_euclid(h as f32 / 4.);
-                let xx = (x + (salt % 7) as f32).rem_euclid(15.);
-                if wet == 1 && xx < 0.85 && yy < 10. {
-                    opacity(0xffe8faff, yy / 19.)
-                } else if wet == 2 && (xx - 4.).hypot(yy - 3.) < 1.45 {
-                    0xbfc2d5e4
-                } else {
-                    0
-                }
-            })?;
+            let sheet = rain_sheet(w, h, wet)?;
             p.push((0, 0, sheet.clone().keyed(206)));
             p.push((0, 0, sheet.keyed(207)));
         }
@@ -474,30 +572,10 @@ pub(super) fn draw(
             let cw = (w / 4).min(86);
             p.push((w - cw - 19, 13, cloud(cw, 1.)?.keyed(208)));
             if wet > 0 {
-                for i in 0..4 {
-                    let x = w - cw - 9 + i * cw / 5;
-                    let y = 14 + cw / 2 + (i % 2) * 5;
-                    p.push((
-                        x,
-                        y,
-                        rect(
-                            3,
-                            if wet == 2 { 3 } else { 8 },
-                            if wet == 2 { 0xffffffff } else { 0xff8ddfff },
-                            1.5,
-                        )?
-                        .keyed(209 + i as usize),
-                    ));
-                }
+                drops(p, w, cw, wet, 209)?;
             }
         }
-        let shade = texture(w, h, 60, 60, |x, y| {
-            opacity(
-                0xff071328,
-                (0.64 * ease((0.6 - x) * 2.)).max(0.89 * ease((y - 0.54) * 3.3)),
-            )
-        })?;
-        p.push((0, 0, shade.keyed(214)));
+        p.push((0, 0, shade(w, h)?.keyed(SHADE)));
     }
     let left = 14;
     let city = if !d.snapshot.weather[1].is_empty() {
@@ -506,66 +584,7 @@ pub(super) fn draw(
         rows[0].clone()
     };
     label(ui, p, left, 12, &city, 14., w - 105, WHITE, 10)?;
-    let (t, condition) = rows
-        .get(1)
-        .and_then(|s| s.split_once("  "))
-        .unwrap_or(("—", "Unavailable"));
-    let updated;
-    let forecast_line;
-    let (t, condition) = if let Some(&(day, high, _, kind)) = selected {
-        updated = format!("{high}°");
-        forecast_line = format!(
-            "{} · {}",
-            weekday(day),
-            widget_data::weather_condition(kind)
-        );
-        (updated.as_str(), forecast_line.as_str())
-    } else if let Some((temp, kind)) = hourly_update(&f, now).filter(|_| !d.sample) {
-        updated = format!("{temp}°");
-        (updated.as_str(), widget_data::weather_condition(kind))
-    } else {
-        (t, condition)
-    };
-    label(
-        ui,
-        p,
-        left,
-        29,
-        t,
-        if h > 180 { 42. } else { 32. },
-        w / 2,
-        WHITE,
-        11,
-    )?;
-    let y = if h > 180 { 87 } else { 67 };
-    label(ui, p, left, y, condition, 12., w / 2, WHITE, 12)?;
-    let selected_range = selected.map(|&(_, high, low, _)| format!("H {high}°   L {low}°"));
-    let stale = d.weather_stale[d.city].then(|| {
-        f.reported.map_or_else(
-            || "Offline".to_owned(),
-            |stamp| {
-                let minutes = (stamp + f.offset).rem_euclid(86400) / 60;
-                format!("Offline · {:02}:{:02}", minutes / 60, minutes % 60)
-            },
-        )
-    });
-    if let Some(hl) = stale
-        .as_ref()
-        .or(selected_range.as_ref())
-        .or_else(|| rows.get(2))
-    {
-        label(
-            ui,
-            p,
-            left,
-            if h > 180 { 105 } else { 83 },
-            hl,
-            10.,
-            w / 2 - 8,
-            WHITE,
-            13,
-        )?;
-    }
+    words(ui, p, d, rows, (&f, now), [w, h])?;
     let start = h - 56;
     if !d.hourly && !f.outlook.is_empty() {
         let slot = (w - 24) / 4;
@@ -657,6 +676,98 @@ pub(super) fn draw(
             MUTED,
             220,
         )?;
+    }
+    Ok(())
+}
+/// The temperature, the weather and the line under them (keys 11 to 13).
+fn words(
+    ui: &Ui,
+    p: &mut Parts,
+    d: &Data,
+    rows: &[String],
+    (f, now): (&Forecast, i64),
+    [w, h]: [u32; 2],
+) -> Result<()> {
+    let left = 14;
+    let pulled = d.day.as_ref();
+    let selected = (f.outlook.iter()).find(|row| d.selected_day == Some(row.0) && pulled.is_none());
+    let first = p.len();
+    let (t, condition) = rows
+        .get(1)
+        .and_then(|s| s.split_once("  "))
+        .unwrap_or(("—", "Unavailable"));
+    let updated;
+    let forecast_line;
+    let (t, condition) = if let Some((_, temp, kind)) = pulled.and_then(|p| p.hour) {
+        updated = format!("{temp}°");
+        (updated.as_str(), widget_data::weather_condition(kind))
+    } else if let Some(&(day, high, _, kind)) = selected {
+        updated = format!("{high}°");
+        forecast_line = format!(
+            "{} · {}",
+            weekday(day),
+            widget_data::weather_condition(kind)
+        );
+        (updated.as_str(), forecast_line.as_str())
+    } else if let Some((temp, kind)) = hourly_update(f, now).filter(|_| !d.sample) {
+        updated = format!("{temp}°");
+        (updated.as_str(), widget_data::weather_condition(kind))
+    } else {
+        (t, condition)
+    };
+    label(
+        ui,
+        p,
+        left,
+        29,
+        t,
+        if h > 180 { 42. } else { 32. },
+        w / 2,
+        WHITE,
+        11,
+    )?;
+    let y = if h > 180 { 87 } else { 67 };
+    label(ui, p, left, y, condition, 12., w / 2, WHITE, 12)?;
+    let selected_range = selected.map(|&(_, high, low, _)| format!("H {high}°   L {low}°"));
+    let stale = d.weather_stale[d.city].then(|| {
+        f.reported.map_or_else(
+            || "Offline".to_owned(),
+            |stamp| {
+                let minutes = (stamp + f.offset).rem_euclid(86400) / 60;
+                format!("Offline · {:02}:{:02}", minutes / 60, minutes % 60)
+            },
+        )
+    });
+    let hour = pulled.map(|p| match p.hour {
+        Some((time, _, kind)) => {
+            let mark = glyph(kind, Sky::at(f, time + 1800).night);
+            format!("{mark}  {}", day::hour_name(f, now, time))
+        }
+        None => "Now".to_owned(),
+    });
+    if let Some(hl) = hour
+        .as_ref()
+        .or(stale.as_ref())
+        .or(selected_range.as_ref())
+        .or_else(|| rows.get(2))
+    {
+        label(
+            ui,
+            p,
+            left,
+            if h > 180 { 105 } else { 83 },
+            hl,
+            10.,
+            w / 2 - 8,
+            WHITE,
+            13,
+        )?;
+    }
+    if pulled.is_some() {
+        // One size for every hour: only these three are painted again as it slides.
+        for (_, _, node) in &mut p[first..] {
+            *node = node.clone().fixed_width(w / 2, glass_ui::Align::Start)?;
+        }
     }
     Ok(())
 }

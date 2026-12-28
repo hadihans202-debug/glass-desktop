@@ -3,9 +3,11 @@
 mod folders;
 mod store;
 use crate::Result;
+use dock::folder as looks;
 use folders::{FOLDER, Library, Profile};
 use games_window::ui::Theme;
 use glass_core::dock::Edge;
+use glass_sys::folder_look::{Look, Looks};
 use glass_sys::{
     apps,
     catalog::{self, App, Index, Launch, Update},
@@ -78,6 +80,28 @@ const MINI_GLYPH: usize = 12 * TILE;
 /// [`SETS`]: for the window it is another tile, so it fades out here and in there.
 const SET: usize = 16 * TILE;
 const SETS: usize = 4;
+/// What a folder's look adds to its tile: `looks::LAYERS` keys in each of the tile's sets.
+const LOOK: usize = SETS * SET;
+/// A folder's right-click menu: `folders.rs` runs all but the last row, which opens the colours
+/// and symbols. Its rows' keys are the ones `Grid::choose` takes.
+const FOLDER_MENU: [&str; 4] = ["Open", "Ungroup", "Rename", "Colour and symbol"];
+const MENU_ROW: usize = 40;
+const PICK: usize = 1 << 20;
+const PICK_PLATE: usize = PICK - 1;
+/// The layer that a menu's window opens and closes with.
+const CARD: usize = PICK - 2;
+/// Glass round the picker's cells.
+const PICK_PAD: [u32; 2] = [16, 22];
+const MENU_PAD: u32 = 10;
+/// Menu: in from 0.92 with a 150 ms fade, out 120 ms to 0.96 (spec).
+const CARD_IN: Appear = Appear {
+    scale: 0.92,
+    ..Appear::ENTER
+};
+const CARD_OUT: Appear = Appear {
+    scale: 0.96,
+    ..Appear::EXIT
+};
 /// The line that says why the grid is empty, and its words.
 const EMPTY: usize = 30;
 const EMPTY_TEXT: usize = 31;
@@ -298,7 +322,29 @@ fn glides(geo: Geometry, old: &[usize], new: &[usize]) -> HashSet<usize> {
         stay.remove(&i);
     }
 }
+/// The open right-click menu of a folder, or (`picking`) its colours and symbols. It stands in
+/// for `Library::menu`, which stays open under it.
+#[derive(Clone, Copy)]
+struct Dress {
+    folder: usize,
+    xy: [u32; 2],
+    picking: bool,
+    /// The row or cell under the pointer.
+    hot: Option<usize>,
+}
+/// The folder melting into a new look: which pick it is and when its light has crossed.
+#[derive(Clone, Copy)]
+struct Melt {
+    folder: usize,
+    turn: usize,
+    until: Instant,
+}
 struct Grid {
+    looks: Arc<Looks>,
+    dress: Option<Dress>,
+    melt: Option<Melt>,
+    /// Picks so far.
+    turn: usize,
     lib: Library,
     geo: Geometry,
     index: Arc<Index>,
@@ -331,6 +377,14 @@ struct Grid {
 impl Grid {
     fn new(geo: Geometry, fixture: bool, theme: Theme) -> Self {
         let mut grid = Self {
+            looks: if fixture {
+                Looks::open(None)
+            } else {
+                glass_sys::folder_look::live()
+            },
+            dress: None,
+            melt: None,
+            turn: 0,
             lib: Library::default(),
             geo,
             fixture,
@@ -619,8 +673,9 @@ impl Grid {
     }
     fn regions(&self) -> Areas {
         let g = self.geo;
-        if let Some(menu) = &self.lib.menu {
-            return menu.regions(g);
+        if self.lib.menu.is_some() {
+            // It has its own window (`Cards`); a click beside it closes it.
+            return vec![(BACK, [0, 0, g.width(), g.height()])];
         }
         let mut areas = vec![(SEARCH, [(g.width() - 460) / 2, 22, 460, 46])];
         for i in 0..5 {
@@ -855,7 +910,10 @@ impl Grid {
         }
         let g = self.geo;
         let d = g.icon();
-        let icon = self.icon(ui, i, d, self.on(GLYPH + i))?;
+        let mut icon = self.icon(ui, i, d, self.on(GLYPH + i))?;
+        if i >= FOLDER {
+            icon = self.wear(ui, i, d, icon)?;
+        }
         let label = ui
             .label(
                 &self.name(i).replace(['\r', '\n'], " "),
@@ -917,6 +975,10 @@ impl Grid {
     }
     fn tree(&mut self, ui: &Ui, single: bool) -> Result<Node> {
         self.before = None;
+        // Its light is off the tile: the next picture of the folder is without it.
+        if let Some(m) = self.melt.take_if(|m| Instant::now() >= m.until) {
+            self.tiles.remove(&m.folder);
+        }
         let t = self.theme;
         let g = self.geo;
         let (w, h) = (g.width(), g.height());
@@ -1121,9 +1183,6 @@ impl Grid {
         if let Some([x, y]) = self.dot_at(self.page) {
             parts.push((x, y, rect(8, 8, t.ink, 4.)?.keyed(DOT_ON)));
         }
-        if let Some(menu) = &self.lib.menu {
-            parts.push(menu.view(ui, t)?)
-        }
         Ok(rect(w, h, t.tint(), 32.)?
             .keyed(PLATE)
             .material(Material {
@@ -1134,9 +1193,332 @@ impl Grid {
             })
             .with_children(parts)?)
     }
+    /// The menu or the picker that is up.
+    fn sheet(&self, ui: &Ui) -> Result<Option<Sheet>> {
+        let Some(menu) = &self.lib.menu else {
+            return Ok(None);
+        };
+        Ok(Some(match &self.dress {
+            Some(d) => d.sheet(ui, self.theme, self.look(d.folder))?,
+            None => menu.sheet(ui, self.theme)?,
+        }))
+    }
+    /// A folder's look. A folder here is its apps: an automatic one is found again at every
+    /// start, renamed or given another number, so each app keeps the look of its folder and the
+    /// folder wears the one most of its coloured apps have (apps Glass sorted in later have none).
+    fn look(&self, folder: usize) -> Look {
+        let apps = self.lib.members(folder);
+        let all: Vec<_> = (apps.iter())
+            .map(|&i| self.looks.of(&self.token(i)))
+            .collect();
+        shared_look(&all)
+    }
+    fn token(&self, app: usize) -> String {
+        format!("apps:{}", id(&self.index.apps()[app]))
+    }
+    /// Every app in `folder` has this look now.
+    fn paint(&mut self, folder: usize, look: Look) {
+        let apps = self.lib.members(folder);
+        let ids: Vec<_> = apps.iter().map(|&i| self.token(i)).collect();
+        self.looks.set(&ids, look);
+        self.tiles.remove(&folder);
+    }
+    /// `merge`; the folder's look goes to its new app too, not the other way round.
+    fn join(&mut self, app: usize, target: usize, profile: &mut Profile) -> Result<bool> {
+        let look = self.look(target);
+        let joined = self.merge(app, target, profile)?;
+        if joined && let Some(&folder) = self.lib.member.get(&app) {
+            self.paint(folder, look);
+        }
+        Ok(joined)
+    }
+    /// The keys of a look's layers on tile `i`, in the set the tile wears.
+    fn worn(&self, i: usize) -> impl Fn(usize) -> usize + use<> {
+        let set = self.sets.get(&i).copied().unwrap_or_default();
+        move |n| LOOK + (set * looks::LAYERS + n) * TILE + i
+    }
+    /// Folder `i`'s plate and small icons (`icon`) in its look: a symbol takes the place of the
+    /// small icons, a colour that of the plate's grey.
+    fn wear(&self, ui: &Ui, i: usize, d: u32, icon: Node) -> Result<Node> {
+        let look = self.look(i);
+        let tint = looks::colour(look);
+        let mut parts = vec![];
+        if look.symbol().is_none() {
+            parts.extend(icon.children().iter().map(|c| {
+                let (x, y) = c.origin();
+                (x, y, c.clone())
+            }));
+        }
+        let ink = tint.map_or(self.theme.ink, |_| 0xffffffff);
+        let radius = d as f32 * 0.235;
+        parts.extend(looks::worn(
+            ui,
+            look,
+            (d, radius),
+            (d as f32 * 0.5, ink),
+            self.melt.filter(|m| m.folder == i).map_or(0, |m| m.turn),
+            self.worn(i),
+        )?);
+        Ok(rect(d, d, tint.unwrap_or(self.theme.field), radius)?
+            .tint_duration(looks::MELT)
+            .with_children(parts)?)
+    }
+    /// After `context`: a folder's menu has a row more, and is drawn here.
+    fn offer(&mut self, k: usize, [x, y]: [f32; 2]) {
+        self.dress = k
+            .checked_sub(TILE)
+            .filter(|&i| i >= FOLDER && self.lib.menu.is_some())
+            .map(|folder| Dress {
+                folder,
+                xy: self.inside([x as u32, y as u32], menu_size(FOLDER_MENU.len())),
+                picking: false,
+                hot: None,
+            });
+    }
+    /// The nearest place to `[x, y]` where something this big lies whole on the plate.
+    fn inside(&self, [x, y]: [u32; 2], [w, h]: [u32; 2]) -> [u32; 2] {
+        let far = |all: u32, own: u32| all.saturating_sub(own + 10).max(10);
+        [
+            x.clamp(10, far(self.geo.width(), w)),
+            y.clamp(10, far(self.geo.height(), h)),
+        ]
+    }
+    /// What a key does in the open menu or picker: the same events the mouse makes. None: nothing,
+    /// and the menu stays.
+    fn menu_key(&self, key: u16, shift: bool) -> Option<Event> {
+        let menu = self.lib.menu.as_ref()?;
+        let (first, count, lit) = match &self.dress {
+            Some(d) => (d.keys().0, d.keys().1, d.hot),
+            None => menu.walk(),
+        };
+        let row = match (key, shift) {
+            (27, _) => return Some(Event::Close),
+            (13 | 32, _) => return lit.map(|n| Event::Activate(first + n)),
+            (39 | 40, _) | (9, false) => lit.map_or(0, |n| (n + 1) % count),
+            (37 | 38, _) | (9, true) => lit.map_or(count - 1, |n| (n + count - 1) % count),
+            _ => return None,
+        };
+        Some(Event::Hover(Some(first + row)))
+    }
+    /// What a folder's own menu does with `e`; None: nothing, the grid's menu code takes it.
+    /// Some(true): a new look was picked, and the picker stays for the next one.
+    fn dressing(&mut self, e: Option<Event>, motion: Motion) -> Option<bool> {
+        self.lib.menu.as_ref()?;
+        let d = self.dress.as_mut()?;
+        match e? {
+            Event::Hover(hit) => {
+                let hot = hit.and_then(|k| d.spot(k));
+                if d.hot == hot {
+                    return None;
+                }
+                d.hot = hot;
+                Some(false)
+            }
+            Event::Activate(k) if d.picking => {
+                let (cell, folder) = (d.spot(k)?, d.folder);
+                let was = self.look(folder);
+                let look = looks::choose(was, cell);
+                if look == was {
+                    return Some(false);
+                }
+                self.paint(folder, look);
+                if looks::sweeps(motion) {
+                    self.turn += 1;
+                    self.melt = Some(Melt {
+                        folder,
+                        turn: self.turn,
+                        // (twice as long at the slowest speed)
+                        until: Instant::now() + Duration::from_millis(1300),
+                    });
+                }
+                Some(true)
+            }
+            Event::Activate(k) if d.spot(k) == Some(FOLDER_MENU.len() - 1) => {
+                let folder = d.folder;
+                let size = picker_size();
+                // Beside the folder, which shows each pick at once.
+                let at = self.page_at(self.page).iter().position(|&i| i == folder);
+                let [x, y, w, _] = self.slot(at.unwrap_or_default());
+                let (left, right) = (24 + x, 24 + x + w);
+                let x = if right + size[0] + 10 <= self.geo.width() {
+                    right
+                } else {
+                    left.saturating_sub(size[0])
+                };
+                self.dress = Some(Dress {
+                    folder,
+                    xy: self.inside([x, TOP + y], size),
+                    picking: true,
+                    hot: None,
+                });
+                Some(false)
+            }
+            _ => None,
+        }
+    }
     fn stagger(&self, host: &Host, m: Motion) -> Result<()> {
         for (n, &i) in self.page_at(self.page).iter().enumerate() {
             host.transition(self.on(TILE + i), tile_in(n), false, m)?
+        }
+        Ok(())
+    }
+}
+
+impl Dress {
+    /// The first row's or cell's key, and how many there are.
+    fn keys(&self) -> (usize, usize) {
+        if self.picking {
+            (PICK, looks::CELLS)
+        } else {
+            (MENU_ROW, FOLDER_MENU.len())
+        }
+    }
+    /// The row or cell that key `k` is.
+    fn spot(&self, k: usize) -> Option<usize> {
+        let (first, count) = self.keys();
+        k.checked_sub(first).filter(|&n| n < count)
+    }
+    fn sheet(&self, ui: &Ui, t: Theme, look: Look) -> Result<Sheet> {
+        if !self.picking {
+            return menu_sheet(ui, t, self.xy, &FOLDER_MENU, MENU_ROW, self.hot);
+        }
+        let [dx, dy] = PICK_PAD;
+        let cells = looks::picker(ui, look, '\u{e80a}', t.ink, self.hot, PICK)?;
+        let cells = cells.into_iter().map(|(x, y, n)| (x + dx, y + dy, n));
+        let at = |i| {
+            let [x, y, w, h] = looks::cell(i);
+            (PICK + i, [x + dx, y + dy, w, h])
+        };
+        Ok(Sheet {
+            at: self.xy,
+            node: card(t, picker_size(), cells.collect())?,
+            areas: (0..looks::CELLS).map(at).collect(),
+        })
+    }
+}
+
+/// A menu over the grid: where it stands on the plate, its glass and its targets.
+struct Sheet {
+    at: [u32; 2],
+    node: Node,
+    areas: Areas,
+}
+fn picker_size() -> [u32; 2] {
+    [0, 1].map(|i| looks::PICKER[i] + 2 * PICK_PAD[i])
+}
+fn menu_size(rows: usize) -> [u32; 2] {
+    [202, rows as u32 * 36 + 8].map(|v| v + 2 * MENU_PAD)
+}
+/// `parts` on the glass of the Dock's menu (`dock::popups::plate`), which is alone in its window.
+fn card(t: Theme, [w, h]: [u32; 2], parts: Vec<(u32, u32, Node)>) -> Result<Node> {
+    let pick = |dark, light| if t.light { light } else { dark };
+    let paint = Paint::Rect {
+        argb: pick(0xda25282c, 0xdaf4f5f8),
+        radius: 19.,
+        border: Some(pick(0x46ffffff, 0x8cffffff)),
+    };
+    let glass = Node::leaf(w, h, paint)?
+        .keyed(PICK_PLATE)
+        .material(Material {
+            wash: pick(0xa4222328, 0xa4f4f5f8),
+            squircle: true,
+            active: true,
+            frosted: true,
+        })
+        .colour_fill()
+        .with_children(parts)?;
+    Ok(Node::leaf(w, h, Paint::Empty)?
+        .transparent()
+        .keyed(CARD)
+        .with_children(vec![(0, 0, glass)])?)
+}
+/// The rows of `search::sheet` on that glass, clear of its bent rim.
+fn menu_sheet(
+    ui: &Ui,
+    t: Theme,
+    at: [u32; 2],
+    labels: &[&str],
+    key: usize,
+    hot: Option<usize>,
+) -> Result<Sheet> {
+    let rows = crate::search::sheet(ui, t, labels, key, hot, |_| false)?;
+    let parts = rows.children().iter().map(|n| {
+        let (x, y) = n.origin();
+        (x + MENU_PAD, y + MENU_PAD, n.clone())
+    });
+    let row = |n| {
+        (
+            key + n,
+            [MENU_PAD + 4, MENU_PAD + 4 + n as u32 * 36, 194, 36],
+        )
+    };
+    Ok(Sheet {
+        at,
+        node: card(t, menu_size(labels.len()), parts.collect())?,
+        areas: (0..labels.len()).map(row).collect(),
+    })
+}
+/// The menu or the picker over the grid. Its window is its own: glass blurs what lies behind its
+/// window, and in the grid's own the icons and names showed through it sharp.
+#[derive(Default)]
+struct Cards<'a> {
+    up: Option<Card<'a>>,
+    /// On their way out.
+    going: Vec<(Host<'a>, glass_ui::Done)>,
+}
+struct Card<'a> {
+    host: Host<'a>,
+    input: Input,
+    keys: Vec<usize>,
+    at: [u32; 2],
+}
+impl<'a> Cards<'a> {
+    /// The window of `sheet` over the plate at `origin` (physical). It takes no focus: the keys
+    /// stay with the grid. `percent` 0: a real one, not shown yet.
+    fn window(ui: &'a Ui, sheet: &Sheet, origin: [i32; 2], percent: u32) -> Result<Host<'a>> {
+        let was = glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
+        let host = ui
+            .host(Kind::Bar, &sheet.node, percent, false)
+            .and_then(|mut host| {
+                let px = |i: usize| (sheet.at[i] as f32 * host.scale()).round() as i32;
+                host.place([origin[0] + px(0), origin[1] + px(1)], 0., 0)?;
+                host.regions(&sheet.areas)?;
+                Ok(host)
+            });
+        glass_sys::tint::draw_as(was);
+        Ok(host?)
+    }
+    /// Shows what the grid says is up now. Another menu comes in while the old one leaves.
+    fn follow(&mut self, ui: &'a Ui, grid: &Grid, origin: [i32; 2], m: Motion) -> Result<()> {
+        let sheet = grid.sheet(ui)?;
+        if let (Some(s), Some(c)) = (&sheet, &mut self.up)
+            && s.at == c.at
+            && s.areas.iter().map(|a| &a.0).eq(&c.keys)
+        {
+            return Ok(c.host.animate_tree(s.node.clone(), m)?);
+        }
+        self.leave(m)?;
+        if let Some(s) = sheet {
+            let host = Self::window(ui, &s, origin, 0)?;
+            host.transition(CARD, CARD_IN, false, m)?;
+            // A click on it would take the front from the grid, which then closes.
+            host.keep_front();
+            host.show_inactive()?;
+            self.up = Some(Card {
+                host,
+                input: Input::default(),
+                keys: s.areas.iter().map(|a| a.0).collect(),
+                at: s.at,
+            });
+        }
+        Ok(())
+    }
+    fn leave(&mut self, m: Motion) -> Result<()> {
+        if let Some(mut c) = self.up.take() {
+            // (clicks go to the grid at once)
+            c.host.regions(&[])?;
+            let done = c.host.batched(|h| h.transition(CARD, CARD_OUT, true, m))?;
+            self.going.push((c.host, done));
         }
         Ok(())
     }
@@ -1951,6 +2333,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
         };
         let mut targets = keys(&host, &grid)?;
         clip(&host, &grid)?;
+        let mut cards = Cards::default();
         let mut strip = Transform::new(host.layer(STRIP)?)?;
         // The grid's strip while an open folder's pages instead.
         let mut under: Option<Transform> = None;
@@ -1972,6 +2355,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
         let mut pressed = None;
         // The tile held down: it presses to 0.94 and springs back on release.
         let mut down: Option<usize> = None;
+        // The folder picker's cell under the finger.
+        let mut cell: Option<usize> = None;
         let mut hold: Option<(usize, Instant)> = None;
         let mut paging = false;
         // The page spring's end: the retained band is rebased once it lands.
@@ -2005,12 +2390,14 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             }
             if dismiss {
                 away.open(None);
+                cards.leave(open)?;
                 if focus.take().is_some() {
                     // On its way out: what opens over it reads what lies behind both.
                     host.out_of_reads(true);
                     let done = host.batched(|h| h.transition(PLATE, CLOSE, true, open))?;
                     crate::settle(&mut host, &mut input, done)?;
                 }
+                cards = Cards::default();
                 host.park();
                 host.out_of_reads(false);
                 dismiss = false;
@@ -2128,6 +2515,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 populate = Some(Instant::now() + Duration::from_millis(48));
                 continue;
             }
+            cards.going.retain(|(_, done)| !done.finished());
             let now = Instant::now();
             if now >= check {
                 if fullscreen.active(&[])? {
@@ -2191,6 +2579,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     }
                     filter = true;
                     None
+                } else if grid.lib.menu.is_some() {
+                    grid.menu_key(key, shift)
                 } else if key == 9 {
                     let active = grid.page_at(grid.page);
                     if !active.is_empty() {
@@ -2214,6 +2604,14 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     edge = page_key(key).filter(|&d| grid.next(d) == grid.page);
                     event(key, &grid)
                 }
+            } else if let Some(c) = &mut cards.up {
+                Input::pump(&mut [
+                    (&mut input, &mut host, &targets),
+                    (&mut c.input, &mut c.host, &c.keys),
+                ])?
+                // Off the plate and onto the menu: that says nothing about the menu's rows.
+                .filter(|(i, e)| *i == 1 || !matches!(e, Event::Hover(_)))
+                .map(|(_, e)| e)
             } else {
                 input.poll(&mut host, &targets)?.map(plain)
             };
@@ -2443,6 +2841,36 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 rebuild = true;
                 e = None;
             }
+            let mut melted = false;
+            // A colour or symbol of a folder gives in under the finger, as in the Dock's picker.
+            match e {
+                Some(Event::Press(k))
+                    if grid.dress.is_some_and(|d| d.picking && d.spot(k).is_some()) =>
+                {
+                    // (in the picker's own window: the grid's has no such layer)
+                    if let Some(c) = &mut cards.up
+                        && c.host.layer(k).is_ok()
+                    {
+                        cell = Some(k);
+                        c.host.press(k, true, 0.85, page)?;
+                    }
+                }
+                Some(Event::Release(_) | Event::Activate(_) | Event::Cancel | Event::Drag(..)) => {
+                    if let Some(k) = cell.take()
+                        && let Some(c) = &mut cards.up
+                        && c.host.layer(k).is_ok()
+                    {
+                        c.host.press(k, false, 1., page)?;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(picked) = grid.dressing(e, page) {
+                melted = picked && looks::sweeps(page);
+                rebuild = true;
+                animate = true;
+                e = None;
+            }
             if grid.lib.menu.is_some() {
                 match e {
                     Some(Event::Activate(k)) => {
@@ -2518,13 +2946,14 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                 && py < (*y + *h) as f32
                         })
                 {
-                    filter = grid.merge(from - TILE, target - TILE, &mut profile)?
+                    filter = grid.join(from - TILE, target - TILE, &mut profile)?
                 }
             }
             match e {
                 Some(Event::Context(_)) if grid.lib.revealing => {}
                 Some(Event::Context(k)) => {
                     grid.context(k, input.position());
+                    grid.offer(k, input.position());
                     rebuild = true;
                     animate = true
                 }
@@ -2731,6 +3160,11 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 } else {
                     host.set_tree(next)?;
                 }
+                cards.follow(&ui, &grid, [at[0], at[1]], page)?;
+                if melted && let Some(m) = grid.melt {
+                    let keys = grid.worn(m.folder);
+                    looks::sweep(&host, grid.geo.icon(), m.turn, keys, page)?;
+                }
                 clip(&host, &grid)?;
                 if grid.lib.opened.is_some() != under.is_some() {
                     strip = match under.take() {
@@ -2796,6 +3230,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     wait = wait.min(d.left())
                 }
                 if let Some(d) = &nudge {
+                    wait = wait.min(d.left())
+                }
+                for (_, d) in &cards.going {
                     wait = wait.min(d.left())
                 }
                 Input::wait_events(Some(&host), &watch.signals(), wait)?
@@ -3929,4 +4366,370 @@ fn a_kept_apps_grid_follows_the_screen_and_the_glass_colour() -> Result<()> {
     assert!(grid.fit(small));
     assert!(grid.tiles.is_empty() && grid.geo.width() == small.width());
     Ok(())
+}
+
+/// "Colour and symbol" on a folder: its menu's last row, the picker, a pick, and what stays.
+/// Most of the coloured members agree, and they are two at least or most of the folder.
+fn shared_look(all: &[Look]) -> Look {
+    let coloured = all.iter().filter(|l| **l != Look::default()).count();
+    (all.iter().copied())
+        .find(|l| {
+            let same = all.iter().filter(|x| *x == l).count();
+            *l != Look::default() && same * 2 > coloured && (same > 1 || same * 2 > all.len())
+        })
+        .unwrap_or_default()
+}
+#[test]
+fn a_folder_that_grows_keeps_its_colour() {
+    let none = Look::default();
+    let ruby = Look { tint: 8, ..none };
+    assert_eq!(shared_look(&[ruby, ruby, ruby, none, none, none]), ruby);
+    assert_eq!(shared_look(&[ruby, ruby, none, none]), ruby);
+    assert_eq!(shared_look(&[ruby, none, none]), none, "one stray app");
+    let other = Look { tint: 2, ..none };
+    assert_eq!(shared_look(&[ruby, ruby, other, other]), none);
+}
+/// The text of `run` in this file.
+#[cfg(test)]
+fn run_source() -> &'static str {
+    let source = include_str!("apps.rs");
+    let from = source.find("\npub fn run(").expect("run");
+    let body = &source[from..];
+    &body[..body.find("\n}\n").expect("its end")]
+}
+#[test]
+fn a_click_in_a_menu_of_apps_stays_in_its_own_window() {
+    let source = include_str!("apps.rs");
+    let follow = source.find("    fn follow(").expect("follow");
+    let front = source[follow..].find("host.keep_front();").expect("front");
+    let show = source[follow..]
+        .find("host.show_inactive()?")
+        .expect("show");
+    assert!(front < show, "it keeps the front before it can be clicked");
+    let run = run_source();
+    assert!(run.contains(" c.host.press(k, true, 0.85, page)?"));
+    assert!(!run.contains(" host.press(k, true, 0.85, page)?"));
+}
+#[test]
+fn a_cell_of_the_picker_gives_in_on_its_window_only() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let mut g = fixture(0)?;
+    g.context(TILE + FOLDER, [90., 90.]);
+    g.offer(TILE + FOLDER, [90., 90.]);
+    g.dressing(Some(Event::Activate(MENU_ROW + 3)), motion);
+    let tree = g.tree(&ui, true)?;
+    let grid = ui.host(Kind::Popup, &tree, 100, false)?;
+    let mut picker = Cards::window(&ui, &g.sheet(&ui)?.ok_or("picker")?, [0; 2], 100)?;
+    assert!(picker.press(PICK, true, 0.85, motion).is_ok());
+    assert!(grid.layer(PICK).is_err(), "a press there ended Apps");
+    Ok(())
+}
+#[test]
+fn the_arrows_walk_a_menu_in_apps() -> Result<()> {
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let mut g = fixture(0)?;
+    assert_eq!(g.menu_key(40, false), None, "no menu");
+    let hover = |n| Some(Event::Hover(Some(n)));
+    // A folder's own menu.
+    g.context(TILE + FOLDER, [90., 90.]);
+    g.offer(TILE + FOLDER, [90., 90.]);
+    assert_eq!(g.menu_key(13, false), None, "no row is lit");
+    assert_eq!(g.menu_key(9, true), hover(MENU_ROW + 3), "the last row");
+    let step = |g: &mut Grid, key, shift, to| {
+        let e = g.menu_key(key, shift);
+        assert_eq!(e, hover(to));
+        assert_eq!(g.dressing(e, motion), Some(false));
+        assert!(g.lib.menu.is_some(), "the menu stays");
+    };
+    step(&mut g, 40, false, MENU_ROW);
+    assert_eq!(g.dress.and_then(|d| d.hot), Some(0));
+    step(&mut g, 39, false, MENU_ROW + 1);
+    step(&mut g, 37, false, MENU_ROW);
+    step(&mut g, 38, false, MENU_ROW + 3);
+    assert_eq!(g.menu_key(34, false), None, "a page key does nothing");
+    assert_eq!(g.menu_key(27, false), Some(Event::Close));
+    // Enter on the last row opens the picker, which the keys walk too.
+    let enter = g.menu_key(13, false);
+    assert_eq!(enter, Some(Event::Activate(MENU_ROW + 3)));
+    assert_eq!(g.dressing(enter, motion), Some(false));
+    assert!(g.dress.is_some_and(|d| d.picking));
+    step(&mut g, 38, false, PICK + looks::CELLS - 1);
+    step(&mut g, 9, false, PICK);
+    assert_eq!(g.menu_key(32, false), Some(Event::Activate(PICK)));
+    // An ordinary app's menu.
+    g.context(TILE, [90., 90.]);
+    g.offer(TILE, [90., 90.]);
+    let (first, count, lit) = g.lib.menu.as_ref().ok_or("menu")?.walk();
+    assert_eq!(lit, None);
+    for (key, row) in [(40, 0), (38, count - 1), (40, 0), (40, 1)] {
+        assert_eq!(g.menu_key(key, false), hover(first + row));
+        let menu = g.lib.menu.as_mut().ok_or("menu")?;
+        assert!(menu.light(Some(first + row)));
+    }
+    assert_eq!(g.menu_key(13, false), Some(Event::Activate(first + 1)));
+    // Before the grid's own keys.
+    let run = run_source();
+    let at = |s| run.find(s).expect("a branch");
+    assert!(at("grid.menu_key(key, shift)") < at("else if key == 9 {"));
+    Ok(())
+}
+#[test]
+fn a_folder_takes_a_colour_and_a_symbol_and_keeps_them() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let mut g = fixture(0)?;
+    let mut profile = Profile::default();
+    let ruby = Look { tint: 8, symbol: 6 };
+    assert_eq!(g.look(FOLDER), Look::default());
+    // An app's menu is the old one; a folder's has the row more.
+    g.context(TILE, [90., 90.]);
+    g.offer(TILE, [90., 90.]);
+    assert!(g.dress.is_none() && g.lib.menu.is_some());
+    let open = |g: &mut Grid| {
+        g.context(TILE + FOLDER, [90., 90.]);
+        g.offer(TILE + FOLDER, [90., 90.]);
+    };
+    open(&mut g);
+    let sheet = |g: &Grid| -> Result<Sheet> { Ok(g.sheet(&ui)?.ok_or("no menu")?) };
+    assert_eq!(sheet(&g)?.areas.len(), FOLDER_MENU.len());
+    // Its first rows are those of `folders.rs`, which runs them.
+    let rename = Some(Event::Activate(MENU_ROW + 2));
+    assert!(g.dressing(rename, motion).is_none());
+    g.choose(MENU_ROW + 2, &mut profile)?;
+    assert!(g.lib.rename.is_some() && g.lib.opened == Some(FOLDER));
+    g.leave();
+    open(&mut g);
+    let last = Some(Event::Activate(MENU_ROW + 3));
+    assert_eq!(g.dressing(last, motion), Some(false));
+    let picker = sheet(&g)?;
+    assert_eq!(picker.areas.len(), looks::CELLS);
+    let targets: Vec<_> = picker.areas.iter().map(|a| a.0).collect();
+    let gaps = glass_ui::diagnostics::press_gaps(&ui, &picker.node, &targets, &[])?;
+    assert!(gaps.is_empty(), "every cell is there and presses");
+    // Picks, one after the other, with the picker still up; the same one again melts nothing.
+    let (colour, symbol) = (ruby.tint, 9 + ruby.symbol);
+    assert_eq!(
+        g.dressing(Some(Event::Activate(PICK + colour)), motion),
+        Some(true)
+    );
+    assert_eq!(
+        g.dressing(Some(Event::Activate(PICK + symbol)), motion),
+        Some(true)
+    );
+    assert_eq!(
+        g.dressing(Some(Event::Activate(PICK + symbol)), motion),
+        Some(false)
+    );
+    assert_eq!(
+        (g.look(FOLDER), g.look(FOLDER + 1)),
+        (ruby, Look::default())
+    );
+    assert!(g.lib.menu.is_some(), "the picker stays");
+    // A click beside it closes it.
+    let aside = Some(Event::Activate(BACK));
+    assert!(g.dressing(aside, motion).is_none());
+    g.choose(BACK, &mut profile)?;
+    assert!(g.lib.menu.is_none() && g.regions().iter().any(|a| a.0 == SEARCH));
+    // Renamed (another number and a slot of its own), and with one app more: the same look.
+    g.enter(FOLDER).ok_or("folder")?;
+    g.lib.rename = Some("Work".encode_utf16().collect());
+    g.finish_name(&mut profile)?;
+    g.leave();
+    let named = |g: &Grid| (FOLDER..FOLDER + 9).find(|&k| g.lib.name(k) == Some("Work"));
+    let at = named(&g).ok_or("renamed")?;
+    assert_eq!(g.look(at), ruby);
+    assert!(g.join(2, at, &mut profile)?);
+    let at = named(&g).ok_or("joined")?;
+    assert!(g.lib.members(at).contains(&2));
+    assert_eq!(g.looks.of(&g.token(2)), ruby, "the new app has it too");
+    // An app that brings an old look into a plain folder takes that folder's.
+    assert!(g.join(3, 0, &mut profile)?);
+    let pair = g.lib.member[&3];
+    assert_eq!(g.look(pair), Look::default());
+    g.looks.set(&[g.token(5)], ruby);
+    assert!(g.join(5, pair, &mut profile)?);
+    assert_eq!(g.looks.of(&g.token(5)), Look::default());
+    Ok(())
+}
+/// The tile and the picker, dark and light, at three glass levels (`FOLDER_SHOTS`: pictures).
+#[test]
+fn a_coloured_apps_folder_in_every_glass() -> Result<()> {
+    fn find(n: &Node, key: usize) -> Option<&Node> {
+        (n.key() == Some(key))
+            .then_some(n)
+            .or_else(|| n.children().iter().find_map(|c| find(c, key)))
+    }
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    for tone in [glass_ui::Tone::Dark, glass_ui::Tone::Light] {
+        for level in [0, 50, 100] {
+            glass_sys::tint::force_liquid(Some(level));
+            let mut g = fixture(tone.ground())?;
+            let plain = g.tile(&ui, FOLDER)?;
+            g.paint(FOLDER, Look { tint: 8, symbol: 0 });
+            let tinted = g.tile(&ui, FOLDER)?;
+            g.paint(FOLDER, Look { tint: 8, symbol: 2 });
+            let signed = g.tile(&ui, FOLDER)?;
+            g.context(TILE + FOLDER, [90., 90.]);
+            g.offer(TILE + FOLDER, [90., 90.]);
+            g.dressing(Some(Event::Activate(MENU_ROW + 3)), motion);
+            let page = g.tree(&ui, true)?;
+            // The plate's own colour, between the small icons and beside the symbol.
+            let red = |n: &Node| -> Result<i32> {
+                let [x, y, d, _] = n.rect_of(4 * TILE + FOLDER).ok_or("plate")?;
+                let px = ui.offscreen(n, 200)?;
+                let at = ((y + d / 2) * 2 * n.size().0 * 2 + (x + 4) * 2) as usize * 4;
+                Ok(i32::from(px[at + 2]) - i32::from(px[at]))
+            };
+            let shown = [red(&plain)?, red(&tinted)?, red(&signed)?];
+            if let Some(dir) = std::env::var_os("FOLDER_SHOTS") {
+                let (w, h) = page.size();
+                let path = std::path::Path::new(&dir).join(format!("apps-{tone:?}-{level}.png"));
+                glass_ui::diagnostics::png(&path, w * 2, h * 2, ui.offscreen(&page, 200)?)?;
+            }
+            glass_sys::tint::force_liquid(None);
+            assert!(shown[0] < 40, "{shown:?}");
+            assert!(
+                shown[1] > 70 && shown[2] > 70,
+                "{tone:?} {level}: {shown:?}"
+            );
+            let small = |n: &Node| find(n, 4 * TILE + FOLDER).map(|n| n.children().len());
+            // Four small icons; with a colour its light; then the light and the symbol alone.
+            let four = g.lib.members(FOLDER).len().min(4);
+            assert_eq!(small(&plain), Some(four));
+            assert_eq!(small(&tinted), Some(four + 1));
+            assert_eq!(small(&signed), Some(2));
+        }
+    }
+    Ok(())
+}
+/// Names and icons behind the folder menu and the picker are blurred: of black and white bars
+/// where they stand, no edge is left (`FOLDER_SHOTS`: both over the real grid, as pictures).
+#[test]
+fn what_lies_behind_a_folder_menu_is_blurred() -> Result<()> {
+    use glass_sys::tint;
+    use glass_ui::diagnostics::Observer;
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    tint::force_liquid(Some(75));
+    tint::force_lens(Some((75, true)));
+    for tone in [glass_ui::Tone::Dark, glass_ui::Tone::Light] {
+        let mut g = fixture(tone.ground())?;
+        populate_sample(&mut g, 2., 1)?;
+        let page = ui.offscreen(&g.tree(&ui, true)?, 200)?;
+        g.context(TILE + FOLDER, [90., 190.]);
+        g.offer(TILE + FOLDER, [90., 190.]);
+        // Glass with nothing drawn on it (DIP): right of the rows, right of the heading.
+        for (name, [from, to, y]) in [("menu", [164, 196, 90]), ("picker", [90, 290, 30])] {
+            if name == "picker" {
+                g.dressing(Some(Event::Activate(MENU_ROW + 3)), motion);
+            }
+            let sheet = g.sheet(&ui)?.ok_or("no menu")?;
+            let (w, h) = sheet.node.size();
+            let (w, h) = (w as usize * 2, h as usize * 2);
+            let ground = tone.ground().to_le_bytes();
+            let grid: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let [x, y] = sheet.at.map(|v| v as usize * 2);
+                    let at = ((y + i / w) * g.geo.width() as usize * 2 + x + i % w) * 4;
+                    let clear = 255 - u32::from(page[at + 3]);
+                    [0, 1, 2, 3].map(|c| {
+                        let under = if c == 3 { 255 } else { u32::from(ground[c]) };
+                        (u32::from(page[at + c]) + under * clear / 255).min(255) as u8
+                    })
+                })
+                .collect();
+            let bars: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let v = if i % w % 16 < 8 { 0 } else { 255 };
+                    [v, v, v, 255]
+                })
+                .collect();
+            let shot = |wall: &[u8]| -> Result<Vec<u8>> {
+                let host = Cards::window(&ui, &sheet, [0, 0], 200)?;
+                host.proof_lens(wall, [w as u32, h as u32])?;
+                let (mut seen, mut last) = (Observer::proof(&host)?, vec![]);
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(400) {
+                    Input::pump(&mut [])?;
+                    glass_ui::flush_frame()?;
+                    seen.inspect_fixture(None, |_, _, px| last = px.to_vec())?;
+                }
+                Ok(last)
+            };
+            if let Some(dir) = std::env::var_os("FOLDER_SHOTS") {
+                let path = std::path::Path::new(&dir).join(format!("apps-{name}-{tone:?}.png"));
+                glass_ui::diagnostics::png(&path, w as u32, h as u32, shot(&grid)?)?;
+            }
+            let px = shot(&bars)?;
+            let line = (from * 2..to * 2).map(|x| px[(y * 2 * w + x) * 4 + 1]);
+            let (low, high) = (line.clone().min(), line.max());
+            let left = high.zip(low).map(|(a, b)| a - b).ok_or("a frame")?;
+            assert!(left < 8, "{name} {tone:?}: {left}");
+        }
+    }
+    tint::force_lens(None);
+    tint::force_liquid(None);
+    Ok(())
+}
+/// The folder in the grid melts frame by frame and rests; its light is gone from the next tree.
+#[test]
+fn an_apps_folder_melts_and_rests() -> Result<()> {
+    // (a busy PC shows this hidden window too few frames: it may try again)
+    for _ in 0..5 {
+        if melt_once()? >= 3 {
+            return Ok(());
+        }
+    }
+    Err("no steps between the colours".into())
+}
+/// The frames seen between the two colours.
+#[cfg(test)]
+fn melt_once() -> Result<usize> {
+    use glass_ui::diagnostics::Observer;
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let mut g = fixture(0)?;
+    let first = g.tile(&ui, FOLDER)?;
+    let mut host = ui.host(Kind::Bar, &first, 100, false)?;
+    let [x, y, d, _] = first.rect_of(4 * TILE + FOLDER).ok_or("plate")?;
+    let mut shot = Observer::proof(&host)?;
+    let mut watch = |host: &Host, ms: u64| -> Result<Vec<i32>> {
+        let (start, mut out) = (Instant::now(), vec![]);
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(4))?;
+            shot.inspect_fixture(None, |w, _, px| {
+                let at = (((y + d / 2) * w + x + 4) * 4) as usize;
+                out.push(i32::from(px[at + 2]) - i32::from(px[at]));
+            })?;
+        }
+        Ok(out)
+    };
+    let before = *watch(&host, 400)?.last().ok_or("a frame")?;
+    g.context(TILE + FOLDER, [90., 90.]);
+    g.offer(TILE + FOLDER, [90., 90.]);
+    g.dressing(Some(Event::Activate(MENU_ROW + 3)), motion);
+    assert_eq!(
+        g.dressing(Some(Event::Activate(PICK + 8)), motion),
+        Some(true)
+    );
+    let m = g.melt.ok_or("melt")?;
+    let next = g.tile(&ui, FOLDER)?;
+    host.animate_tree(next, motion)?;
+    looks::sweep(&host, d, m.turn, g.worn(FOLDER), motion)?;
+    let seen = watch(&host, 1000)?;
+    let after = *seen.last().ok_or("a frame")?;
+    assert!(after > before + 80, "{before} {after}");
+    let between = |v: &&i32| **v > before + 10 && **v < after - 10;
+    let steps = seen.iter().filter(between).count();
+    assert!(watch(&host, 200)?.iter().all(|v| *v == after), "still");
+    g.melt = Some(Melt {
+        until: Instant::now(),
+        ..m
+    });
+    g.tree(&ui, true)?;
+    assert!(g.melt.is_none());
+    Ok(steps)
 }

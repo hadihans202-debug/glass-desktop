@@ -73,6 +73,70 @@ pub enum Action {
     /// `--do` only (each behind its own UAC prompt): make the task, add to the allow list.
     HelperInstall,
     AllowAdd(PathBuf),
+    /// Windows' energy log as one fixed file in the helper's own folder: write it, or delete it.
+    /// Nothing about it comes from the caller.
+    EnergyLog(bool),
+    /// End one app: its process id and that process's start time. Everything else about the
+    /// target the helper reads and checks itself ([`refusal`]).
+    EndTask(u32, u64),
+    /// Post the close message to one window of such a process (process id, start time, window).
+    CloseWindow(u32, u64, u64),
+}
+
+/// What the helper read about a process it was asked to act on (or one of that app's own).
+pub struct Proc {
+    pub pid: u32,
+    pub started: u64,
+    pub user: Option<String>,
+    pub session: Option<u32>,
+    pub image: Option<PathBuf>,
+    /// Critical or protected (or that could not be read).
+    pub critical: bool,
+    /// Owns the visible top-level window the job needs.
+    pub window: bool,
+}
+/// The helper itself and where things are.
+pub struct Us {
+    pub pid: u32,
+    pub user: String,
+    pub session: u32,
+    pub windows: PathBuf,
+    pub dir: PathBuf,
+}
+const OURS: &[&str] = &[
+    "glass.exe",
+    "glassv2.exe",
+    "glassv2grab.exe",
+    "modepicker.exe",
+    "modepickerv2.exe",
+];
+/// Why the helper must not touch `p`; None when it may. `started` is what the caller saw,
+/// `window`: the target itself needs one, its other processes do not.
+pub fn refusal(p: &Proc, started: u64, window: bool, us: &Us) -> Option<&'static str> {
+    if p.started != started {
+        return Some("gone");
+    }
+    if p.pid == us.pid {
+        return Some("helper");
+    }
+    if p.user.as_deref() != Some(us.user.as_str()) || p.session != Some(us.session) {
+        return Some("other user");
+    }
+    if p.pid <= 4 || p.critical {
+        return Some("critical");
+    }
+    let Some(image) = p.image.as_deref().and_then(Path::to_str) else {
+        return Some("protected");
+    };
+    if inside(image, &us.windows.to_string_lossy()) {
+        return Some("windows");
+    }
+    let name = image.rsplit('\\').next().unwrap_or("");
+    if OURS.iter().any(|o| o.eq_ignore_ascii_case(name)) || inside(image, &us.dir.to_string_lossy())
+    {
+        return Some("glass");
+    }
+    (window && !p.window).then_some("no window")
 }
 
 /// Cloudflare, Google, Quad9, OpenDNS and AdGuard (IPv4 and IPv6).
@@ -179,6 +243,10 @@ impl Action {
             Self::HelperRemove => "helper-remove",
             Self::HelperInstall => "helper-install",
             Self::AllowAdd(_) => "allow-add",
+            Self::EnergyLog(true) => "energy-log-on",
+            Self::EnergyLog(false) => "energy-log-off",
+            Self::EndTask(..) => "end-task",
+            Self::CloseWindow(..) => "close-window",
         }
     }
     /// The wire form; [`parse`] reads it back.
@@ -214,9 +282,23 @@ impl Action {
             Self::Run(p) | Self::AllowRemove(p) | Self::AllowAdd(p) => {
                 format!("{k} {}", p.display())
             }
+            Self::EndTask(pid, start) => format!("{k} {pid} {start}"),
+            Self::CloseWindow(pid, start, w) => format!("{k} {pid} {start} {w}"),
             _ => k.to_owned(),
         }
     }
+}
+
+/// The only jobs Glass may ask for (besides its popup's two words): the energy log, which has
+/// nothing to choose, and ending or closing one app, checked by [`refusal`].
+pub fn for_glass(line: &str) -> Option<Action> {
+    parse(line).ok().filter(|a| {
+        a.line() == line
+            && matches!(
+                a,
+                Action::EnergyLog(_) | Action::EndTask(..) | Action::CloseWindow(..)
+            )
+    })
 }
 
 /// Reads one job; anything not exactly a listed job with good arguments is refused.
@@ -248,6 +330,23 @@ pub fn parse(line: &str) -> Result<Action, &'static str> {
         "dism-cleanup" => none(Action::DismCleanup),
         "helper-remove" => none(Action::HelperRemove),
         "helper-install" => none(Action::HelperInstall),
+        "energy-log-on" => none(Action::EnergyLog(true)),
+        "energy-log-off" => none(Action::EnergyLog(false)),
+        "end-task" => match words[..] {
+            [pid, start] => Ok(Action::EndTask(
+                pid.parse().map_err(|_| "bad process")?,
+                start.parse().map_err(|_| "bad time")?,
+            )),
+            _ => Err("end-task: process and start time"),
+        },
+        "close-window" => match words[..] {
+            [pid, start, window] => Ok(Action::CloseWindow(
+                pid.parse().map_err(|_| "bad process")?,
+                start.parse().map_err(|_| "bad time")?,
+                window.parse().map_err(|_| "bad window")?,
+            )),
+            _ => Err("close-window: process, start time and window"),
+        },
         "service" => match words[..] {
             [op, name] => {
                 let op = match op {
@@ -559,6 +658,10 @@ mod tests {
             Action::HelperRemove,
             Action::HelperInstall,
             Action::AllowAdd(r"C:\Program Files\App\app.exe".into()),
+            Action::EnergyLog(true),
+            Action::EnergyLog(false),
+            Action::EndTask(1234, 133_800_000_000_000_000),
+            Action::CloseWindow(1234, 133_800_000_000_000_000, 0x2_0A4C),
         ];
         for a in all {
             assert_eq!(parse(&a.line()), Ok(a.clone()), "{}", a.line());
@@ -628,6 +731,117 @@ mod tests {
         let pipe = |l: &str| parse(l).is_ok_and(|a| a.pipe_ok());
         assert!(!pipe("helper-install") && !pipe(r"allow-add C:\Program Files\a.exe"));
         assert!(pipe("helper-remove") && pipe(r"run C:\Program Files\a.exe"));
+    }
+
+    /// The energy log's jobs take nothing from the caller, and are all Glass can ask for.
+    #[test]
+    fn the_energy_log_has_nothing_to_choose() {
+        for on in [true, false] {
+            let a = Action::EnergyLog(on);
+            assert_eq!(a.line(), glass_sys::energy::log_job(on));
+            assert!(a.pipe_ok() && !a.long());
+            assert_eq!(for_glass(&a.line()), Some(a.clone()));
+            for bad in [
+                format!("{} C:\\x.csv", a.line()),
+                format!(" {}", a.line()),
+                a.line().to_uppercase(),
+                format!("{}\nhelper-remove", a.line()),
+            ] {
+                assert!(parse(&bad).is_err() && for_glass(&bad).is_none(), "{bad:?}");
+            }
+        }
+        for bad in ["energy-log", "energy-log on", "energy-log-write"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        for other in ["", "helper-remove", "restart-audio", "clean-windows-temp"] {
+            assert!(for_glass(other).is_none(), "{other}");
+        }
+    }
+
+    /// Glass may ask to end or close an app; the line is glass-sys's, with nothing extra.
+    #[test]
+    fn end_task_jobs_are_two_numbers_and_a_window() {
+        use glass_sys::mission::force::{close_job, end_job};
+        for (line, a) in [
+            (end_job(42, 7), Action::EndTask(42, 7)),
+            (close_job(42, 7, 9), Action::CloseWindow(42, 7, 9)),
+        ] {
+            assert_eq!(a.line(), line);
+            assert!(a.pipe_ok() && !a.long());
+            assert_eq!(for_glass(&line), Some(a));
+            for bad in [
+                format!("{line} x"),
+                format!(" {line}"),
+                format!("{line}\nhelper-remove"),
+            ] {
+                assert!(for_glass(&bad).is_none(), "{bad:?}");
+            }
+        }
+        for bad in [
+            "end-task",
+            "end-task 42",
+            "end-task -1 7",
+            "end-task app.exe 7",
+            "end-task 42 7 9",
+            "close-window 42 7",
+            "close-window 42 7 x",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_helper_refuses_every_wrong_target() {
+        let us = Us {
+            pid: 500,
+            user: "S-1-5-21-1".into(),
+            session: 1,
+            windows: r"C:\Windows".into(),
+            dir: r"C:\Program Files\Glass".into(),
+        };
+        let ok = || Proc {
+            pid: 900,
+            started: 7,
+            user: Some("S-1-5-21-1".into()),
+            session: Some(1),
+            image: Some(r"C:\Program Files\TeamViewer\TeamViewer.exe".into()),
+            critical: false,
+            window: true,
+        };
+        assert_eq!(refusal(&ok(), 7, true, &us), None);
+        assert_eq!(refusal(&ok(), 8, true, &us), Some("gone"), "id reused");
+        let mut cases: Vec<(&str, Proc)> = Vec::new();
+        let mut case = |why, change: &dyn Fn(&mut Proc)| {
+            let mut p = ok();
+            change(&mut p);
+            cases.push((why, p));
+        };
+        case("helper", &|p| p.pid = 500);
+        case("other user", &|p| p.user = Some("S-1-5-18".into()));
+        case("other user", &|p| p.user = None);
+        case("other user", &|p| p.session = Some(0));
+        case("other user", &|p| p.session = None);
+        case("critical", &|p| p.critical = true);
+        case("critical", &|p| p.pid = 4);
+        case("protected", &|p| p.image = None);
+        case("windows", &|p| {
+            p.image = Some(r"c:\windows\System32\cmd.exe".into())
+        });
+        case("glass", &|p| p.image = Some(r"D:\x\GlassV2.exe".into()));
+        case("glass", &|p| {
+            p.image = Some(r"D:\x\ModePickerV2.exe".into())
+        });
+        case("glass", &|p| {
+            p.image = Some(r"C:\Program Files\Glass\other.exe".into())
+        });
+        case("no window", &|p| p.window = false);
+        for (why, p) in &cases {
+            assert_eq!(refusal(p, 7, true, &us), Some(*why), "{why}");
+        }
+        // The app's other processes pass every check but the window one.
+        let mut child = ok();
+        child.window = false;
+        assert_eq!(refusal(&child, 7, false, &us), None);
     }
 
     #[test]

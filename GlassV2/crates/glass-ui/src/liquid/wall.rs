@@ -1,8 +1,10 @@
 //! The wallpaper under a surface that is always up (menu bar, Dock, desktop widgets): the
-//! picture its rim bends while no window covers it. Never the screen, so nothing polls.
+//! picture its rim bends while no window covers it. Never the screen, so nothing polls (over a
+//! window only the Dock reads the screen, as a pop-up does: `sample`).
 use super::sample::{Cut, Shot, brightness, on_screen, placed, upload};
 use super::*;
 use std::sync::{Arc, Mutex};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 /// The wallpaper across the screen at one height, shared by the plates that lie in it.
 #[derive(Clone)]
@@ -133,11 +135,20 @@ pub(crate) fn back(
     plates.retain(|(t, _)| {
         still(t.surface, 100, false) == Still::Wall || desktop && !keeps_still(t.surface)
     });
-    let wall = (clear && g > 0 && !game && tint::lens_sample())
+    // In Energy Saver a window behind the bar would leave it solid: the wallpaper stays.
+    let saver = still_mode();
+    let wall = ((clear || saver) && (g > 0 || saver) && !game && tint::lens_sample())
         .then(version)
         .flatten();
     let mut done = true;
     for (t, at) in plates {
+        // A picture of the windows behind (the Dock's) stays while they are there.
+        if !clear && t.over_windows() {
+            continue;
+        }
+        if clear {
+            t.want.take();
+        }
         let shown = t.wall();
         let shot = match wall.filter(|_| !t.covered.get()) {
             Some(wall) if shown == Some((wall, at)) => continue,
@@ -165,7 +176,23 @@ pub(crate) fn back(
                 );
                 upload(ui, t, pixels, size, s, cut)?;
             }
-            None => t.fade_sample(motion),
+            None => {
+                t.fade_sample(motion);
+                // A window came under a Dock already up: it owes itself a read of it
+                // (`Tune::owe` and its guards).
+                if !clear
+                    && t.surface == Some(tint::Surface::Dock)
+                    && on_screen(hwnd)
+                    && tint::lens_sample()
+                    && g > 0
+                    && !game
+                {
+                    let mut origin = RECT::default();
+                    // SAFETY: only the owning host's HWND, into a local.
+                    unsafe { GetWindowRect(hwnd, &mut origin)? };
+                    t.owe(ui, at, hwnd, [origin.left, origin.top], s)?;
+                }
+            }
         }
     }
     Ok(done)
@@ -268,6 +295,42 @@ fn the_wallpaper_rim_comes_leaves_and_polls_nothing() -> Result<()> {
     host.backing(false)?;
     assert!(t.sample.borrow().is_none() && !t.pictured());
     assert_eq!(host.tone(), None);
+    wallpaper::VERSION.set(None);
+    tint::force_lens(None);
+    tint::force_liquid(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// Hidden over the bare desktop the Dock gets its wallpaper; showing it must not drop that.
+#[test]
+fn the_dock_keeps_its_wallpaper_when_shown() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let ui = Ui::new_proof()?;
+    tint::draw_as(Some(tint::Surface::Dock));
+    tint::force_liquid(Some(100));
+    let rect = Paint::Rect {
+        argb: 0x40172648,
+        radius: 14.,
+        border: None,
+    };
+    let node = Node::leaf(200, 28, rect)?
+        .keyed(2)
+        .material(Style::default());
+    let mut host = ui.host(crate::Kind::Bar, &node, 100, false)?;
+    host.place([20, 10], 14., 0)?;
+    tint::force_lens(Some((75, true)));
+    wallpaper::VERSION.set(Some(1));
+    let t = PLATES
+        .with_borrow(|p| p.iter().rev().find_map(Weak::upgrade))
+        .expect("the plate");
+    let start = Instant::now();
+    while !host.backing(true)? {
+        assert!(start.elapsed() < Duration::from_secs(5), "never read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(t.pictured());
+    host.sample_now()?;
+    assert!(t.pictured(), "the wallpaper stays");
     wallpaper::VERSION.set(None);
     tint::force_lens(None);
     tint::force_liquid(None);

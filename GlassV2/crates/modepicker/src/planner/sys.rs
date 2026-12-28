@@ -417,13 +417,6 @@ impl Key {
         let (ty, b) = self.raw(name)?;
         (ty == REG_DWORD && b.len() == 4).then(|| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-    pub(crate) fn qword(&self, name: &str) -> Option<u64> {
-        let (ty, b) = self.raw(name)?;
-        if ty != REG_QWORD {
-            return None;
-        }
-        Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?))
-    }
     pub(crate) fn set_dword(&self, name: &str, v: u32) -> bool {
         // SAFETY: the name and data outlive the call.
         unsafe {

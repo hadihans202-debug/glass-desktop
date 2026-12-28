@@ -13,6 +13,10 @@ pub(super) struct Row {
     /// An action Windows would refuse: `id` 0 and drawn faint.
     pub off: bool,
     pub part: Part,
+    /// A quiet word at the right end.
+    pub hint: &'static str,
+    /// A slider, 0 to 1: it moves in place and never closes the menu.
+    pub level: Option<f32>,
 }
 /// The part of a menu a row belongs to, headings and separators included.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -41,6 +45,8 @@ fn item(id: usize, label: impl Into<String>) -> Row {
         checked: false,
         off: false,
         part: Part::Fixed,
+        hint: "",
+        level: None,
     }
 }
 fn line() -> Row {
@@ -157,6 +163,23 @@ pub(super) fn rows(app: Option<&AppMenu>, windows: &[Target], shown: [bool; 6]) 
     }
     out
 }
+/// On top of a folder tile's menu.
+pub(super) fn folder_rows() -> [Row; 2] {
+    [item(LOOK, "Colour and symbol"), line()]
+}
+/// On top of the menu of an app that has sound.
+pub(super) fn sound_rows(muted: bool, volume: f32, browser: bool) -> [Row; 3] {
+    let mute = Row {
+        checked: muted,
+        hint: if browser { "whole browser" } else { "" },
+        ..item(MUTE, "Mute")
+    };
+    let volume = Row {
+        level: Some(volume.clamp(0., 1.)),
+        ..item(VOLUME, "Volume")
+    };
+    [mute, volume, line()]
+}
 pub(super) fn trash_rows(shown: [bool; 6]) -> Vec<Row> {
     let mut out = vec![item(40, "Open"), item(41, "Empty Trash…"), line()];
     out.extend(fixed_rows(shown));
@@ -199,6 +222,68 @@ pub(super) fn trash_choice(id: usize) -> Option<TrashChoice> {
 }
 /// Row keys in the card (row index added).
 pub(super) const KEY: usize = 200;
+/// The row that opens the colours and symbols (folder.rs).
+pub(super) const LOOK: usize = 27;
+/// The rows of an app that has sound (sound.rs).
+pub(super) const MUTE: usize = 28;
+const VOLUME: usize = 29;
+/// The volume's track in its row: x and width. Its fill and its number are layers of their own.
+const TRACK: [u32; 2] = [84, 108];
+pub(super) const LEVEL: usize = 1000;
+pub(super) const PERCENT: usize = 1001;
+/// The track answers a little past its ends, so 0 and 100 are easy to hit.
+const REACH: u32 = 8;
+/// The volume at `x` DIP in the card.
+pub(super) fn level_at(x: f32) -> f32 {
+    ((x - (8 + TRACK[0]) as f32) / TRACK[1] as f32).clamp(0., 1.)
+}
+pub(super) fn percent(ui: &Ui, level: f32) -> Result<Node> {
+    let text = format!("{}%", (level * 100.).round());
+    let label = ui.label(&text, 12., 500, 40, true, ink())?;
+    Ok(label.fixed_width(40, glass_ui::Align::End)?.keyed(PERCENT))
+}
+/// The volume's own parts of its row; the part keyed `key` takes the pointer.
+fn slider(ui: &Ui, level: f32, key: usize, lit: bool) -> Result<Vec<(u32, u32, Node)>> {
+    let bar = |w, h, argb| {
+        Node::leaf(
+            w,
+            h,
+            Paint::Rect {
+                argb,
+                radius: h as f32 / 2.,
+                border: None,
+            },
+        )
+    };
+    let tint = |alpha: u32| ink() & 0xffffff | alpha << 24;
+    let at = (ROW - 6) / 2;
+    let name = format!(
+        "Volume {}%, plus and minus change it",
+        (level * 100.).round()
+    );
+    let hit = bar(
+        TRACK[1] + 2 * REACH,
+        ROW - 4,
+        tint(if lit { 0x1e } else { 0 }),
+    )?
+    .keyed(key)
+    .accessible(&name, glass_ui::Role::Slider);
+    let number = percent(ui, level)?;
+    Ok(vec![
+        (TRACK[0] - REACH, 2, hit),
+        (TRACK[0], at, bar(TRACK[1], 6, tint(0x40))?),
+        (
+            TRACK[0],
+            at,
+            bar(TRACK[1], 6, ink())?.filled(level)?.keyed(LEVEL),
+        ),
+        (
+            WIDTH - 16 - 8 - number.size().0,
+            ROW.saturating_sub(number.size().1) / 2,
+            number,
+        ),
+    ])
+}
 const WIDTH: u32 = 260;
 fn heading() -> u32 {
     popups::pick(0xffdfe3ea, 0xff2b303b)
@@ -286,6 +371,18 @@ pub(super) fn card(ui: &Ui, rows: &[Row], hot: Option<usize>) -> Result<Node> {
                 let mark = ui.symbol('\u{e73e}', 11., ink())?;
                 inner.push((7, h.saturating_sub(mark.size().1) / 2, mark));
             }
+            if !row.hint.is_empty() {
+                let hint = ui.label(row.hint, 11., 500, 120, false, faint())?;
+                let (w, tall) = hint.size();
+                inner.push((WIDTH - 16 - 8 - w, h.saturating_sub(tall) / 2, hint));
+            }
+            if let Some(level) = row.level {
+                inner.extend(slider(ui, level, KEY + i, hot == Some(KEY + i))?);
+                let row = Node::leaf(WIDTH - 16, h, Paint::Empty)?;
+                parts.push((8, y, row.keyed(LEVEL + 2).with_children(inner)?));
+                y += h;
+                continue;
+            }
             let mut node = Node::leaf(
                 WIDTH - 16,
                 h,
@@ -298,7 +395,11 @@ pub(super) fn card(ui: &Ui, rows: &[Row], hot: Option<usize>) -> Result<Node> {
             .keyed(KEY + i)
             .with_children(inner)?;
             if row.id != 0 {
-                node = node.accessible(&row.label, glass_ui::Role::MenuItem);
+                let name = match row.hint {
+                    "" => row.label.clone(),
+                    hint => format!("{}, {hint}", row.label),
+                };
+                node = node.accessible(&name, glass_ui::Role::MenuItem);
             }
             parts.push((8, y, node));
         }
@@ -311,6 +412,23 @@ pub(super) fn card(ui: &Ui, rows: &[Row], hot: Option<usize>) -> Result<Node> {
             0,
             0,
             popups::plate(WIDTH, y + PAD_Y)?.with_children(parts)?,
+        )])?)
+}
+
+/// The colours and symbols, on the menu's own plate.
+pub(super) fn looks(ui: &Ui, look: Worn, usual: char, hot: Option<usize>) -> Result<Node> {
+    let hot = hot.map(|k| k - KEY);
+    let parts = folder::picker(ui, look, usual, ink(), hot, KEY)?;
+    let parts = parts.into_iter().map(|(x, y, n)| (x + 16, y + PAD_Y, n));
+    let [w, h] = folder::PICKER;
+    let (w, h) = (w + 32, h + 2 * PAD_Y);
+    Ok(Node::leaf(w, h, Paint::Empty)?
+        .transparent()
+        .keyed(2)
+        .with_children(vec![(
+            0,
+            0,
+            popups::plate(w, h)?.with_children(parts.collect())?,
         )])?)
 }
 
@@ -331,6 +449,12 @@ fn no_row_lies_in_the_bent_rim() -> Result<()> {
         card(&ui, &long, None)?,
         card(&ui, &trash_rows([true; 6]), None)?,
         popups::switches(&ui, [true; 6])?,
+        looks(&ui, Worn::default(), '\u{e8b7}', None)?,
+        card(
+            &ui,
+            &[&sound_rows(true, 1., true)[..], &long].concat(),
+            None,
+        )?,
     ] {
         let (w, h) = card.size();
         let rim = 0.875 * (10. + 0.07 * w.min(h) as f32).min(28.);

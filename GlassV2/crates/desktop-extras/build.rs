@@ -6,6 +6,7 @@ fn main() {
     if let Some(source) = env::var_os("GLASS_VELVET_JPEG") {
         std::fs::copy(source, &art).expect("local Velvet artwork");
     } else {
+        println!("cargo:warning=Velvet has no picture: GLASS_VELVET_JPEG is not set");
         std::fs::write(&art, []).expect("empty wallpaper fallback");
     }
     println!("cargo:rerun-if-changed=src/velvet/shader.hlsl");
@@ -35,21 +36,37 @@ fn main() {
         .filter(|p| p.is_file())
         .max()
         .expect("install the Windows SDK shader compiler");
-    for stage in ["vs", "ps"] {
-        let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo")).join(stage);
+    println!("cargo:rerun-if-changed=src/velvet/scenes.hlsl");
+    let scenes = [
+        "ps_photo",
+        "ps_sky",
+        "ps_aurora",
+        "ps_drift",
+        "ps_ocean",
+        "ps_fireflies",
+        "ps_depth",
+        "ps_wet",
+        "ps_fade",
+    ];
+    let velvet = ["vs", "ps"].map(|entry| (entry, "src/velvet/shader.hlsl"));
+    for (entry, file) in velvet
+        .into_iter()
+        .chain(scenes.map(|entry| (entry, "src/velvet/scenes.hlsl")))
+    {
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo")).join(entry);
         assert!(
             Command::new(&fxc)
                 .args([
                     "/nologo",
                     "/O3",
                     "/T",
-                    &format!("{stage}_5_0"),
+                    &format!("{}_5_0", &entry[..2]),
                     "/E",
-                    stage,
+                    entry,
                     "/Fo"
                 ])
                 .arg(out)
-                .arg("src/velvet/shader.hlsl")
+                .arg(file)
                 .status()
                 .expect("shader compiler")
                 .success()

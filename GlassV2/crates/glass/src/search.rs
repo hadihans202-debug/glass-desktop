@@ -7,18 +7,34 @@ use glass_sys::{
     desktop::dock::Command,
     file_tools::{self, Pick, Tool, names},
     mission::Open,
-    preview, search as shell,
+    phone_qr, preview, search as shell,
 };
 use glass_ui::{
     Align, Appear, Curve, Event, Input, Kind, Material, Motion, Node, Paint, Preset, Tone, Ui,
     diagnostics::Observer,
 };
-use spotlight::picks;
+use spotlight::{
+    cards,
+    globe::{Canvas, Globe},
+    picks,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+mod carry;
+mod clips;
+mod control;
+mod convert;
+mod laptop;
+mod quick;
+mod walk;
+use clips::{CLEAR, COPY_CLIP, PASTE, REMOVE, SURE};
+use convert::{CONV, SWAP_UNITS};
+use laptop::LAPTOP;
+use quick::LIFT;
+use walk::{Slide, Walk, Way};
 const W: u32 = 824;
 const H: u32 = 532;
 const CHIPS: [&str; 6] = ["All", "Apps", "Files", "Folders", "Settings", "Web"];
@@ -27,6 +43,8 @@ const HEAD: usize = 1;
 const GLASS_PAGE: &str = "glass:";
 /// The list note's width on a reminder row (file ages need 72).
 const NOTE_REMINDER: u32 = 120;
+/// And on a row of Glass Settings: the longest page name.
+const NOTE_PAGE: u32 = 150;
 const ESC: usize = 9;
 const TOP: usize = 100;
 // Keys for parts that appear with the grown glass, so the engine fades them in and out.
@@ -34,6 +52,32 @@ const LINE: usize = 2;
 const SPLIT: usize = 5;
 const EMPTY: usize = 7;
 const HOVER: usize = 8;
+/// The QR card, and its two sides.
+const CARD: usize = 26;
+/// The folder walked into, in the field; the count of its items; "Reading…" until they come.
+const CRUMB: usize = 18;
+const ITEMS: usize = 1018;
+const READING: usize = 19;
+/// The number of a date's answer in the row and in the preview, and the words beside it.
+const NUMBER: usize = 20;
+const BIG: usize = 22;
+/// The dim inside the glass, under everything.
+const SHADE: usize = 23;
+/// Marks the bar's lower edge on the bar's own spring: the bar's layer has the height of the next
+/// row at once, what is drawn of it grows. Cut by the layer, a square strip stood under the bar.
+const FOOT: usize = 24;
+/// The number counts up so long.
+const COUNTS: f32 = 400.;
+const SIDES: [usize; 2] = [27, 28];
+/// The small Earth beside "time in Tokyo", its side, and where the words under it start.
+const EARTH: usize = 29;
+const EARTH_SIDE: u32 = 208;
+const EARTH_WORDS: u32 = 338;
+const EARTH_ACTION: u32 = 410;
+/// The kept colours' chips.
+const COLOURS: std::ops::Range<usize> = 40..40 + cards::KEPT;
+/// So long a code stays on screen.
+const CARD_LIFE: Duration = Duration::from_secs(60);
 /// What a file tool is about to do, in the chips' place.
 const TASK: usize = 6;
 const NOTE: usize = 1 << 38;
@@ -46,6 +90,16 @@ const PICTURE: usize = 1 << 42;
 const CARET: usize = 1 << 43;
 /// The selection's own picture of the rows, white on the accent, cut to the gliding bar.
 const RIDE: usize = 1 << 45;
+/// The bar, its foot and its white names. They get other keys when the pick jumps between the
+/// list and the rows at its end by itself: the bar then fades over instead of flying.
+const BARS: usize = 1 << 51;
+const TURNS: usize = 32;
+fn bar_keys(turn: usize) -> [usize; 3] {
+    match turn % TURNS {
+        0 => [4, FOOT, RIDE],
+        n => [BARS + n * 3, BARS + n * 3 + 1, BARS + n * 3 + 2],
+    }
+}
 /// So long a click after a late result still means the row that stood there: nobody has seen
 /// the new one yet.
 const LATE: Duration = Duration::from_millis(300);
@@ -56,6 +110,8 @@ const QUICK: Appear = Appear {
     curve: Curve::Out,
     ..Appear::EXIT
 };
+/// The rows of a list that another one replaces sideways are gone in so many ms.
+const GOING: f32 = 100.;
 /// A row changes as one thing: the old picture and words leave together (`QUICK`), and the new
 /// ones come together once those are gone (`animate_tree` holds what lands on a leaving layer).
 const SWAP: Appear = Appear {
@@ -97,6 +153,8 @@ const ACTIONS: u32 = 337;
 const ACTION: u32 = 33;
 /// The favourite action's key hint (V1 Ctrl+Shift+P).
 const PIN: &str = "Ctrl + Shift + P";
+const AS_QR: &str = "Show as QR";
+const SHOW_CODE: &str = "Show code";
 const AT_FOLDER: &str = "Ctrl + Enter";
 const AS_ADMIN: &str = "Ctrl + Shift + Enter";
 const REVEAL_FILE: &str = "Show in folder";
@@ -105,6 +163,7 @@ const NO_ADMIN: &str = "Admin unavailable";
 const ADMIN: &str = "Run as administrator";
 const COPY: &str = "Copy path";
 const LOOK: &str = "Quick Look";
+const INSIDE: &str = "Look inside";
 const OPEN_WITH: &str = "Open with";
 const COPY_FILE: &str = "Copy file";
 const FILE_TOOLS: &str = "File tools";
@@ -133,7 +192,17 @@ const PINNED: usize = 90;
 /// The right-click menu's rows (keys MENU + row; its sheet MENU - 1, hover fill MENU - 2).
 const MENU: usize = 50;
 /// What the right-click menu offers, in this order, where the row has it (V1 right-click).
-const MENU_ROWS: [&str; 14] = [
+const MENU_ROWS: [&str; 24] = [
+    PASTE,
+    COPY_CLIP,
+    clips::COPY_RGB,
+    clips::COPY_HSL,
+    clips::OPEN_LINK,
+    clips::WRITE_EMAIL,
+    REMOVE,
+    CLEAR,
+    SURE,
+    EDIT_SCRIPT,
     "Open",
     ADMIN,
     NO_ADMIN,
@@ -163,8 +232,21 @@ enum Cmd {
     Grab,
     /// Grab again: a click on a code in its frozen picture reads it.
     Qr,
+    /// The keyboard off and the screen black, to wipe them (`crate::cleaning`).
+    Clean,
+    Mirror,
+    Prompter,
+    Pin,
+    Lens,
+    ScrollShot,
 }
-const COMMANDS: [(Cmd, &str, char); 10] = [
+const EDIT_SCRIPT: &str = "Edit script";
+const COMMANDS: [(Cmd, &str, char); 16] = [
+    (Cmd::Mirror, "Camera Mirror", '\u{e722}'),
+    (Cmd::Prompter, "Teleprompter", '\u{e8bd}'),
+    (Cmd::Pin, "Pin a Piece of a Window", '\u{e718}'),
+    (Cmd::Lens, "Text Lens", '\u{e8b3}'),
+    (Cmd::ScrollShot, "Scrolling Screenshot", '\u{e7c8}'),
     (Cmd::Lock, "Lock Screen", '\u{e72e}'),
     (Cmd::Sleep, "Sleep", '\u{e708}'),
     (Cmd::EmptyTrash, "Empty Trash", '\u{e74d}'),
@@ -175,6 +257,7 @@ const COMMANDS: [(Cmd, &str, char); 10] = [
     (Cmd::Clipboard, "Clipboard History", '\u{e77f}'),
     (Cmd::Grab, "Grab", '\u{e7a8}'),
     (Cmd::Qr, "Read a QR code on screen", '\u{ed14}'),
+    (Cmd::Clean, "Cleaning Mode", '\u{e75c}'),
 ];
 /// What finds the QR row, from "qr" on: its title's other words ("read", "screen") do not.
 fn asks_qr(term: &str) -> bool {
@@ -190,7 +273,25 @@ fn asks_qr(term: &str) -> bool {
         .iter()
         .any(|w| w.starts_with(&term))
 }
+/// Opens one of Glass's own windows once Spotlight is out of the picture.
+fn surface_later(name: &'static str) {
+    once_closed(move || {
+        let _ = preview::launch_surface(name);
+    });
+}
 impl Cmd {
+    /// The words that find a command known by more names than its title.
+    fn asked_by(self, q: &str) -> Option<bool> {
+        let tool = match self {
+            Cmd::Pin => return Some(cards::asks_pin(q)),
+            Cmd::Mirror => cards::Tool::Mirror,
+            Cmd::Prompter => cards::Tool::Prompter,
+            Cmd::Lens => cards::Tool::Lens,
+            Cmd::ScrollShot => cards::Tool::ScrollShot,
+            _ => return None,
+        };
+        Some(cards::asks_tool(q, tool))
+    }
     /// Never on one Enter or one click (V1 asked first).
     fn asks(self) -> bool {
         matches!(self, Cmd::Restart | Cmd::ShutDown)
@@ -219,6 +320,23 @@ impl Cmd {
             }
             Cmd::Grab | Cmd::Qr => {
                 once_closed(glass_sys::companion::open);
+                return true;
+            }
+            // The run loop starts them (`State::clean`, `lens`, `pin`).
+            Cmd::Clean | Cmd::Lens | Cmd::Pin => return false,
+            Cmd::Mirror => {
+                // The bar's card takes the keyboard, so it comes after Spotlight gave it back.
+                once_closed(|| {
+                    let _ = preview::ask("mirror");
+                });
+                return true;
+            }
+            Cmd::Prompter => {
+                surface_later("prompter");
+                return true;
+            }
+            Cmd::ScrollShot => {
+                surface_later("scroll-shot");
                 return true;
             }
         };
@@ -397,10 +515,10 @@ fn the_two_last_rows_alone_are_not_new_again() {
     assert_eq!(stayed(0, 2, true), (0, 2));
     assert_eq!(stayed(3, 2, false), (0, 0));
 }
-/// The menu lies on icons and rows of its own window, where no blur can hide them: a clear
-/// glass leaves it more body than a sheet has.
+/// The menu lies on icons and rows of its own window, where no blur can hide them: it is
+/// a solid sheet.
 fn solid(argb: u32) -> u32 {
-    argb & 0xffffff | (argb >> 24).max(224) << 24
+    argb | 0xff00_0000
 }
 /// The context menu's look (Apps, Spotlight): 36-DIP rows keyed `key + row` on a sheet keyed
 /// `key - 1`; `hover` lights one row with a fill keyed `key - 2`. A row that `opens` another
@@ -465,7 +583,13 @@ const LIST: u32 = 120;
 const CAP: f32 = 9.;
 /// Cuts the white names to the selection bar, wherever its spring has it.
 fn follow_bar(host: &glass_ui::Host) -> Result<()> {
-    let (Ok(names), Ok(bar)) = (host.layer(RIDE), host.layer(4)) else {
+    // Only the set in the tree has layers: one that leaves is no longer asked for by its key.
+    let Some([bar, foot, names]) = (0..TURNS).map(bar_keys).find(|k| host.layer(k[0]).is_ok())
+    else {
+        return Ok(());
+    };
+    let (Ok(names), Ok(bar), Ok(foot)) = (host.layer(names), host.layer(bar), host.layer(foot))
+    else {
         return Ok(());
     };
     let c = names.Compositor()?;
@@ -476,11 +600,12 @@ fn follow_bar(host: &glass_ui::Host) -> Result<()> {
         ("TopInset", "bar.Offset.Y - names.Offset.Y"),
         (
             "BottomInset",
-            "names.Offset.Y + names.Size.Y - bar.Offset.Y - bar.Size.Y",
+            "names.Offset.Y + names.Size.Y - foot.Offset.Y",
         ),
     ] {
         let e = c.CreateExpressionAnimationWithExpression(&follow.into())?;
         e.SetReferenceParameter(&"bar".into(), bar)?;
+        e.SetReferenceParameter(&"foot".into(), foot)?;
         e.SetReferenceParameter(&"names".into(), names)?;
         clip.StartAnimation(&inset.into(), &e)?;
     }
@@ -552,11 +677,32 @@ enum Target {
     Make,
     /// A line to read, with nothing to run.
     Say(usize),
+    /// This text as a QR code for the phone.
+    Qr(String),
+    /// The code that joins this laptop's own Mobile hotspot.
+    Hotspot,
+    /// Start the screen colour picker.
+    Colour,
+    /// A date question's answer (`State::dated`).
+    Day,
+    /// One of the laptop's own switches or sliders, in its row.
+    Laptop(spotlight::laptop::Ask),
+    /// An option of Glass Settings: its key, its page's name and that page's glyph.
+    Setting(&'static str, &'static str, char),
+    /// An item of the clipboard history (`State::held`).
+    Clip(u64),
 }
 impl Target {
     /// Rows kept at the end of the list, below late file hits.
     fn tail(&self) -> bool {
         matches!(self, Target::Web | Target::Friday)
+    }
+    /// Glass Settings' empty glass comes while Spotlight still fades.
+    fn opens_glass_settings(&self) -> bool {
+        matches!(
+            self,
+            Target::Local(shell::Hit::Page(_, GLASS_PAGE)) | Target::Setting(..)
+        )
     }
     /// Its words are made from the typed text, so they change with every key.
     fn echoes(&self) -> bool {
@@ -568,6 +714,11 @@ impl Target {
                 | Target::Command(_)
                 | Target::Make
                 | Target::Say(_)
+                | Target::Hotspot
+                | Target::Colour
+                | Target::Laptop(_)
+                | Target::Setting(..)
+                | Target::Clip(_)
         )
     }
 }
@@ -578,6 +729,42 @@ struct Row {
     stale: bool,
 }
 impl Row {
+    /// A file, folder or settings page as the list shows it.
+    fn found(hit: shell::Hit) -> Self {
+        let title = match (&hit, hit.name()) {
+            // A drive has no name of its own.
+            (shell::Hit::Item { path, .. }, name) if name.is_empty() => {
+                path.to_string_lossy().into_owned()
+            }
+            (_, name) => name,
+        };
+        let note = match &hit {
+            shell::Hit::Page(_, GLASS_PAGE) => "Glass Settings".into(),
+            shell::Hit::Page(..) => "Windows Settings".into(),
+            shell::Hit::Item { folder: true, .. } => "Folder".into(),
+            shell::Hit::Item { modified, .. } if *modified > 0 => {
+                match (now() - *modified).max(0) / 86400 {
+                    0 => "Today".into(),
+                    1 => "Yesterday".into(),
+                    n => format!("{n}d ago"),
+                }
+            }
+            _ => "File".into(),
+        };
+        Self {
+            title,
+            note,
+            target: Target::Local(hit),
+            stale: false,
+        }
+    }
+    /// How high it stands in the list.
+    fn high(&self) -> u32 {
+        match self.target {
+            Target::Day => 64,
+            _ => ROW - 1,
+        }
+    }
     fn group(&self) -> &'static str {
         match self.target {
             Target::Local(shell::Hit::Page(..)) => "Settings",
@@ -589,15 +776,25 @@ impl Row {
             | Target::Focus(_)
             | Target::Note(_)
             | Target::Stopwatch
+            | Target::Qr(_)
+            | Target::Hotspot
+            | Target::Colour
+            | Target::Day
             | Target::Reminder(..) => "Answer",
             Target::Window(_) => "Open windows",
             Target::Url(_) | Target::Web | Target::Friday => "More",
             Target::Command(_) => "Commands",
             Target::Make | Target::Say(_) => FILE_TOOLS,
+            Target::Laptop(_) => "Laptop",
+            Target::Setting(..) => "Glass settings",
+            Target::Clip(_) => "Clipboard",
         }
     }
     fn icon(&self) -> char {
         match self.target {
+            Target::Laptop(ask) => laptop::sign(ask),
+            Target::Setting(.., icon) => icon,
+            Target::Clip(_) => '\u{e77f}',
             Target::Local(shell::Hit::Page(_, "devmgmt.msc")) => '\u{e772}',
             Target::Local(shell::Hit::Page(_, "diskmgmt.msc")) => '\u{eda2}',
             Target::Local(shell::Hit::Page(..)) => '\u{e713}',
@@ -617,12 +814,153 @@ impl Row {
             Target::Reminder(..) => '\u{ea8f}',
             Target::Make => '\u{e8b9}',
             Target::Say(_) => '\u{e946}',
+            Target::Qr(_) | Target::Hotspot => '\u{ed14}',
+            Target::Colour => '\u{ef3c}',
+            Target::Day => '\u{e787}',
             Target::Command(c) => COMMANDS
                 .iter()
                 .find(|x| x.0 == c)
                 .map_or('\u{e756}', |x| x.2),
         }
     }
+}
+/// The number of a date's answer on its way up; it starts from the one that stood there.
+struct Count {
+    from: i64,
+    to: i64,
+    shown: i64,
+    /// Its first frame; None before that.
+    at: Option<std::time::Instant>,
+}
+impl Count {
+    /// Up to `to`, from the number on screen; the same one counts on.
+    fn new(to: i64, was: Option<Self>, still: bool) -> Self {
+        match was {
+            Some(was) if was.to == to => was,
+            was => {
+                let from = was.map_or(0, |c| c.shown);
+                Self {
+                    from,
+                    to,
+                    shown: if still { to } else { from },
+                    at: None,
+                }
+            }
+        }
+    }
+    /// The number for now. True: another one than on screen.
+    fn step(&mut self, still: bool) -> bool {
+        let now = std::time::Instant::now();
+        let gone = (now - *self.at.get_or_insert(now)).as_secs_f32() * 1000.;
+        let n = match still || gone >= COUNTS {
+            true => self.to,
+            false => {
+                let way = (self.to - self.from) as f32 * Curve::Out.at(gone / COUNTS);
+                self.from + way.round() as i64
+            }
+        };
+        std::mem::replace(&mut self.shown, n) != n
+    }
+}
+/// The card that turned over: whose code it shows, until when.
+struct Card {
+    target: Target,
+    code: Node,
+    until: std::time::Instant,
+    /// Its turn has been set off.
+    turned: bool,
+    /// On its way back to its front: closed, but still drawn until that turn has ended.
+    closing: bool,
+    back: Option<glass_ui::Done>,
+}
+impl Card {
+    fn new(target: Target, code: &phone_qr::Code) -> Result<Self> {
+        // Two pixels per DIP: sharp at this screen's 200 %.
+        let px = CODE * 2;
+        let code = Node::leaf(
+            CODE,
+            CODE,
+            Paint::Image {
+                width: px,
+                height: px,
+                bgra: code.picture(px).into(),
+            },
+        )?;
+        Ok(Self {
+            target,
+            code,
+            until: std::time::Instant::now() + CARD_LIFE,
+            turned: false,
+            closing: false,
+            back: None,
+        })
+    }
+}
+/// The small Earth of the answer in view, and its picture as it stands now.
+struct Earth {
+    globe: Globe,
+    canvas: Canvas,
+    still: Arc<[u8]>,
+    side: u32,
+    /// The last frame of a turn; None at rest.
+    at: Option<std::time::Instant>,
+}
+impl Earth {
+    fn new(globe: Globe, scale: f32) -> Self {
+        let side = (EARTH_SIDE as f32 * scale).round() as u32;
+        let canvas = Canvas::new(side);
+        let still = canvas.paint(&globe).into();
+        Self {
+            globe,
+            canvas,
+            still,
+            side,
+            at: None,
+        }
+    }
+    /// One frame of `dt` seconds; false at rest.
+    fn turn(&mut self, dt: f32) -> bool {
+        let turned = self.globe.step(dt);
+        if turned {
+            self.still = self.canvas.paint(&self.globe).into();
+        }
+        turned
+    }
+    fn picture(&self) -> Result<Node> {
+        let picture = Paint::Image {
+            width: self.side,
+            height: self.side,
+            bgra: self.still.clone(),
+        };
+        Ok(Node::leaf(EARTH_SIDE, EARTH_SIDE, picture)?
+            .keyed(EARTH)
+            .accessible("Globe, drag to turn", glass_ui::Role::Button)
+            .entering(Appear {
+                ms: 240.,
+                scale: 0.86,
+                ..Appear::ENTER
+            })
+            .leaving(QUICK))
+    }
+}
+/// The hotspot's worker: whether it runs, or its finished code.
+enum Reply {
+    On(bool),
+    Code(Option<phone_qr::Code>),
+}
+/// Asks on a thread of its own (the file worker drops what a newer question overtakes).
+fn ask_hotspot(code: bool) -> mpsc::Receiver<Reply> {
+    let (tx, rx) = mpsc::channel();
+    let wake = preview::wake();
+    std::thread::spawn(move || {
+        let com = glass_sys::status::Worker::new();
+        let _ = tx.send(match code {
+            true => Reply::Code(com.ok().and_then(|_com| phone_qr::hotspot_code())),
+            false => Reply::On(com.is_ok_and(|_com| phone_qr::hotspot_on())),
+        });
+        wake();
+    });
+    rx
 }
 /// Text, size bits, weight, max width, colour.
 type LabelKey = (String, u32, i32, u32, u32);
@@ -694,16 +1032,144 @@ struct State {
     late: Option<(std::time::Instant, Vec<Target>)>,
     /// Wheel movement not yet a whole notch (touchpads send small steps).
     roll: i32,
+    card: Option<Card>,
+    /// Whether the Mobile hotspot runs (None: not known yet), and what its worker still owes.
+    hotspot: Option<bool>,
+    asked: Option<mpsc::Receiver<Reply>>,
+    /// The last colours picked, newest first (setting `spotlight_colors`).
+    colours: Vec<u32>,
+    /// Once Spotlight has closed, the colour picker starts.
+    picker: bool,
+    /// Once Spotlight has closed, the cleaning mode starts.
+    clean: bool,
+    /// No other window lay under the glass when it opened.
+    plain: bool,
+    /// Kept while Spotlight is open, so the next city turns on from the last one.
+    earth: Option<Earth>,
+    /// The window's pixels per DIP, and whether things stand still (Reduce motion, no animations).
+    scale: f32,
+    still: bool,
+    /// The answer to the date question in the field, and its number while it counts up.
+    dated: Option<glass_sys::dates::Dated>,
+    count: Option<Count>,
+    /// Windows' region writes the month first.
+    month_first: bool,
+    /// The folders walked into, the open one last, and its content still to come.
+    walk: Vec<Walk>,
+    reading: Option<mpsc::Receiver<walk::Listing>>,
+    /// Where the last key goes, for the loop to slide there, and that slide.
+    way: Option<Way>,
+    slide: Option<Slide>,
+    /// When the rows before that slide were let go.
+    left: Option<std::time::Instant>,
+    /// The tree that lets them go: none of the new ones yet.
+    bare: bool,
+    /// When an arrow or Backspace last came (a held key goes nowhere).
+    keyed: Option<std::time::Instant>,
+    /// A real opening: it may start workers, write settings and read the clipboard history.
+    live: bool,
+    /// Laptop rows (setting `spotlight_laptop`) and the worker behind them.
+    laptop_on: bool,
+    desk: laptop::Desk,
+    /// The Answer row's two units, for the card with the slider; and a drag on it.
+    conversion: Option<spotlight::Conversion>,
+    sliding: bool,
+    /// A laptop slider is under the hand: nothing eases behind it.
+    dragging: bool,
+    /// The laptop switch that just flipped, whose knob stretches once.
+    flipped: Option<usize>,
+    /// Options of Glass Settings are looked for (setting `spotlight_winsettings`).
+    options: bool,
+    /// Clipboard history (setting `spotlight_clips`): whether "clip" rows show, their items,
+    /// "Clear all" asked once, the worker's put, and the paste that follows the close.
+    clips_on: bool,
+    clipping: bool,
+    held: Vec<clips::Item>,
+    armed: bool,
+    pasting: Option<(mpsc::Receiver<bool>, bool)>,
+    paste: bool,
+    /// The window in front when Spotlight opened: a paste goes there and nowhere else.
+    front: isize,
+    /// Quick Look's text, and what is lifted out of its picture.
+    reader: Option<dock::text::Reader>,
+    lift: dock::lift::Lift,
+    /// Which keys the bar has (`bar_keys`).
+    bar: usize,
+    /// Whether the pick was on a row at the end, and whether only such rows were there.
+    stood: (bool, bool),
+    /// Once Spotlight has closed, the text lens starts.
+    lens: bool,
+    /// As Spotlight closes, the picker for a pinned piece starts.
+    pin: bool,
 }
 impl State {
     /// Only the Web row, because a game holds back the app list.
     fn paused(&self) -> bool {
-        self.paused && self.chip <= 1 && self.rows.iter().all(|r| r.target == Target::Web)
+        self.paused
+            && !self.inside()
+            && self.chip <= 1
+            && self.rows.iter().all(|r| r.target == Target::Web)
+    }
+    /// The rows on screen learn which way they leave and go; the next tree brings the others.
+    fn turn_page(
+        &mut self,
+        way: Way,
+        ui: &Ui,
+        host: &mut glass_ui::Host,
+        t: &Theme,
+        m: Motion,
+    ) -> Result<()> {
+        self.slide = Some(Slide::Leave(way));
+        host.animate_tree(draw(ui, self, t)?.tree, m)?;
+        // (or the whole column of white names shows while it fades)
+        follow_bar(host)?;
+        self.walk_on(way);
+        self.slide = Some(Slide::Come(way));
+        self.bare = true;
+        let tree = draw(ui, self, t);
+        self.bare = false;
+        host.animate_tree(tree?.tree, m)?;
+        self.left = Some(std::time::Instant::now());
+        follow_bar(host)
+    }
+    /// How rows leave: into a folder or back they slide away, but fade as fast as any row that
+    /// another one replaces.
+    fn goes(&self) -> Appear {
+        let a = Slide::leaving(self.slide);
+        match self.slide {
+            Some(Slide::Leave(_)) => Appear {
+                ms: GOING,
+                curve: Curve::Out,
+                ..a
+            },
+            _ => a,
+        }
+    }
+    /// The picked row slides only a little: the bar stands still under it, and its dark copy is
+    /// not cut to the bar.
+    fn comes_at(&self, i: usize) -> Appear {
+        let mut a = self.comes();
+        if i == self.pick && matches!(self.slide, Some(Slide::Come(_))) {
+            a.offset[0] = a.offset[0].clamp(-10., 10.);
+        }
+        a
+    }
+    /// How rows come: once the ones before are gone. They come in a later tree (a folder has to
+    /// be read first), so the engine does not hold them back by itself.
+    fn comes(&self) -> Appear {
+        let since = |at: std::time::Instant| at.elapsed().as_secs_f32() * 1000.;
+        Appear {
+            delay: (self.left).map_or(0., |at| (GOING * 0.75 - since(at)).max(0.)),
+            ..Slide::entering(self.slide)
+        }
     }
     /// The heading row `i` stands under.
     fn group(&self, i: usize) -> &'static str {
         if self.task.is_some() {
             return FILE_TOOLS;
+        }
+        if self.inside() {
+            return "Newest first";
         }
         if self.query.is_empty() {
             return "Favorites";
@@ -745,6 +1211,10 @@ impl State {
         i.checked_sub(self.body()).map_or(i, |n| PINNED + n)
     }
     fn unslot(&self, slot: usize) -> usize {
+        if self.inside() {
+            // (a long folder has rows past `PINNED`, and none at the end)
+            return slot;
+        }
         slot.checked_sub(PINNED).map_or(slot, |n| self.body() + n)
     }
     /// One past the last row that fits above the kept ones when row `top` is first.
@@ -758,16 +1228,33 @@ impl State {
                 y += HEADING;
                 last = group;
             }
-            if y + 40 > floor {
+            let high = self.rows[i].high();
+            if y + high > floor {
                 return i;
             }
-            y += ROW;
+            y += high + 1;
         }
         body
     }
     /// The rows in view: from the first one on, and those kept at the end.
     fn seen(&self) -> impl Iterator<Item = usize> + use<> {
         (self.top..self.end(self.top)).chain(self.body()..self.rows.len())
+    }
+    /// Whether the pick is on a row at the end, and whether only such rows are there.
+    fn stands(&self) -> (bool, bool) {
+        let body = self.body();
+        (
+            self.pick >= body && self.pick < self.rows.len(),
+            body == 0 && !self.rows.is_empty(),
+        )
+    }
+    /// After the rows changed: whether the bar fades over to the pick instead of gliding there.
+    fn stand_bar(&mut self) {
+        let now = self.stands();
+        let was = std::mem::replace(&mut self.stood, now);
+        if was.0 != now.0 && was.1 != now.1 {
+            self.bar = (self.bar + 1) % TURNS;
+        }
     }
     /// Scrolls just far enough that the picked row is in view, with no empty end.
     fn follow(&mut self) {
@@ -860,6 +1347,25 @@ impl State {
             false => format!("{}\0{}", self.face(row), row.title),
         }
     }
+    /// The city whose time a row tells: its note starts with it.
+    fn city<'a>(&self, row: &'a Row) -> Option<&'a str> {
+        (row.target == Target::Answer && spotlight::city_place(&self.query).is_some())
+            .then(|| row.note.split(" · ").next())?
+    }
+    /// A row's words in the list.
+    fn words(&self, row: &Row) -> String {
+        match self.city(row) {
+            Some(city) => format!("{} in {city}", row.title),
+            None => row.title.clone(),
+        }
+    }
+    /// The sign of a row without a picture: a clock for a city's time.
+    fn sign(&self, row: &Row) -> char {
+        if let Target::Clip(id) = row.target {
+            return self.clip_sign(id);
+        }
+        self.city(row).map_or(row.icon(), |_| '\u{e823}')
+    }
     /// What a row's picture stands for.
     fn face(&self, row: &Row) -> String {
         match &row.target {
@@ -867,7 +1373,7 @@ impl State {
             Target::Local(shell::Hit::Page(name, uri)) => format!("{name}{uri}"),
             _ => match self.row_app(row) {
                 Some((id, _)) => id.to_string(),
-                None => row.icon().to_string(),
+                None => self.sign(row).to_string(),
             },
         }
     }
@@ -892,6 +1398,7 @@ impl State {
     }
     fn answer_row(&self) -> Option<Row> {
         if self.chip != 0
+            || self.inside()
             || self.query.trim().is_empty()
             || (self.reminders_on && reminders::command(&self.query).is_some())
             || self.note_text().is_some()
@@ -906,6 +1413,56 @@ impl State {
             stale: a.stale,
         })
     }
+    /// "days until 14 March".
+    fn day_row(&self) -> Option<(Row, glass_sys::dates::Dated)> {
+        use glass_sys::dates;
+        if self.chip != 0 || self.note_text().is_some() {
+            return None;
+        }
+        let ask = |q: &str| dates::answer(q, dates::today(), self.month_first);
+        // "14 marc" is "14 march" on its way: the answer to "14 mar" stays.
+        let dated = ask(&self.query).or_else(|| ask(&spotlight::finish_day_name(&self.query)?))?;
+        let row = Row {
+            target: Target::Day,
+            title: dated.text(),
+            note: dated.tail.clone(),
+            stale: false,
+        };
+        Some((row, dated))
+    }
+    /// The number's next frame: Some while it counts, true when it changed.
+    fn count_up(&mut self) -> Option<bool> {
+        let still = self.still;
+        let count = self.count.as_mut().filter(|c| c.shown != c.to)?;
+        Some(count.step(still))
+    }
+    /// The number on screen, wherever it stands.
+    fn show_count(&self, ui: &Ui, host: &mut glass_ui::Host, t: &Theme) -> Result<()> {
+        for (key, size, argb) in [
+            (NUMBER, 23., t.ink),
+            (RIDE + NUMBER, 23., 0xffffffff),
+            (NUMBER + 1, 30., t.ink),
+        ] {
+            if host.layer(key).is_ok()
+                && let Some(n) = self.number(ui, size, argb)?
+            {
+                // (one on its way out is no longer in the tree)
+                let _ = host.replace(key, n);
+            }
+        }
+        Ok(())
+    }
+    /// The number as it stands now, as wide as it will be.
+    fn number(&self, ui: &Ui, size: f32, argb: u32) -> Result<Option<Node>> {
+        let Some(count) = &self.count else {
+            return Ok(None);
+        };
+        let text = |n| ui.label(&glass_sys::dates::grouped(n), size, 600, 200, true, argb);
+        let (end, now) = (text(count.to)?, text(count.shown)?);
+        // (coming down from a longer one)
+        let wide = end.size().0.max(now.size().0);
+        Ok(Some(now.fixed_width(wide, Align::End)?))
+    }
     fn answer_to(&self, q: &str) -> Option<spotlight::Answer> {
         spotlight::regional_answer(
             q,
@@ -918,9 +1475,10 @@ impl State {
     }
     fn refresh_rates(&mut self, rates: spotlight::Rates) -> bool {
         self.rates = rates;
-        let Some(answer) = self.answer_row() else {
+        let Some(mut answer) = self.answer_row() else {
             return false;
         };
+        self.conversion_row(&mut answer);
         if let Some(old) = self.rows.iter_mut().find(|r| r.target == Target::Answer) {
             if old.title == answer.title && old.note == answer.note && old.stale == answer.stale {
                 return false;
@@ -944,7 +1502,12 @@ impl State {
         self.reminders_on = enabled("spotlight_reminders");
         self.note_on = enabled("spotlight_note");
         self.pages_on = enabled("spotlight_winsettings");
+        self.laptop_on = enabled("spotlight_laptop");
+        // Off unless the owner switched it on.
+        self.clips_on = matches!(get(prefs, "spotlight_clips"), Some("1" | "true" | "on"));
+        self.options = self.live;
         self.tools_on = enabled("file_tools");
+        self.colours = cards::colours(get(prefs, "spotlight_colors").unwrap_or_default());
         // Do not cache a failed dictionary connection for the shell lifetime.
         self.defined.retain(|_, meaning| meaning.is_some());
     }
@@ -993,7 +1556,9 @@ impl State {
         let q = self.query.trim();
         let mut found = picks::settings(q);
         // Next to an app that fits, a guess at a mistyped word is only noise.
-        if self.chip == 0 && self.rows.iter().any(|r| matches!(r.target, Target::App(_))) {
+        // (or next to an option of Glass Settings)
+        let fits = |r: &Row| matches!(r.target, Target::App(_) | Target::Setting(..));
+        if self.chip == 0 && self.rows.iter().any(fits) {
             found.retain(|p| !p.guess);
         }
         let term = q.to_lowercase();
@@ -1044,7 +1609,7 @@ impl State {
         match h {
             Some(id)
                 if moved
-                    && id >= TOP
+                    && (TOP..NOTE).contains(&id)
                     && self.task.is_none()
                     && self.pick != self.unslot(id - TOP) =>
             {
@@ -1053,7 +1618,9 @@ impl State {
                 true
             }
             _ => {
-                let lit = h.filter(|id| matches!(id, 10..16 | 30..40));
+                let lit = h.filter(|id| {
+                    matches!(id, 10..16 | 30..40) || *id == CRUMB || COLOURS.contains(id)
+                });
                 let changed = lit != self.hover;
                 self.hover = lit;
                 changed || dirty
@@ -1071,12 +1638,20 @@ impl State {
         self.pointer = None;
         self.labels.get_mut().clear();
         self.picture = None;
+        // Nothing copied, read or lifted stays behind.
+        self.held.clear();
+        (self.clipping, self.pasting, self.paste) = (false, None, false);
+        (self.reader, self.lift) = (None, Default::default());
+        self.desk.forget();
         self.windows.clear();
         (self.task, self.menu_at) = (None, None);
+        self.leave_folders();
         self.reset_query();
         self.hover = None;
         self.menu = None;
         self.marked.clear();
+        self.earth = None;
+        (self.dated, self.count, self.slide) = (None, None, None);
         let keep: Vec<_> = self
             .rows
             .iter()
@@ -1098,13 +1673,30 @@ impl State {
         self.look = false;
         self.late = None;
         self.picture = None;
+        (self.conversion, self.sliding, self.armed) = (None, false, false);
+        (self.card, self.hotspot, self.asked) = (None, None, None);
         self.revision = self.revision.wrapping_add(1);
         self.pick = 0;
         self.top = 0;
         let old = std::mem::take(&mut self.rows);
+        self.dated = None;
+        let count = self.count.take();
+        if self.chip == 0 && self.task.is_none() && !self.inside() {
+            self.look_at_city();
+        }
+        if self.clip_mode() {
+            self.clip_rows();
+            return;
+        }
         let q = self.query.trim();
         if let Some(task) = &self.task {
             self.rows = task.rows(q);
+            return;
+        }
+        if self.inside() {
+            self.rows = self.folder_rows();
+            // Space looks at the first file at once; in a name it is a letter.
+            self.navigated = q.is_empty();
             return;
         }
         if q.is_empty() {
@@ -1173,9 +1765,19 @@ impl State {
                 stale: false,
             })
         }
-        if let Some(answer) = self.answer_row() {
+        if let Some(mut answer) = self.answer_row() {
+            self.conversion = spotlight::conversion(q, &self.currency, &self.rates);
+            if let Some(c) = &self.conversion {
+                answer.title = c.title();
+            }
             self.rows.push(answer);
+        } else if let Some((row, dated)) = self.day_row() {
+            self.rows.push(row);
+            self.count = dated.count.map(|to| Count::new(to, count, self.still));
+            self.dated = Some(dated);
         }
+        let card = self.card_row();
+        self.rows.extend(card);
         if self.chip == 0 && self.rows.is_empty() {
             let lower = q.trim().to_lowercase();
             if let Some(picks::Pick {
@@ -1297,21 +1899,29 @@ impl State {
                 } else {
                     starts(name)
                 };
+                let asked = cmd.asked_by(&term);
+                let named = asked.unwrap_or(named);
                 if term.len() < 2 || !named || matches!(cmd, Cmd::Grab | Cmd::Qr) && !self.grab {
                     continue;
                 }
                 let row = Row {
                     target: Target::Command(cmd),
                     title: name.into(),
-                    note: "Command".into(),
+                    note: match cmd {
+                        Cmd::Clean => "Black screen, keys off. Hold Esc to leave",
+                        _ => "Command",
+                    }
+                    .into(),
                     stale: false,
                 };
                 // Typed from its first letter, it is the top hit unless an app's name is too.
                 let app_too = self.rows.first().is_some_and(|r| {
-                    !matches!(r.target, Target::Command(_))
+                    !matches!(r.target, Target::Command(_) | Target::Qr(_))
                         && r.title.to_lowercase().starts_with(&term)
                 });
-                if (cmd == Cmd::Qr || name.to_lowercase().starts_with(&term)) && !app_too {
+                let first =
+                    cmd == Cmd::Qr || asked == Some(true) || name.to_lowercase().starts_with(&term);
+                if first && !app_too {
                     self.rows.insert(0, row)
                 } else {
                     self.rows.push(row)
@@ -1357,10 +1967,234 @@ impl State {
         if !local.is_empty() {
             self.place(local, false);
         }
+        self.option_rows();
+        self.laptop_rows();
+    }
+    /// Options of Glass Settings that the words name, under the rows and above the web's.
+    fn option_rows(&mut self) {
+        let q = self.query.trim();
+        if !self.options || !self.pages_on || !matches!(self.chip, 0 | 4) || q.chars().count() < 3 {
+            return;
+        }
+        let found = settings_window::find(q, if self.chip == 4 { 14 } else { 3 });
+        if self.chip == 0 && !found.is_empty() {
+            // An option the words name beats a guess at a mistyped page (as in `pages`).
+            let guesses: Vec<&str> = (picks::settings(q).iter())
+                .filter_map(|p| match p.action {
+                    picks::Action::Page(name, _) | picks::Action::GlassPage(name) if p.guess => {
+                        Some(name)
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.rows.retain(|r| {
+                !matches!(r.target, Target::Local(shell::Hit::Page(name, _)) if guesses.contains(&name))
+            });
+        }
+        let listed = |title: &str| {
+            self.rows.iter().any(|r| {
+                matches!(r.target, Target::Local(shell::Hit::Page(..))) && r.title == title
+            })
+        };
+        let rows: Vec<Row> = found
+            .into_iter()
+            .filter(|f| !listed(f.title))
+            .map(|f| Row {
+                target: Target::Setting(f.key, f.page, f.icon),
+                title: f.title.into(),
+                note: f.page.into(),
+                stale: false,
+            })
+            .collect();
+        let at = (self.rows.iter())
+            .position(|r| r.target.tail())
+            .unwrap_or(self.rows.len());
+        self.rows.splice(at..at, rows);
+    }
+    /// The globe turns to the city whose time is asked for.
+    fn look_at_city(&mut self) {
+        let Some(place) = spotlight::city_place(&self.query) else {
+            return;
+        };
+        match &mut self.earth {
+            Some(earth) => {
+                earth.globe.aim(place, now(), self.still);
+                earth.still = earth.canvas.paint(&earth.globe).into();
+            }
+            None => {
+                let globe = Globe::new(place, now(), self.still);
+                self.earth = Some(Earth::new(globe, self.scale.max(1.)));
+            }
+        }
+    }
+    /// The globe, while the picked row is a city's time.
+    fn earth(&self) -> Option<&Earth> {
+        let row = self.rows.get(self.pick)?;
+        (row.target == Target::Answer && spotlight::city_place(&self.query).is_some())
+            .then_some(self.earth.as_ref())?
+    }
+    /// The next frame of the globe in view: its new picture, or None at rest.
+    fn turn_earth(&mut self) -> Result<Option<Node>> {
+        if self.earth().is_none_or(|e| !e.globe.moving()) {
+            if let Some(earth) = &mut self.earth {
+                earth.at = None;
+            }
+            return Ok(None);
+        }
+        let Some(earth) = &mut self.earth else {
+            return Ok(None);
+        };
+        let now = std::time::Instant::now();
+        let dt = (earth.at.replace(now)).map_or(1. / 120., |at| (now - at).as_secs_f32());
+        earth.turn(dt);
+        earth.picture().map(Some)
+    }
+    /// "qr ..." and "color": the row of a QR card or of the colour picker.
+    fn card_row(&self) -> Option<Row> {
+        if self.chip != 0 {
+            return None;
+        }
+        let row = |target, title: String, note: &str| Row {
+            target,
+            title,
+            note: note.into(),
+            stale: false,
+        };
+        match cards::qr(&self.query) {
+            Some(cards::Qr::Empty) => Some(row(
+                Target::Say(1),
+                "Type a link or text after qr".into(),
+                "Or qr hotspot",
+            )),
+            Some(cards::Qr::Hotspot) => Some(row(
+                Target::Hotspot,
+                "Join this laptop's hotspot".into(),
+                "Looking at Mobile hotspot",
+            )),
+            Some(cards::Qr::Text(text)) => {
+                let short: String = text.chars().take(40).collect();
+                let more = if short.len() < text.len() { "…" } else { "" };
+                let title = format!("QR code for {short}{more}");
+                Some(match phone_qr::fits(&text) {
+                    true => row(Target::Qr(text), title, "For your phone's camera"),
+                    false => Row {
+                        stale: true,
+                        ..row(Target::Say(2), title, "Too long for a code")
+                    },
+                })
+            }
+            None if cards::asks_colour(&self.query) => Some(row(
+                Target::Colour,
+                "Pick a colour on the screen".into(),
+                "Click copies it, Esc leaves",
+            )),
+            None => None,
+        }
+    }
+    /// The card in the preview, if the picked row has one.
+    fn has_card(&self) -> bool {
+        self.rows
+            .get(self.pick)
+            .is_some_and(|r| matches!(r.target, Target::Qr(_) | Target::Hotspot))
+    }
+    /// Whether the hotspot's worker still has to be asked if it runs.
+    fn wants_hotspot(&self) -> bool {
+        self.hotspot.is_none()
+            && self.asked.is_none()
+            && self.rows.iter().any(|r| r.target == Target::Hotspot)
+    }
+    /// The owner clicked "Show code" on the hotspot's card. `hide` keeps this window out of
+    /// recordings and shared screens; without that the password is not even read.
+    fn uncover(
+        &mut self,
+        hide: impl FnOnce() -> bool,
+        ask: impl FnOnce() -> mpsc::Receiver<Reply>,
+    ) {
+        if self.asked.is_some() || self.shown().is_some() {
+            return;
+        }
+        let Some(row) = self.rows.get_mut(self.pick) else {
+            return;
+        };
+        if row.target != Target::Hotspot || self.hotspot != Some(true) {
+            return;
+        }
+        if glass_sys::presenter::active() {
+            (row.note, row.stale) = ("Not while you present".into(), true);
+        } else if !hide() {
+            (row.note, row.stale) = ("Windows can't hide it from recordings".into(), true);
+        } else {
+            self.asked = Some(ask());
+        }
+    }
+    /// Takes the hotspot worker's answer. True: draw again.
+    fn hotspot_said(&mut self) -> bool {
+        let Some(reply) = self.asked.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return false;
+        };
+        self.asked = None;
+        let Some(row) = self.rows.iter_mut().find(|r| r.target == Target::Hotspot) else {
+            return false;
+        };
+        (row.note, row.stale) = match reply {
+            Reply::On(on) => {
+                self.hotspot = Some(on);
+                match on {
+                    true => ("Click Show code to uncover it".into(), false),
+                    false => ("Turn on Mobile hotspot first".into(), true),
+                }
+            }
+            // The owner went on to another row meanwhile: dropped unseen.
+            Reply::Code(Some(code)) => {
+                if self.rows.get(self.pick).map(|r| &r.target) == Some(&Target::Hotspot) {
+                    self.card = Card::new(Target::Hotspot, &code).ok();
+                }
+                return true;
+            }
+            Reply::Code(None) => {
+                // Stays "on": nothing asks again, so the line stays and Show code can be tried again.
+                self.hotspot = Some(true);
+                ("Windows didn't give the code".into(), true)
+            }
+        };
+        true
+    }
+    /// A code shows only under its own row; leaving that row covers it for good.
+    fn cover(&mut self) {
+        let here = self.rows.get(self.pick).map(|r| &r.target);
+        if self.card.as_ref().is_some_and(|c| Some(&c.target) != here) {
+            self.card = None;
+        }
+    }
+    /// The card whose code shows, not one on its way back.
+    fn shown(&self) -> Option<&Card> {
+        self.card.as_ref().filter(|c| !c.closing)
+    }
+    /// Closes the code: its card turns back to its front. False: none shows.
+    fn turn_back(&mut self) -> bool {
+        let Some(card) = self.card.as_mut().filter(|c| !c.closing) else {
+            return false;
+        };
+        (card.closing, card.turned) = (true, false);
+        true
+    }
+    /// True once the card has landed on its front: its back goes, draw again.
+    fn turned_back(&mut self) -> bool {
+        let back = self.card.as_ref().and_then(|c| c.back.as_ref());
+        let landed = back.is_some_and(glass_ui::Done::finished);
+        if landed {
+            self.card = None;
+        }
+        landed
+    }
+    /// How long the shown code may still stand.
+    fn card_left(&self) -> Option<Duration> {
+        let until = self.shown()?.until;
+        Some(until.saturating_duration_since(std::time::Instant::now()))
     }
     /// "convert holiday": the file name to look for, when it is no sum or unit.
     fn converts(&self) -> Option<String> {
-        if !self.tools_on || self.task.is_some() || !matches!(self.chip, 0 | 2) {
+        if !self.tools_on || self.task.is_some() || self.inside() || !matches!(self.chip, 0 | 2) {
             return None;
         }
         // ("convert 5 km to m" asks for no file either.)
@@ -1377,7 +2211,7 @@ impl State {
     }
     /// The full path in the field, where files are looked for.
     fn typed_path(&self) -> Option<PathBuf> {
-        (self.task.is_none() && matches!(self.chip, 0 | 2 | 3))
+        (self.task.is_none() && !self.inside() && matches!(self.chip, 0 | 2 | 3))
             .then(|| as_path(&self.file_query()))
             .flatten()
     }
@@ -1389,7 +2223,9 @@ impl State {
     }
     /// The line an empty list shows; none in the moment a typed path is looked at.
     fn empty_line(&self) -> Option<&'static str> {
-        if self.paused() {
+        if self.inside() {
+            self.folder_line().filter(|_| self.rows.is_empty())
+        } else if self.paused() {
             Some("Paused while a game is running")
         } else if self.body() > 0
             // (the rows kept at the end stand alone: only a finished search says there is nothing)
@@ -1411,6 +2247,7 @@ impl State {
         } else {
             0
         };
+        self.leave_folders();
         self.task = Some(Task {
             tool,
             files,
@@ -1466,7 +2303,8 @@ impl State {
     /// The word to look up, when the query asks for a meaning and web results are on.
     fn define_word(&self) -> Option<String> {
         spotlight::define_word(&self.query)
-            .filter(|_| self.web && self.chip == 0 && self.task.is_none())
+            .filter(|_| self.web && self.chip == 0 && self.task.is_none() && !self.inside())
+            .filter(|_| !self.clipping)
             .filter(|_| self.note_text().is_none())
     }
     /// The word still to look up for this query (not asked before).
@@ -1498,7 +2336,11 @@ impl State {
     }
     /// The glass is grown: something typed, or favourites to list.
     fn tall(&self) -> bool {
-        self.task.is_some() || !self.query.is_empty() || !self.rows.is_empty() || self.chip != 0
+        self.task.is_some()
+            || self.inside()
+            || !self.query.is_empty()
+            || !self.rows.is_empty()
+            || self.chip != 0
     }
     fn favorite(&self) -> bool {
         matches!(self.rows.get(self.pick).map(|r| &r.target), Some(Target::App(i))
@@ -1575,6 +2417,24 @@ impl State {
         }
     }
     fn navigate(&mut self, key: u16, ctrl: bool, shift: bool) {
+        // In a look, Left and Right go on to the next file, whatever it shows.
+        if self.look && matches!(key, 37 | 39) {
+            self.look_next(if key == 39 { 1 } else { -1 });
+            return;
+        }
+        // A slider row reached with the arrows: Left and Right move it, not the caret.
+        if matches!(key, 37 | 39) && !ctrl && !shift && self.navigated && self.task.is_none() {
+            let by = if key == 39 { 1 } else { -1 };
+            if self.caret == self.query.len()
+                && (self.laptop_step(by) || self.convert_step(i32::from(by)))
+            {
+                return;
+            }
+        }
+        self.way = self.way_of(key, !ctrl && !shift);
+        if self.way.is_some() {
+            return;
+        }
         let prev = self.query[..self.caret]
             .char_indices()
             .next_back()
@@ -1587,7 +2447,7 @@ impl State {
         let count = self.rows.len().max(1);
         self.rapid = false;
         if matches!(key, 38 | 40) {
-            self.navigated = true;
+            (self.navigated, self.armed) = (true, false);
             let now = std::time::Instant::now();
             self.rapid = (self.stepped.replace(now)).is_some_and(|at| now - at < HELD);
         }
@@ -1595,8 +2455,10 @@ impl State {
         match key {
             // The new names only show: "Make it" keeps the pick.
             9 | 38 | 40 if self.task.is_some() => {}
+            // (the filters are not there)
+            9 if self.inside() => {}
             9 => {
-                let n = if self.web { 6 } else { 5 };
+                let n = if self.web || self.clipping { 6 } else { 5 };
                 self.chip = (self.chip + if shift { n - 1 } else { 1 }) % n;
                 self.update()
             }
@@ -1626,16 +2488,26 @@ impl State {
             _ => (),
         }
     }
+    /// Space opens or shuts Quick Look now; else it is a letter (names have spaces).
+    fn space_looks(&self) -> bool {
+        (self.navigated || self.look) && self.file().is_some()
+    }
     fn actions(&self) -> Vec<(&'static str, &'static str)> {
         let Some(row) = self.rows.get(self.pick) else {
             return vec![];
         };
         match row.target {
+            Target::Laptop(ask) => self.laptop_actions(ask),
+            Target::Setting(..) => vec![("Open in Settings", "Enter")],
+            Target::Clip(id) => self.clip_actions(id),
+            Target::Command(Cmd::Prompter) => vec![("Run", "Enter"), (EDIT_SCRIPT, AT_FOLDER)],
             Target::Local(shell::Hit::Page(..)) => vec![("Open settings", "Enter")],
             Target::Local(shell::Hit::Item { folder, .. }) => {
                 let mut a = vec![("Open", "Enter"), (REVEAL_FILE, AT_FOLDER)];
-                if !folder {
-                    a.push((LOOK, "Space"))
+                if folder {
+                    a.push((INSIDE, "→"))
+                } else {
+                    a.push((LOOK, if self.space_looks() { "Space" } else { "" }))
                 }
                 a.push((COPY, ""));
                 if self.tools_on {
@@ -1656,8 +2528,16 @@ impl State {
             Target::Answer if row.note.starts_with("ExchangeRate-API") => vec![
                 ("Copy answer", "Enter"),
                 ("Rates by ExchangeRate-API", "Source ↗"),
+                (AS_QR, ""),
             ],
-            Target::Answer => vec![("Copy answer", "Enter")],
+            Target::Answer | Target::Day => vec![("Copy answer", "Enter"), (AS_QR, "")],
+            Target::Qr(_) | Target::Hotspot if self.shown().is_some() => {
+                vec![("Close", "Enter")]
+            }
+            Target::Qr(_) => vec![(SHOW_CODE, "Enter")],
+            Target::Hotspot if self.hotspot == Some(true) => vec![(SHOW_CODE, "Click")],
+            Target::Hotspot => vec![],
+            Target::Colour => vec![("Start", "Enter")],
             Target::Command(c) if c.asks() => vec![
                 ("Ask first", "Enter"),
                 (
@@ -1671,7 +2551,7 @@ impl State {
             ],
             Target::Command(_) => vec![("Run", "Enter")],
             Target::Define(_) => vec![("Open dictionary", "Enter")],
-            Target::Url(_) => vec![("Open website", "Enter")],
+            Target::Url(_) => vec![("Open website", "Enter"), (AS_QR, "")],
             Target::Web => vec![("Search Google", "Enter")],
             Target::Friday => vec![("Ask FRIDAY", "Enter")],
             Target::Timer(_) | Target::Stopwatch | Target::Focus(_) => vec![("Start", "Enter")],
@@ -1784,7 +2664,13 @@ impl State {
             return None;
         }
         self.pick = i;
-        Some(0)
+        // Only "Show code" itself uncovers the hotspot, never a click on its row.
+        (!self.covered()).then_some(0)
+    }
+    /// The hotspot's row with its code still covered.
+    fn covered(&self) -> bool {
+        self.shown().is_none()
+            && (self.rows.get(self.pick)).is_some_and(|r| r.target == Target::Hotspot)
     }
     /// The action index a menu row runs, with its result row picked; None if that row is gone.
     fn choose(&mut self, k: usize) -> Option<usize> {
@@ -1797,7 +2683,7 @@ impl State {
     /// The action a key chord runs (Enter, Ctrl+Enter, Ctrl+Shift+Enter), if this row has it.
     fn chord(&self, ctrl: bool, shift: bool) -> Option<usize> {
         let hint = match (ctrl, shift) {
-            (false, _) => return Some(0),
+            (false, _) => return (!self.covered()).then_some(0),
             (true, false) => AT_FOLDER,
             (true, true) => AS_ADMIN,
         };
@@ -1836,8 +2722,67 @@ impl State {
             }
             return false;
         }
+        if name == AS_QR {
+            let text = match &self.rows[self.pick] {
+                Row {
+                    target: Target::Url(url),
+                    ..
+                } => url.clone(),
+                row => row.title.clone(),
+            };
+            self.selected = true;
+            // The card is made under "All" only.
+            self.chip = 0;
+            self.edit(&format!("qr {text}"));
+            // ("qr co..." may also be the start of "qr code on screen", which stands first.)
+            let made = |r: &Row| matches!(r.target, Target::Qr(_));
+            if let Some(i) = self.rows.iter().position(made) {
+                self.pick = i;
+                self.show_code();
+            }
+            return false;
+        }
         let row = &self.rows[self.pick];
         match row.target {
+            Target::Qr(_) if self.shown().is_none() => {
+                self.show_code();
+                false
+            }
+            // The run loop uncovers it (`uncover`): it owns the window.
+            Target::Hotspot if self.shown().is_none() => false,
+            Target::Qr(_) | Target::Hotspot => {
+                self.turn_back();
+                false
+            }
+            Target::Colour => {
+                self.picker = true;
+                true
+            }
+            // It stays open and shows the switch move.
+            Target::Laptop(ask) => {
+                self.laptop_enter(ask);
+                false
+            }
+            Target::Setting(key, page, _) => !fixture && glass_setting(key, page),
+            Target::Clip(id) => self.clip_action(id, name, fixture),
+            Target::Command(Cmd::Prompter) if name == EDIT_SCRIPT => {
+                if !fixture {
+                    surface_later("prompter-edit");
+                }
+                !fixture
+            }
+            // The run loop starts it once Spotlight has closed, like the picker.
+            Target::Command(Cmd::Lens) => {
+                self.lens = !fixture;
+                self.lens
+            }
+            Target::Command(Cmd::Pin) => {
+                self.pin = !fixture;
+                self.pin
+            }
+            Target::Command(Cmd::Clean) => {
+                !fixture && self.start_cleaning(crate::cleaning::refused())
+            }
             Target::Command(c) => {
                 if c.asks() && which == 0 {
                     let verb = if c == Cmd::Restart {
@@ -1884,6 +2829,11 @@ impl State {
             Target::Local(shell::Hit::Item { ref path, .. }) if name == PROPERTIES => {
                 !fixture && glass_sys::app_actions::properties(path)
             }
+            // The run loop slides there.
+            Target::Local(_) if name == INSIDE => {
+                self.way = Some(Way::In);
+                false
+            }
             Target::Local(_) if name == LOOK => {
                 self.look = !self.look;
                 false
@@ -1902,7 +2852,10 @@ impl State {
             Target::Local(ref hit) => !fixture && hit.open(name == REVEAL_FILE),
             Target::Answer if which == 1 => !fixture && shell::rates_source(),
             // V1: Enter copies the answer and closes.
-            Target::Answer => !fixture && glass_sys::app_actions::copy_text(&row.title),
+            Target::Answer | Target::Day => {
+                let text = self.converted(1).unwrap_or_else(|| row.title.clone());
+                !fixture && glass_sys::app_actions::copy_text(&text)
+            }
             // A quick Enter before file hits arrive must not send a file name to the web.
             Target::Web if self.chip == 0 && self.settled != self.revision => false,
             Target::Web => {
@@ -1977,17 +2930,50 @@ impl State {
         }
     }
 }
+impl State {
+    /// True: Spotlight closes and the cleaning mode starts. Else the row says why not.
+    fn start_cleaning(&mut self, refused: Option<&str>) -> bool {
+        self.clean = refused.is_none();
+        if let (Some(why), Some(row)) = (refused, self.rows.get_mut(self.pick)) {
+            (row.note, row.stale) = (why.into(), true);
+        }
+        self.clean
+    }
+    fn show_code(&mut self) {
+        let Some(row) = self.rows.get(self.pick) else {
+            return;
+        };
+        if let Target::Qr(text) = &row.target {
+            let code = phone_qr::encode(text);
+            self.card = code.and_then(|c| Card::new(row.target.clone(), &c).ok());
+        }
+    }
+}
 /// Opens Glass Settings on a page; a window already open turns to it.
 fn glass_page(name: &str) -> bool {
     glass_core::shared().is_ok_and(|mut s| ask_page(&mut s, name))
         && glass_sys::preview::launch_surface("settings").is_ok()
 }
+/// Opens Glass Settings on one option.
+fn glass_setting(key: &str, page: &str) -> bool {
+    glass_core::shared().is_ok_and(|mut s| ask_row(&mut s, page, key))
+        && glass_sys::preview::launch_surface("settings").is_ok()
+}
 /// One write of both keys, so an open Settings turns once. The new value of the second one asks
 /// also for the page that is already stored.
 fn ask_page(s: &mut glass_core::Settings, name: &str) -> bool {
+    // (no row: a page asked for by itself must not jump to the last option asked for)
+    ask_row(s, name, "")
+}
+/// The same write with the option to scroll to and mark.
+fn ask_row(s: &mut glass_core::Settings, page: &str, row: &str) -> bool {
     let at = glass_core::unix_ms().to_string();
-    s.set_many([("settings_page", name), ("settings_page_ask", at.as_str())])
-        .is_ok()
+    s.set_many([
+        ("settings_page", page),
+        ("settings_page_ask", at.as_str()),
+        ("settings_row_ask", row),
+    ])
+    .is_ok()
 }
 #[test]
 fn the_page_already_stored_can_be_asked_for_again() {
@@ -1997,6 +2983,10 @@ fn the_page_already_stored_can_be_asked_for_again() {
     assert!(ask_page(&mut s, "Dock"));
     assert_eq!(s.get("settings_page"), Some("Dock"));
     assert!(s.get("settings_page_ask").is_some());
+    assert!(ask_row(&mut s, "Appearance", "glass_liquid"));
+    assert_eq!(s.get("settings_row_ask"), Some("glass_liquid"));
+    assert!(ask_page(&mut s, "Dock"));
+    assert!(matches!(s.get("settings_row_ask"), None | Some("")));
     let _ = std::fs::remove_dir_all(dir);
 }
 /// An app's own logo, scaled into a `size` square.
@@ -2037,6 +3027,8 @@ struct View {
     caret_key: Option<usize>,
     /// Each drawn row's slot and its layers' key (`part`).
     rows: Vec<(usize, usize)>,
+    /// Where the looked-at picture stands, for "Lift the subject".
+    spot: Option<[u32; 4]>,
 }
 impl View {
     fn row(&self, slot: usize) -> Option<usize> {
@@ -2054,18 +3046,19 @@ impl View {
         Ok(())
     }
 }
+/// The field's room for text up to the caret.
+const FIELD: u32 = 650;
 /// Where the shown part of the field starts: at the front, or as far on as the caret (at byte
 /// `caret`) needs to stay in sight.
 // shortcut: worked out from the caret alone, so in a long text the caret walks back along the
 // right edge; keep the last start in `State` if that ever bothers.
-fn field_start(ui: &Ui, field: &str, caret: usize) -> Result<usize> {
-    const ROOM: u32 = 650;
+fn field_start(ui: &Ui, field: &str, caret: usize, room: u32) -> Result<usize> {
     let wide = |from: usize| -> Result<bool> {
         Ok(ui
             .label(&field[from..caret], 23., 400, 8192, false, 0)?
             .size()
             .0
-            > ROOM)
+            > room)
     };
     if caret == 0 || !wide(0)? {
         return Ok(0);
@@ -2083,6 +3076,30 @@ fn field_start(ui: &Ui, field: &str, caret: usize) -> Result<usize> {
     }
     Ok(starts[fits])
 }
+/// Contrast of the words `ink` on `ground`.
+fn contrast(ink: u32, ground: u32) -> f64 {
+    let [a, b] = [ink, ground].map(glass_core::luminance);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+/// The plate's own tint over `page`, at its least over windows (glass-ui's `DIM`).
+fn tinted(t: &Theme, page: u32) -> u32 {
+    let own = glass_ui::plate_alpha(glass_sys::tint::liquid(), false).max(102);
+    glass_ui::over(t.tint() & 0xffffff | u32::from(own) << 24, page)
+}
+/// The dim inside Spotlight's glass: what its tint lacks for the small words to read over the
+/// worst a page holds, a black button under dark words or white paper under light ones. The
+/// engine judges a plate by blocks a hundred DIP wide, and one button is lost in those.
+fn shade(t: &Theme) -> Option<u32> {
+    if glass_sys::tint::solid() {
+        return None;
+    }
+    let ground = tinted(t, if t.light { 0xff000000 } else { 0xffffffff });
+    let dim = |a: u32| t.tint() & 0xffffff | (a * 255 / 100) << 24;
+    let reads = |a: &u32| contrast(t.muted, glass_ui::over(dim(*a), ground)) >= 4.5;
+    // (from 0.75 on the engine takes it for a solid ground)
+    let least = (0..70).find(reads).unwrap_or(70);
+    (least > 0).then(|| dim(least))
+}
 fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
     let tone = if t.light { Tone::Light } else { Tone::Dark };
     let expanded = s.tall();
@@ -2091,51 +3108,81 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
     let mut targets = vec![HEAD, ESC];
     let mut faced = vec![];
     let mut areas = vec![(ESC, [750, 16, 58, 36])];
-    let mut p = vec![(21, 21, ui.symbol('\u{e721}', 23., t.muted)?)];
-    let mut caret = 61;
+    let mut p = vec![];
+    // (Over the bare desktop there is nothing to lose the words in: the glass stays clear.)
+    if let Some(argb) = shade(t).filter(|_| !s.plain) {
+        // As large as the glass and grown with it: no edge of its own anywhere.
+        let shade = rect(W, h, 24., argb)?.continuous(true).keyed(SHADE);
+        p.push((0, 0, shade.entering(Appear::NONE).leaving(Appear::NONE)));
+    }
+    p.push((21, 21, ui.symbol('\u{e721}', 23., t.muted)?));
+    // The folder walked into stands first in the field.
+    let crumb = match s.crumb() {
+        Some(path) => {
+            // (the end of a long path says where you are)
+            let path = ui.label(&path, 13., 600, 230, false, t.ink)?;
+            let sign = ui.symbol('\u{e8b7}', 13., t.muted)?;
+            let (w, h) = path.size();
+            let down = (30 - sign.size().1.min(30)) / 2;
+            Some((w + 40, down, sign, 15 - h.min(30) / 2, path))
+        }
+        None => None,
+    };
+    let shift = crumb.as_ref().map_or(0, |c| c.0 + 10);
+    let mut caret = 61 + shift;
     let mut field = s.query.clone();
     field.insert_str(s.caret, &s.marked);
-    let mut x = 0;
+    // The hint and the typed words stand in two holders: back out of a folder the words wait until
+    // the folder's chip has gone from their place. (A text with a key of its own would crossfade
+    // with every letter; without one it changes at once.)
+    let back = matches!(s.slide, Some(Slide::Come(Way::Out))) && crumb.is_none();
+    // The caret stands in the holder, so it glides with the words as the chip changes. It jumps
+    // like a text caret (a key per place in the text, no glide) and blinks.
+    let mut caret_key = None;
+    let mut own = |n: Node, what: &str, x: u32| -> Result<Node> {
+        let mut parts = vec![(0, 0, n)];
+        if !s.selected {
+            let key = CARET | x as usize;
+            let line = rect(2, 29, 1., t.accent)?.keyed(key);
+            parts.push((1 + x, 2, line.entering(Appear::NONE).leaving(Appear::NONE)));
+            caret_key = Some(key);
+        }
+        Ok(Node::leaf(690 - shift, 48, Paint::Empty)?
+            .keyed(content_key(ICON, ITEMS - 2, what))
+            .entering(if back { SWAP } else { Appear::NONE })
+            .leaving(Appear::NONE)
+            .with_children(parts)?)
+    };
     if field.is_empty() {
         let ask = s.task.as_ref().map(|k| k.tool);
-        let ask = ask.map_or("Search", |k| k.asks().unwrap_or(k.label()));
-        p.push((60, 17, label(ask, 24., 400, 630, t.muted)?))
+        let here = if shift > 0 { "Search here" } else { "Search" };
+        let ask = ask.map_or(here, |k| k.asks().unwrap_or(k.label()));
+        let ask = label(ask, 24., 400, 630 - shift, t.muted)?;
+        p.push((60 + shift, 17, own(ask, "hint", 0)?))
     } else {
         let end = s.caret + s.marked.len();
-        let from = field_start(ui, &field, end)?;
+        let from = field_start(ui, &field, end, FIELD - shift)?;
         let (before, field) = (&field[from..end], &field[from..]);
         let text = label(
             field,
             23.,
             400,
-            662,
+            662 - shift,
             if s.selected { 0xffffffff } else { t.ink },
         )?;
         // The caret usually sits at the end: measure with the field's own layout.
-        x = if before.is_empty() {
+        let x = if before.is_empty() {
             0
         } else if before.len() == field.len() {
             text.size().0
         } else {
-            label(before, 23., 400, 662, t.ink)?.size().0
+            label(before, 23., 400, 662 - shift, t.ink)?.size().0
         };
         caret += x;
         if s.selected {
-            p.push((56, 14, rect(x + 8, 39, 6., t.accent)?))
+            p.push((56 + shift, 14, rect(x + 8, 39, 6., t.accent)?))
         }
-        p.push((60, 17, text));
-    }
-    let caret_key = (!s.selected).then_some(CARET | x as usize);
-    if let Some(key) = caret_key {
-        // The caret jumps like a text caret (a key per place, no glide) and blinks.
-        p.push((
-            61 + x,
-            19,
-            rect(2, 29, 1., t.accent)?
-                .keyed(key)
-                .entering(Appear::NONE)
-                .leaving(Appear::NONE),
-        ))
+        p.push((60 + shift, 17, own(text, "typed", x)?));
     }
     p.push((
         756,
@@ -2145,6 +3192,8 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
             .accessible(
                 if s.look {
                     "Close preview"
+                } else if s.shown().is_some() {
+                    "Close code"
                 } else {
                     "Close Spotlight"
                 },
@@ -2152,11 +3201,41 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
             )
             .with_children(vec![(10, 3, label("Esc", 12., 500, 30, t.muted)?)])?,
     ));
-    if expanded {
+    if let Some((w, down, sign, y, path)) = crumb {
+        let name = s.crumb().unwrap_or_default();
+        targets.push(CRUMB);
+        areas.push((CRUMB, [54, 19, w, 30]));
+        let path = path.keyed(content_key(ICON, ITEMS - 1, &name));
+        p.push((
+            54,
+            19,
+            rect(
+                w,
+                30,
+                10.,
+                if s.hover == Some(CRUMB) {
+                    t.selected
+                } else {
+                    t.control
+                },
+            )?
+            .keyed(CRUMB)
+            .leaving(QUICK)
+            .accessible(&format!("Back from {name}"), glass_ui::Role::Button)
+            .with_children(vec![(10, down, sign), (29, y, path)])?,
+        ));
+    }
+    let mut spot = None;
+    // Text looked at takes the whole of the grown glass.
+    let reading = s.text_card(ui, t, &mut targets, &mut areas)?;
+    let listing = expanded && reading.is_none();
+    p.extend(reading);
+    if listing {
         p.push((17, 66, rect(W - 34, 1, 0., t.faint)?.keyed(LINE)));
         let n = match &s.task {
             Some(_) => 0,
-            None if s.web => 6,
+            None if s.inside() => 0,
+            None if s.web || s.clipping => 6,
             None => 5,
         };
         if let Some(task) = &s.task {
@@ -2166,11 +3245,19 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
             };
             let what = format!("{} · {files}", task.tool.label());
             p.push((27, 83, label(&what, 13., 600, 760, t.muted)?.keyed(TASK)));
+        } else if s.inside() {
+            let words = s.folder_words();
+            let line = label(&words, 13., 600, 760, t.muted)?;
+            p.push((
+                27,
+                83,
+                line.keyed(content_key(ICON, ITEMS, &words)).leaving(QUICK),
+            ));
         } else {
             p.push((
                 16 + s.chip as u32 * 86,
                 77,
-                rect(82, 32, 16., t.selected)?.keyed(3),
+                rect(82, 32, 16., t.selected)?.keyed(3).leaving(QUICK),
             ));
         }
         let chip = s.hover.and_then(|id| id.checked_sub(10));
@@ -2181,7 +3268,8 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 hover_fill(rect(82, 32, 16., t.control)?.keyed(HOVER)),
             ));
         }
-        for (i, text) in CHIPS.iter().take(n).enumerate() {
+        let names = if s.clipping { &clips::CHIPS } else { &CHIPS };
+        for (i, text) in names.iter().take(n).enumerate() {
             let node = label(
                 text,
                 13.,
@@ -2197,18 +3285,35 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 77,
                 Node::leaf(82, 32, Paint::Empty)?
                     .keyed(10 + i)
+                    .leaving(QUICK)
                     .accessible(text, glass_ui::Role::Button)
                     .with_children(vec![(x, 6, node)])?,
             ))
         }
         p.push((436, 121, rect(1, 387, 0., t.faint)?.keyed(SPLIT)));
         let paused = s.paused();
+        // (no line: the folder is still read)
+        let unread = s.inside() && s.rows.is_empty() && s.folder_line().is_none();
         if let Some(line) = s.empty_line() {
             p.push((27, 149, label(line, 17., 600, 375, t.muted)?.keyed(EMPTY)))
+        } else if unread {
+            // A folder of this disk is there before this shows.
+            let line = label("Reading…", 17., 600, 375, t.muted)?.keyed(READING);
+            p.push((
+                27,
+                // (under the bar that waits for the first row)
+                LIST + HEADING + ROW + 9,
+                line.entering(Appear {
+                    delay: 180.,
+                    ..SWAP
+                }),
+            ))
         }
         let mut y = if paused { 190 } else { LIST };
         let mut last = "";
         let (mut ride, mut bar) = (vec![], None);
+        // The laptop rows' switches and sliders: above the bar, so they never turn white twice.
+        let mut switches = vec![];
         for i in s.seen() {
             let (row, slot) = (&s.rows[i], s.slot(i));
             if i == s.body() {
@@ -2234,21 +3339,24 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 ));
             }
             if group != last {
-                p.push((
-                    28,
-                    y + 3,
+                let head = (s.label(ui, group, 12., 600, 380, t.muted)?)
+                    .keyed(content_key(GROUP, slot, group));
+                let head = match s.slide {
+                    Some(_) => head.entering(s.comes()).leaving(s.goes()),
                     // Gone before the row under it has moved up into its place.
-                    s.label(ui, group, 12., 600, 380, t.muted)?
-                        .keyed(content_key(GROUP, slot, group))
-                        .leaving(Appear { ms: 60., ..QUICK }),
-                ));
+                    None => head.leaving(Appear { ms: 60., ..QUICK }),
+                };
+                if !s.bare {
+                    p.push((28, y + 3, head));
+                }
                 y += HEADING;
                 last = group;
             }
             if i == s.pick {
-                bar = Some(y)
+                bar = Some((y, row.high()))
             }
-            let who = s.who(row);
+            let high = row.high();
+            let (who, words) = (s.who(row), s.words(row));
             let key = content_key(ROWS, slot, &who);
             faced.push((slot, key));
             let reminder = matches!(row.target, Target::Reminder(..))
@@ -2257,41 +3365,77 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
             let body = |over: usize, fg: u32| -> Result<Vec<(u32, u32, Node)>> {
                 let key = over + key;
                 // A late logo fades in over its own row's sign.
-                let sign = content_key(ICON, slot, &format!("{}{who}", row.icon()));
+                let sign = content_key(ICON, slot, &format!("{}{who}", s.sign(row)));
+                let held = match row.target {
+                    Target::Clip(id) => s.clip_face(id)?,
+                    _ => None,
+                };
                 let face = match s.app_icon(row) {
+                    _ if held.is_some() => {
+                        let n = held.ok_or("a clip's face")?;
+                        let (w, h) = n.size();
+                        (23 - w / 2, high / 2 - h / 2, n.keyed(part(key, Part::Icon)))
+                    }
                     Some(img) => {
                         let on = (over == 0).then_some(tone);
                         let logo = logo(img, 24, on)?.keyed(part(key, Part::Icon));
-                        (11, 8, logo.entering(SWAP))
+                        (11, high / 2 - 12, logo.entering(SWAP))
                     }
                     None => (
                         14,
-                        10,
-                        ui.symbol(row.icon(), 18., fg)?
+                        high / 2 - 10,
+                        ui.symbol(s.sign(row), 18., fg)?
                             .keyed(over + sign)
                             .leaving(UNDER),
                     ),
                 };
-                let wide = if reminder { 215 } else { 261 };
-                let title = s.label(ui, &row.title, 15., 500, wide, fg)?;
+                let face = Node::leaf(46, high, Paint::Empty)?
+                    .keyed(part(key, Part::Face))
+                    .with_children(vec![face])?;
+                if let (Target::Day, Some(dated)) = (&row.target, &s.dated) {
+                    let mut body = vec![(0, 0, face)];
+                    let mut x = 48;
+                    if let Some(n) = s.number(ui, 23., fg)? {
+                        let wide = n.size().0;
+                        body.push((x, 7, echo(n, over + NUMBER)));
+                        x += wide + 7;
+                    }
+                    let head = s.label(ui, &dated.head, 23., 600, 398 - x, fg)?;
+                    let tail = s.label(ui, &dated.tail, 13., 500, 350, fg)?;
+                    let of = |i: usize, words| over + content_key(ICON, 512 + i, words);
+                    body.push((x, 7, echo(head, of(1, &dated.head))));
+                    body.push((48, 38, echo(tail, of(2, &dated.tail))));
+                    return Ok(body);
+                }
+                // The name of an option's page is whole; the option takes what is left.
+                let page = match row.target {
+                    Target::Setting(..) => Some(s.label(ui, &row.note, 11., 400, NOTE_PAGE, fg)?),
+                    _ => None,
+                };
+                let wide = match row.target {
+                    Target::Laptop(_) => 180,
+                    _ if reminder => 215,
+                    _ => page.as_ref().map_or(261, |p| 393 - p.size().0 - 12 - 48),
+                };
+                let title = s.label(ui, &words, 15., 500, wide, fg)?;
                 let title = match row.target.echoes() {
-                    true => echo(title, over + content_key(ICON, 512 + slot, &row.title)),
+                    true => echo(title, over + content_key(ICON, 512 + slot, &words)),
                     false => title.keyed(part(key, Part::Words)),
                 };
-                let mut body = vec![
-                    (
-                        0,
-                        0,
-                        Node::leaf(46, 40, Paint::Empty)?
-                            .keyed(part(key, Part::Face))
-                            .with_children(vec![face])?,
-                    ),
-                    (48, 8, title),
-                ];
+                let mut body = vec![(0, 0, face), (48, 8, title)];
                 // A file's age, or a reminder's time (seen before Enter).
-                if reminder || matches!(row.target, Target::Local(shell::Hit::Item { .. })) {
+                if reminder
+                    || page.is_some()
+                    || matches!(
+                        row.target,
+                        Target::Local(shell::Hit::Item { .. }) | Target::Clip(_)
+                    )
+                {
                     let wide = if reminder { NOTE_REMINDER } else { 72 };
-                    let age = s.label(ui, &row.note, 11., 400, wide, fg)?;
+                    let age = match page {
+                        Some(page) => page,
+                        None => s.label(ui, &row.note, 11., 400, wide, fg)?,
+                    };
                     let x = 393 - age.size().0;
                     let age = match reminder {
                         true => echo(age, over + content_key(NOTE, slot, &row.note)),
@@ -2302,44 +3446,68 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 Ok(body)
             };
             let row_of = |over: usize, fg: u32| -> Result<Node> {
-                let body = Node::leaf(408, 40, Paint::Empty)?
+                let body = Node::leaf(408, high, Paint::Empty)?
                     .keyed(part(over + key, Part::Body))
                     .with_children(body(over, fg)?)?;
                 let mut whole = vec![(0, 0, body)];
                 if over == 0 {
                     // What a click hits. It rides inside the row, so it never moves by itself:
                     // what comes in would wait for it as for a row still sliding away.
-                    let hit = Node::leaf(408, 40, Paint::Empty)?
+                    let hit = Node::leaf(408, high, Paint::Empty)?
                         .keyed(TOP + slot)
-                        .accessible(&row.title, glass_ui::Role::Button);
+                        .accessible(&words, glass_ui::Role::Button);
                     whole.push((0, 0, hit));
                 }
-                Ok(Node::leaf(408, 40, Paint::Empty)?
+                Ok(Node::leaf(408, high, Paint::Empty)?
                     .keyed(part(over + key, Part::Row))
-                    .entering(SWAP)
-                    .leaving(QUICK)
+                    .entering(s.comes_at(i))
+                    .leaving(s.goes())
                     .with_children(whole)?)
             };
-            ride.push((0, y - LIST, row_of(RIDE, 0xffffffff)?));
-            targets.push(TOP + slot);
-            areas.push((TOP + slot, [14, y, 408, 40]));
-            p.push((14, y, row_of(0, t.ink)?));
-            y += ROW;
+            if !s.bare {
+                ride.push((0, y - LIST, row_of(RIDE, 0xffffffff)?));
+                // Its own click comes before the row's.
+                if let Target::Laptop(ask) = row.target
+                    && let Some((x, top, node, place)) =
+                        s.laptop_node(ui, t, ask, slot, y, i == s.pick)?
+                {
+                    targets.push(LAPTOP + slot * 4);
+                    areas.push((LAPTOP + slot * 4, place));
+                    switches.push((x, top, node));
+                }
+                targets.push(TOP + slot);
+                areas.push((TOP + slot, [14, y, 408, high]));
+                p.push((14, y, row_of(0, t.ink)?));
+            }
+            y += high + 1;
         }
         // The bar glides over the rows, and a name turns white exactly where it is:
         // `follow_bar` cuts this column to the bar.
-        if let Some(y) = bar {
-            let bar = rect(408, 40, 11., t.accent)?.keyed(4).entering(BAR);
+        // It stays while a folder is read, or it would go and come back within a few ms.
+        let bar = bar.or_else(|| unread.then_some((LIST + HEADING, ROW - 1)));
+        if let Some((y, high)) = bar {
+            // (a new one comes with its rows, not over the ones still leaving)
+            let comes = Appear {
+                delay: s.comes().delay,
+                ..BAR
+            };
+            let [bar_key, foot_key, ride_key] = bar_keys(s.bar);
+            let bar = rect(408, high, 11., t.accent)?
+                .keyed(bar_key)
+                .entering(comes);
+            let foot = Node::leaf(1, 1, Paint::Empty)?.keyed(foot_key);
+            p.push((0, y + high, foot.entering(Appear::NONE)));
             p.push((14, y, bar));
             p.push((
                 14,
                 LIST,
                 rect(408, H - LIST, 0., t.accent)?
-                    .keyed(RIDE)
-                    .entering(BAR)
+                    .keyed(ride_key)
+                    .entering(comes)
                     .with_children(ride)?,
             ))
         }
+        p.append(&mut switches);
         // The preview slides in 8 px once and stays: a new selection crossfades its picture and
         // each text in place. (A group per selection stood empty between two of them, and its
         // unkeyed texts flew in from other places.)
@@ -2353,8 +3521,8 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 let w = (img.width as f32 * scale).round().max(1.) as u32;
                 let h = (img.height as f32 * scale).round().max(1.) as u32;
                 q.push((
-                    622 - w / 2,
-                    250 - h / 2,
+                    614 - w / 2,
+                    242 - h / 2,
                     Node::leaf(
                         w,
                         h,
@@ -2388,11 +3556,15 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 let n = label(v, z, b, 342, c)?;
                 q.push((628 - n.size().0 / 2, y, n));
             }
-            q.push((
-                486,
-                478,
-                label("Space to dismiss    ↑ ↓ to browse", 13., 500, 300, t.muted)?,
-            ));
+            let hint = label("Space to close    ← → files", 13., 500, 300, t.muted)?;
+            q.push((628 - hint.size().0 / 2, 478, hint));
+            if let Some(img) = &s.picture {
+                let scale = (346. / img.width as f32).min(248. / img.height as f32);
+                let w = (img.width as f32 * scale).round().max(1.) as u32;
+                let h = (img.height as f32 * scale).round().max(1.) as u32;
+                // (`preview_sheet` puts the picture 14 inside its box, with its shadow)
+                spot = Some([628 - w / 2, 256 - h / 2, w, h]);
+            }
         } else if let Some(row) = s.rows.get(s.pick) {
             pane = ROW_PANE;
             let who = s.who(row);
@@ -2403,6 +3575,8 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 true => (Appear::NONE, Appear::NONE),
                 false => (SWAP, QUICK),
             };
+            let (card, earth) = (s.has_card(), s.earth());
+            let words = if earth.is_some() { EARTH_WORDS } else { 244 };
             // The big picture of this row and no other: the last one leaves with its name.
             let of_row = |x: u32, y: u32, n: Node| -> Result<(u32, u32, Node)> {
                 let holder = Node::leaf(332, 84, Paint::Empty)?
@@ -2412,7 +3586,15 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                     .with_children(vec![(x - 463, y - 146, n)])?;
                 Ok((463, 146, holder))
             };
-            if let Some(img) = s.picture.as_ref().filter(|_| s.file().is_some()) {
+            // A copied item or a unit answer draws its own picture and words.
+            let custom = match s.clip_pane(ui, t, &mut targets, &mut areas)? {
+                Some(v) => Some(v),
+                None => s.convert_card(ui, t, &mut targets, &mut areas)?,
+            };
+            let own = custom.is_some();
+            if let Some(v) = custom {
+                q.extend(v);
+            } else if let Some(img) = s.picture.as_ref().filter(|_| s.file().is_some()) {
                 // A file's thumbnail stands where the icon stood.
                 let scale = (160. / img.width as f32).min(84. / img.height as f32);
                 let w = (img.width as f32 * scale).round().max(1.) as u32;
@@ -2463,6 +3645,13 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                         .keyed(face("logo"))
                         .entering(enter),
                 )?);
+            } else if card {
+                q.push((489, 136, qr_card(ui, s, t, row)?));
+            } else if let Some(earth) = earth {
+                let place = [629 - EARTH_SIDE / 2, 124, EARTH_SIDE, EARTH_SIDE];
+                targets.push(EARTH);
+                areas.push((EARTH, place));
+                q.push((place[0], place[1], earth.picture()?));
             } else {
                 let icon = ui.symbol(row.icon(), 43., 0xffffffff)?;
                 q.push(of_row(
@@ -2500,12 +3689,33 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 let x = 629 - line.size().0 / 2;
                 q.push((x, 297 + j as u32 * 16, line.keyed(ROW_PANE + 4 + j)));
             }
+            // A date's number stands large, and counts up here too.
+            let number = match (&row.target, &s.dated) {
+                (Target::Day, Some(dated)) => {
+                    (s.number(ui, 30., t.ink)?).map(|n| (n, dated.head.as_str()))
+                }
+                _ => None,
+            };
+            let numbered = number.is_some();
+            if let Some((n, head)) = number {
+                let head_node = label(head, 30., 600, 220, t.ink)?;
+                let (a, b) = (n.size().0, head_node.size().0);
+                let x = 629 - (a + 9 + b) / 2;
+                // (`echo` alone does not wait for the words of the row before)
+                let head = echo(head_node, content_key(ICON, BIG, head)).entering(enter);
+                q.push((x, 238, echo(n, NUMBER + 1).entering(enter)));
+                q.push((x + a + 9, 238, head));
+            }
+            let title = match (&row.target, &s.dated) {
+                (Target::Day, Some(dated)) => &dated.head,
+                _ => title,
+            };
             // The words under the picture change with it, never over each other.
             for (part, y, v, z, c) in [
-                (1021, 244, title.as_str(), 20., t.ink),
+                (1021, words, title.as_str(), 20., t.ink),
                 (
                     1020,
-                    279,
+                    words + 35,
                     note,
                     13.,
                     if row.stale {
@@ -2514,12 +3724,17 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                         t.muted
                     },
                 ),
-            ] {
+            ]
+            .into_iter()
+            .filter(|v| !own && !card && !(numbered && v.0 == 1021))
+            {
                 let a = label(v, z, 600, 334, c)?;
                 let wide = a.size().0.max(334);
                 let a = a.fixed_width(wide, Align::Center)?;
                 let a = match row.target.echoes() {
-                    true => echo(a, content_key(ICON, part, v)),
+                    // One line that says something else: it moves down for the globe with the
+                    // buttons under it, never through them.
+                    true => echo(a, ROW_PANE + 7 + (part - 1020)).entering(enter),
                     false => a
                         .keyed(content_key(ICON, part, &format!("{v}{who}")))
                         .entering(enter)
@@ -2527,7 +3742,33 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                 };
                 q.push((629 - wide / 2, y, a))
             }
-            q.push((463, 328, rect(332, 1, 0., t.faint)?.keyed(ROW_PANE + 3)));
+            // A card takes the room above; its one action stands under it.
+            let first = match (card, earth) {
+                (true, _) => CARD_ACTION,
+                (_, Some(_)) => EARTH_ACTION,
+                _ => ACTIONS,
+            };
+            q.push((
+                463,
+                first - 9,
+                rect(332, 1, 0., t.faint)?.keyed(ROW_PANE + 3),
+            ));
+            if row.target == Target::Colour && !s.colours.is_empty() {
+                let shown = (s.hover.filter(|id| COLOURS.contains(id)))
+                    .and_then(|id| s.colours.get(id - COLOURS.start));
+                let line = shown.map_or("Last colours".into(), |c| cards::hex(*c));
+                let line = label(&line, 13., 600, 334, t.muted)?;
+                q.push((463, 390, echo(line, content_key(ICON, 1019, &who))));
+                for (i, c) in s.colours.iter().enumerate() {
+                    let (id, x) = (COLOURS.start + i, 463 + i as u32 * CHIP_STEP);
+                    let chip = colour_chip(*c)?
+                        .keyed(id)
+                        .accessible(&cards::hex(*c), glass_ui::Role::Button);
+                    targets.push(id);
+                    areas.push((id, [x, 416, CHIP, CHIP]));
+                    q.push((x, 416, chip));
+                }
+            }
             // Under the rows: it lies on none of their words.
             let under = q.len();
             for (i, (title, key)) in (s.actions().iter())
@@ -2546,7 +3787,7 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                     (9, 5, title.keyed(ROW_PANE + 20 + i)),
                     (335 - wide, 7, hint.keyed(ROW_PANE + 40 + i)),
                 ];
-                let y = ACTIONS + i as u32 * ACTION;
+                let y = first + i as u32 * ACTION;
                 targets.push(30 + i);
                 areas.push((30 + i, [455, y, 347, ACTION - 2]));
                 if s.hover == Some(30 + i) {
@@ -2573,7 +3814,7 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
             }
         }
         if !q.is_empty() {
-            let (x0, y0) = (437, 121);
+            let (x0, y0) = (437, 113);
             let q = q.into_iter().map(|(x, y, n)| (x - x0, y - y0, n)).collect();
             p.push((
                 x0,
@@ -2589,6 +3830,9 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
                     .with_children(q)?,
             ));
         }
+    }
+    if let Some(spot) = spot.filter(|_| s.menu.is_none()) {
+        p.extend(s.lift_layers(ui, t, spot, &mut targets, &mut areas)?);
     }
     if let Some(menu) = s.menu.as_ref().filter(|_| expanded) {
         let [x, y] = menu.xy;
@@ -2622,9 +3866,85 @@ fn draw(ui: &Ui, s: &State, t: &Theme) -> Result<View> {
         caret,
         caret_key,
         rows: faced,
+        spot,
     })
 }
 
+/// The code's side on its card, and the card.
+const CODE: u32 = 232;
+const CARD_W: u32 = 280;
+const CARD_H: u32 = 292;
+const CARD_ACTION: u32 = 446;
+/// A kept colour's chip, and from one to the next.
+pub(crate) const CHIP: u32 = 32;
+pub(crate) const CHIP_STEP: u32 = 40;
+/// A round chip of this colour with a light edge.
+pub(crate) fn colour_chip(rgb: u32) -> Result<Node> {
+    Ok(Node::leaf(
+        CHIP,
+        CHIP,
+        Paint::Rect {
+            argb: 0xff000000 | rgb,
+            radius: CHIP as f32 / 2.,
+            border: Some(0x99ffffff),
+        },
+    )?)
+}
+/// The QR card: its front says what it is; once its code is there, the back holds it.
+fn qr_card(ui: &Ui, s: &State, t: &Theme, row: &Row) -> Result<Node> {
+    let centred = |y: u32, n: Node| ((CARD_W - n.size().0.min(CARD_W)) / 2, y, n);
+    let sign = ui.symbol(row.icon(), 43., 0xffffffff)?;
+    let sign = rect(78, 78, 21., glass_sys::tint::hue(t.accent, 0xff6c7079))?
+        .continuous(true)
+        .with_children(vec![(39 - sign.size().0 / 2, 39 - sign.size().1 / 2, sign)])?;
+    let mut front = vec![centred(36, sign)];
+    // (28 letters of this size are at most the card's width)
+    for (i, line) in wrap(&row.title, 28, 3).iter().enumerate() {
+        let line = ui.label(line, 17., 600, CARD_W - 24, false, t.ink)?;
+        front.push(centred(136 + i as u32 * 25, line));
+    }
+    let note = ui.label(
+        &row.note,
+        13.,
+        600,
+        CARD_W - 24,
+        false,
+        match (row.stale, t.light) {
+            (true, true) => 0xff934d00,
+            (true, false) => 0xffffbd52,
+            _ => t.muted,
+        },
+    )?;
+    front.push(centred(228, note));
+    let plate = rect(CARD_W, CARD_H, 24., t.tint())?
+        .keyed(CARD)
+        .material(Material {
+            active: true,
+            wash: t.wash,
+            squircle: true,
+            frosted: t.frosted,
+        });
+    let Some(card) = s.card.as_ref().filter(|c| c.target == row.target) else {
+        let side = Node::leaf(CARD_W, CARD_H, Paint::Empty)?
+            .keyed(SIDES[0])
+            .entering(Appear::NONE)
+            .leaving(Appear::NONE)
+            .with_children(front)?;
+        return Ok(plate.with_children(vec![(0, 0, side)])?);
+    };
+    // White to the edge of the code: a camera needs it, whatever the glass lies on.
+    let sheet = rect(CODE + 8, CODE + 8, 12., 0xffffffff)?.with_children(vec![(
+        4,
+        4,
+        card.code.clone(),
+    )])?;
+    let hint = ui.label("Scan with your phone", 14., 600, CARD_W - 24, false, t.ink)?;
+    let back = Node::leaf(CARD_W, CARD_H, Paint::Empty)?
+        .with_children(vec![centred(20, sheet), centred(264, hint)])?;
+    Ok(plate
+        .with_children(front)?
+        .faces(Some(SIDES[0]), (SIDES[1], back))?)
+}
 /// The window keeps its grown size: while only the field shows, clicks below it must reach
 /// what is underneath. A window region also hides what is outside, so it goes on only once a
 /// shrink has landed.
@@ -2742,6 +4062,18 @@ fn spotlight_theme_follows_the_saved_glass() {
     assert_eq!((t.wash, t.frosted), (bar::config::color("ruby"), true));
     assert!(crate::restyled(&theme("", 0x182233), &t));
     assert!(!crate::restyled(&t, &t));
+}
+/// The theme after a new read behind; `None` while dark or light stays as it is.
+fn turned(t: &Theme, tone: glass_ui::Tone) -> Option<Theme> {
+    let next = Theme::new(tone.ground(), t.wash, t.frosted);
+    (next.light != t.light).then_some(next)
+}
+#[test]
+fn a_new_read_turns_the_theme_only_when_the_tone_changes() {
+    let t = theme("glass_colour = ruby\r\nglass_material=frosted", 0xcccccc);
+    let next = turned(&t, glass_ui::Tone::Dark).expect("dark now");
+    assert!(!next.light && (next.wash, next.frosted) == (t.wash, t.frosted));
+    assert!(turned(&t, glass_ui::Tone::Light).is_none());
 }
 fn settings() -> String {
     glass_sys::settings_text()
@@ -3031,8 +4363,10 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
     } else {
         State {
             indexing: true,
+            live: true,
             currency: shell::regional_currency(),
             hour24: preview::clock_24h(),
+            month_first: glass_sys::dates::month_first(),
             favorites: read("spotlight_favorites")
                 .unwrap_or_default()
                 .split(';')
@@ -3088,7 +4422,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     let tone = glass_ui::tone_at(at, host.scale()).ground();
                     let next = theme(&now_prefs, tone);
                     let moved = glass != glass_sys::tint::generation();
-                    if moved || crate::restyled(&t, &next) {
+                    let plain = !glass_sys::desktop::window_under(at);
+                    let bared = std::mem::replace(&mut s.plain, plain) != plain;
+                    if moved || bared || crate::restyled(&t, &next) {
                         glass = glass_sys::tint::generation();
                         t = next;
                         view = draw(&ui, &s, &t)?;
@@ -3097,6 +4433,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     }
                 }
                 m = Motion::current(Preset::Snappy, "spotlight", |k| get(&now_prefs, k));
+                (s.scale, s.still) = (host.scale(), m.fade || m.instant);
                 // Opened by a file tool that needs a word or a yes.
                 if !fixture && let Some((tool, files)) = names::take() {
                     s.begin(tool, files);
@@ -3104,7 +4441,28 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     host.set_tree(view.tree.clone())?;
                     host.regions(&view.areas)?;
                 }
+                // Control Center's button on the hotspot's tile.
+                if !fixture && phone_qr::take_hotspot() {
+                    s.selected = true;
+                    s.edit("qr hotspot");
+                    view = draw(&ui, &s, &t)?;
+                    host.set_tree(view.tree.clone())?;
+                    host.regions(&view.areas)?;
+                }
+                // Words said into the hold-to-speak key, waiting for this opening.
+                if !fixture && let Some(words) = shell::take_said() {
+                    s.selected = true;
+                    s.edit(&words);
+                    view = draw(&ui, &s, &t)?;
+                    host.set_tree(view.tree.clone())?;
+                    host.regions(&view.areas)?;
+                }
+                if !fixture {
+                    s.front = glass_sys::desktop::front_window();
+                }
                 clicks(&host, s.tall())?;
+                // (the next change is judged against what this opening shows)
+                s.stood = s.stands();
                 open(&host, m)?;
                 view.blink(&host, true)?;
                 follow_bar(&host)?;
@@ -3117,6 +4475,13 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 Some(focus)
             };
             let mut high = None;
+            // The read behind the glass already judged (`Host::tone_behind`).
+            let mut judged = None;
+            // This window is kept out of recordings while it may show the hotspot's code.
+            let mut hidden = false;
+            if !fixture && s.wants_hotspot() {
+                s.asked = Some(ask_hotspot(false));
+            }
             let (requests, found) = file_worker(fixture);
             let (looks, pictures) = file_worker(fixture);
             // Its own worker: the find worker's debounce would swallow icon requests.
@@ -3138,6 +4503,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 let _ = looks.send(ask);
             }
             let mut looking = None;
+            // The copied picture whose larger form was asked for.
+            let mut previewed = None;
             // The rows on screen: the list's, and those kept at the end.
             let (mut prior, mut tail) = (0, 0);
             let mut chip = 0;
@@ -3149,13 +4516,21 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             // The row that is picked on screen.
             let mut shown = s.pick;
             let mut pressed = None;
+            // The converter's swaps so far: its arrows turn half round each time.
+            let mut swaps = 0;
             // The glass shrinking back to the bar: its click area follows once it lands.
             let mut shrinking: Option<glass_ui::Done> = None;
             let mut tall = s.tall();
+            // A file's card on its way back to its row, and whether one was dropped in an app.
+            let mut carried: Option<carry::Card> = None;
+            let mut dropped = false;
             while let Some(focus) = &focus {
                 if shrinking.as_ref().is_some_and(glass_ui::Done::finished) {
                     shrinking = None;
                     clicks(&host, false)?;
+                }
+                if carried.as_ref().is_some_and(carry::Card::gone) {
+                    carried = None;
                 }
                 let event = input.poll(&mut host, &view.targets)?;
                 // The slider moved: redrawn below, or on the next pass if this one ends early.
@@ -3174,6 +4549,12 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                             read("spotlight_rates"),
                             Some("0" | "false" | "off")
                         )));
+                    }
+                    dirty |= s.hotspot_said();
+                    dirty |= s.desk_poll();
+                    dirty |= s.text_poll(&mut input, host.scale())?;
+                    if view.spot.is_some() {
+                        dirty |= s.lift.poll(&mut host, LIFT, PICTURE, m)?;
                     }
                     let was = s.targets();
                     for result in found
@@ -3200,14 +4581,14 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                     s.paused = false;
                                     s.indexing = false;
                                     s.index = index;
-                                    s.usage = usage
+                                    s.usage = usage;
                                 }
                                 Ready::Rates(rates) => {
                                     dirty |= s.refresh_rates(rates);
                                     continue;
                                 }
                             }
-                            s.update();
+                            s.refreshed();
                             dirty = true;
                         }
                     }
@@ -3220,7 +4601,16 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 if watch.stopped() {
                     return Ok(());
                 }
-                if watch.requested()
+                // The speech key, held while Spotlight is up, fills the field; it does not shut it.
+                let asked = watch.requested();
+                let said = if asked { shell::take_said() } else { None };
+                if let Some(words) = &said {
+                    s.selected = true;
+                    s.edit(words);
+                    dirty = true;
+                }
+                if asked && said.is_none()
+                    || s.card_left().is_some_and(|left| left.is_zero())
                     // Not a press in the IME's own list while it composes.
                     || leaves(
                         away.pressed() && !input.composing_search(),
@@ -3233,6 +4623,19 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                 {
                     break;
                 }
+                // The globe goes with the finger; let go, it eases back to its city.
+                if let Some(earth) = &mut s.earth {
+                    match event {
+                        Some(Event::Drag(EARTH, dx, dy)) => {
+                            let radius = earth.canvas.radius();
+                            earth.globe.drag(dx as f32 / radius, dy as f32 / radius);
+                        }
+                        Some(
+                            Event::Release(_) | Event::Activate(_) | Event::Cancel | Event::Close,
+                        ) => drop(earth.globe.release()),
+                        _ => {}
+                    }
+                }
                 if let Some(event) = event {
                     let mut action = None;
                     let under = match event {
@@ -3244,9 +4647,15 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     if matches!(
                         event,
                         Event::Activate(_) | Event::Release(_) | Event::Cancel
+                    ) {
+                        s.dragging = false;
+                    }
+                    if matches!(
+                        event,
+                        Event::Activate(_) | Event::Release(_) | Event::Cancel
                     ) && let Some(id) = pressed.take()
                     {
-                        if id >= TOP {
+                        if (TOP..NOTE).contains(&id) {
                             let face = view.face(id - TOP);
                             lift(&mut host, face, raised == Some(face), m)?;
                         } else {
@@ -3294,7 +4703,93 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         }
                     } else {
                         match event {
+                            // The lifted piece sinks before anything else takes Esc.
+                            _ if s.lift_event(
+                                event,
+                                view.spot,
+                                input.position(),
+                                &mut host,
+                                m,
+                                &mut dirty,
+                            )? =>
+                            {
+                                if !dirty {
+                                    continue;
+                                }
+                            }
+                            // The pane's buttons spring like the others.
+                            Event::Press(id)
+                                if id == SWAP_UNITS
+                                    || (clips::PASTE_AS..clips::PASTE_AS + 4).contains(&id) =>
+                            {
+                                host.press(id, true, 0.94, m)?;
+                                pressed = Some(id);
+                                continue;
+                            }
+                            // The sliders, switches and chips of the rows and the pane.
+                            Event::Press(id) | Event::Drag(id, ..) if id >= LAPTOP => {
+                                let x = input.position()[0];
+                                let moved = if (CONV..SWAP_UNITS).contains(&id) {
+                                    s.sliding = true;
+                                    s.drag_to(x)
+                                } else if (LAPTOP..CONV).contains(&id) {
+                                    s.dragging |= matches!(event, Event::Drag(..));
+                                    if matches!(event, Event::Press(_))
+                                        && let Some(knob) = s.laptop_knob(id)
+                                        && host.press(knob, true, 0.94, m).is_ok()
+                                    {
+                                        pressed = Some(knob);
+                                    }
+                                    s.laptop_control(id, x, false)
+                                } else {
+                                    false
+                                };
+                                if !moved && !dirty {
+                                    continue;
+                                }
+                            }
+                            Event::Release(_) | Event::Cancel if s.sliding => {
+                                s.sliding = false;
+                                s.release_slider();
+                            }
+                            Event::Activate(id) if (CONV..SWAP_UNITS).contains(&id) => {
+                                if std::mem::take(&mut s.sliding) {
+                                    s.release_slider();
+                                }
+                            }
+                            Event::Activate(SWAP_UNITS) => {
+                                s.swap_units();
+                                swaps += 1;
+                                // (no arrows: the card left with this press)
+                                let _ = host.half_turns(convert::SWAP_ARROWS, swaps, m);
+                                s.hop_numbers(&host, m);
+                            }
+                            Event::Activate(id) if (LAPTOP..CONV).contains(&id) => {
+                                s.laptop_control(id, input.position()[0], true);
+                            }
+                            Event::Activate(id)
+                                if (clips::PASTE_AS..clips::PASTE_AS + 4).contains(&id) =>
+                            {
+                                s.paste_clip_as(id - clips::PASTE_AS)
+                            }
+                            Event::Activate(id) if s.number_of(id).is_some() => {
+                                let text = s.number_of(id).and_then(|side| s.converted(side));
+                                if let Some(text) = text.filter(|_| !fixture) {
+                                    glass_sys::app_actions::copy_text(&text);
+                                }
+                            }
+                            Event::Activate(id) if id >= LAPTOP => {}
+                            Event::Wheel(_, delta) if s.reading_text().is_some() => {
+                                let go = dock::text::Go::Wheel(delta);
+                                s.scroll_text(&mut input, go, host.scale(), m)?;
+                                // The compositor scrolls: no redraw, new lines come by `text_poll`.
+                                if !dirty {
+                                    continue;
+                                }
+                            }
                             Event::Close | Event::Activate(ESC) if s.look => s.look = false,
+                            // The code first, Spotlight with the next one.
+                            Event::Close | Event::Activate(ESC) if s.turn_back() => {}
                             Event::Close | Event::Activate(ESC) => break,
                             Event::Cancel => {
                                 if let Some((key, ctrl, shift)) = input.command() {
@@ -3314,12 +4809,19 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                             }
                                         }
                                         2 => s.marked.clear(),
-                                        32 if (s.navigated || s.look) && s.file().is_some() => {
-                                            s.look = !s.look
-                                        }
+                                        32 if s.space_looks() => s.look = !s.look,
                                         80 if ctrl && shift => {
                                             action = s.actions().iter().position(|a| a.1 == PIN)
                                         }
+                                        33..=36 | 38 | 40 if s.reading_text().is_some() => {
+                                            if let Some(go) = dock::text::key(key) {
+                                                s.scroll_text(&mut input, go, host.scale(), m)?;
+                                            }
+                                            if !dirty {
+                                                continue;
+                                            }
+                                        }
+                                        67 if ctrl && s.picked_clip().is_some() => s.copy_clip(),
                                         67 | 88 if ctrl => s.copy_query(key == 88, |q| {
                                             !fixture && glass_sys::app_actions::copy_text(q)
                                         }),
@@ -3346,7 +4848,11 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                 }
                             }
                             Event::Press(id)
-                                if id == ESC || id >= TOP || (10..16).contains(&id) =>
+                                if id == ESC
+                                    || id == CRUMB
+                                    || id >= TOP
+                                    || (10..16).contains(&id)
+                                    || COLOURS.contains(&id) =>
                             {
                                 if id >= TOP {
                                     if view.row(id - TOP).is_some() {
@@ -3360,9 +4866,62 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                                 pressed = Some(id);
                                 continue;
                             }
+                            Event::Drag(id, ..) if id >= TOP && pressed == Some(id) => {
+                                pressed = None;
+                                let face = view.face(id - TOP);
+                                lift(&mut host, face, raised == Some(face), m)?;
+                                let area = view.areas.iter().find(|a| a.0 == id);
+                                let place = area.map(|a| [a.1[0], a.1[1]]).zip(view.row(id - TOP));
+                                let load = s.load(id - TOP).filter(|_| !fixture);
+                                if let (Some((path, load)), Some((xy, row))) = (load, place) {
+                                    let px = |i: usize| (xy[i] as f32 * host.scale()) as i32;
+                                    let mut live = carry::Live {
+                                        at: [at[0] + px(0), at[1] + px(1)],
+                                        ui: &ui,
+                                        t: &t,
+                                        m,
+                                        host: &mut host,
+                                        load,
+                                        row: [0, RIDE].map(|on| on + part(row, Part::Row)),
+                                        card: None,
+                                        sliding: None,
+                                    };
+                                    let end = carry::carry(&mut live, |moved| {
+                                        shell::drag_copy(&path, moved)
+                                    })?;
+                                    let (card, sliding) = (live.card, live.sliding);
+                                    if end != carry::End::Never {
+                                        // The button came up in the drag, maybe elsewhere.
+                                        away.pressed();
+                                        input = Input::default();
+                                        input.search_keys();
+                                        input.report_moves(true);
+                                    }
+                                    if end == carry::End::Dropped {
+                                        carry::put_away(&mut host, &mut input, sliding, m)?;
+                                        if let Some(card) = card {
+                                            card.settle(&mut host, &mut input)?;
+                                        }
+                                        dropped = true;
+                                        break;
+                                    }
+                                    carried = card;
+                                } else if !dirty {
+                                    continue;
+                                }
+                            }
+                            Event::Activate(CRUMB) => s.way = Some(Way::Out),
                             Event::Activate(id) if id >= TOP => action = s.click_row(id - TOP),
                             Event::Activate(id) if (30..40).contains(&id) => {
                                 action = Some(s.clicked(id - 30))
+                            }
+                            Event::Activate(id) if COLOURS.contains(&id) => {
+                                let colour = s.colours.get(id - COLOURS.start);
+                                if colour.is_some_and(|c| {
+                                    !fixture && glass_sys::app_actions::copy_text(&cards::hex(*c))
+                                }) {
+                                    break;
+                                }
                             }
                             Event::Context(id) if id >= TOP => {
                                 if let Some(i) = s.meant(id - TOP) {
@@ -3392,6 +4951,17 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         }
                     }
                     if let Some(a) = action
+                        && s.covered()
+                        && s.actions().get(a).is_some_and(|v| v.0 == SHOW_CODE)
+                    {
+                        s.uncover(
+                            || {
+                                hidden = shell::keep_from_captures(host.hwnd(), true);
+                                hidden
+                            },
+                            || ask_hotspot(true),
+                        );
+                    } else if let Some(a) = action
                         && s.actions().get(a).is_some_and(|v| v.0 == COPY_FILE)
                     {
                         if !fixture && let Some(path) = s.file() {
@@ -3402,10 +4972,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         }
                     } else if let Some(a) = action {
                         // Settings' empty glass comes while this panel still fades.
-                        if matches!(
-                            s.rows.get(s.pick).map(|r| &r.target),
-                            Some(Target::Local(shell::Hit::Page(_, GLASS_PAGE)))
-                        ) {
+                        if (s.rows.get(s.pick)).is_some_and(|r| r.target.opens_glass_settings()) {
                             host.out_of_reads(true);
                         }
                         if s.activate(a, fixture) {
@@ -3420,6 +4987,47 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     }
                     dirty = true;
                 }
+                if s.pasted(&mut dirty) {
+                    break;
+                }
+                // The lifted piece, pulled far enough, leaves in a real drag.
+                if let Some([x, y, ..]) = view.spot
+                    && s.lift.ready()
+                {
+                    let scale = host.scale();
+                    let to = |i: usize, v: u32| {
+                        at[i] + ((v as f32 - dock::lift::MARGIN as f32) * scale).round() as i32
+                    };
+                    let corner = [to(0, x), to(1, y)];
+                    s.lift.carry(&ui, &mut host, (LIFT, PICTURE), corner, m)?;
+                    // The button came up in the drag, maybe elsewhere.
+                    away.pressed();
+                    input = Input::default();
+                    input.search_keys();
+                    input.report_moves(true);
+                    pressed = None;
+                    dirty = true;
+                }
+                if let Some(way) = s.way.take() {
+                    s.turn_page(way, &ui, &mut host, &t, m)?;
+                    dirty = true;
+                }
+                if let Some(dir) = s.unread() {
+                    s.reading = Some(walk::ask(dir, fixture));
+                }
+                dirty |= s.folder_read();
+                dirty |= s.turned_back();
+                // The page behind changed and was read again: dark or light follows it. Only on a
+                // pass of its own: `retone` fades, and would lose a list change's movement.
+                let mut toned = false;
+                if !fixture
+                    && !dirty
+                    && event.is_none()
+                    && let Some(tone) = host.tone_behind(at, &mut judged)
+                    && let Some(next) = turned(&t, tone)
+                {
+                    (t, toned, dirty) = (next, true, true);
+                }
                 if dirty {
                     glass = now_glass;
                     if sent != s.revision {
@@ -3427,6 +5035,7 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         if matches!(s.chip, 0 | 2 | 3)
                             && !s.query.trim().is_empty()
                             && s.task.is_none()
+                            && !s.inside()
                         {
                             let _ = requests.send(Request::Find(sent, s.chip, s.file_query()));
                         }
@@ -3440,12 +5049,21 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     for (k, launch) in s.wanted_icons() {
                         let _ = logos.send(Request::Icon(k, launch));
                     }
+                    if s.wants_hotspot() && !fixture {
+                        s.asked = Some(ask_hotspot(false));
+                    }
                     if s.file().is_none() {
                         s.look = false
                     }
                     s.follow();
+                    s.stand_bar();
+                    s.cover();
+                    if !s.look {
+                        s.set_down(&mut host, m)?;
+                    }
                     let current = s.file().map(|p| (s.revision, s.pick, p.to_owned()));
                     if looking != current {
+                        s.set_down(&mut host, m)?;
                         s.picture = None;
                         s.bytes = None;
                         if let Some((g, i, p)) = &current {
@@ -3453,7 +5071,20 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                         }
                         looking = current;
                     }
-                    let pace = s.pace(std::mem::replace(&mut shown, s.pick), m);
+                    let copied = s.picked_clip().and_then(|i| {
+                        matches!(i.clip, clips::Clip::Picture { .. }).then_some((s.revision, i.id))
+                    });
+                    if previewed != copied {
+                        if let Some((_, id)) = copied {
+                            s.picture = None;
+                            let _ = looks.send(Request::Copied(id));
+                        }
+                        previewed = copied;
+                    }
+                    s.follow_text(&ui, &host, &mut input)?;
+                    let mut pace = s.pace(std::mem::replace(&mut shown, s.pick), m);
+                    // A dragged number follows the hand: nothing eases behind it.
+                    pace.instant |= s.sliding || s.dragging;
                     view = draw(&ui, &s, &t)?;
                     if !s.marked.is_empty() || input.composing_search() {
                         shell::candidate(
@@ -3462,7 +5093,9 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                             (52. * host.scale()) as i32,
                         );
                     }
-                    if s.tall() {
+                    if toned {
+                        host.retone(view.tree.clone(), m)?;
+                    } else if s.tall() {
                         shrinking = None;
                         clicks(&host, true)?;
                         host.animate_tree(view.tree.clone(), pace)?;
@@ -3471,6 +5104,12 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                             Some(host.batched(|h| h.animate_tree(view.tree.clone(), pace))?);
                     } else {
                         host.animate_tree(view.tree.clone(), pace)?;
+                    }
+                    if let Some(card) = s.card.as_mut().filter(|c| !c.turned) {
+                        card.turned = true;
+                        let back = !card.closing;
+                        let done = host.batched(|h| h.turn_over(CARD, SIDES, back, m))?;
+                        card.back = card.closing.then_some(done);
                     }
                     tall = s.tall();
                     let next = (pressed.is_none() && s.menu.is_none() && s.pick < s.rows.len())
@@ -3487,10 +5126,19 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     view.blink(&host, true)?;
                     follow_bar(&host)?;
                     host.regions(&view.areas)?;
+                    s.attach_text(&host, &mut input)?;
+                    if view.spot.is_some() {
+                        s.lift.drawn(&mut host, LIFT, PICTURE, m)?;
+                    }
                     // Rows new to this frame rise in; late rows from the worker too.
                     let body = s.body();
                     let (first, kept) = stayed(prior, tail, chip == s.chip);
-                    for i in s.seen() {
+                    // (what slides in from the side does not rise as well)
+                    let slides = s.slide.is_some();
+                    if s.reading.is_none() {
+                        (s.slide, s.left) = (None, None);
+                    }
+                    for i in s.seen().filter(|_| !slides) {
                         let n = i - if i < body { 0 } else { body };
                         let old = if i < body { first } else { kept };
                         if let Some(row) = view.row(s.slot(i)).filter(|_| n >= old) {
@@ -3499,10 +5147,32 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     }
                     chip = s.chip;
                     (prior, tail) = (body, s.rows.len() - body);
+                } else if let Some(earth) = s.turn_earth()? {
+                    // The ball changes shape with every angle, so the compositor cannot turn it:
+                    // one picture per frame, until it rests.
+                    host.replace(EARTH, earth)?;
+                    glass_ui::flush_frame()?;
+                } else if let Some(changed) = s.count_up() {
+                    if changed {
+                        s.show_count(&ui, &mut host, &t)?;
+                    }
+                    glass_ui::flush_frame()?;
                 } else {
                     let mut wait = shrinking
                         .as_ref()
                         .map_or(Duration::MAX, glass_ui::Done::left);
+                    if let Some(left) = s.card_left() {
+                        wait = wait.min(left);
+                    }
+                    if let Some(back) = s.card.as_ref().and_then(|c| c.back.as_ref()) {
+                        wait = wait.min(back.left());
+                    }
+                    if let Some(card) = &carried {
+                        wait = wait.min(card.left());
+                    }
+                    if view.spot.is_some() {
+                        wait = wait.min(s.lift.wait());
+                    }
                     // The input panel has the front: no message says where it goes next.
                     if focus.lost() && !focus.active() {
                         wait = wait.min(Duration::from_millis(250));
@@ -3526,20 +5196,60 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
             drop(meanings);
             // Unanswered (or failed) logos are asked again next time.
             s.icons.retain(|_, v| v.is_some());
+            let mut black = None;
             if focus.is_some() {
                 drop(focus);
-                close(&mut host, &mut input, m)?;
+                // The focus given back first, then the black: it comes in as Spotlight goes,
+                // and the bare desktop never stands between them.
+                if s.clean && !fixture && crate::cleaning::refused().is_none() {
+                    black = crate::cleaning::start(&ui)?;
+                }
+                if std::mem::take(&mut s.pin) && !fixture {
+                    crate::pin::start();
+                }
+                if !dropped {
+                    close(&mut host, &mut input, m)?;
+                }
             }
             host.park();
             host.out_of_reads(false);
             if watch.stopped() {
                 return Ok(());
             }
+            let picker = std::mem::take(&mut s.picker);
+            let lens = std::mem::take(&mut s.lens);
+            let paste = std::mem::take(&mut s.paste).then_some(s.front);
+            (s.clean, s.pin) = (false, false);
             // A parked search needs no layouts or thumbnails from the previous query.
             s.park();
             view = draw(&ui, &s, &t)?;
             host.set_tree(view.tree.clone())?;
             host.regions(&view.areas)?;
+            if hidden {
+                // Parked, and the code is out of its tree.
+                shell::keep_from_captures(host.hwnd(), false);
+            }
+            if picker && !fixture {
+                glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
+                let done = crate::loupe::run(&ui, &watch);
+                glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::PANEL));
+                done?;
+            }
+            if let Some(black) = black {
+                black.hold(&watch)?;
+            }
+            // Into the window that was in front, now that it has the focus back.
+            match paste {
+                Some(front) if glass_sys::desktop::takes_input(front) => once_closed(move || {
+                    glass_sys::island_actions::paste(front);
+                }),
+                // Windows would drop the keys: say so.
+                Some(_) => once_closed(crate::pill::say_admin_paste),
+                None => {}
+            }
+            if lens && !fixture {
+                crate::lens::run(&ui, &watch)?;
+            }
             ui.trim_idle();
             input = Input::default();
             input.search_keys();
@@ -3568,6 +5278,8 @@ pub fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()> {
                     }
                     continue 'mount;
                 }
+                // A switch pressed just before closing still goes once the laptop was read.
+                s.desk_poll();
                 host.sync_dpi()?;
                 Input::wait_events(Some(&host), &watch.signals(), remaining)?;
             }
@@ -3742,6 +5454,7 @@ enum Found {
     Windows(Vec<Open>),
     Defined(String, Option<(String, String)>),
     Stills(u64, file_tools::Stills),
+    Copied(u64, Option<glass_sys::pilot_data::Image>),
 }
 enum Request {
     Find(u64, usize, String),
@@ -3751,6 +5464,8 @@ enum Request {
     Windows,
     /// The two ends of this part of a clip.
     Stills(u64, PathBuf, String),
+    /// A copied picture, larger than its thumbnail.
+    Copied(u64),
 }
 fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) {
     let (tx, rx) = mpsc::channel();
@@ -3800,7 +5515,9 @@ fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) 
                     if fixture {
                         p.extension().is_some_and(|x| x == "png").then(sample_image)
                     } else {
-                        glass_sys::pilot_data::cached_preview(&p).ok()
+                        glass_sys::pilot_data::cached_preview(&p)
+                            .or_else(|_| glass_sys::pilot_data::file_preview(&p, 256))
+                            .ok()
                     }
                     .map(rounded),
                     if fixture {
@@ -3810,6 +5527,10 @@ fn file_worker(fixture: bool) -> (mpsc::Sender<Request>, mpsc::Receiver<Found>) 
                     },
                     p,
                 ),
+                Request::Copied(id) => {
+                    let large = (!fixture).then(|| clips::clips::preview(id, 664));
+                    Found::Copied(id, large.flatten())
+                }
                 Request::Define(word) => {
                     let meaning = if fixture {
                         Some((
@@ -3910,6 +5631,7 @@ impl State {
     /// Files and pages into the list. `late`: rows are on screen already, so none of them goes
     /// and none moves up; the new ones stand below them, above the web row.
     fn place(&mut self, hits: Vec<shell::Hit>, late: bool) -> bool {
+        let was = self.targets();
         let selected = self.rows.get(self.pick).map(|r| r.target.clone());
         let page = |t: &Target| matches!(t, Target::Local(shell::Hit::Page(..)));
         let led = self.rows.first().is_some_and(|r| page(&r.target));
@@ -3947,7 +5669,7 @@ impl State {
             (!matches!(h, shell::Hit::Page(..)), at)
         });
         // A files, folders or apps chip scrolls through V1's 14.
-        let mut limit = if matches!(self.chip, 1..=3) { 14 } else { 6 } - tail.len() - held;
+        let mut limit = if matches!(self.chip, 1..=4) { 14 } else { 6 } - tail.len() - held;
         if late {
             let file = |h: &shell::Hit| matches!(h, shell::Hit::Item { .. });
             limit = limit.max(shown + usize::from(!old.iter().any(file)) - held);
@@ -3996,32 +5718,7 @@ impl State {
             if self.rows.len() >= limit {
                 break;
             }
-            let title = match (&hit, hit.name()) {
-                // A drive has no name of its own.
-                (shell::Hit::Item { path, .. }, name) if name.is_empty() => {
-                    path.to_string_lossy().into_owned()
-                }
-                (_, name) => name,
-            };
-            let note = match &hit {
-                shell::Hit::Page(_, GLASS_PAGE) => "Glass Settings".into(),
-                shell::Hit::Page(..) => "Windows Settings".into(),
-                shell::Hit::Item { folder: true, .. } => "Folder".into(),
-                shell::Hit::Item { modified, .. } if *modified > 0 => {
-                    match (now() - *modified).max(0) / 86400 {
-                        0 => "Today".into(),
-                        1 => "Yesterday".into(),
-                        n => format!("{n}d ago"),
-                    }
-                }
-                _ => "File".into(),
-            };
-            self.rows.push(Row {
-                title,
-                note,
-                target: Target::Local(hit),
-                stale: false,
-            })
+            self.rows.push(Row::found(hit))
         }
         if top {
             // The first of the pages just added.
@@ -4029,6 +5726,13 @@ impl State {
             self.rows[..=at].rotate_right(1);
         }
         self.rows.extend(tail);
+        if late {
+            // What is on screen keeps its order; what is new comes under it.
+            self.rows.sort_by_key(|r| {
+                let at = was.iter().position(|t| *t == r.target);
+                (r.target.tail(), at.unwrap_or(was.len()))
+            });
+        }
         self.pick = selected
             .filter(|_| led || !top)
             .filter(|v| !v.tail() || self.navigated)
@@ -4038,7 +5742,7 @@ impl State {
     }
     fn accept(&mut self, result: Found) -> bool {
         match result {
-            Found::Hits(g, hits) if g == self.revision => self.place(hits, true),
+            Found::Hits(g, hits) if g == self.revision && !self.clipping => self.place(hits, true),
             Found::Picture(g, i, img, bytes, path)
                 if g == self.revision && i == self.pick && self.file() == Some(path.as_path()) =>
             {
@@ -4052,6 +5756,10 @@ impl State {
                 }
                 true
             }
+            Found::Copied(id, img) if self.picked_clip().is_some_and(|i| i.id == id) => {
+                self.picture = img.map(rounded);
+                true
+            }
             Found::Icon(k, img) => {
                 let shown = img.is_some();
                 self.icons.insert(k, img);
@@ -4059,8 +5767,10 @@ impl State {
             }
             Found::Windows(windows) => {
                 self.windows = windows;
+                self.outdate();
                 // As for late rates: never under a moved selection or an open menu.
                 if self.query.trim().is_empty()
+                    || self.inside()
                     || self.look
                     || self.navigated
                     || self.menu.is_some()
@@ -5531,7 +7241,7 @@ fn a_menu_on_the_apps_own_icons_hides_them() -> Result<()> {
     let Paint::Rect { argb, .. } = menu.paint() else {
         panic!("a filled sheet")
     };
-    assert_eq!(*argb, 0xe0222630);
+    assert_eq!(*argb, 0xff222630);
     Ok(())
 }
 #[test]
@@ -6058,7 +7768,7 @@ fn a_long_path_shows_the_end_being_typed() -> Result<()> {
     s.edit("end é");
     let end = draw(&ui, &s, &t)?;
     assert!((600..=61 + 662).contains(&end.caret), "{}", end.caret);
-    let from = field_start(&ui, &s.query, s.caret)?;
+    let from = field_start(&ui, &s.query, s.caret, FIELD)?;
     assert!(from > 0 && s.query[from..].ends_with("end é"));
     let shown = |max| ui.label(&s.query[from..], 23., 400, max, false, 0);
     assert_eq!(
@@ -6068,9 +7778,9 @@ fn a_long_path_shows_the_end_being_typed() -> Result<()> {
     );
     // Back at the front the front shows; a short text never moves.
     s.navigate(36, false, false);
-    assert_eq!(field_start(&ui, &s.query, s.caret)?, 0);
+    assert_eq!(field_start(&ui, &s.query, s.caret, FIELD)?, 0);
     assert_eq!(draw(&ui, &s, &t)?.caret, 61);
-    assert_eq!(field_start(&ui, "studio", 6)?, 0);
+    assert_eq!(field_start(&ui, "studio", 6, FIELD)?, 0);
     Ok(())
 }
 #[test]
@@ -6129,7 +7839,7 @@ fn film(o: &mut glass_ui::diagnostics::Observer, ms: u64, name: &str) -> Result<
     while start.elapsed() < Duration::from_millis(ms) {
         Input::pump(&mut [])?;
         glass_ui::flush_frame()?;
-        o.inspect_fixture(None, |wide, high, px| {
+        o.inspect_fading(None, |wide, high, px| {
             (w, h) = (wide, high);
             out.push(px.to_vec())
         })?;
@@ -6308,7 +8018,7 @@ fn the_bar_keeps_up_with_a_held_arrow_key() -> Result<()> {
         let view = draw(&ui, &s, &t)?;
         host.animate_tree(view.tree.clone(), pace)?;
         follow_bar(&host)?;
-        let way = film(&mut o, 50, &format!("held-{step}"))?;
+        let way = film(&mut o, 80, &format!("held-{step}"))?;
         let id = TOP + s.slot(s.pick);
         let [x, y, ..] = (view.areas.iter().find(|a| a.0 == id)).ok_or("row")?.1;
         let px = way.last().ok_or("a frame")?;
@@ -6378,4 +8088,970 @@ fn a_name_turns_white_where_the_bar_is() -> Result<()> {
     }
     assert!(moving > 0, "seen on its way: {} frames", way.len());
     Ok(())
+}
+#[cfg(test)]
+fn typed(s: &mut State, words: &str) {
+    s.selected = true;
+    s.edit(words);
+}
+#[test]
+fn a_text_after_qr_makes_a_card_for_it() {
+    let mut s = sample();
+    typed(&mut s, "qr Meet at 5");
+    assert!(s.rows[0].target == Target::Qr("Meet at 5".into()) && s.has_card());
+    assert_eq!(s.actions(), [(SHOW_CODE, "Enter")]);
+    assert!(s.card.is_none(), "nothing is made before Enter");
+    assert_eq!(s.chord(false, false), Some(0));
+    assert!(!s.activate(0, false), "Spotlight stays open");
+    let left = s.card_left().expect("a code");
+    assert!(left > Duration::from_secs(58) && left <= CARD_LIFE);
+    // Shown, Enter or a click on Close turns the card back, and so does the first Esc.
+    assert_eq!(s.actions(), [("Close", "Enter")]);
+    assert!(!s.activate(0, false), "Spotlight stays open");
+    assert!(s.card.is_some() && s.shown().is_none(), "on its way back");
+    assert_eq!(s.actions(), [(SHOW_CODE, "Enter")]);
+    assert!(!s.turn_back(), "the next Esc closes Spotlight");
+    assert!(
+        !s.activate(0, false) && s.shown().is_some(),
+        "and once more"
+    );
+    assert!(s.turn_back() && !s.turn_back());
+    let live = include_str!("search.rs");
+    let live = &live[live.find("\npub fn run(watch").expect("run")..];
+    let esc = "Event::Close | Event::Activate(ESC) if s.turn_back() => {}";
+    let ends = "Event::Close | Event::Activate(ESC) => break,";
+    assert!(live.find(esc).expect("the code") < live.find(ends).expect("the end"));
+    // A minute later it goes by itself.
+    s.show_code();
+    if let Some(card) = &mut s.card {
+        card.until = std::time::Instant::now();
+    }
+    assert_eq!(s.card_left(), Some(Duration::ZERO));
+    // Another row, or another letter, covers it.
+    s.cover();
+    assert!(s.card.is_some());
+    s.pick = 1;
+    s.cover();
+    assert!(s.card.is_none());
+    s.pick = 0;
+    s.show_code();
+    s.edit("!");
+    assert!(s.card.is_none());
+    typed(&mut s, &format!("qr {}", "a".repeat(214)));
+    assert_eq!(s.rows[0].note, "Too long for a code");
+    assert!(s.actions().is_empty() && !s.has_card());
+    typed(&mut s, "qr");
+    assert!(s.rows.iter().any(|r| r.target == Target::Say(1)));
+    assert!(s.rows.iter().all(|r| !matches!(r.target, Target::Qr(_))));
+    // The row that reads a code off the screen keeps its place above.
+    s.grab = true;
+    typed(&mut s, "qr code");
+    assert!(s.rows[0].target == Target::Command(Cmd::Qr));
+    assert!(s.rows[1].target == Target::Qr("code".into()));
+}
+#[test]
+fn a_link_and_an_answer_offer_their_code() {
+    let mut s = sample();
+    s.grab = true;
+    for (words, text) in [
+        (
+            "github.com",
+            spotlight::as_url("github.com").expect("a link"),
+        ),
+        ("6*7", "42".into()),
+    ] {
+        typed(&mut s, words);
+        let at = s.actions().iter().position(|a| a.0 == AS_QR);
+        assert!(!s.activate(at.expect("the action"), false), "{words}");
+        assert!(s.rows[s.pick].target == Target::Qr(text), "{words}");
+        assert!(s.card.is_some(), "{words}");
+    }
+    // A new app list does not take the code off the screen.
+    s.refreshed();
+    assert!(s.card.is_some());
+    // From the Web filter too.
+    s.chip = 5;
+    typed(&mut s, "github.com");
+    let at = s.actions().iter().position(|a| a.0 == AS_QR);
+    s.activate(at.expect("the action"), false);
+    assert!(s.chip == 0 && s.card.is_some());
+}
+#[test]
+fn the_hotspots_code_is_made_only_for_a_click_on_show_code() {
+    let mut s = sample();
+    let never = || -> mpsc::Receiver<Reply> { panic!("the password is not asked for") };
+    let said = |s: &mut State, reply| {
+        let (tx, rx) = mpsc::channel();
+        s.asked = Some(rx);
+        tx.send(reply).expect("waits");
+        assert!(s.hotspot_said());
+    };
+    typed(&mut s, "qr hotspot");
+    assert!(s.rows[0].target == Target::Hotspot && s.wants_hotspot());
+    assert!(s.actions().is_empty());
+    s.uncover(|| true, never);
+    // Off: said so, and nothing to click.
+    said(&mut s, Reply::On(false));
+    assert_eq!(s.rows[0].note, "Turn on Mobile hotspot first");
+    assert!(s.actions().is_empty() && !s.wants_hotspot());
+    s.uncover(|| true, never);
+    // On: Enter and a click on the row leave it covered.
+    typed(&mut s, "qr hotspot");
+    said(&mut s, Reply::On(true));
+    assert_eq!(s.actions(), [(SHOW_CODE, "Click")]);
+    assert_eq!((s.chord(false, false), s.click_row(0)), (None, None));
+    assert!(!s.activate(0, false) && s.card.is_none());
+    // Not without keeping it out of recordings.
+    s.uncover(|| false, never);
+    assert!(s.card.is_none() && s.asked.is_none() && s.rows[0].stale);
+    let code = || phone_qr::encode("WIFI:T:WPA;S:Test;P:not-a-real-one;;");
+    let (tx, rx) = mpsc::channel();
+    s.uncover(|| true, || rx);
+    tx.send(Reply::Code(code())).expect("waits");
+    assert!(s.hotspot_said() && s.card.is_some());
+    assert_eq!(s.chord(false, false), Some(0), "Enter closes it now");
+    // Windows gives no code: the line stays and nothing asks again.
+    s.card = None;
+    said(&mut s, Reply::Code(None));
+    assert_eq!(s.rows[0].note, "Windows didn't give the code");
+    assert!(!s.wants_hotspot() && s.actions() == [(SHOW_CODE, "Click")]);
+    // Late, on another row: never shown.
+    s.card = None;
+    s.pick = 1;
+    said(&mut s, Reply::Code(code()));
+    assert!(s.card.is_none());
+    s.pick = 0;
+    said(&mut s, Reply::Code(code()));
+    s.park();
+    assert!(s.card.is_none() && s.asked.is_none());
+}
+#[test]
+fn the_colour_row_keeps_the_last_colours() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.refresh_providers("spotlight_colors = FF3060;30C060;3060FF", false);
+    for words in ["color", "colour", "pick color"] {
+        typed(&mut s, words);
+        assert!(s.rows[0].target == Target::Colour, "{words}");
+    }
+    let view = draw(&ui, &s, &t)?;
+    let chips = view.targets.iter().filter(|id| COLOURS.contains(id));
+    assert_eq!(chips.copied().collect::<Vec<_>>(), [40, 41, 42]);
+    // The one under the pointer shows its value.
+    s.hovered(Some(41), [1., 1.], false);
+    assert_eq!(s.hover, Some(41));
+    // Enter closes Spotlight and the loupe starts, once.
+    assert!(!s.picker && s.activate(0, false) && std::mem::take(&mut s.picker));
+    let mut host = ui.host(Kind::Panel, &view.tree, 100, false)?;
+    let mut o = Observer::proof(&host)?;
+    film(&mut o, 300, "colours")?;
+    host.set_tree(draw(&ui, &s, &t)?.tree)?;
+    film(&mut o, 300, "colours-value")?;
+    Ok(())
+}
+/// Hidden window: the card turns over in place, and its back holds the white sheet.
+#[test]
+fn the_qr_card_turns_over_to_its_code() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    for (name, bg) in [("dark", 0x182233), ("light", 0xe8ecf4)] {
+        let t = Theme::new(bg, 0, false);
+        let mut s = sample();
+        typed(&mut s, "qr https://example.com/a/longer/path/of/this/link");
+        let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+        let mut o = Observer::proof(&host)?;
+        // The code's edges between black and white, where the front has no words: a light
+        // card is as white as the sheet, and only a code changes so often.
+        let code = |px: &[u8]| -> usize {
+            let edges = |y: u32| {
+                let line = &px[((y * W + 489) * 4) as usize..][..(CARD_W * 4) as usize];
+                let dark: Vec<bool> = line.chunks(4).map(|p| p[1] < 128).collect();
+                dark.windows(2).filter(|w| w[0] != w[1]).count()
+            };
+            (330..360).map(edges).sum()
+        };
+        let front = film(&mut o, 400, &format!("qr-front-{name}"))?;
+        assert!(code(front.last().expect("a frame")) < 40);
+        s.show_code();
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        host.turn_over(CARD, SIDES, true, m)?;
+        let turn = film(&mut o, 1200, &format!("qr-back-{name}"))?;
+        let seen: Vec<usize> = turn.iter().map(|px| code(px)).collect();
+        assert!(seen[0] < 40, "the front first: {seen:?}");
+        assert!(*seen.last().expect("a frame") > 300, "{seen:?}");
+        // Closed: it turns back in many frames, and nothing jumps when its back is taken away.
+        assert!(s.turn_back());
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        let done = host.batched(|h| h.turn_over(CARD, SIDES, false, m))?;
+        let turn = film(&mut o, 1200, &format!("qr-closed-{name}"))?;
+        assert!(done.finished());
+        let seen: Vec<usize> = turn.iter().map(|px| code(px)).collect();
+        assert!(seen[0] > 300, "the code first: {seen:?}");
+        assert!(turn.len() > 4 && *seen.last().expect("a frame") < 40);
+        s.card.as_mut().ok_or("a card")?.back = Some(done);
+        assert!(s.turned_back() && s.card.is_none());
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        let rest = turn.last().ok_or("a frame")?;
+        for px in film(&mut o, 400, &format!("qr-again-{name}"))? {
+            let far = px.iter().zip(rest).filter(|(a, b)| a.abs_diff(**b) > 24);
+            assert!(far.count() < 40, "a jump at the end");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn clean_starts_the_cleaning_mode_or_says_why_not() {
+    let mut s = sample();
+    for words in ["clean", "Cleaning", "cleaning mode"] {
+        typed(&mut s, words);
+        assert!(s.rows[0].target == Target::Command(Cmd::Clean), "{words}");
+        assert!(s.rows[0].note.contains("Hold Esc"), "{words}");
+    }
+    assert_eq!(s.actions(), [("Run", "Enter")]);
+    assert!(!s.activate(0, true) && !s.clean, "never in a fixture");
+    assert!(!s.start_cleaning(Some("Not during a call")) && !s.clean);
+    assert!(s.rows[0].stale && s.rows[0].note == "Not during a call");
+    assert!(s.start_cleaning(None) && std::mem::take(&mut s.clean));
+}
+#[test]
+fn a_citys_time_has_a_globe_and_other_answers_have_none() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    typed(&mut s, "time in tokyo");
+    assert!(s.earth().is_some_and(|e| e.globe.moving()));
+    let v = draw(&ui, &s, &t)?;
+    // Its row names the city; what is copied is the time alone.
+    let words = s.words(&s.rows[0]);
+    assert!(words.starts_with(&s.rows[0].title) && words.ends_with(" in Tokyo"));
+    assert!(!s.rows[0].title.contains("Tokyo"));
+    assert_eq!(s.sign(&s.rows[0]), '\u{e823}');
+    // It can be taken hold of, and lies on none of the words or actions.
+    assert_eq!(v.tree.hit(629, 220, &v.targets), Some(EARTH));
+    assert_eq!(v.targets.len(), v.areas.len());
+    let first = v.areas.iter().find(|a| a.0 == 30).ok_or("an action")?.1;
+    assert!(124 + EARTH_SIDE < EARTH_WORDS && EARTH_WORDS + 60 < first[1]);
+    let mut actions = v.areas.iter().filter(|a| (30..40).contains(&a.0));
+    assert!(actions.clone().count() == 2 && actions.all(|a| a.1[1] + a.1[3] <= 508));
+    for words in ["6*7", "time in unknown", "studio"] {
+        typed(&mut s, words);
+        assert!(s.earth().is_none(), "{words}");
+        assert!(s.turn_earth()?.is_none(), "{words}: nothing runs");
+    }
+    // Reduce motion: there at once.
+    s.still = true;
+    typed(&mut s, "time in london");
+    assert!(s.earth().is_some() && s.turn_earth()?.is_none());
+    s.park();
+    assert!(s.earth.is_none(), "no picture is kept");
+    Ok(())
+}
+/// Hidden window: the ball turns in many frames, then nothing is drawn any more; a drag turns it
+/// away and it comes back.
+#[test]
+fn the_globe_turns_to_the_city_and_rests() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    for (name, bg) in [("dark", 0x182233), ("light", 0xe8ecf4)] {
+        let t = Theme::new(bg, 0, false);
+        let mut s = sample();
+        let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+        typed(&mut s, "time in tokyo");
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        let mut o = Observer::proof(&host)?;
+        let earth = |px: &[u8]| -> Vec<u8> {
+            let rows = 124..124 + EARTH_SIDE;
+            rows.flat_map(|y| {
+                let at = ((y * W + 629 - EARTH_SIDE / 2) * 4) as usize;
+                px[at..at + (EARTH_SIDE * 4) as usize].to_vec()
+            })
+            .collect()
+        };
+        let mut run = |s: &mut State, host: &mut glass_ui::Host| -> Result<usize> {
+            let (mut turned, mut seen) = (0, vec![]);
+            while let Some(picture) = s.turn_earth()? {
+                host.replace(EARTH, picture)?;
+                turned += 1;
+                Input::pump(&mut [])?;
+                glass_ui::flush_frame()?;
+                o.inspect_fixture(None, |_, _, px| seen.push(earth(px)))?;
+            }
+            seen.dedup();
+            // (a test build needs 50 ms and more for a frame)
+            assert!(turned > 3 && seen.len() > 2, "{turned} {}", seen.len());
+            film(&mut o, 500, &format!("globe-{name}"))?;
+            let rest = film(&mut o, 400, "globe-rest")?;
+            assert!(rest.is_empty(), "{} frames at rest", rest.len());
+            Ok(turned)
+        };
+        run(&mut s, &mut host)?;
+        let there = s.earth().ok_or("globe")?.still.clone();
+        let globe = |s: &mut State| s.earth.as_mut().map(|e| e.globe.drag(0.9, 0.2));
+        globe(&mut s).ok_or("globe")?;
+        run(&mut s, &mut host)?;
+        assert!(s.earth().ok_or("globe")?.still != there, "away");
+        assert!(s.earth.as_mut().is_some_and(|e| e.globe.release()));
+        run(&mut s, &mut host)?;
+        assert!(s.earth().ok_or("globe")?.still == there, "and back");
+        assert!(s.turn_earth()?.is_none());
+    }
+    // What one frame costs at this screen's 200 % (told, not judged: a test build is slow).
+    let mut earth = Earth::new(Globe::new([35.7, 139.7], now(), false), 2.);
+    let start = std::time::Instant::now();
+    let frames = (0..60).take_while(|_| earth.turn(1. / 120.)).count();
+    let each = start.elapsed().as_secs_f64() * 1000. / frames as f64;
+    println!("globe frame at 200 %: {each:.2} ms");
+    Ok(())
+}
+/// A date question answers on top, in a large row; the files and the web stay below.
+#[test]
+fn a_date_question_leads_and_enter_copies_it() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    typed(&mut s, "days until tomorrow");
+    assert!(s.rows[0].target == Target::Day && s.rows[0].title.starts_with("1 day · "));
+    assert_eq!(s.group(0), "Top hit");
+    assert!(s.rows.iter().any(|r| r.target == Target::Web));
+    assert_eq!(s.actions(), [("Copy answer", "Enter"), (AS_QR, "")]);
+    assert!(!s.activate(0, true), "a preview copies nothing");
+    let v = draw(&ui, &s, &t)?;
+    let area = |v: &View, id| v.areas.iter().find(|a| a.0 == id).map(|a| a.1);
+    assert_eq!(area(&v, TOP), Some([14, LIST + HEADING, 408, 64]));
+    // The row under it starts below it, and every action is clear of the rim.
+    s.rows.insert(
+        1,
+        Row::found(walk::samples(std::path::Path::new(r"C:\Fixture")).remove(0)),
+    );
+    let next = area(&draw(&ui, &s, &t)?, TOP + 1).ok_or("a row")?;
+    assert!(next[1] >= LIST + HEADING + 65);
+    // With a date alone nothing counts; other text has no such answer.
+    typed(&mut s, "3 weeks from today");
+    assert!(s.rows[0].target == Target::Day && s.count.is_none());
+    for other in [
+        "45",
+        "6*7",
+        "14 march.pdf",
+        "3 weeks",
+        "note days until christmas",
+    ] {
+        typed(&mut s, other);
+        assert!(s.rows.iter().all(|r| r.target != Target::Day), "{other}");
+        assert!(s.dated.is_none());
+    }
+    // Another filter asks for something else.
+    typed(&mut s, "days until tomorrow");
+    s.chip = 2;
+    s.update();
+    assert!(s.rows.iter().all(|r| r.target != Target::Day));
+    Ok(())
+}
+/// The number rises to its end on screen in under half a second, then nothing runs.
+#[test]
+fn the_days_count_up_and_rest() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    for (name, bg) in [("dark", 0x182233), ("light", 0xe8ecf4)] {
+        let t = Theme::new(bg, 0, false);
+        let mut s = sample();
+        typed(&mut s, "days since 1 jan 2000");
+        let end = s.dated.as_ref().and_then(|d| d.count).ok_or("a count")?;
+        assert_eq!(s.count.as_ref().map(|c| c.shown), Some(0));
+        let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        follow_bar(&host)?;
+        let mut o = Observer::proof(&host)?;
+        let (start, mut seen) = (std::time::Instant::now(), vec![0]);
+        while let Some(changed) = s.count_up() {
+            if changed {
+                s.show_count(&ui, &mut host, &t)?;
+                seen.push(s.count.as_ref().map_or(0, |c| c.shown));
+                if seen.len() == 6 {
+                    film(&mut o, 40, &format!("day-counting-{name}"))?;
+                }
+            }
+            glass_ui::flush_frame()?;
+        }
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        assert!(seen.len() > 5 && seen.is_sorted(), "{seen:?}");
+        assert_eq!(seen.last(), Some(&end));
+        film(&mut o, 400, &format!("day-{name}"))?;
+        assert!(film(&mut o, 200, "day-rest")?.is_empty(), "it rests");
+        // One more letter: the same answer stays as it stands.
+        s.edit(" ");
+        assert!(s.count_up().is_none());
+        // Another answer counts on from the number on screen.
+        s.edit("");
+        typed(&mut s, "days since 1 jan 2001");
+        assert!(
+            s.count
+                .as_ref()
+                .is_some_and(|c| c.from == 0 || c.from == end)
+        );
+        typed(&mut s, "3 weeks from today");
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        film(&mut o, 500, &format!("day-date-{name}"))?;
+        // Reduce motion: the end at once.
+        s.still = true;
+        typed(&mut s, "days since 1 jan 2000");
+        assert!(s.count_up().is_none());
+        assert_eq!(s.count.as_ref().map(|c| c.shown), Some(end));
+    }
+    Ok(())
+}
+/// Typed letter by letter, the answer stands from "mar" on and its number is never set back.
+#[test]
+fn a_date_answer_stays_while_its_name_is_typed() {
+    for (start, rest) in [
+        ("days until 14 mar", "ch"),
+        ("weeks since 14 sep", "tember"),
+        ("days until fri", "day"),
+    ] {
+        let mut s = sample();
+        typed(&mut s, start);
+        let title = s.rows[0].title.clone();
+        let count = s.count.as_mut().expect("a count");
+        count.shown = count.to;
+        let end = count.to;
+        for c in rest.chars() {
+            s.edit(&c.to_string());
+            assert!(s.rows[0].target == Target::Day, "{}", s.query);
+            assert_eq!(s.rows[0].title, title, "{}", s.query);
+            assert_eq!(s.count.as_ref().map(|c| c.shown), Some(end));
+        }
+        s.edit("x");
+        assert!(s.rows.iter().all(|r| r.target != Target::Day));
+    }
+}
+/// The bar on its way from a row to a taller one above: its square middle is never longer than its
+/// round ends, and it never reaches below where it stood.
+#[test]
+fn the_bar_grows_as_one_round_shape() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    typed(&mut s, "days until tomorrow");
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = Observer::proof(&host)?;
+    // The first and last blue line of a column.
+    let blue = |px: &[u8], x: u32| -> Option<(u32, u32)> {
+        let mut lines = (LIST..500).filter(|y| {
+            let at = ((y * W + x) * 4) as usize;
+            px[at] > px[at + 2].saturating_add(90)
+        });
+        let first = lines.next()?;
+        Some((first, lines.next_back().unwrap_or(first)))
+    };
+    let mut ends = vec![];
+    for (step, pick) in [1, 0, 1].into_iter().enumerate() {
+        s.pick = pick;
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        follow_bar(&host)?;
+        let way = film(&mut o, 600, &format!("bar-grows-{step}"))?;
+        let spans: Vec<_> = (way.iter())
+            .filter_map(|px| Some([blue(px, 16)?, blue(px, 14 + 396)?]))
+            .collect();
+        let last = spans.last().ok_or("a bar")?[1];
+        for [round, middle] in &spans {
+            // (a column 2 in from the side misses 5 lines at each corner)
+            let more = [round.0.abs_diff(middle.0), middle.1.abs_diff(round.1)];
+            assert!(more.iter().all(|n| *n <= 7), "{step}: {round:?} {middle:?}");
+            let floor = ends.last().map_or(500, |e: &(u32, u32)| e.1.max(last.1));
+            assert!(middle.1 <= floor + 1, "{step}: {middle:?} below {floor}");
+        }
+        let heights: std::collections::HashSet<_> = spans.iter().map(|[_, (a, b)]| b - a).collect();
+        assert!(step == 0 || heights.len() > 3, "seen growing: {heights:?}");
+        ends.push(last);
+    }
+    Ok(())
+}
+/// B134: the file that answers late becomes the top hit: the bar fades over to it from the web
+/// row, it never flies up across the empty list. The arrows still glide.
+#[test]
+fn the_bar_never_flies_up_from_the_web_row() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    typed(&mut s, "gr_lonx");
+    assert!(s.body() == 0 && s.rows[0].target == Target::Web);
+    // (as the loop does at each opening)
+    s.stood = s.stands();
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = Observer::proof(&host)?;
+    follow_bar(&host)?;
+    film(&mut o, 400, "web-before")?;
+    let blue = |px: &[u8], y: u32| {
+        let at = ((y * W + 16) * 4) as usize;
+        px[at] > px[at + 2].saturating_add(90)
+    };
+    let web = BOTTOM - ROW;
+    let file = shell::Hit::Item {
+        path: r"C:\Fixture\gr_lonx.txt".into(),
+        folder: false,
+        modified: 1,
+    };
+    s.accept(Found::Hits(s.revision, vec![file]));
+    s.stand_bar();
+    assert_eq!((s.pick, s.bar), (0, 1));
+    host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+    follow_bar(&host)?;
+    let mut way = vec![];
+    for i in 0..12 {
+        way.append(&mut film(&mut o, 40, &format!("web-way-{i}"))?);
+    }
+    let last = way.last().ok_or("a frame")?;
+    let top = (LIST..web).find(|&y| blue(last, y)).ok_or("the bar")?;
+    let under = top + ROW;
+    assert!(under < web, "{top} {under} {web}");
+    for px in &way {
+        let lit: Vec<u32> = (under..web).filter(|&y| blue(px, y)).collect();
+        assert!(lit.is_empty(), "the bar is on its way up: {lit:?}");
+    }
+    // The old one leaves while the new one comes (glass-ui holds the arrival a moment, so they
+    // are both faint in between): neither is cut.
+    let faint = |px: &[u8], y: u32| {
+        let at = ((y * W + 16) * 4) as usize;
+        px[at] > px[at + 2].saturating_add(20)
+    };
+    let both = |px: &Vec<u8>| faint(px, top + ROW / 2) && faint(px, web + ROW / 2);
+    assert!(way.iter().any(both), "crossed over");
+    assert!(!blue(last, web + ROW / 2));
+    s.navigate(40, false, false);
+    s.stand_bar();
+    assert_eq!((s.pick, s.bar), (1, 1), "the arrows keep the bar");
+    host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+    follow_bar(&host)?;
+    let way = film(&mut o, 500, "web-arrow")?;
+    let between = |px: &Vec<u8>| (under..web).any(|y| blue(px, y));
+    assert!(way.iter().any(between), "it still glides");
+    Ok(())
+}
+/// Spotlight's tree through `retone`, light to dark: the plate fades over, it does not jump.
+#[test]
+fn the_panel_fades_to_the_other_tone() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let light = Theme::new(0xe8ecf4, 0, false);
+    let dark = Theme::new(0x182233, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    typed(&mut s, "studio");
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &light)?.tree, 100, false)?;
+    let mut o = Observer::proof(&host)?;
+    follow_bar(&host)?;
+    let mut way = film(&mut o, 300, "tone-before")?;
+    host.retone(draw(&ui, &s, &dark)?.tree, m)?;
+    way.append(&mut film(&mut o, 300, "tone-after")?);
+    // (bare plate, left of the filter chips)
+    let at = ((100 * W + 8) * 4 + 1) as usize;
+    let mut greys: Vec<u8> = way.iter().map(|px| px[at]).collect();
+    greys.dedup();
+    assert!(greys.len() > 2, "{greys:?}");
+    assert!(greys.last() < greys.first(), "{greys:?}");
+    Ok(())
+}
+/// Into a folder that is read a moment later, and back: the old names are gone before the new
+/// ones can be read.
+#[test]
+fn a_folder_turn_never_shows_two_lists() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    typed(&mut s, "studio");
+    let folder = shell::Hit::Item {
+        path: r"C:\Fixture\Studio archive".into(),
+        folder: true,
+        modified: 1,
+    };
+    s.accept(Found::Hits(s.revision, vec![folder]));
+    s.pick = (s.rows.iter())
+        .position(|r| r.title == "Studio archive")
+        .ok_or("the folder")?;
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = Observer::proof(&host)?;
+    follow_bar(&host)?;
+    let first = film(&mut o, 300, "turn-before")?;
+    let mut before = first.last().ok_or("a frame")?.clone();
+    for way in [Way::In, Way::Out] {
+        s.turn_page(way, &ui, &mut host, &t, m)?;
+        let mut frames = vec![];
+        if let Some(dir) = s.unread() {
+            frames.append(&mut film(&mut o, 25, "turn-reads")?);
+            s.reading = Some(walk::ask(dir, true));
+            assert!(s.folder_read());
+        }
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        follow_bar(&host)?;
+        for i in 0..4 {
+            frames.append(&mut film(&mut o, 50, &format!("turn-{way:?}-{i}"))?);
+        }
+        frames.append(&mut film(&mut o, 500, &format!("turn-{way:?}-end"))?);
+        // The ink of the names, but not on the bar (it glides on through the turn).
+        let ink = |px: &[u8]| -> u32 {
+            let at = |x: u32, y: u32| px[((y * W + x) * 4 + 1) as usize];
+            let blue = |y: u32| {
+                let p = &px[((y * W + 16) * 4) as usize..][..3];
+                p[0] > p[2].saturating_add(12)
+            };
+            (LIST..500)
+                .filter(|&y| !(y - 2..=y + 2).any(blue))
+                .flat_map(|y| (50..300).map(move |x| (x, y)))
+                .map(|(x, y)| u32::from(at(4, y).saturating_sub(at(x, y)).saturating_sub(12)))
+                .sum()
+        };
+        let last = frames.last().ok_or("a frame")?.clone();
+        let least = frames.iter().map(|px| ink(px)).min().ok_or("a frame")?;
+        let whole = ink(&before).min(ink(&last));
+
+        assert!(least * 100 < whole * 30, "{way:?}: {least} of {whole}");
+        before = last;
+        (s.slide, s.left) = (None, None);
+    }
+    Ok(())
+}
+/// The words under the picture move down for the globe with the buttons, never through them.
+#[test]
+fn the_button_never_runs_through_the_words() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    typed(&mut s, "time in toky");
+    assert!(s.rows[0].target == Target::Web);
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = Observer::proof(&host)?;
+    film(&mut o, 300, "words-before")?;
+    for (words, name) in [
+        ("time in tokyo", "words-down"),
+        ("time in toky", "words-up"),
+    ] {
+        typed(&mut s, words);
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        follow_bar(&host)?;
+        let mut way = vec![];
+        for i in 0..3 {
+            way.append(&mut film(&mut o, 40, &format!("{name}-{i}"))?);
+        }
+        way.append(&mut film(&mut o, 500, name)?);
+        let mut tops = std::collections::HashSet::new();
+        for px in &way {
+            let at = |x: u32, y: u32| px[((y * W + x) * 4 + 1) as usize];
+            // The first button's fill, left of its words.
+            let Some(top) =
+                (240..480).find(|&y| (y + 6..y + 20).all(|y| at(459, y).abs_diff(at(450, y)) > 4))
+            else {
+                continue;
+            };
+            tops.insert(top);
+            let through = (top + 3..top + 27)
+                .flat_map(|y| (560..700).map(move |x| (x, y)))
+                .filter(|&(x, y)| at(459, y).abs_diff(at(x, y)) > 60);
+            assert!(through.count() == 0, "{name}: words in the button at {top}");
+        }
+        assert!(tops.len() > 3, "seen moving: {tops:?}");
+    }
+    Ok(())
+}
+/// The faintest words of the list keep 4.5:1 over a black button and over white paper, wherever
+/// the glass slider stands.
+#[test]
+fn small_words_read_over_any_page() {
+    for tone in [0x182233, 0xe8ecf4] {
+        for wash in [0, 0x3a6ea5] {
+            let t = Theme::new(tone, wash, false);
+            for g in 0..=100 {
+                glass_sys::tint::force_liquid(Some(g));
+                for page in [0xff000000, 0xffffffff] {
+                    let ground = shade(&t).map_or(tinted(&t, page), |c| {
+                        assert!(c >> 24 < 0xc0, "still glass");
+                        glass_ui::over(c, tinted(&t, page))
+                    });
+                    for ink in [t.ink, t.muted] {
+                        let c = contrast(ink, ground);
+                        assert!(c >= 4.5, "{tone:x} {wash:x} at {g} on {page:x}: {c:.2}");
+                    }
+                }
+            }
+            glass_sys::tint::force_liquid(None);
+        }
+    }
+}
+/// The dim is the glass's own: it opens and closes with it, and no edge of it shows on the way.
+#[test]
+fn the_dim_grows_with_the_glass() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    for (name, bg) in [("dark", 0x182233), ("light", 0xe8ecf4)] {
+        let t = Theme::new(bg, 0, false);
+        assert!(shade(&t).is_some());
+        let mut s = sample();
+        // Over the bare desktop the glass has no dim.
+        s.plain = true;
+        assert!(draw(&ui, &s, &t)?.tree.rect_of(SHADE).is_none());
+        s.plain = false;
+        assert!(draw(&ui, &s, &t)?.tree.rect_of(SHADE).is_some());
+        let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+        let mut o = Observer::proof(&host)?;
+        film(&mut o, 300, "dim-0")?;
+        for words in ["studio", ""] {
+            typed(&mut s, words);
+            host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+            follow_bar(&host)?;
+            let mut way = film(&mut o, 60, &format!("dim-{name}-{}-way", words.len()))?;
+            way.append(&mut film(
+                &mut o,
+                500,
+                &format!("dim-{name}-{}", words.len()),
+            )?);
+            let mut ends = std::collections::HashSet::new();
+            for px in &way {
+                // (left of every row and line)
+                let at = |y: u32| px[((y * W + 8) * 4 + 3) as usize];
+                let end = (30..H).find(|y| at(*y) < 40).unwrap_or(H);
+                ends.insert(end);
+                for y in 30..end.saturating_sub(24) {
+                    assert!(
+                        at(y).abs_diff(at(30)) < 10,
+                        "{name}: an edge at {y} of {end}"
+                    );
+                }
+            }
+            assert!(ends.len() > 3, "seen growing: {ends:?}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn the_new_commands_are_found_by_their_words() {
+    let mut s = sample();
+    for (words, cmd) in [
+        ("camera mirror", Cmd::Mirror),
+        ("teleprompter", Cmd::Prompter),
+        ("pin", Cmd::Pin),
+        ("text lens", Cmd::Lens),
+        ("scrolling screenshot", Cmd::ScrollShot),
+    ] {
+        s.selected = true;
+        s.edit(words);
+        assert!(
+            s.rows.iter().any(|r| r.target == Target::Command(cmd)),
+            "{words}"
+        );
+    }
+    s.selected = true;
+    s.edit("teleprompter");
+    assert_eq!(s.actions(), [("Run", "Enter"), (EDIT_SCRIPT, AT_FOLDER)]);
+    // A preview starts nothing.
+    for words in ["teleprompter", "text lens"] {
+        s.selected = true;
+        s.edit(words);
+        assert!(!s.activate(0, true) && !s.lens);
+    }
+    s.selected = true;
+    s.edit("pin a piece");
+    assert!(s.rows[0].target == Target::Command(Cmd::Pin));
+    assert!(!s.activate(0, true) && !s.pin);
+}
+/// The loop as it is written, without the tests that stand in this file.
+#[cfg(test)]
+fn run_text() -> &'static str {
+    let live = include_str!("search.rs");
+    let live = &live[live.find("\npub fn run(watch").expect("run")..];
+    &live[..live.find("\nfn rounded(").expect("end")]
+}
+/// The picker comes as Spotlight goes, with the focus given back; no empty 300 ms between.
+#[test]
+fn the_pin_picker_starts_before_the_close() {
+    let live = run_text();
+    let live = &live[live.find("drop(focus);").expect("focus")..];
+    let start = live.find("crate::pin::start()").expect("started here");
+    assert!(start < live.find("close(&mut host").expect("close"));
+    let old = concat!("once_closed(crate::pin", "::start)");
+    assert!(!include_str!("search.rs").contains(old));
+}
+/// B135: the tone is asked again while Spotlight is open, and put on without movement.
+#[test]
+fn the_tone_behind_is_followed_while_open() {
+    let live = run_text();
+    let ask = live.find(concat!("host.tone_", "behind(")).expect("asked");
+    assert!(ask < live.find(concat!("host.re", "tone(")).expect("put on"));
+}
+/// Every row that opens Glass Settings keeps the fading Spotlight out of that window's glass.
+#[test]
+fn rows_of_glass_settings_are_marked_before_they_run() {
+    let page = |uri| Target::Local(shell::Hit::Page("Dock", uri));
+    assert!(Target::Setting("glass_liquid", "Appearance", ' ').opens_glass_settings());
+    assert!(page(GLASS_PAGE).opens_glass_settings());
+    assert!(!page("ms-settings:bluetooth").opens_glass_settings());
+    assert!(!Target::Web.opens_glass_settings());
+    let live = run_text();
+    let mark = live.find("opens_glass_settings()").expect("marked");
+    assert!(mark < live.find("s.activate(a, fixture)").expect("run"));
+}
+/// A paste into a program with higher rights says so; it is never dropped in silence.
+#[test]
+fn a_paste_that_windows_would_drop_is_told() {
+    let live = run_text();
+    let ask = live.find("takes_input(front)").expect("asked");
+    let paste = live.find("island_actions::paste(front)").expect("paste");
+    let say = live.find("crate::pill::say_admin_paste").expect("told");
+    assert!(ask < paste && paste < say);
+}
+#[test]
+fn a_late_answer_keeps_the_order_and_the_pick() {
+    let file = shell::Hit::Item {
+        path: r"C:\Fixture\blur.rs".into(),
+        folder: false,
+        modified: 1,
+    };
+    let page = |t: &Target| matches!(t, Target::Local(shell::Hit::Page(..)));
+    let option = |t: &Target| matches!(t, Target::Setting(..));
+    // ("menus" only guesses a Glass page, "Menu Bar")
+    for (words, both) in [("blur", false), ("blu", true), ("menus", false)] {
+        let mut s = sample();
+        s.options = true;
+        s.edit(words);
+        let before = s.targets();
+        assert_eq!(before.iter().any(page), both, "{words}: a guess is noise");
+        assert!(before.iter().any(option), "{words}");
+        if words == "blur" {
+            assert!(matches!(before[0], Target::Setting("glass_liquid", ..)));
+        }
+        assert_eq!(s.pick, 0);
+        s.accept(Found::Hits(s.revision, vec![file.clone()]));
+        let shown = before.iter().filter(|t| !t.tail()).count();
+        assert!(s.targets()[..shown] == before[..shown], "{words}: moved");
+        assert_eq!(s.pick, 0, "{words}");
+        assert!(s.rows[shown].target == Target::Local(file.clone()));
+        assert!(s.rows[shown + 1..].iter().all(|r| r.target.tail()));
+    }
+}
+#[test]
+fn space_is_offered_only_when_it_looks() {
+    let mut s = sample();
+    s.edit("zzfile");
+    let hit = shell::Hit::Item {
+        path: r"C:\Fixture\zzfile.png".into(),
+        folder: false,
+        modified: 0,
+    };
+    s.accept(Found::Hits(s.revision, vec![hit]));
+    let hint = |s: &State| s.actions().iter().find(|a| a.0 == LOOK).map(|a| a.1);
+    s.pick = 0;
+    assert!(hint(&s) == Some("") && !s.space_looks());
+    s.navigate(40, false, false);
+    s.navigate(38, false, false);
+    assert!(hint(&s) == Some("Space") && s.space_looks());
+    s.edit(".");
+    s.pick = s
+        .rows
+        .iter()
+        .position(|r| r.title == "zzfile.png")
+        .expect("still there");
+    assert!(hint(&s) == Some("") && !s.space_looks());
+}
+#[test]
+fn an_options_page_name_is_whole_and_clear_of_the_option() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    for name in settings_window::page_names() {
+        let [cut, whole] = [NOTE_PAGE, 600].map(|room| ui.label(name, 11., 400, room, false, 0));
+        assert_eq!(cut?.size(), whole?.size(), "{name}");
+    }
+    let t = Theme::new(0x182233, 0, false);
+    let mut s = sample();
+    s.options = true;
+    s.edit("lyrics");
+    let v = draw(&ui, &s, &t)?;
+    let mut seen = 0;
+    for (i, row) in s.rows.iter().enumerate() {
+        if !matches!(row.target, Target::Setting(..)) {
+            continue;
+        }
+        seen += 1;
+        let on = v.row(s.slot(i)).ok_or("a row on screen")?;
+        let of = |p| v.tree.rect_of(part(on, p));
+        let (words, page) = (
+            of(Part::Words).ok_or("words")?,
+            of(Part::Age).ok_or("page")?,
+        );
+        let whole = ui.label(&row.note, 11., 400, 600, false, 0)?.size().0;
+        assert_eq!(page[2], whole, "{}", row.note);
+        assert!(
+            words[0] + words[2] < page[0],
+            "{}: {words:?} {page:?}",
+            row.title
+        );
+    }
+    assert!(seen > 0);
+    Ok(())
+}
+/// Another kind of row: its title waits until the last one has gone from the same place.
+#[test]
+fn two_titles_never_stand_on_each_other() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xe8ecf4, 0, false);
+    let m = Motion::resolve(Preset::Snappy, "spotlight", |_| None, true, false, false);
+    let mut s = sample();
+    s.options = true;
+    typed(&mut s, "studio");
+    let mut host = ui.host(Kind::Panel, &draw(&ui, &s, &t)?.tree, 100, false)?;
+    let mut o = Observer::proof(&host)?;
+    let ink = |px: &[u8]| -> u32 {
+        let at = |x: u32, y: u32| px[((y * W + x) * 4 + 1) as usize];
+        (246..272)
+            .flat_map(|y| (470..790).map(move |x| (x, y)))
+            .map(|(x, y)| u32::from(at(450, y).saturating_sub(at(x, y)).saturating_sub(12)))
+            .sum()
+    };
+    let before = film(&mut o, 400, "titles-0")?;
+    let mut before = ink(before.last().ok_or("a frame")?);
+    for words in ["zzqq", "days until tomorrow", "studio"] {
+        typed(&mut s, words);
+        host.animate_tree(draw(&ui, &s, &t)?.tree, m)?;
+        follow_bar(&host)?;
+        let mut way = film(&mut o, 60, &format!("titles-{words}-way"))?;
+        way.append(&mut film(&mut o, 500, &format!("titles-{words}"))?);
+        let end = ink(way.last().ok_or("a frame")?);
+        let least = way.iter().map(|px| ink(px)).min().ok_or("a frame")?;
+        let whole = before.min(end);
+        assert!(
+            whole > 0 && least * 100 < whole * 30,
+            "{words}: {least} of {whole}"
+        );
+        before = end;
+    }
+    Ok(())
+}
+#[test]
+fn glass_options_stand_above_the_web_row_and_say_their_page() {
+    let mut s = sample();
+    s.options = true;
+    s.edit("blur");
+    let at = |s: &State, f: fn(&Target) -> bool| s.rows.iter().position(|r| f(&r.target));
+    let option = at(&s, |t| matches!(t, Target::Setting("glass_liquid", ..))).expect("option");
+    let row = &s.rows[option];
+    assert_eq!(
+        (row.note.as_str(), row.group()),
+        ("Appearance", "Glass settings")
+    );
+    assert!(option < at(&s, |t| *t == Target::Web).expect("web"));
+    s.pick = option;
+    assert_eq!(s.actions(), [("Open in Settings", "Enter")]);
+    assert!(!s.activate(0, true));
+    // Two letters are not enough, and a preview without the switch has none.
+    let settings = |s: &State| {
+        s.rows
+            .iter()
+            .any(|r| matches!(r.target, Target::Setting(..)))
+    };
+    s.selected = true;
+    s.edit("bl");
+    assert!(!settings(&s));
+    s.options = false;
+    s.selected = true;
+    s.edit("blur");
+    assert!(!settings(&s));
 }

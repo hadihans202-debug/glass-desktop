@@ -74,19 +74,24 @@ fn card(ui: &Ui, t: Theme) -> Result<Frame> {
     c.finish(W, H, 15., 0)
 }
 
+/// Bottom right, 16 DIP in (V1), or as far above a Dock that reaches there. `w` and `h`: with the
+/// shadow.
+pub(super) fn origin(wa: RECT, dock: Option<[i32; 4]>, (w, h): (u32, u32), s: f32) -> [i32; 2] {
+    let px = |v: u32| (v as f32 * s).round() as i32;
+    let x = wa.right - px(w - OUTER + 16);
+    let under = dock.filter(|d| d[2] > x + px(OUTER) && d[1] < wa.bottom);
+    let floor = under.map_or(wa.bottom, |d| d[1]);
+    [x, floor - px(h - OUTER + 16)]
+}
+
 fn run(file: &std::path::Path, t: Theme, gate: Gate, spared: impl FnOnce()) -> Result<()> {
     let _live = LiveGlass::on();
     let ui = Ui::new()?;
     let mut f = card(&ui, t)?;
     let mut host = ui.host(Kind::Popup, &f.tree, 0, false)?;
     let s = host.scale();
-    let px = |v: u32| (v as f32 * s).round() as i32;
-    let wa = glass_sys::desktop::work_area()?;
-    let (tw, th) = f.tree.size();
-    let at = [
-        wa.right - px(tw) - px(16) + px(OUTER),
-        wa.bottom - px(th) - px(16) + px(OUTER),
-    ];
+    let dock = glass_sys::desktop::dock_plate().map(|d| d.rect);
+    let at = origin(glass_sys::desktop::work_area()?, dock, f.tree.size(), s);
     host.place(at, 0., 0)?;
     let t = t.toned(tone_behind(t, &f, s, at));
     f = card(&ui, t)?;

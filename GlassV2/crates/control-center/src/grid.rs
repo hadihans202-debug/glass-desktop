@@ -40,8 +40,11 @@ pub enum Tile {
     Hotspot,
     Awake,
     Presenter,
+    /// Opens the island's camera mirror.
+    Mirror,
+    Prompter,
 }
-pub const TILES: [Tile; 19] = [
+pub const TILES: [Tile; 21] = [
     Connections,
     Focus,
     Power,
@@ -61,6 +64,8 @@ pub const TILES: [Tile; 19] = [
     Hotspot,
     Awake,
     Presenter,
+    Mirror,
+    Prompter,
 ];
 impl Tile {
     pub fn key(self) -> &'static str {
@@ -84,6 +89,8 @@ impl Tile {
             "hotspot",
             "awake",
             "presenter",
+            "mirror",
+            "teleprompter",
         ][self as usize]
     }
     pub fn title(self) -> &'static str {
@@ -107,7 +114,27 @@ impl Tile {
             "Mobile hotspot",
             "Keep awake",
             "Presenter",
+            "Mirror",
+            "Teleprompter",
         ][self as usize]
+    }
+    /// Its name under a tray icon in Edit.
+    pub(crate) fn short(self) -> &'static str {
+        match self {
+            Power => "Power",
+            Studio => "Studio",
+            Captions => "Captions",
+            Glass => "Glass",
+            Buttons => "Quick",
+            Media => "Music",
+            Saver => "Saver",
+            Nearby => "Nearby",
+            Airplane => "Airplane",
+            Hotspot => "Hotspot",
+            Awake => "Awake",
+            Prompter => "Prompter",
+            _ => self.title(),
+        }
     }
     /// The Windows setting a small tile switches (V1 Toggles.cs).
     pub fn toggle(self) -> Option<glass_sys::controls::Toggle> {
@@ -241,6 +268,73 @@ impl Grid {
             _ => {}
         }
     }
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub(crate) fn place(&self, tile: Tile) -> Option<usize> {
+        self.0.iter().position(|p| p.0 == tile)
+    }
+    /// The layout without `tile`.
+    pub(crate) fn without(&self, tile: Tile) -> Self {
+        Self(self.0.iter().copied().filter(|p| p.0 != tile).collect())
+    }
+    /// The layout with `tile` at place `at` of the others; a tile that is there keeps its width.
+    /// Round a half tile the other halves keep their columns where they can: they change order
+    /// up to the next wide tile instead of all flipping sides.
+    pub fn with(&self, tile: Tile, at: usize) -> Self {
+        let wide = self.place(tile).map(|i| self.0[i].1);
+        let mut grid = self.without(tile);
+        let item = (tile, wide.unwrap_or_else(|| tile.normalize(false)));
+        let at = at.min(grid.0.len());
+        grid.0.insert(at, item);
+        if item.1 {
+            return grid;
+        }
+        let home = self.pack(true);
+        for i in (0..grid.0.len()).filter(|&i| i != at) {
+            let mut run = grid.0[i..].iter().take_while(|p| !p.1 && p.0 != tile);
+            let fits = |p: &(Tile, bool)| {
+                let list = grid.0[..i].iter().chain([p]).copied().collect();
+                let column = |slots: &[Slot]| slots.iter().find(|s| s.tile == p.0).map(|s| s.x);
+                column(&Self(list).pack(true)) == column(&home)
+            };
+            if let Some(j) = run.position(fits) {
+                grid.0[i..=i + j].rotate_right(1);
+            }
+        }
+        grid
+    }
+    /// The size of a tile that is not on the grid yet.
+    pub(crate) fn fresh_size(tile: Tile) -> [u32; 2] {
+        Self(vec![])
+            .with(tile, 0)
+            .pack(true)
+            .first()
+            .map_or([GRID, UNIT], |s| [s.w, s.h])
+    }
+    /// Where `tile` lands when its middle is at `centre` (from the grid's corner): the place
+    /// whose slot is nearest. `now` stays until another is 8 DIP nearer, so it never flickers.
+    /// A wide tile has the same slot at several places: the one where the fewest others change
+    /// column, so none flies across the words of another.
+    pub fn landing(&self, tile: Tile, centre: [f32; 2], now: Option<usize>) -> usize {
+        let calm = self.without(tile).pack(true);
+        let look = |at: usize| {
+            let slots = self.with(tile, at).pack(true);
+            let slot = slots.iter().find(|s| s.tile == tile);
+            let far = slot.map_or(f32::MAX, |s| {
+                let x = s.x as f32 + s.w as f32 / 2. - centre[0];
+                let y = s.y as f32 + s.h as f32 / 2. - centre[1];
+                x.hypot(y)
+            });
+            let crossed = |s: &&Slot| calm.iter().any(|c| c.tile == s.tile && c.x != s.x);
+            (far, slots.iter().filter(crossed).count())
+        };
+        let places = 0..self.without(tile).0.len() + 1;
+        let best = (places.map(|at| (at, look(at))))
+            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (best, near) = best.map_or((0, 0.), |(at, look)| (at, look.0));
+        now.filter(|&at| look(at).0 < near + 8.).unwrap_or(best)
+    }
     /// Read one row at a time. A tall connections tile lets the opposite column stack.
     pub fn pack(&self, media: bool) -> Vec<Slot> {
         let half = (GRID - GAP) / 2;
@@ -333,6 +427,93 @@ fn a_new_default_tile_is_offered_once_to_a_saved_layout() {
     assert_eq!(few.text(), "presenter:w,sound:w");
     assert_eq!(Grid::saved("").text(), DEFAULT);
 }
+#[cfg(test)]
+fn no_overlap(slots: &[Slot]) {
+    for (i, a) in slots.iter().enumerate() {
+        assert!(a.x + a.w <= GRID);
+        for b in slots.iter().skip(i + 1) {
+            assert!(
+                a.x + a.w + GAP <= b.x
+                    || b.x + b.w + GAP <= a.x
+                    || a.y + a.h + GAP <= b.y
+                    || b.y + b.h + GAP <= a.y
+            );
+        }
+    }
+}
+#[test]
+fn every_place_can_be_reached_and_nothing_overlaps() {
+    let g = Grid::parse(DEFAULT);
+    for tile in TILES {
+        for at in 0..=g.without(tile).len() {
+            let slot = |g: &Grid| {
+                let s = *g.pack(true).iter().find(|s| s.tile == tile).expect("slot");
+                (s.x, s.y, s.w, s.h)
+            };
+            let want = slot(&g.with(tile, at));
+            let centre = [want.0 + want.2 / 2, want.1 + want.3 / 2].map(|v| v as f32);
+            let landed = g.with(tile, g.landing(tile, centre, None));
+            assert_eq!(slot(&landed), want, "{tile:?} {at}");
+            no_overlap(&landed.pack(true));
+        }
+    }
+    let wide = Grid::parse("studio:w,focus:s").with(Studio, 1);
+    assert!(wide.text().starts_with("focus:s,studio:w"), "its own width");
+    assert_eq!(Grid::fresh_size(Connections), [166, 136]);
+    assert_eq!(Grid::fresh_size(Media), [GRID, UNIT]);
+}
+#[test]
+fn a_small_move_keeps_the_slot() {
+    let g = Grid::parse("sound:w,display:w,studio:w");
+    // Half way between the first two slots, then a little on.
+    let at = |y: f32, now| g.landing(Sound, [170., y], now);
+    assert_eq!(at(32. + 36. + 3., Some(0)), 0, "6 DIP nearer the next");
+    assert_eq!(at(32. + 36. + 5., Some(0)), 1, "10 DIP nearer");
+    assert_eq!(at(32. + 36. - 3., Some(1)), 1);
+}
+#[test]
+fn a_wide_tile_passes_without_mixing_the_columns() {
+    let g = Grid::parse(DEFAULT);
+    let column = |g: &Grid| -> Vec<_> {
+        let slots = g.pack(true).into_iter().filter(|s| s.tile != Studio);
+        slots.map(|s| (s.tile, s.x)).collect()
+    };
+    let calm = column(&g.without(Studio));
+    for (y, now, want) in [(176., None, 3), (248., Some(3), 5)] {
+        let at = g.landing(Studio, [170., y], now);
+        assert_eq!(at, want);
+        let placed = column(&g.with(Studio, at));
+        assert!(calm.iter().all(|t| placed.contains(t)), "{want}");
+    }
+}
+/// B94: Mirror from the tray over the halves: at most one of them changes column.
+#[test]
+fn a_half_tile_passes_without_flipping_the_columns() {
+    let many = "conn:s,focus:s,power:s,captions:s,camera:s,nightlight:s,saver:s,studio:w,sound:w,\
+                awake:s,airplane:s,hotspot:s";
+    for text in [DEFAULT, many] {
+        let g = Grid::parse(text);
+        let home = g.pack(true);
+        let crossed = |tile, at| {
+            let slots = g.with(tile, at).pack(true);
+            let moved = |h: &&Slot| slots.iter().any(|s| s.tile == h.tile && s.x != h.x);
+            home.iter().filter(|h| h.tile != tile).filter(moved).count()
+        };
+        for at in 0..=g.len() {
+            assert!(crossed(Mirror, at) <= 1, "Mirror at {at} of {text}");
+        }
+        if text == DEFAULT {
+            assert_eq!([crossed(Mirror, 0), crossed(Mirror, 4)], [0, 0]);
+        }
+        // One of the grid's own too, also over the rows it leaves behind it.
+        for at in 0..g.len() {
+            assert!(crossed(Focus, at) <= 1, "Focus at {at} of {text}");
+        }
+        for (i, tile) in g.tiles().enumerate() {
+            assert!(g.with(tile, i) == g, "{tile:?} on its own place");
+        }
+    }
+}
 #[test]
 fn edit_roundtrip() {
     let mut g = Grid::parse("display:w");
@@ -350,18 +531,7 @@ fn edit_roundtrip() {
         g.edit(tile, Edit::Add);
         g.edit(tile, Edit::Move(-1));
         g.edit(tile, Edit::Resize);
-        let slots = g.pack(true);
-        for (i, a) in slots.iter().enumerate() {
-            assert!(a.x + a.w <= GRID);
-            for b in slots.iter().skip(i + 1) {
-                assert!(
-                    a.x + a.w + GAP <= b.x
-                        || b.x + b.w + GAP <= a.x
-                        || a.y + a.h + GAP <= b.y
-                        || b.y + b.h + GAP <= a.y
-                );
-            }
-        }
+        no_overlap(&g.pack(true));
     }
     g.edit(Studio, Edit::Reset);
     assert_eq!(g.text(), DEFAULT);

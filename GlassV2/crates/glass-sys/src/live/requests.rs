@@ -3,6 +3,7 @@
 //! One message-only window on the live worker thread: WM_COPYDATA in, WM_CLIPBOARDUPDATE in.
 //! Payloads are parsed strictly (any local process can send); nothing is logged.
 use super::{CLIPBOARD, REQUESTS, Signal};
+use crate::file_tools::clips;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -366,8 +367,12 @@ impl Window {
     }
     /// V1 `NowBar.Copied`: "Image", "“the first line”" (24 characters), "3 files", or None
     /// when nothing showable was copied or the copier asked not to be watched (password
-    /// managers). Shown only, never logged.
+    /// managers). Shown only, never logged. The same visit feeds the clipboard history
+    /// (file_tools::clips, when it is on); Glass's own copies count for neither.
     pub(super) fn copied(&self) -> Option<String> {
+        if crate::selection::own_copy() {
+            return None;
+        }
         // SAFETY: the clipboard is opened by this window, read with bounds and closed.
         unsafe {
             let format = |name: PCWSTR| {
@@ -442,7 +447,11 @@ impl Window {
                     }
                 })
             };
+            let kept = if refused { None } else { clips::grab() };
             let _ = CloseClipboard();
+            if let Some(raw) = kept {
+                clips::keep(raw);
+            }
             preview
         }
     }

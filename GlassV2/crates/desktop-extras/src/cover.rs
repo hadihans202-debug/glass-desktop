@@ -40,9 +40,9 @@ const LINE_W: u32 = 300;
 
 const PICTURE: usize = 10;
 const CANVAS: usize = 11;
-const LINE: usize = 12;
+pub(crate) const LINE: usize = 12;
 const UNDO: usize = 20;
-const CANCEL: usize = 24;
+pub(crate) const CANCEL: usize = 24;
 const SAVE: usize = 28;
 /// The first cover's key; every later one gets the next number, also after an Undo.
 const COVER: usize = 1000;
@@ -58,7 +58,7 @@ fn shown(full: (u32, u32), room: (u32, u32), scale: f32) -> (u32, u32) {
 }
 /// The box between two points on the canvas (DIP), rounded outward and kept inside: its left,
 /// top, right and bottom.
-fn drawn(from: [f32; 2], to: [f32; 2], size: (u32, u32)) -> [u32; 4] {
+pub(crate) fn drawn(from: [f32; 2], to: [f32; 2], size: (u32, u32)) -> [u32; 4] {
     let side = |i: usize, max: u32| {
         let (a, b) = (from[i].min(to[i]), from[i].max(to[i]));
         let low = (a.floor().max(0.) as u32).min(max - 1);
@@ -69,10 +69,10 @@ fn drawn(from: [f32; 2], to: [f32; 2], size: (u32, u32)) -> [u32; 4] {
 }
 
 /// The box under the pointer: one sprite, moved and sized for each mouse move.
-struct Ghost {
-    from: [f32; 2],
-    at: [u32; 4],
-    sprite: SpriteVisual,
+pub(crate) struct Ghost {
+    pub(crate) from: [f32; 2],
+    pub(crate) at: [u32; 4],
+    pub(crate) sprite: SpriteVisual,
 }
 impl Drop for Ghost {
     fn drop(&mut self) {
@@ -301,7 +301,7 @@ impl Editor {
 }
 
 /// A picture that cannot be opened still gets a word.
-fn refusal(ui: &Ui, look: Look, why: Why) -> Result<Node> {
+pub(crate) fn refusal(ui: &Ui, look: Look, why: Why) -> Result<Node> {
     let line = text(ui, why.line(), 14., 500, 380, look.ink())?.keyed(LINE);
     let wide = line.size().0.max(200) + 2 * PAD + 16;
     let label = text(ui, "Close", 13., 500, 60, 0xffffffff)?.keyed(CANCEL + 1);
@@ -316,7 +316,218 @@ fn refusal(ui: &Ui, look: Look, why: Why) -> Result<Node> {
     look.sheet(wide, PAD + 40 + ROW + PAD, RADIUS, parts)
 }
 
-fn work() -> [i32; 4] {
+/// `depth_box`: the picture's version and the box in parts 0..1 of the screen's crop of it.
+fn box_setting(version: u64, [l, t, r, b]: [u32; 4], (w, h): (u32, u32)) -> String {
+    let part = |v: u32, of: u32| v as f32 / of as f32;
+    format!(
+        "{version}:{:.4},{:.4},{:.4},{:.4}",
+        part(l, w),
+        part(t, h),
+        part(r - l, w),
+        part(b - t, h)
+    )
+}
+/// The picture's version, its size on the sheet (DIP), its pixels and their size.
+type Wall = (u64, (u32, u32), Arc<[u8]>, (u32, u32));
+/// The sheet of "Choose..." : the wallpaper with the box on it, or why there is none.
+fn subject_tree(
+    ui: &Ui,
+    look: Look,
+    picture: &Option<Wall>,
+    area: Option<[u32; 4]>,
+) -> Result<Node> {
+    let (shown, line) = match picture {
+        Some((_, shown, ..)) => (*shown, "Drag a box round the subject"),
+        None => ((0, 0), "Set the wallpaper to Fill first"),
+    };
+    let wide = (shown.0 + 2 * PAD).max(MIN);
+    let mut parts: Parts = Vec::new();
+    let mut y = PAD;
+    if let Some((_, _, bgra, pixels)) = picture {
+        let paint = Paint::Image {
+            width: pixels.0,
+            height: pixels.1,
+            bgra: bgra.clone(),
+        };
+        let mut on = vec![(0, 0, Node::leaf(shown.0, shown.1, paint)?.keyed(PICTURE))];
+        if let Some([l, t, r, b]) = area {
+            let paint = Paint::Rect {
+                argb: 0x380a84ff,
+                radius: 4.,
+                border: Some(BLUE),
+            };
+            let node = Node::leaf(r - l, b - t, paint)?;
+            on.push((l, t, node.keyed(COVER).entering(Appear::NONE)));
+        }
+        let canvas = rect(shown.0, shown.1, 0, 0.)?
+            .continuous(false)
+            .keyed(CANVAS)
+            .accessible("Wallpaper. Drag a box round the subject", Role::List)
+            .with_children(on)?;
+        parts.push(((wide - shown.0) / 2, y, canvas));
+        y += shown.1 + 12;
+    }
+    let line = text(ui, line, 13., 500, LINE_W, look.ink())?;
+    parts.push((
+        PAD,
+        y + (ROW - line.size().1.min(ROW)) / 2,
+        line.keyed(LINE),
+    ));
+    let mut x = wide - PAD;
+    for (key, title, width) in [
+        (SAVE, "Use", SMALL_W),
+        (CANCEL, "Cancel", SMALL_W),
+        (UNDO, "Automatic", SAVE_W),
+    ] {
+        x -= width;
+        if picture.is_none() && key != CANCEL {
+            continue;
+        }
+        let (fill, ink) = match (key == SAVE, area.is_some()) {
+            (true, true) => (BLUE, 0xffffffff),
+            (true, false) => (look.tile(), look.muted()),
+            _ => (look.tile(), look.ink()),
+        };
+        let label = text(ui, title, 13., 500, width - 16, ink)?.keyed(key + 1);
+        let button = rect(width, ROW, fill, ROW as f32 / 2.)?
+            .keyed(key)
+            .accessible(title, Role::Button)
+            .with_children(vec![center(0, 0, width, ROW, label)])?;
+        parts.push((x, y, button));
+        x -= GAP;
+    }
+    look.sheet(wide, y + ROW + PAD, RADIUS, parts)
+}
+/// "Choose..." beside the depth wallpaper: draw a box round the subject of the Windows picture,
+/// `GlassV2.exe --wall-subject`. The picture stays in memory; only the box is saved.
+pub fn wall_subject_window() -> Result<()> {
+    let Some(_one) = glass_sys::preview::single("WallSubject")? else {
+        return Ok(());
+    };
+    let area = work();
+    let display = glass_sys::preview::display();
+    let scale = display.percent as f32 / 100.;
+    let full = (
+        glass_sys::preview::screen_width().max(1) as u32,
+        glass_sys::preview::screen_height().max(1) as u32,
+    );
+    let room = (
+        ((area[2] - area[0]).max(400) as f32 / scale * 0.7) as u32,
+        ((area[3] - area[1]).max(400) as f32 / scale * 0.7) as u32,
+    );
+    let size = shown(full, room, scale);
+    let device = |v: u32| (v as f32 * scale).round() as u32;
+    let pixels = (device(size.0), device(size.1));
+    let picture = {
+        let _com = glass_sys::status::Worker::new()?;
+        glass_sys::wallpaper::version()
+            .zip(glass_sys::wallpaper::small([pixels.0, pixels.1]))
+            .map(|(version, bgra)| (version, size, Arc::<[u8]>::from(bgra), pixels))
+    };
+    glass_sys::tint::load();
+    glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
+    let ui = Ui::new()?;
+    let mut settings = glass_core::shared()?;
+    let wall = glass_sys::preview::wallpaper_tone().unwrap_or(0x808890);
+    let look = Look::new(|k| settings.get(k), wall);
+    let first = subject_tree(&ui, look, &picture, None)?;
+    let (w, h) = first.size();
+    let mut host = ui.host(Kind::Popup, &first, 0, false)?;
+    host.animate_close();
+    let s = host.scale();
+    let px = |v: u32| (v as f32 * s).round() as i32;
+    let at = [
+        (area[0] + area[2] - px(w)) / 2,
+        (area[1] + area[3] - px(h)) / 2,
+    ];
+    host.place(at, 0., 0)?;
+    let m = px(MARGIN);
+    let plate = [at[0] + m, at[1] + m, px(w) - 2 * m, px(h) - 2 * m];
+    let look = look.on(glass_ui::tone_at(plate, s));
+    host.set_tree(subject_tree(&ui, look, &picture, None)?)?;
+    fx::prepare(&host, fx::SHEET)?;
+    let focus = host.show_menu()?;
+    if !host.visible() {
+        return Ok(());
+    }
+    let motion = Motion::current(Preset::Snappy, "menus", |k| settings.get(k));
+    let mut opening = fx::open(&host, [0.5, 0.5], motion)?;
+    let mut input = Input::default();
+    let (mut chosen, mut ghost, mut landed) = (None, None::<Ghost>, None::<Ghost>);
+    let wide = (size.0 + 2 * PAD).max(MIN);
+    let left = MARGIN + (wide - size.0) / 2;
+    let save = 'open: loop {
+        Input::wait_events(Some(&host), &[], nap(None, glass_sys::screen::off()))?;
+        if game_in_front() || !host.visible() {
+            break None;
+        }
+        while let Some(event) = input.poll(&mut host, &[CANVAS, CANCEL, UNDO, SAVE])? {
+            let at = input.position();
+            let on = [at[0] - left as f32, at[1] - (MARGIN + PAD) as f32];
+            match (event, &picture) {
+                (Event::Press(CANVAS), Some(_)) => {
+                    let layer = host.layer(CANVAS)?;
+                    let c = layer.Compositor()?;
+                    let sprite = c.CreateSpriteVisual()?;
+                    sprite.SetBrush(&c.CreateColorBrushWithColor(Color {
+                        A: 0x70,
+                        R: 0x0a,
+                        G: 0x84,
+                        B: 0xff,
+                    })?)?;
+                    layer.Children()?.InsertAtTop(&sprite)?;
+                    ghost = Some(Ghost {
+                        from: on,
+                        at: [0; 4],
+                        sprite,
+                    });
+                }
+                (Event::Drag(CANVAS, ..), _) => {
+                    if let Some(ghost) = &mut ghost {
+                        ghost.at = drawn(ghost.from, on, size);
+                        let s = host.scale();
+                        let [l, t, r, b] = ghost.at.map(|v| (v as f32 * s).round());
+                        ghost.sprite.SetOffset(Vector3::new(l, t, 0.))?;
+                        ghost.sprite.SetSize(Vector2::new(r - l, b - t))?;
+                    }
+                }
+                (Event::Release(CANVAS), _) if ghost.as_ref().is_some_and(|g| g.at[2] > 0) => {
+                    landed = ghost.take();
+                    chosen = landed.as_ref().map(|g| g.at);
+                    host.animate_tree(subject_tree(&ui, look, &picture, chosen)?, motion)?;
+                    landed = None;
+                    break;
+                }
+                (Event::Release(_) | Event::Cancel, _) => ghost = None,
+                (Event::Activate(SAVE), Some((version, ..))) => {
+                    if let Some(chosen) = chosen {
+                        break 'open Some(box_setting(*version, chosen, size));
+                    }
+                }
+                (Event::Activate(UNDO), _) => break 'open Some(String::new()),
+                (Event::Activate(CANCEL) | Event::Close, _) => break 'open None,
+                _ => {}
+            }
+        }
+    };
+    drop((ghost, landed));
+    if let Some(value) = save {
+        settings.set("depth_box", &value)?;
+    }
+    let end = host.batched(|h| fx::close(h, &mut opening, motion))?;
+    crate::cli::settle(&mut host, &mut input, &end)?;
+    drop(focus);
+    Ok(())
+}
+#[test]
+fn the_box_is_saved_in_parts_of_the_picture() {
+    let saved = box_setting(7, [120, 50, 360, 250], (480, 300));
+    assert_eq!(saved, "7:0.2500,0.1667,0.5000,0.6667");
+    let back = crate::velvet::depth::parse_box(Some(&saved), 7).expect("read");
+    assert!((back[0] - 0.25).abs() < 1e-3 && (back[3] - 0.6667).abs() < 1e-3);
+}
+
+pub(crate) fn work() -> [i32; 4] {
     glass_sys::desktop::work_area().map_or(crate::corners::screen(), |r| {
         [r.left, r.top, r.right, r.bottom]
     })
@@ -348,7 +559,7 @@ fn read(path: &Path, room: (u32, u32), scale: f32) -> std::result::Result<(Shot,
 
 /// Another program's game is in front. Not asked while this window is: the check looks at what
 /// lies under a tool window, and a film there is no reason to lose the covers.
-fn game_in_front() -> bool {
+pub(crate) fn game_in_front() -> bool {
     let mut pid = 0;
     // SAFETY: borrowed foreground handle, writable process id.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
@@ -362,7 +573,7 @@ fn game_in_front() -> bool {
 }
 /// How long the editor sleeps: until its goodbye is over, else a second to look for a game. With
 /// the screen off or locked no game can come in front; the screen's own wake ends that wait.
-fn nap(leave: Option<Duration>, dark: bool) -> Duration {
+pub(crate) fn nap(leave: Option<Duration>, dark: bool) -> Duration {
     leave.unwrap_or(if dark {
         Duration::MAX
     } else {
@@ -370,15 +581,15 @@ fn nap(leave: Option<Duration>, dark: bool) -> Duration {
     })
 }
 /// The program that started this window. It ends with it, so an update never waits for a window.
-struct Starter(HANDLE);
+pub(crate) struct Starter(pub(crate) HANDLE);
 impl Starter {
-    fn new(pid: u32) -> Option<Self> {
+    pub(crate) fn new(pid: u32) -> Option<Self> {
         // SAFETY: wait-only access; the handle is closed in Drop.
         unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
             .ok()
             .map(Self)
     }
-    fn gone(&self) -> bool {
+    pub(crate) fn gone(&self) -> bool {
         // SAFETY: our own open handle, no waiting.
         unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
     }

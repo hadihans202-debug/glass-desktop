@@ -1,4 +1,4 @@
-//! The AI features on the UI thread (owner picks, 2026-12-19). Events and the 10-20 min timer go
+//! The AI features on the UI thread (owner picks, 2026-12-19). Events and the 20-60 min timer go
 //! through `::ai::schedule` (instant on major events, skipped when nothing changed); each ask runs
 //! on a thread with the shared cloud layer and comes back as [`Got`]. Suggest shows a card with
 //! Do it / Not now; Fully auto runs what the owner keeps accepting (`advisor::Learn`), shows why
@@ -543,7 +543,12 @@ impl App<'_> {
             self.wake,
             self.preview,
         );
+        // The question he asked shows the assistant's rings on the island while it thinks; only
+        // that it thinks goes there, no words.
+        let asked = f == Feature::Ask && self.more.gate.allow();
         std::thread::spawn(move || {
+            use glass_sys::rings_door::{State, say};
+            let rings = asked.then(|| say(State::Thinking));
             gather(&mut facts, f, per_day);
             let (a, ok) = if preview {
                 (
@@ -558,6 +563,7 @@ impl App<'_> {
                     _ => (None, false),
                 }
             };
+            drop(rings);
             let _ = tx.send(Got::Answer(f, a, ok, Box::new(facts)));
             wake.now();
         });

@@ -88,6 +88,11 @@ pub struct Apps {
     /// Most dedicated memory on the discrete GPU first (V1 GpuWatch.Users, 8). `None`: the counter
     /// or adapter can't be read. Empty: nothing on it (Eco turns it off).
     pub gpu: Option<Vec<Hog>>,
+    /// Busiest on a graphics chip first, while the GPU page is open: `cpu` is how much of its
+    /// busiest engine it uses (%), `bytes` its memory on the discrete GPU.
+    pub gpu_busy: Vec<Hog>,
+    /// The other apps of this session, too quiet for `cpu` and `memory` (Windows' own left out).
+    pub open: Vec<Hog>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +158,10 @@ pub struct Stats {
     pub apps: Option<Timed<Arc<Apps>>>,
     /// CPU temperature over the last 10 minutes, one reading per 10 s at most, oldest first.
     pub temps: Arc<Vec<u8>>,
+    /// The last [`LOAD_KEPT`], oldest first: CPU (%) and memory (%).
+    pub load: Arc<Vec<Load>>,
+    /// The same for the discrete GPU and the built-in one, since the GPU page opened.
+    pub gpu_load: Arc<Vec<Load>>,
     /// The last stretches on battery, oldest first; the last may still be running.
     pub runs: Arc<Vec<BatteryRun>>,
     pub summary: Option<Timed<Summary>>,
@@ -160,6 +169,49 @@ pub struct Stats {
     pub watts: BTreeMap<i32, f64>,
     /// (Unix day, health percent), one a week, oldest first (`health_history`).
     pub health: Arc<Vec<(u32, u8)>>,
+}
+
+/// One sample of a page's graph: two lines, each in percent. None: it could not be read (the
+/// discrete GPU is off).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Load {
+    pub at: Instant,
+    pub percent: [Option<u8>; 2],
+}
+/// How long the graphs of the CPU, memory and GPU pages go back.
+pub const LOAD_KEPT: Duration = Duration::from_secs(300);
+fn keep_load(ring: &mut VecDeque<Load>, now: Instant, percent: Option<[Option<u8>; 2]>) {
+    ring.extend(percent.map(|percent| Load { at: now, percent }));
+    while ring
+        .front()
+        .is_some_and(|l| now.duration_since(l.at) > LOAD_KEPT)
+    {
+        ring.pop_front();
+    }
+}
+/// Percent of the processor used between two reads of (idle, total).
+fn cpu_percent(before: (u64, u64), now: (u64, u64)) -> Option<u8> {
+    let span = now.1.checked_sub(before.1).filter(|s| *s > 0)?;
+    let busy = span.saturating_sub(now.0.saturating_sub(before.0));
+    Some((busy as f64 * 100. / span as f64).round() as u8)
+}
+/// What one process does on one engine of a graphics chip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineUse {
+    pub pid: u32,
+    /// The discrete GPU, not the built-in one.
+    pub rtx: bool,
+    pub engine: String,
+    pub percent: f64,
+}
+/// Each engine's load is what all these uses put on it; a chip (or an app) is as busy as its
+/// busiest engine, as in Task Manager.
+fn busiest<'a>(uses: impl Iterator<Item = &'a EngineUse>) -> f64 {
+    let mut engines: HashMap<(bool, &str), f64> = HashMap::new();
+    for u in uses {
+        *engines.entry((u.rtx, &u.engine)).or_default() += u.percent;
+    }
+    engines.into_values().fold(0., f64::max).min(100.)
 }
 
 /// V1 Measured(): a measurement is used for 5 minutes.
@@ -222,6 +274,11 @@ pub trait Os: Send + 'static {
     fn processes(&mut self) -> Option<Vec<Proc>>;
     /// pid -> dedicated bytes on the discrete GPU.
     fn gpu_bytes(&mut self) -> Option<HashMap<u32, u64>>;
+    /// (idle, total) processor time since start.
+    fn cpu_ticks(&mut self) -> Option<(u64, u64)>;
+    /// What runs on the graphics chips since the last call; the first call only starts it, and
+    /// `on` false ends it.
+    fn gpu_engines(&mut self, on: bool) -> Option<Vec<EngineUse>>;
     /// Exe path and its description.
     fn describe(&mut self, pid: u32) -> (Option<PathBuf>, Option<String>);
     /// Slow (seconds): only called from the sampler thread, rarely.
@@ -340,6 +397,7 @@ fn rank(
     secs: f64,
     cpus: usize,
     gpu: Option<&HashMap<u32, u64>>,
+    engines: &[EngineUse],
     describe: &mut impl FnMut(&str) -> (Option<PathBuf>, String),
 ) -> Apps {
     let capacity = secs.max(0.001) * 1000. * cpus.max(1) as f64;
@@ -385,7 +443,7 @@ fn rank(
     let mem = sum_by(procs, |p| {
         (!p.service && !is_protected(&p.name)).then_some(p.private_bytes)
     });
-    let memory = top(mem, 14)
+    let memory: Vec<Hog> = top(mem, 14)
         .into_iter()
         .map(|(n, bytes)| Hog {
             bytes,
@@ -393,7 +451,7 @@ fn rank(
             ..hog(n)
         })
         .collect();
-    let gpu = gpu.map(|g| {
+    let gpu: Option<Vec<Hog>> = gpu.map(|g| {
         let by = sum_by(procs, |p| {
             if p.service {
                 None
@@ -406,11 +464,47 @@ fn rank(
             .map(|(n, bytes)| Hog { bytes, ..hog(n) })
             .collect()
     });
+    // All processes of an app together, engine by engine.
+    let mut on_gpu: HashMap<&str, Vec<&EngineUse>> = HashMap::new();
+    for u in engines {
+        if let Some(p) = procs.iter().find(|p| p.pid == u.pid) {
+            on_gpu.entry(&p.name).or_default().push(u);
+        }
+    }
+    let mut gpu_busy: Vec<Hog> = (on_gpu.into_iter())
+        .map(|(n, uses)| Hog {
+            cpu: busiest(uses.into_iter()),
+            bytes: gpu
+                .iter()
+                .flatten()
+                .find(|h| h.name == n)
+                .map_or(0, |h| h.bytes),
+            ..hog(n)
+        })
+        .filter(|h| h.cpu >= 0.5)
+        .collect();
+    gpu_busy.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then_with(|| a.name.cmp(&b.name)));
+    gpu_busy.truncate(14);
+    // Not `gpu`: its bytes are graphics memory, so such an app would show none of its own.
+    let listed = |n: &str| cpu.iter().chain(&memory).any(|h| h.name == n);
+    let windows = |h: &Hog| {
+        let path = h.path.as_ref().map(|p| p.to_string_lossy().to_lowercase());
+        path.is_none_or(|p| p.contains(r":\windows\"))
+    };
+    let rest = mine_bytes.iter().filter(|(n, _)| !listed(n));
+    let rest = top(rest.map(|(n, b)| (*n, *b)).collect(), usize::MAX).into_iter();
+    let open = rest
+        .map(|(n, bytes)| Hog { bytes, ..hog(n) })
+        .filter(|h| h.endable() && !windows(h))
+        .take(40)
+        .collect();
     Apps {
         cpu_total: used.iter().map(|u| u.1).sum::<f64>() / capacity * 100.,
         cpu,
         memory,
         gpu,
+        gpu_busy,
+        open,
     }
 }
 
@@ -600,6 +694,12 @@ struct Run<O: Os> {
     /// The open run came from the file: what happened while the app was closed is unknown.
     resumed: bool,
     temps: VecDeque<(Instant, u8)>,
+    load: VecDeque<Load>,
+    /// The processor's time at the last sample.
+    ticks: Option<(u64, u64)>,
+    /// The GPU page is open.
+    want_gpu: bool,
+    gpu_load: VecDeque<Load>,
     ticked: Option<Instant>,
     /// Since when the charger has been too weak, and the CPU very hot.
     weak_since: Option<Instant>,
@@ -638,6 +738,10 @@ impl<O: Os> Run<O> {
             runs_saved: SystemTime::UNIX_EPOCH,
             runs_retry: None,
             temps: VecDeque::new(),
+            load: VecDeque::new(),
+            ticks: None,
+            want_gpu: false,
+            gpu_load: VecDeque::new(),
             ticked: None,
             weak_since: None,
             hot_since: None,
@@ -679,6 +783,30 @@ impl<O: Os> Run<O> {
         self.last.memory_full = self.last.memory.is_some_and(|m| m.value.load_pct >= need);
     }
 
+    /// The graphs' next sample, and what runs on the graphics chips while that page is open.
+    fn graphs(&mut self, now: Instant) -> Vec<EngineUse> {
+        let ticks = self.os.cpu_ticks();
+        let before = std::mem::replace(&mut self.ticks, ticks);
+        let cpu = before.zip(ticks).and_then(|(b, t)| cpu_percent(b, t));
+        let memory = self.last.memory.map(|m| m.value.load_pct);
+        keep_load(&mut self.load, now, cpu.map(|c| [Some(c), memory]));
+        self.last.load = Arc::new(self.load.iter().copied().collect());
+        let engines = self.os.gpu_engines(self.want_gpu);
+        if self.want_gpu {
+            let chip = |rtx| {
+                let uses = engines.iter().flatten().filter(|u| u.rtx == rtx);
+                (uses.clone().count() > 0).then(|| busiest(uses).round() as u8)
+            };
+            // (A chip that is off, or that no program has open, has nothing listed at all.)
+            let percent = engines.as_ref().map(|_| [true, false].map(chip));
+            keep_load(&mut self.gpu_load, now, percent);
+        } else {
+            self.gpu_load.clear();
+        }
+        self.last.gpu_load = Arc::new(self.gpu_load.iter().copied().collect());
+        engines.unwrap_or_default()
+    }
+
     /// One sample. Returns true when only an app baseline was taken (sample again soon).
     fn tick(&mut self, now: Instant, wall: SystemTime, mode: i32, want_apps: bool) -> bool {
         let mut b = self.os.battery();
@@ -708,6 +836,7 @@ impl<O: Os> Run<O> {
         }
         self.last.temps = Arc::new(self.temps.iter().map(|t| t.1).collect());
         self.last.memory = self.os.memory().map(|value| Timed { value, at: now });
+        let engines = self.graphs(now);
         self.slow_causes(now, b, temp);
         let mut baseline_only = false;
         if !want_apps {
@@ -744,6 +873,7 @@ impl<O: Os> Run<O> {
                         secs,
                         self.cpus,
                         gpu.as_ref(),
+                        &engines,
                         &mut describe,
                     );
                     self.last.apps = Some(Timed {
@@ -907,6 +1037,8 @@ struct Control {
     apps_until: Option<Instant>,
     /// A panel or popup is on screen.
     watched: bool,
+    /// The GPU page is.
+    want_gpu: bool,
 }
 struct Shared {
     stats: Mutex<Stats>,
@@ -952,6 +1084,7 @@ impl Sampler {
                 mode: -1,
                 apps_until: None,
                 watched: false,
+                want_gpu: false,
             }),
             wake: Condvar::new(),
         });
@@ -964,6 +1097,7 @@ impl Sampler {
                     if c.stop {
                         return;
                     }
+                    run.want_gpu = c.want_gpu;
                     (c.mode, c.apps_until.is_some_and(|u| Instant::now() < u))
                 };
                 let soon = run.tick(Instant::now(), SystemTime::now(), mode, want);
@@ -1015,6 +1149,14 @@ impl Sampler {
         }
     }
 
+    /// The GPU page opened or went: only while it is there does anything read the chips' load.
+    pub fn want_gpu(&self, on: bool) {
+        let mut c = lock(&self.shared.control);
+        if std::mem::replace(&mut c.want_gpu, on) != on {
+            self.shared.wake.notify_all();
+        }
+    }
+
     /// Sample now: the PC woke or the power source changed.
     pub fn poke(&self) {
         self.shared.wake.notify_all();
@@ -1049,6 +1191,10 @@ mod tests {
         memory: Option<Memory>,
         procs: Option<Vec<Proc>>,
         gpu: Option<HashMap<u32, u64>>,
+        ticks: Option<(u64, u64)>,
+        engines: Vec<EngineUse>,
+        /// The GPU counter: None closed, `Some(false)` opened by the last call.
+        counter: Option<bool>,
         report: Option<Report>,
         gate: Option<(mpsc::Sender<()>, Arc<Mutex<()>>)>,
     }
@@ -1074,6 +1220,14 @@ mod tests {
         }
         fn gpu_bytes(&mut self) -> Option<HashMap<u32, u64>> {
             self.gpu.clone()
+        }
+        fn cpu_ticks(&mut self) -> Option<(u64, u64)> {
+            self.ticks
+        }
+        fn gpu_engines(&mut self, on: bool) -> Option<Vec<EngineUse>> {
+            let open = self.counter.is_some();
+            self.counter = on.then_some(open);
+            (on && open).then(|| self.engines.clone())
         }
         fn describe(&mut self, pid: u32) -> (Option<PathBuf>, Option<String>) {
             (
@@ -1470,6 +1624,53 @@ mod tests {
     }
 
     #[test]
+    fn the_graphs_keep_five_minutes_and_read_the_gpu_only_on_its_page() {
+        let t = Instant::now();
+        let at = |run: &mut Run<Fake>, s: u64| {
+            run.tick(t + Duration::from_secs(s), SystemTime::now(), 0, false);
+        };
+        let mut run = Run::new(Fake::default(), None, t, Duration::ZERO);
+        run.os.memory = Some(Memory {
+            load_pct: 40,
+            avail_bytes: 0,
+            total_bytes: 1,
+        });
+        run.os.ticks = Some((100, 200));
+        at(&mut run, 0);
+        assert!(run.last.load.is_empty(), "one read is no load yet");
+        run.os.ticks = Some((175, 300));
+        at(&mut run, 2);
+        assert_eq!(run.last.load[0].percent, [Some(25), Some(40)]);
+        at(&mut run, 4);
+        assert_eq!(run.last.load.len(), 1, "no time went by: no number");
+        run.os.ticks = Some((175, 400));
+        at(&mut run, 303);
+        let kept: Vec<_> = run.last.load.iter().map(|l| l.percent[0]).collect();
+        assert_eq!(kept, [Some(100)], "the first one is too old");
+        assert_eq!(cpu_percent((5, 5), (4, 4)), None, "a clock that went back");
+
+        run.os.engines = vec![EngineUse {
+            pid: 1,
+            rtx: false,
+            engine: "3d".into(),
+            percent: 12.4,
+        }];
+        at(&mut run, 304);
+        assert_eq!(run.os.counter, None, "closed while no page wants it");
+        run.want_gpu = true;
+        at(&mut run, 306);
+        assert!(
+            run.last.gpu_load.is_empty(),
+            "the first read only starts it"
+        );
+        at(&mut run, 308);
+        assert_eq!(run.last.gpu_load[0].percent, [None, Some(12)], "RTX off");
+        run.want_gpu = false;
+        at(&mut run, 310);
+        assert!(run.last.gpu_load.is_empty() && run.os.counter.is_none());
+    }
+
+    #[test]
     fn hogs_rank() {
         let before: HashMap<String, Duration> = [
             ("chrome".into(), Duration::from_millis(1000)),
@@ -1491,7 +1692,29 @@ mod tests {
             calls += 1;
             (None, n.to_uppercase())
         };
-        let a = rank(&before, &procs, 1., 2, Some(&gpu), &mut describe);
+        let on = |pid, rtx, engine: &str, percent| EngineUse {
+            pid,
+            rtx,
+            engine: engine.into(),
+            percent,
+        };
+        // Two processes of one app add up on one engine; another engine of theirs does not.
+        let engines = [
+            on(1, false, "3d", 20.),
+            on(2, false, "3d", 15.),
+            on(2, false, "video", 30.),
+            on(3, true, "3d", 60.),
+            on(3, false, "3d", 10.),
+            on(6, true, "3d", 0.),
+            on(99, true, "3d", 5.),
+        ];
+        assert_eq!(busiest(engines.iter().filter(|u| u.rtx)), 65.);
+        assert_eq!(busiest(engines.iter().filter(|u| !u.rtx)), 45.);
+        let a = rank(&before, &procs, 1., 2, Some(&gpu), &engines, &mut describe);
+        let busy: Vec<_> = (a.gpu_busy.iter())
+            .map(|h| (h.name.as_str(), h.cpu, h.bytes >> 20))
+            .collect();
+        assert_eq!(busy, [("game", 60., 500), ("chrome", 35., 100)]);
         let cpu: Vec<_> = a
             .cpu
             .iter()
@@ -1532,7 +1755,24 @@ mod tests {
             "service pids left out"
         );
         assert!(calls >= 4);
-        let none = rank(&before, &procs, 1., 2, None, &mut |n| (None, n.into()));
+        // Quiet and small, but open: listed apart, Windows' own programs left out.
+        let mut many: Vec<_> = (10..30)
+            .map(|i| proc(i, &format!("big{i}"), 0, 100, true, true))
+            .collect();
+        many.push(proc(40, "quiet", 0, 1, true, false));
+        many.push(proc(41, "part", 0, 1, true, true));
+        many.push(proc(42, "service", 0, 1, false, false));
+        // On the RTX too: that list says nothing of its own memory.
+        let rtx: HashMap<u32, u64> = [(40, 9 << 20)].into();
+        let a = rank(&before, &many, 1., 2, Some(&rtx), &[], &mut |n| {
+            let dir = if n == "part" { "Windows" } else { "Apps" };
+            (Some(format!(r"C:\{dir}\{n}.exe").into()), n.into())
+        });
+        let open: Vec<_> = a.open.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!((a.memory.len(), open.len()), (14, 7));
+        assert_eq!(open.last(), Some(&"quiet"));
+        assert_eq!(a.open.last().map(|h| h.bytes), Some(1 << 20));
+        let none = rank(&before, &procs, 1., 2, None, &[], &mut |n| (None, n.into()));
         assert!(
             none.gpu.is_none(),
             "counter unavailable is not an empty list"

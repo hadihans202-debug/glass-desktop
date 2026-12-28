@@ -6,6 +6,8 @@
 use crate::{Part, Rgb, V3, sub, unit};
 use std::{f32::consts::TAU, ops::Range, sync::OnceLock};
 
+pub(crate) mod apart;
+
 pub(crate) const WIDTH: f32 = 311.0;
 pub(crate) const BASE_HEIGHT: f32 = 11.6;
 pub(crate) const LID_HEIGHT: f32 = 4.5;
@@ -160,6 +162,12 @@ fn rounded(w: f32, h: f32, radius: f32, steps: usize) -> Vec<[f32; 2]> {
             points.push([cx + radius * cos, cy + radius * sin]);
         }
     }
+    // A circle's quarters end where the next one begins.
+    points.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0e-3);
+    let (first, last) = (points[0], points[points.len() - 1]);
+    if (first[0] - last[0]).hypot(first[1] - last[1]) < 1.0e-3 {
+        points.pop();
+    }
     points
 }
 
@@ -199,6 +207,12 @@ fn build() -> Mesh {
 
 fn base(m: &mut Mesh) {
     m.slab(Body::Base, Part::Base, -BASE_HEIGHT, 0.0, 0.8);
+    deck(m);
+    under(m);
+}
+
+/// The keyboard, the touchpad, the ports and the exhaust slots.
+fn deck(m: &mut Mesh) {
     keyboard(m);
     let deck = Plane(Body::Base, [0.0, 0.0, 169.0], X, BACK);
     m.plate(&deck, Part::Touchpad, EDGE, [0.0, 0.0], [128.0, 81.0], 5.0);
@@ -230,7 +244,10 @@ fn base(m: &mut Mesh) {
         let at = (i as f32 - 8.5) * 13.0;
         m.plate(&rear, Part::Vents, HOLE, [at, 0.0], [10.0, 3.6], 0.0);
     }
+}
 
+/// The fan intakes in the underside.
+fn under(m: &mut Mesh) {
     let under = Plane(Body::Base, [0.0, -BASE_HEIGHT, 62.0], X, Z);
     for side in [-1.0, 1.0] {
         let at = side * 82.0;
@@ -290,6 +307,15 @@ fn keyboard(m: &mut Mesh) {
         m.plate(&deck, Part::Speakers, DARK, at, [22.0, 87.0], 3.0);
     }
 }
+
+/// The corners of the screen's picture on the closed lid: top left, top right, bottom right,
+/// bottom left as seen on the open laptop.
+pub(crate) const SCREEN: [V3; 4] = [
+    [-150.8, 0.0, 113.0 + 94.25],
+    [150.8, 0.0, 113.0 + 94.25],
+    [150.8, 0.0, 113.0 - 94.25],
+    [-150.8, 0.0, 113.0 - 94.25],
+];
 
 fn lid(m: &mut Mesh) {
     m.slab(Body::Lid, Part::Lid, 0.0, LID_HEIGHT, 0.6);

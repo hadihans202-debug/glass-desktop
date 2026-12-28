@@ -940,7 +940,7 @@ pub(super) fn draw(
                 }
                 // 37: the day when it is not today, and red once it is late.
                 let due = (e.start > 0).then(|| {
-                    let time = widget_data::local_time(e.start);
+                    let time = widget_data::local_clock(e.start, glass_sys::preview::clock_24h());
                     cue::due_text(e.start, feed::today(), feed::now(), &time)
                 });
                 let wide = match &due {

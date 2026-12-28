@@ -1,8 +1,8 @@
 //! About This Laptop (V1's approved v3 layout, enhanced) and What's New.
 use crate::about::{Specs, gb, short_chip, short_gpu};
-use crate::laptop::{Laptop, PICTURE, STAGE as SIZE, Spot};
+use crate::laptop::{APART, Laptop, STAGE as SIZE, Spot};
 use crate::{Act, BLUE, Frame, Look, MARGIN, Parts, Result, badge, center, rect, text};
-use g14_model::Inside;
+use g14_model::{Inside, Piece};
 use glass_ui::{Appear, Node, Paint, Role, Ui};
 
 pub const WIDTH: u32 = 448;
@@ -98,13 +98,19 @@ impl Canvas<'_> {
     }
 }
 
-/// The 3D laptop's place: drag to turn it. Its keys run up to `STAGE + 99`.
+/// The 3D laptop's place: drag to turn it. Its keys run up to `STAGE + 199`.
 pub const STAGE: usize = 300;
 /// The picture that is replaced for every frame of a turn.
 pub const LAPTOP: usize = 301;
+/// The bigger picture of the laptop on its way apart.
+const LAPTOP_APART: usize = 302;
 const LIT: usize = 310;
-const SPOT: usize = 330;
-const NAME: usize = 350;
+const SPOT: usize = 340;
+const NAME: usize = 370;
+/// 'Look inside' and, when it is apart, 'Close'.
+pub const INSIDE: usize = 104;
+/// 'Lid light', under it.
+pub const LID_LIGHT: usize = 108;
 const CHIP: usize = 120;
 const GRAPHICS: usize = 130;
 const MEMORY: usize = 140;
@@ -112,8 +118,20 @@ const DISPLAY: usize = 150;
 const STORAGE: usize = 230;
 const BATTERY: usize = 240;
 pub fn on_laptop(key: usize) -> bool {
-    (STAGE..STAGE + 100).contains(&key)
+    (STAGE..STAGE + 200).contains(&key)
 }
+/// The laptop picture that is mounted: `picture` replaces it for every frame.
+pub fn shown(l: &Laptop) -> usize {
+    if l.big() { LAPTOP_APART } else { LAPTOP }
+}
+/// The piece of the laptop apart behind a key, for Tab.
+pub fn piece(key: usize, l: &Laptop) -> Option<Spot> {
+    let boxes = l.boxes().into_iter().map(|b| b.0);
+    boxes.filter(|_| l.big()).find(|s| SPOT + s.index() == key)
+}
+/// The stage's corner in the window.
+pub const CORNER: [u32; 2] = [PAD + MARGIN, STAGE_TOP + MARGIN];
+const STAGE_TOP: u32 = 6;
 /// The light on the laptop, in the same blue as the icons.
 pub fn accent() -> u32 {
     glass_sys::tint::hue(0xff0a84ff, 0xff8e8e93)
@@ -121,16 +139,17 @@ pub fn accent() -> u32 {
 pub fn picture(l: &Laptop, lit: Option<Spot>) -> Result<Node> {
     let [width, height] = l.pixels();
     let bgra = lit.map_or_else(|| l.still(), |s| l.draw(Some(s)));
+    let [_, _, w, h] = l.place();
     Ok(Node::leaf(
-        PICTURE[0],
-        PICTURE[1],
+        w,
+        h,
         Paint::Image {
             width,
             height,
             bgra,
         },
     )?
-    .keyed(lit.map_or(LAPTOP, |s| LIT + s.index())))
+    .keyed(lit.map_or(shown(l), |s| LIT + s.index())))
 }
 /// The part a card or the laptop itself points at.
 fn pointed(hover: Option<usize>, boxes: &[(Spot, [u32; 4])]) -> Option<Spot> {
@@ -150,13 +169,36 @@ fn pointed(hover: Option<usize>, boxes: &[(Spot, [u32; 4])]) -> Option<Spot> {
 fn stage(
     c: &mut Canvas,
     l: &Laptop,
-    top: u32,
     late: &mut Vec<(usize, [u32; 4], Act)>,
 ) -> Result<Option<Spot>> {
-    let left = (SIZE[0] - PICTURE[0]) / 2;
+    let top = STAGE_TOP;
+    let [left, _, wide, _] = l.place();
+    let size = if l.big() { APART } else { SIZE };
     let boxes = if l.at_rest() { l.boxes() } else { vec![] };
-    let lit = pointed(c.hover, &boxes);
-    let mut kids = vec![(left, 0, picture(l, None)?)];
+    let lit = if l.big() {
+        l.over()
+    } else {
+        pointed(c.hover, &boxes)
+    };
+    let mut model = picture(l, None)?;
+    // The big and the small picture show the same laptop when they change places: no fade, except with
+    // Reduce motion, where that fade is the whole change. (The one that goes leaves as it was laid out before the
+    // click, so it says so from the start: else the small laptop faded behind the growing one.)
+    if l.jumps() {
+        model = model.leaving(Appear::EXIT);
+        if l.been() {
+            model = model.entering(Appear {
+                scale: 1.,
+                ..Appear::ENTER
+            });
+        }
+    } else {
+        model = model.leaving(Appear::NONE);
+        if l.been() {
+            model = model.entering(Appear::NONE);
+        }
+    }
+    let mut kids = vec![(left, 0, model)];
     if let Some(spot) = lit {
         let fade = |a| Appear { scale: 1., ..a };
         let part = picture(l, Some(spot))?
@@ -167,7 +209,7 @@ fn stage(
     let mut hit = |key, [x, y, w, h]: [u32; 4], act| {
         late.push((key, [PAD + MARGIN + x, top + MARGIN + y, w, h], act))
     };
-    hit(STAGE, [0, 0, SIZE[0], SIZE[1]], Act::Turn);
+    hit(STAGE, [0, 0, size[0], size[1]], Act::Turn);
     for (spot, [x, y, w, h]) in boxes {
         let key = SPOT + spot.index();
         let act = match spot {
@@ -175,7 +217,7 @@ fn stage(
             Spot::In(Inside::Storage) => Act::Storage,
             Spot::In(Inside::Battery) => Act::Battery,
             Spot::Screen => Act::Display,
-            Spot::Port(_) => Act::Turn,
+            Spot::Port(_) | Spot::Piece(_) => Act::Turn,
         };
         hit(key, [left + x, y, w, h], act);
         let node = Node::leaf(w, h, Paint::Empty)?
@@ -186,14 +228,19 @@ fn stage(
     if let Some(spot) = lit {
         let key = NAME + 3 * spot.index();
         let [x, y] = l.anchor(spot).map(|v| v as u32);
-        let (x, y) = (left + x, y.clamp(10, SIZE[1] - 10));
-        let name = text(c.ui, spot.name(), 12., 600, left - 12, c.look.ink())?.keyed(key);
+        let (x, y) = (left + x, y.clamp(10, size[1] - 10));
+        // Beside the small picture, at the edge of the big one.
+        let side = if l.big() { 100 } else { left };
+        let name = text(c.ui, spot.name(), 12., 600, side - 12, c.look.ink())?.keyed(key);
         let (w, h) = name.size();
         // On the side the part is on: the name, a thin line, a dot on the part.
-        let (at, from, to) = if x < SIZE[0] / 2 {
+        let (at, from, to) = if l.big() {
+            let at = SIZE[0] - w;
+            (at, x, at - 4)
+        } else if x < SIZE[0] / 2 {
             (left - 8 - w, left - 4, x)
         } else {
-            let at = left + PICTURE[0] + 8;
+            let at = left + wide + 8;
             (at, x, at - 4)
         };
         let line = rect(to.saturating_sub(from).max(1), 1, accent(), 0.)?.keyed(key + 1);
@@ -205,12 +252,27 @@ fn stage(
         ));
         kids.push((at, y.saturating_sub(h / 2), name));
     }
-    let node = Node::leaf(SIZE[0], SIZE[1], Paint::Empty)?
+    let node = Node::leaf(size[0], size[1], Paint::Empty)?
         .keyed(STAGE)
         .accessible("Laptop model, drag to turn", Role::Button)
         .with_children(kids)?;
     c.add(PAD, top, node);
     Ok(lit)
+}
+
+/// What is known of a piece without reading anything more.
+fn fact(s: &Specs, spot: Option<Spot>) -> Option<String> {
+    let Some(Spot::Piece(piece)) = spot else {
+        return None;
+    };
+    let words = match piece {
+        Piece::Battery => s.battery.map(|(percent, _)| format!("{percent}%"))?,
+        Piece::Chip => short_chip(&s.chip),
+        Piece::Graphics => short_gpu(&s.graphics.first()?.0),
+        Piece::Display => s.display.clone(),
+        _ => return None,
+    };
+    (!words.is_empty()).then_some(words)
 }
 
 /// One spec tile, a button to its Windows page: coloured icon, small title, value, detail.
@@ -300,20 +362,43 @@ pub fn about(
     let edition = s.windows_short();
     let mut late = vec![];
     let down = if let Some(l) = model {
-        let lit = stage(&mut c, l, 6, &mut late)?;
-        c.centered(
-            190,
-            text(ui, &s.model, 19., 600, INNER, look.ink())?.keyed(113),
-        );
-        let words = format!("{edition} {} · {} · Glass V2", s.version, s.build);
-        let (key, words) = match lit {
-            Some(Spot::In(_)) => (115, "Part places are a drawing"),
-            _ => (114, words.as_str()),
-        };
-        c.centered(
-            218,
-            text(ui, words, 12., 400, INNER, look.muted())?.keyed(key),
-        );
+        let lit = stage(&mut c, l, &mut late)?;
+        // Under the stage, together or apart: they fade out here and in there, never across the model, and on the way
+        // back they wait until it is clear of them.
+        if l.inside() || l.cards() {
+            let (line, title) = if l.inside() {
+                (STAGE_TOP + APART[1], 117)
+            } else {
+                (STAGE_TOP + SIZE[1], 113)
+            };
+            c.centered(
+                line,
+                text(ui, &s.model, 19., 600, INNER, look.ink())?.keyed(title),
+            );
+            let words = format!("{edition} {} · {} · Glass V2", s.version, s.build);
+            let (inside, lid);
+            let (key, words) = match lit {
+                _ if l.inside() => {
+                    inside = match fact(s, lit) {
+                        Some(fact) => format!("{fact} · A drawing, not a scan"),
+                        None => "A drawing, not a scan".into(),
+                    };
+                    (116, inside.as_str())
+                }
+                Some(Spot::In(_)) => (115, "Part places are a drawing"),
+                _ => match l.light_words() {
+                    Some(said) => {
+                        lid = said;
+                        (117, lid.as_str())
+                    }
+                    None => (114, words.as_str()),
+                },
+            };
+            c.centered(
+                line + 28,
+                text(ui, words, 12., 400, INNER, look.muted())?.keyed(key),
+            );
+        }
         150
     } else {
         let icon = badge(ui, '\u{e7f8}', 0xff3478f6, 52, 110)?;
@@ -325,7 +410,29 @@ pub fn about(
     };
     // After the laptop, whose stage reaches under the dot: the one on top takes the click.
     c.close(100)?;
+    if let Some(l) = model {
+        let title = if l.inside() { "Close" } else { "Look inside" };
+        c.button(
+            INSIDE,
+            [WIDTH - 14 - 94, 14, 94, 26],
+            title,
+            false,
+            Act::Inside,
+        )?;
+        if !l.inside() {
+            let title = if l.lit() { "Front" } else { "Lid light" };
+            c.button(
+                LID_LIGHT,
+                [WIDTH - 14 - 94, 46, 94, 26],
+                title,
+                false,
+                Act::LidLight,
+            )?;
+        }
+    }
 
+    // The cards from here on make room while the laptop is apart; the sheet keeps its size.
+    let above = [c.parts.len(), c.hits.len()];
     let w = (INNER - 8) / 2;
     let (r, l) = (PAD, PAD + w + 8);
     let chip = short_chip(&s.chip);
@@ -561,6 +668,25 @@ pub fn about(
             act,
         )?;
     }
+    if let Some(l) = model.filter(|l| l.been()) {
+        if l.cards() {
+            // Back from the top down.
+            let rows = c.parts.split_off(above[0]).into_iter();
+            c.parts.extend(rows.map(|(x, y, node)| {
+                let rise = Appear {
+                    offset: [0., 10.],
+                    scale: 1.,
+                    ms: 220.,
+                    delay: (y.saturating_sub(240) / 60) as f32 * 30.,
+                    ..Appear::ENTER
+                };
+                (x, y, node.entering(rise))
+            }));
+        } else {
+            c.parts.truncate(above[0]);
+            c.hits.truncate(above[1]);
+        }
+    }
     c.hits.extend(late);
     c.finish(top + 32 + PAD)
 }
@@ -736,5 +862,126 @@ fn the_laptop_is_a_map_and_about_keeps_its_size() -> Result<()> {
     let turning = render(&laptop, Some(CHIP))?;
     assert!(!turning.keys().iter().any(|k| *k >= SPOT && on_laptop(*k)));
     assert!(turning.tree.rect_of(LIT).is_none());
+    Ok(())
+}
+
+/// One laptop on the way, and its title is never in two places or on the way between them.
+#[test]
+fn look_inside_leaves_no_second_laptop_and_no_flying_title() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let (look, specs) = (Look::new(|_| None, 0x101014), Specs::fixture());
+    let render = |l: &Laptop| about(&ui, look, &specs, None, Some(l)).map(|f| f.tree);
+    let mut l = Laptop::new(1., accent(), true);
+    assert_eq!(
+        render(&l)?.exit_ms(LAPTOP),
+        Some(120.),
+        "Reduce motion fades"
+    );
+    l = Laptop::new(1., accent(), false);
+    while l.step(1. / 60.) {}
+    for apart in [true, false] {
+        let key = shown(&l);
+        assert_eq!(
+            render(&l)?.exit_ms(key),
+            Some(0.),
+            "the old picture is gone at once"
+        );
+        l.toggle();
+        let mut waited = 0;
+        while l.step(1. / 60.) {
+            let tree = render(&l)?;
+            let [top, low] = [113, 117].map(|k| tree.rect_of(k).is_some());
+            assert_eq!((top, low), (l.cards(), apart));
+            assert_eq!(tree.rect_of(CHIP).is_some(), top, "with the cards");
+            waited += usize::from(!top && !low);
+        }
+        assert_eq!(
+            waited > 0,
+            !apart,
+            "the title waits for the model on the way back"
+        );
+    }
+    Ok(())
+}
+
+/// Apart the laptop has the whole sheet, which keeps its size; the cards come back with it.
+#[test]
+fn look_inside_takes_the_cards_place() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let (look, specs) = (Look::new(|_| None, 0x101014), Specs::fixture());
+    let render = |l: &Laptop| about(&ui, look, &specs, None, Some(l));
+    let mut l = Laptop::new(1., accent(), true);
+    let before = render(&l)?;
+    let size = before.tree.size();
+    assert_eq!(before.act(INSIDE), Some(Act::Inside));
+    // The button lies free: neither the dot nor any part of the laptop is under it.
+    let [x, y, w, h] = before.tree.rect_of(INSIDE).ok_or("button")?;
+    let keys = before.keys();
+    for at in [[x, y], [x + w / 2, y + h / 2], [x + w - 1, y + h - 1]] {
+        let hit = before.tree.hit(at[0] as i32, at[1] as i32, &keys);
+        assert_eq!(hit, Some(INSIDE));
+    }
+    l.toggle();
+    while l.step(1. / 120.) {}
+    let open = render(&l)?;
+    assert_eq!(open.tree.size(), size, "the glass does not move");
+    assert!(open.tree.rect_of(LAPTOP).is_none());
+    let [x, y, w, h] = open.tree.rect_of(LAPTOP_APART).ok_or("picture")?;
+    assert_eq!(([x, y], [w, h]), (CORNER, APART));
+    assert!(y + h < size.1 - 60, "room for the two lines under it");
+    for card in [CHIP, GRAPHICS, MEMORY, DISPLAY, STORAGE, BATTERY, 170] {
+        assert!(open.tree.rect_of(card).is_none() && open.act(card).is_none());
+    }
+    assert_eq!(open.act(INSIDE), Some(Act::Inside));
+    assert!(open.tree.rect_of(116).is_some(), "A drawing, not a scan");
+    // Every piece is there for Tab, at a point of its own, and is named when chosen.
+    for (spot, _) in l.boxes() {
+        let key = SPOT + spot.index();
+        assert_eq!(open.act(key), Some(Act::Turn));
+        assert_eq!(piece(key, &l), Some(spot));
+        l.focus(Some(spot));
+        let named = render(&l)?;
+        assert_eq!(named.tree.size(), size);
+        assert!(named.tree.rect_of(LIT + spot.index()).is_some());
+        let [x, _, w, _] = named.tree.rect_of(NAME + 3 * spot.index()).ok_or("name")?;
+        let whole = text(&ui, spot.name(), 12., 600, 500, look.ink())?.size().0;
+        assert_eq!(w, whole, "{spot:?} is cut off");
+        assert!(x + w <= MARGIN + WIDTH - PAD, "{spot:?}");
+    }
+    let words = |piece| fact(&specs, Some(Spot::Piece(piece)));
+    assert_eq!(
+        words(Piece::Battery),
+        specs.battery.map(|b| format!("{}%", b.0))
+    );
+    assert_eq!(words(Piece::Fans), None, "nothing is read for it");
+    l.focus(None);
+    l.toggle();
+    while l.step(1. / 120.) {}
+    let after = render(&l)?;
+    assert_eq!((after.keys(), after.tree.size()), (before.keys(), size));
+    assert_eq!(piece(SPOT + 14, &l), None);
+    if let Some(dir) = std::env::var_os("GLASS_V6_PROOF") {
+        for (tone, name) in [(0xffffff, "light"), (0x101014, "dark")] {
+            let mut l = Laptop::new(2., accent(), true);
+            for shot in ["together", "plain", "keyboard", "board", "fans"] {
+                let at = match shot {
+                    "together" => None,
+                    "keyboard" => Some(Piece::Keyboard),
+                    "board" => Some(Piece::Mainboard),
+                    "fans" => Some(Piece::Fans),
+                    _ => {
+                        l.toggle();
+                        l.step(1.);
+                        None
+                    }
+                };
+                l.focus(at.map(Spot::Piece));
+                let tree = about(&ui, Look::new(|_| None, tone), &specs, None, Some(&l))?.tree;
+                let (w, h) = tree.size();
+                let file = std::path::Path::new(&dir).join(format!("apart-{name}-{shot}.png"));
+                glass_ui::diagnostics::png(&file, w * 2, h * 2, ui.offscreen(&tree, 200)?)?;
+            }
+        }
+    }
     Ok(())
 }

@@ -1,14 +1,14 @@
 //! Bar settings can be read from an isolated V2 profile or supplied to fixture renders.
 use crate::*;
-use glass_sys::preview;
+use glass_sys::{preview, tint::AppLook};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 type Values = BTreeMap<String, String>;
-const KEYS: &str = "oled_protection bar_logo bar_search bar_status bar_cc bar_style islands bar_spacing bar_size bar_maximised bar_fullscreen bar_winkey bar_clock clock_date clock_seconds bar_24h bar_month bar_day bar_year bar_weekday bar_ampm bar_date_first bar_island_look bar_light bar_outlined bar_bubbles bar_album bar_bare bar_colour bar_light_follow bar_sound bar_scroll bar_wifi bar_bt bar_battery bar_battery_text battery_pct bar_battery_pct_at bar_battery_low bar_charge_anim bar_app_icon bar_app bar_left app_menus bar_tray bar_song bar_detail privacy_dots glass_colour glass_material iphone_style anim reduce_motion anim_live_fps bar_icon_wifi bar_icon_bt bar_icon_sound bar_battery_style cc_layout logo_essentials cal_week tray_pins tray_hidden power_warnings presenter_auto";
-const ISLAND_KEYS: &str = "companion_position bar_idle island_song_icon island_song_colour island_song_details music_bars_sound live_style live_glow live_tint live_order live_music live_call live_recording live_friday friday_on friday_large_island friday_captions live_privacy live_timer live_stopwatch live_download steam_downloads live_copy live_charging live_battery live_calendar live_bluetooth live_earbuds live_focus live_game live_copied live_shelf live_port live_rain live_vpn live_hotspot friday_look friday_listen friday_think friday_speak_look friday_down friday_answer friday_ask key_friday lyrics lyrics_order lyrics_folder lyrics_custom_url";
+const KEYS: &str = "oled_protection bar_logo bar_search bar_status bar_cc bar_style islands bar_spacing bar_size bar_maximised bar_fullscreen bar_winkey bar_clock clock_date clock_seconds bar_24h bar_month bar_day bar_year bar_weekday bar_ampm bar_date_first bar_island_look bar_light bar_outlined bar_bubbles bar_album bar_bare bar_colour bar_light_follow bar_sound bar_scroll bar_wifi bar_bt bar_battery bar_battery_text battery_pct bar_battery_pct_at bar_battery_low bar_charge_anim bar_app_icon bar_app bar_left app_menus bar_tray bar_song bar_detail privacy_dots glass_colour glass_material iphone_style anim reduce_motion anim_live_fps bar_icon_wifi bar_icon_bt bar_icon_sound bar_battery_style cc_layout logo_essentials cal_week tray_pins tray_hidden power_warnings presenter_auto hold_to_shut_down";
+const ISLAND_KEYS: &str = "companion_position bar_idle island_song_icon island_song_colour island_song_details music_bars_sound pause_on_headphones_out live_style live_glow live_tint live_order live_music live_call live_recording live_friday friday_on friday_large_island friday_captions live_privacy live_timer live_stopwatch live_download steam_downloads live_copy live_charging live_battery live_calendar live_bluetooth live_earbuds live_focus live_game live_copied live_shelf live_port live_rain live_vpn live_hotspot ai_status bar_app_glass ai_ask phone_send shelf_shots friday_look friday_listen friday_think friday_speak_look friday_down friday_answer friday_ask key_friday lyrics lyrics_order lyrics_folder lyrics_custom_url live_battery_fill mirror_chip speak_key speak_language live_speak prompter_auto spotlight_clips spotlight_clips_clear";
 pub fn island_key(key: &str) -> bool {
     ISLAND_KEYS.split_whitespace().any(|k| k == key)
         || key
@@ -76,6 +76,85 @@ pub fn overrides(args: &[String]) -> Result<Values> {
     Ok(map)
 }
 pub use glass_core::{glass_color as color, glass_fill};
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+type Looks = BTreeMap<String, AppLook>;
+/// `bar_app_glass`, as Settings writes it: base64 of UTF-8 lines `app_key|clear|solid|hidden`.
+/// Bad lines are skipped.
+pub(crate) fn app_glass(value: &str) -> Looks {
+    let (mut bytes, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for c in value.bytes().take_while(|&c| c != b'=') {
+        let Some(v) = B64.iter().position(|&x| x == c) else {
+            return Looks::new();
+        };
+        (acc, bits) = (acc << 6 | v as u32, bits + 6);
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((acc >> bits) as u8);
+        }
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (app, look) = line.trim().rsplit_once('|')?;
+            let look = match look {
+                "clear" => AppLook::Clear,
+                "solid" => AppLook::Solid,
+                "hidden" => AppLook::Hidden,
+                _ => return None,
+            };
+            (!app.is_empty()).then(|| (app.to_owned(), look))
+        })
+        .collect()
+}
+/// The value to save; `Same` entries are left out.
+pub(crate) fn app_glass_value(looks: &Looks) -> String {
+    let text: String = looks
+        .iter()
+        .filter_map(|(app, look)| {
+            let word = match look {
+                AppLook::Same => return None,
+                AppLook::Clear => "clear",
+                AppLook::Solid => "solid",
+                AppLook::Hidden => "hidden",
+            };
+            Some(format!("{app}|{word}\n"))
+        })
+        .collect();
+    let mut out = String::new();
+    for c in text.as_bytes().chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                B64[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+#[test]
+fn app_looks_round_trip_and_skip_bad_lines() {
+    let looks = Looks::from([
+        ("chrome.exe".to_owned(), AppLook::Clear),
+        ("Calc!App".to_owned(), AppLook::Hidden),
+        ("x.exe".to_owned(), AppLook::Same),
+    ]);
+    let back = app_glass(&app_glass_value(&looks));
+    assert_eq!(back.len(), 2);
+    assert_eq!(back.get("chrome.exe"), Some(&AppLook::Clear));
+    assert_eq!(back.get("Calc!App"), Some(&AppLook::Hidden));
+    // "a|bright", "|clear", "noline"
+    assert!(app_glass("YXxicmlnaHQKfGNsZWFyCm5vbGluZQ==").is_empty());
+    assert!(app_glass("not base64!").is_empty() && app_glass("").is_empty());
+    for key in ["bar_app_glass", "ai_ask", "phone_send", "shelf_shots"] {
+        assert!(island_key(key), "{key}");
+    }
+}
 /// The ONE island look: `bar_island_look`, else (old files) the first old tick key set, else the
 /// old light colour. Stale tick keys never add a second look.
 pub fn island_look<'a>(get: &dyn Fn(&str) -> &'a str) -> &'a str {
@@ -504,6 +583,9 @@ impl Profile {
     pub fn save_lyric_offset(&self, (key, seconds): (String, String)) {
         self.prefs.save(&key, seconds)
     }
+    pub(crate) fn save_app_glass(&self, value: String) {
+        self.prefs.save("bar_app_glass", value)
+    }
     pub fn save_week(&self, week: bool) {
         self.prefs.save("cal_week", u8::from(week).to_string())
     }
@@ -631,7 +713,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         let copy = dir.join("fixture");
-        let body = "bar_cc=1\nbar_island_look=bubbles\nbar_bt=0\nbar_icon_wifi=bars\nbar_24h=1\nanim_live_fps=15\nlive_controls=1\ncc_layout=sound:w\nlyrics_network=1\nlyrics_src_folder=0\nlyrics_offset_deadbeef=0.5\nlyrics_script=forbidden\nlive_style=glow\nlive_stopwatch=0\nunrelated=fixture\n";
+        let body = "bar_cc=1\nbar_island_look=bubbles\nbar_bt=0\nbar_icon_wifi=bars\nbar_24h=1\nanim_live_fps=15\nlive_controls=1\ncc_layout=sound:w\nlyrics_network=1\nlyrics_src_folder=0\nlyrics_offset_deadbeef=0.5\nlyrics_script=forbidden\nlive_style=glow\nlive_stopwatch=0\nai_status=0\npause_on_headphones_out=0\nunrelated=fixture\n";
         std::fs::write(&copy, body)?;
         let (s, _) = read(&dir, Some(&copy), &Values::new())?;
         assert!(
@@ -644,6 +726,8 @@ mod tests {
         assert_eq!(s.fps, 15);
         assert_eq!(s.options["live_style"], "glow");
         assert_eq!(s.options["live_stopwatch"], "0");
+        assert_eq!(s.options["pause_on_headphones_out"], "0");
+        assert_eq!(s.options["ai_status"], "0");
         assert_eq!(s.options["lyrics_offset_deadbeef"], "0.5");
         assert!(!s.options.contains_key("lyrics_script"));
         assert!(overrides(&["--set".into(), "lyrics_script=x.exe".into()]).is_err());

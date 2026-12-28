@@ -673,6 +673,44 @@ fn fit(s: &str, n: usize) -> String {
     }
 }
 
+/// The calmed apps first, in one place (an app that went quiet can still be put back), then the
+/// busiest; and the quieter ones, behind "More apps". While the order is `held` only the numbers
+/// change: an app that is gone stays as a quiet row, a new one comes last.
+pub fn listed_apps(x: &v2::Shown, a: &crate::stats::Apps) -> [Vec<v2::AppUse>; 2] {
+    let mut list = v2::merge_apps(a);
+    v2::sort_apps(&mut list, x.apps_by_battery);
+    let quiet = |name: &str, label: &str| v2::AppUse {
+        name: name.to_owned(),
+        label: label.to_owned(),
+        cpu: 0.,
+        mem: 0,
+        gpu: 0,
+        endable: true,
+    };
+    let mut top: Vec<_> = (x.calm.iter())
+        .map(|c| {
+            let seen = list.iter().find(|u| u.name.eq_ignore_ascii_case(c));
+            seen.cloned().unwrap_or_else(|| quiet(c, c))
+        })
+        .collect();
+    let calm = |u: &v2::AppUse| x.calm.iter().any(|c| c.eq_ignore_ascii_case(&u.name));
+    list.retain(|u| u.endable && !calm(u));
+    if let Some(held) = &x.held {
+        top.extend(list);
+        let mut now = |u: &v2::AppUse| {
+            let at = (top.iter()).position(|n| n.name.eq_ignore_ascii_case(&u.name));
+            at.map_or_else(|| quiet(&u.name, &u.label), |i| top.remove(i))
+        };
+        let [first, mut second]: [Vec<_>; 2] =
+            held.each_ref().map(|l| l.iter().map(&mut now).collect());
+        second.extend(top);
+        return [first, second];
+    }
+    let more = list.split_off(list.len().min(9));
+    top.extend(list);
+    [top, more]
+}
+
 fn apps_page(m: &Model) -> Page {
     let x = &m.more.v2;
     let Some(a) = m.stats.apps.as_ref().map(|a| a.value.clone()) else {
@@ -687,8 +725,7 @@ fn apps_page(m: &Model) -> Page {
             BACK,
         );
     };
-    let mut list = v2::merge_apps(&a);
-    v2::sort_apps(&mut list, x.apps_by_battery);
+    let [top, more] = listed_apps(x, &a);
     let sort = if x.apps_by_battery {
         "Battery cost"
     } else {
@@ -712,9 +749,13 @@ fn apps_page(m: &Model) -> Page {
         )
         .act(Act::AppTrim),
     ];
-    for u in list.iter().filter(|u| u.endable).take(9) {
+    let calm = |name: &str| x.calm.iter().any(|c| c.eq_ignore_ascii_case(name));
+    let app = |u: &v2::AppUse| {
         let paused = x.paused.iter().any(|p| p.eq_ignore_ascii_case(&u.name));
         let mut desc = format!("CPU {:.0}%{DOT}{}", u.cpu, size(u.mem));
+        if u.cpu == 0. && u.mem == 0 {
+            desc = "Quiet now".into();
+        }
         if u.gpu > 0 {
             desc.push_str(&format!("{DOT}RTX {}", size(u.gpu)));
         }
@@ -727,14 +768,50 @@ fn apps_page(m: &Model) -> Page {
         if x.apps_by_battery {
             r.estimate = Some(format!("~{:.1} W", u.drain()));
         }
-        rows.push(tagged(r, paused, "Paused"));
+        r.key = Some(app_key(x, &u.name));
+        r.leaf = calm(&u.name);
+        r.tries = if r.leaf {
+            Some(("Undo", Act::AppCalm(u.name.clone(), false)))
+        } else {
+            (!paused && x.calm_offer.iter().any(|o| o.eq_ignore_ascii_case(&u.name)))
+                .then(|| ("Calm", Act::AppCalm(u.name.clone(), true)))
+        };
+        r.icon = x.app_icons.get(&u.name.to_lowercase()).cloned();
+        tagged(r, paused, "Paused")
+    };
+    rows.extend(top.iter().map(app));
+    if !more.is_empty() {
+        let (glyph, title, says) = if x.apps_more {
+            ('\u{e70e}', "Fewer apps", "Hides the quieter ones".into())
+        } else {
+            let n = more.len();
+            let s = if n == 1 { "" } else { "s" };
+            (
+                '\u{e70d}',
+                "More apps",
+                format!("{n} quieter app{s} open now"),
+            )
+        };
+        rows.push(row(glyph, title, says).act(Act::AppsMore));
+        if x.apps_more {
+            rows.extend(more.iter().map(app));
+        }
     }
     page(
         "APPS",
         "Apps",
         rows,
-        "Click an app: pause, resume or end it with its helpers",
+        "Click an app: pause, resume or end it with its helpers. Calm: it keeps running, cooler and slower, until you undo it or it closes.",
     )
+}
+/// An app row's own block of 64 keys, past every page's: the same app, the same row, until it
+/// passes another one (`Shown::passed`).
+pub fn app_key(x: &v2::Shown, name: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let name = name.to_lowercase();
+    (&name, x.passed.contains(&name)).hash(&mut h);
+    10_000_000 + (h.finish() as u32 as usize) * 64
 }
 
 /// Wi-Fi check: the five steps, the signal graph, fix the broken part.

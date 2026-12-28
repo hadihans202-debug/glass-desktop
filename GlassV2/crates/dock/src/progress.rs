@@ -10,17 +10,11 @@ use glass_sys::{
 use glass_ui::{Curve, Loop};
 
 /// Windows and pins that belong to a download's source (`DownloadMark::source`).
-// shortcut: "Browser" cannot say which Chromium browser, so every open one shows the bar; use
-// the Restart Manager owner of the partial file if that bothers.
-fn programs(source: &str) -> &'static [&'static str] {
+pub(super) fn programs(source: &str) -> &'static [&'static str] {
     match source {
-        "Browser" => &[
-            "chrome", "msedge", "brave", "opera", "vivaldi", "arc", "chromium", "thorium",
-        ],
-        "Firefox" => &["firefox"],
         "Steam" => &["steam", "steamwebhelper"],
         "Epic" => &["epicgameslauncher"],
-        _ => &[],
+        _ => glass_sys::live::browsers(source),
     }
 }
 fn owns(item: &Item, source: &str) -> bool {
@@ -183,6 +177,33 @@ mod tests {
         let epic = app(r"c:\e\EpicGamesLauncher.exe", vec![]);
         assert_eq!(bar_for(&epic, &[mark("Epic", None)]), Some(None));
         assert_eq!(bar_for(&open, &[]), None);
+    }
+    #[test]
+    fn only_the_browser_that_downloads_gets_the_bar_and_the_hop() -> Result<()> {
+        let edge = r"c:\e\msedge.exe";
+        let items = [CHROME, edge].map(|p| app(p, vec![window(p, None)]));
+        let known = [mark("msedge", None)];
+        assert_eq!(
+            items.each_ref().map(|i| bar_for(i, &known)),
+            [None, Some(None)]
+        );
+        let ui = Ui::new_proof()?;
+        let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+        let style = (48, glass_ui::Material::default(), 0x182233);
+        for (source, hops) in [("msedge", vec![edge]), ("Browser", vec![CHROME, edge])] {
+            let slots = Cache::default().slots(items.to_vec(), &HashMap::new());
+            let mut s = Scene::present(&ui, None, slots, style, Edge::Bottom, motion, true)?;
+            s.arrived(&[source], motion);
+            let name = |s: &Slot| match &s.item.key {
+                Key::App(Identity::Exe(p)) => p.clone(),
+                _ => String::new(),
+            };
+            let up: Vec<_> = (s.slots.iter().filter(|x| s.fx.hopping(x.id)))
+                .map(name)
+                .collect();
+            assert_eq!(up, hops);
+        }
+        Ok(())
     }
     #[test]
     fn a_finish_is_news_once() {

@@ -23,17 +23,20 @@ pub const FIELD: usize = 5;
 pub const CLEAR: usize = 8;
 const TITLE: usize = 9;
 pub const CLOSE: usize = 10;
-pub const VIEW: usize = 12;
-pub const ROWS: usize = 13;
 const RING_SIDE: usize = 15;
 const WARN: usize = 16;
 const RING_CONTENT: usize = 17;
 /// The names in white on the pill's blue, seen only where the gliding pill is (`App::ride_clip`).
 pub const RIDE: usize = 21;
-/// The preview, its hint and the button that folds it away.
-pub const PREVIEW: [usize; 2] = [298_002, 298_001];
-/// The words of the link under it, one layer for each wording.
-const HINT: usize = 298_005;
+/// The preview picture.
+pub const PREVIEW: usize = 298_002;
+/// The link under it, the button of both: a key for each height of the picture: at another height it fades out where it
+/// was and in where it goes, never across the picture.
+const LINK: usize = 294_000;
+/// The scrolled list and its rows, a pair for each `View::turn`.
+const LISTS: usize = 293_000;
+/// The page's title, one for each `View::turn`: the old one is gone before the new one comes.
+const TITLES: usize = 293_020;
 /// The card that holds the picture's place until it comes.
 pub(crate) const BLANK: usize = 298_008;
 /// Region ids: the scrolling page and the rest of the panel (window drag).
@@ -50,7 +53,7 @@ fn row_base(page: usize, n: usize) -> usize {
 fn line_key(id: usize, line: usize) -> usize {
     id + line * 1_000_000
 }
-const RESULT: usize = 300_000;
+pub(crate) const RESULT: usize = 300_000;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
     Page(usize),
@@ -100,6 +103,14 @@ pub struct Frame {
     pub view: u32,
     pub top: u32,
     pub panel_h: u32,
+    /// Every layer of the list and where it stands (page DIP).
+    pub list: Vec<(usize, u32)>,
+    /// The link under the picture.
+    pub link: Option<usize>,
+    /// The words of that link.
+    pub hint: Option<usize>,
+    /// The page's title, picture and link: a new one waits for the old page to leave.
+    pub parts: Vec<usize>,
     /// Page rows: hover fill id, top and height (page DIP).
     pub rows: Vec<(usize, u32, u32)>,
 }
@@ -289,6 +300,32 @@ impl Theme {
         }
     }
 }
+/// The moving wallpaper's picture tiles: how many, their size, and what a row of them takes.
+pub const SCENES: usize = 7;
+pub const TILE: [u32; 2] = [112, 70];
+const TILES_ACROSS: u32 = 4;
+const TILE_ROW: u32 = TILE[1] + 26;
+pub const TILE_RADIUS: f32 = 10.;
+/// Why the picked scene's tile has no picture; None while it is drawn, or when it has one.
+pub fn no_picture(v: &View, scene: &str) -> Option<&'static str> {
+    let Ctl::Choice(scenes, _) = catalog::row(catalog::find_row(catalog::SCENE)?).ctl else {
+        return None;
+    };
+    let i = scenes.iter().position(|s| s.1 == scene)?;
+    let empty = v.stills.get(i)?.as_ref()?.size[0] == 0;
+    match scene {
+        "velvet" if empty => Some("Velvet\u{2019}s picture is missing in this build"),
+        "depth" if empty => Some("Needs a Windows picture that fills the screen"),
+        _ => None,
+    }
+}
+/// A tile's picture: packed premultiplied BGRA with round corners, and its size in pixels
+/// (0 when its scene could not be drawn).
+#[derive(Clone)]
+pub struct Still {
+    pub bgra: std::sync::Arc<[u8]>,
+    pub size: [u32; 2],
+}
 #[derive(Default)]
 pub struct View {
     /// The native box covers the edited field: draw neither its text nor the drawn caret.
@@ -305,8 +342,8 @@ pub struct View {
     pub release_result: Option<&'static str>,
     /// A button row's feedback: its key and a caption in place of the row's own.
     pub note: Option<(&'static str, &'static str)>,
-    /// The shell could not register the Control Center / Notification Center shortcut.
-    pub keys_taken: [bool; 2],
+    /// The shell could not register these shortcuts (as in `TOLD`).
+    pub keys_taken: [bool; 5],
     /// A button or secret asked "sure?" once; the next click (or Enter) on it does it.
     pub armed: Option<&'static str>,
     pub island_preview: Option<&'static str>,
@@ -336,6 +373,21 @@ pub struct View {
     pub plate: bool,
     /// Page change direction for the next build: +1 forward, -1 back, 0 none.
     pub slide: f32,
+    /// The first-run setup is at this step (`catalog::SETUP`), on that step's page.
+    pub setup: Option<usize>,
+    /// The moving wallpaper's tiles, in the row's order; a plain tile until its picture is made.
+    pub stills: [Option<Still>; SCENES],
+    /// Counts the lists shown: another page, or a search begun on a scrolled one, is a new layer
+    /// with a scroll of its own, so the old one leaves from where it stands.
+    pub turn: usize,
+}
+impl View {
+    /// The layers of the viewport and of the rows that scroll in it.
+    pub fn list(&self) -> [usize; 2] {
+        // Eight turns: a list is long gone before its key comes round.
+        let view = LISTS + self.turn % 8 * 2;
+        [view, view + 1]
+    }
 }
 /// Fill of a hoverable panel control (`None`: it has no hover), so a direct tint and
 /// the next rebuild agree. The selected sidebar row never shows hover.
@@ -374,25 +426,35 @@ pub fn slider_value(ui: &Ui, value: u32, unit: &str, ink: u32) -> Result<Node> {
         .label(&format!("{value} {unit}"), 12., 400, 44, true, ink)?
         .fixed_width(44, Align::Start)?)
 }
-/// Page rows on a page change: in 220 ms + 16 px slide, 30 ms per 48 px band (8 steps at
-/// most); out 100 ms + 8 px. Other new rows keep the default entrance.
-fn page_motion(n: Node, y: u32, slide: f32) -> Node {
-    let n = n.leaving(Appear {
-        ms: 100.,
-        offset: [-8., 0.],
-        ..Appear::EXIT
-    });
-    if slide == 0. {
-        return n;
-    }
-    n.entering(Appear {
+/// How a list and its rows leave: 100 ms + 8 px.
+const ROWS_GO: Appear = Appear {
+    ms: 100.,
+    offset: [-8., 0.],
+    ..Appear::EXIT
+};
+/// A row at page-DIP `y` on a page change: 220 ms + 16 px slide, 30 ms per 48 px band (8 steps
+/// at most), after `wait` ms.
+pub fn row_in(y: u32, slide: f32, wait: f32) -> Appear {
+    Appear {
         ms: 220.,
-        delay: (y / 48).min(8) as f32 * 30.,
+        delay: wait + (y / 48).min(8) as f32 * 30.,
         offset: [16. * slide, 0.],
         scale: 1.,
         ..Appear::ENTER
-    })
+    }
 }
+/// The title, and the link under the picture, on their way in.
+pub const LINK_IN: Appear = Appear {
+    ms: 120.,
+    scale: 1.,
+    ..Appear::ENTER
+};
+const LINK_OUT: Appear = Appear {
+    ms: 80.,
+    scale: 1.,
+    curve: glass_ui::Curve::Out,
+    ..Appear::EXIT
+};
 fn rect(w: u32, h: u32, argb: u32, radius: f32) -> Result<Node> {
     Ok(Node::leaf(
         w.max(1),
@@ -626,8 +688,14 @@ fn field_lines(
     ))
 }
 /// Rows with nothing behind them right now: an empty calendar slot, an unreadable keyboard,
-/// the key of a Grab that is not installed.
-fn hidden(r: &Row, s: &Store) -> bool {
+/// the key of a Grab that is not installed, what another moving wallpaper has.
+pub(crate) fn hidden(r: &Row, s: &Store) -> bool {
+    let scene = s.get(catalog::SCENE).unwrap_or("velvet");
+    let of_scene = match r.key {
+        "depth_motion" | "depth_clock" | "depth_subject" => Some("depth"),
+        "velvet_preview" | "velvet_apply" | "velvet_accent" | "velvet_theme" => Some("velvet"),
+        _ => None,
+    };
     let slot = r
         .key
         .strip_prefix("calendar_")
@@ -638,13 +706,15 @@ fn hidden(r: &Row, s: &Store) -> bool {
         || r.key == "install_update" && s.get("about_update") != Some(crate::facts::WAITING)
         || r.key == "keyboard_light" && s.get(r.key).is_none()
         || r.key == "key_grab" && s.get(crate::store::GRAB).is_none()
+        || r.key == "spotlight_clips_clear" && !s.on("spotlight_clips", false)
+        || of_scene.is_some_and(|of| of != scene)
 }
 /// A settings row's default, for the rows "Reset this page" may change. Never Focus (live), the
 /// sign-in task, the desktop wallpaper or hardware; never text, lists, keys or list orders.
 fn default_of(r: &Row) -> Option<String> {
     if matches!(
         r.key,
-        "focus" | "dnd" | "autostart" | "velvet_wallpaper" | "keyboard_light"
+        "focus" | "dnd" | "autostart" | "velvet_wallpaper" | catalog::SCENE | "keyboard_light"
     ) {
         return None;
     }
@@ -703,6 +773,13 @@ static CLEAR_ASKS: Row = Row {
     caption: "",
     ctl: Ctl::Button("Remove"),
 };
+/// The hook lines while they show (`extra::ask_lines` is the caption); the next click copies.
+static ASK_LINES: Row = Row {
+    key: "ai_ask_lines",
+    title: "Goes in Claude Code\u{2019}s settings.json, inside \"hooks\"",
+    caption: "",
+    ctl: Ctl::Button("Copy"),
+};
 /// A switch's track, knob and hit; the knob is the layer that stretches on press.
 fn switch(
     b: &mut B,
@@ -737,25 +814,48 @@ fn switch(
     b.hit(id, [x, y, 40, 24], Action::Toggle(r.key, def, false));
     Ok(())
 }
-/// The shell could not register a panel shortcut (`taken`: Control Center, Notification Center).
-fn taken_note(key: &str, on: bool, taken: [bool; 2]) -> Option<&'static str> {
-    match key {
-        "key_control" if on && taken[0] => {
-            Some("Ctrl+Alt+C is held by another app. Tried again every 2 s")
-        }
-        "key_center" if on && taken[1] => {
-            Some("Ctrl+Alt+M is held by another app. Tried again every 2 s")
-        }
-        _ => None,
-    }
+/// The shortcuts the shell tells of when it could not register them (glass keys.rs `told`): the
+/// row, the end of the event's name, what the row says then.
+pub const TOLD: [(&str, &str, &str); 5] = [
+    (
+        "key_control",
+        "control",
+        "Ctrl+Alt+C is held by another app. Tried again every 2 s",
+    ),
+    (
+        "key_center",
+        "center",
+        "Ctrl+Alt+M is held by another app. Tried again every 2 s",
+    ),
+    (
+        "key_pin",
+        "pin",
+        "Ctrl+Alt+K is held by another app. Tried again every 2 s",
+    ),
+    (
+        "key_prompter",
+        "prompter",
+        "Ctrl+Alt+J is held by another app. Tried again every 2 s",
+    ),
+    (
+        "key_pill",
+        "pill",
+        "Ctrl+Alt+X is held by another app. Tried again every 2 s",
+    ),
+];
+/// The note of a row whose shortcut was refused (`taken`: as in `TOLD`).
+fn taken_note(key: &str, on: bool, taken: [bool; 5]) -> Option<&'static str> {
+    let i = TOLD.iter().position(|t| t.0 == key)?;
+    (on && taken[i]).then_some(TOLD[i].2)
 }
 /// A row's parts at local coordinates, its height and its hits.
 fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Result<u32> {
     let t = b.t;
-    let r = if r.key == CLEAR_ASKS.key && v.armed == Some(r.key) {
-        &CLEAR_ASKS
-    } else {
-        r
+    let r = match r.key {
+        key if v.armed != Some(key) => r,
+        "calendar_clear" => &CLEAR_ASKS,
+        "ai_ask_lines" => &ASK_LINES,
+        _ => r,
     };
     let mut info = Vec::new();
     let (mut ctl_w, ctl_h) = match r.ctl {
@@ -789,6 +889,7 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
         "anim_battery_simple" => Some(('\u{e9d9}', 0xff11786c)),
         "appearance_battery" => Some(('\u{e706}', 0xff995015)),
         "gfx_free_game" => Some(('\u{e950}', 0xff3262a4)),
+        "memory" => Some(('\u{e9f5}', 0xff3262a4)),
         "release_panels" => Some(('\u{e898}', 0xff3262a4)),
         _ => crate::preview::fixed_icon(r.key),
     };
@@ -802,9 +903,11 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
     let title_w = b.label(r.title, 13., 400, 8192, t.ink)?.size().0;
     let colours = matches!(r.ctl, Ctl::Colours);
     let island = r.key == "bar_island_look";
+    let scenes = r.key == catalog::SCENE;
     let wrap_choices =
-        island || matches!(r.ctl, Ctl::Choice(o, _) if o.len() >= 5 && ctl_w > w - 32);
+        !scenes && (island || matches!(r.ctl, Ctl::Choice(o, _) if o.len() >= 5 && ctl_w > w - 32));
     let wide = island
+        || scenes
         || matches!(r.ctl, Ctl::List(_))
         || matches!(r.ctl, Ctl::Choice(..)) && title_x + title_w + 24 + ctl_w + 16 > w;
     if wide {
@@ -817,6 +920,7 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
     };
     let wide_h = match (&r.ctl, &field) {
         _ if island => 110,
+        _ if scenes => (SCENES as u32).div_ceil(TILES_ACROSS) * TILE_ROW,
         _ if wrap_choices => 60,
         (Ctl::List(_), Some((lines, _))) => (10 + 18 * lines.len() as u32).max(28),
         _ => 28,
@@ -840,11 +944,26 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
         let until = (r.key == "focus")
             .then(|| crate::facts::focus_until(s, crate::facts::now_ticks()))
             .flatten();
-        let caption = if let Some((key, note)) = v.note
+        let city = s.get("weather_city").filter(|c| !c.is_empty());
+        let follows = (r.key == "window_weather")
+            .then(|| Some(format!("Follows the weather in {}", city?)))
+            .flatten();
+        let lines = std::ptr::eq(r, &ASK_LINES).then(crate::extra::ask_lines);
+        let caption = if let Some(lines) = lines.as_deref() {
+            lines
+        } else if let Some((key, note)) = v.note
             && r.key == key
         {
             note
-        } else if let Some(msg) = taken_note(r.key, s.on(r.key, false), v.keys_taken) {
+        } else if let Some(follows) = &follows {
+            follows
+        } else if r.key == "depth_subject" && s.on("depth_no_subject", false) {
+            "No clear subject found. Draw a box around it"
+        } else if let Some(msg) = taken_note(
+            r.key,
+            s.on(r.key, matches!(r.ctl, Ctl::Switch(true))),
+            v.keys_taken,
+        ) {
             msg
         } else if let Some(until) = &until {
             until
@@ -857,6 +976,11 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
             && r.key == key
         {
             msg
+        } else if let Ctl::Choice(_, def) = r.ctl
+            && scenes
+            && let Some(why) = no_picture(v, s.get(r.key).unwrap_or(def))
+        {
+            why
         } else {
             r.caption
         };
@@ -952,27 +1076,13 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                 y,
                 rect(3 * seg + 4, 28, t.seg, 8.)?.continuous(true),
             );
-            b.put(
-                id + 4,
-                x + 2 + pick * seg,
-                y + 2,
-                Node::leaf(
-                    seg,
-                    24,
-                    Paint::Rect {
-                        argb: t.seg_on,
-                        radius: 6.,
-                        border: t.light.then_some(0x14000000),
-                    },
-                )?
-                .continuous(true),
-            );
+            let mut words = vec![];
             for (i, (label, value)) in catalog::SPEEDS.iter().enumerate() {
                 let sx = x + 2 + i as u32 * seg;
                 let weight = if i as u32 == pick { 500 } else { 400 };
                 let l = b.label(label, 12., weight, seg - 8, t.ink)?;
                 let (lw, lh) = l.size();
-                // A clear plate under the label, for the hover.
+                // A clear plate for the hover, under the pill.
                 b.put(
                     id + 17 + i,
                     sx,
@@ -980,9 +1090,18 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                     rect(seg, 24, 0, 6.)?
                         .accessible(&format!("{} speed: {label}", r.title), Role::Button),
                 );
-                b.put(id + 5 + i, sx + (seg - lw) / 2, y + 2 + (24 - lh) / 2, l);
+                words.push((sx + (seg - lw) / 2, y + 2 + (24 - lh) / 2, l));
                 b.tint(id + 17 + i, id + 17 + i, 0);
                 b.hit(id + 17 + i, [sx, y, seg, 28], Action::Set(speed, value));
+            }
+            b.put(
+                id + 4,
+                x + 2 + pick * seg,
+                y + 2,
+                glass_ui::drop_rim(rect(seg, 24, t.seg_on, 6.)?).continuous(true),
+            );
+            for (i, (x, y, l)) in words.into_iter().enumerate() {
+                b.put(id + 5 + i, x, y, l);
             }
         }
         Ctl::Ordered { list, switch: own } => {
@@ -1037,6 +1156,78 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                 b.glyph(id + 1, bx, by, 20, '\u{e73e}', 12., 0xffffffff)?;
             }
             b.hit(id, [0, 0, w, h], Action::Toggle(r.key, def, true));
+        }
+        // Picture tiles: the wallpaper as each scene draws it now.
+        Ctl::Choice(options, def) if scenes => {
+            let current = s.get(r.key).unwrap_or(def);
+            let pick = options.iter().position(|o| o.1 == current).unwrap_or(0);
+            let [tw, th] = TILE;
+            let gap = (ctl_w - TILES_ACROSS * tw) / (TILES_ACROSS - 1);
+            let place = |i: usize| {
+                let i = i as u32;
+                (
+                    x + i % TILES_ACROSS * (tw + gap),
+                    y + 4 + i / TILES_ACROSS * TILE_ROW,
+                )
+            };
+            for (i, (name, value)) in options.iter().enumerate() {
+                let (tx, ty) = place(i);
+                let mut parts = vec![];
+                if let Some(still) = &v.stills[i] {
+                    let picture = if still.size[0] == 0 {
+                        b.ui.symbol('\u{eb9f}', 20., t.muted)?
+                    } else {
+                        Node::leaf(
+                            tw,
+                            th,
+                            Paint::Image {
+                                width: still.size[0],
+                                height: still.size[1],
+                                bgra: still.bgra.clone(),
+                            },
+                        )?
+                    };
+                    let (pw, ph) = picture.size();
+                    parts.push((
+                        tw.saturating_sub(pw) / 2,
+                        th.saturating_sub(ph) / 2,
+                        picture.keyed(id + 9 + i).entering(Appear {
+                            ms: 150.,
+                            scale: 1.,
+                            ..Appear::ENTER
+                        }),
+                    ));
+                }
+                b.put(
+                    id + 2 + i,
+                    tx,
+                    ty,
+                    rect(tw, th, t.seg, TILE_RADIUS)?
+                        .accessible(name, Role::Button)
+                        .with_children(parts)?,
+                );
+                let weight = if i == pick { 600 } else { 400 };
+                let label = b.label(name, 11., weight, tw, t.ink)?;
+                let (lw, lh) = label.size();
+                b.put(
+                    id + 16 + i,
+                    tx + (tw - lw) / 2,
+                    ty + th + 4 + 16_u32.saturating_sub(lh) / 2,
+                    label,
+                );
+                b.hit(id + 2 + i, [tx, ty, tw, th + 20], Action::Set(r.key, value));
+            }
+            let (tx, ty) = place(pick);
+            let mark = Node::leaf(
+                tw + 6,
+                th + 6,
+                Paint::Rect {
+                    argb: 0,
+                    radius: TILE_RADIUS + 3.,
+                    border: Some(t.focus()),
+                },
+            )?;
+            b.put(id + 1, tx - 3, ty - 3, mark);
         }
         Ctl::Choice(options, def) if r.key == "keep_awake" => {
             let selected = options
@@ -1138,21 +1329,8 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                 .iter()
                 .sum();
             b.put(id, x, y, rect(ctl_w, 28, t.seg, 8.)?.continuous(true));
-            b.put(
-                id + 1,
-                x + 2 + offset,
-                selected_y + 2,
-                Node::leaf(
-                    widths[pick],
-                    24,
-                    Paint::Rect {
-                        argb: t.seg_on,
-                        radius: 6.,
-                        border: t.light.then_some(0x14000000),
-                    },
-                )?
-                .continuous(true),
-            );
+            // The hover plates, then the pill, then the words.
+            let mut words = vec![];
             let mut sx = x + 2;
             for (i, (label, value)) in options.iter().enumerate() {
                 if i as u32 == cols {
@@ -1174,10 +1352,19 @@ fn row(b: &mut B, id: usize, r: &'static Row, s: &Store, v: &View, w: u32) -> Re
                     y + 2,
                     rect(seg, 24, 0, 6.)?.accessible(label, Role::Button),
                 );
-                b.put(id + 2 + i, sx + (seg - lw) / 2, y + 2 + (24 - lh) / 2, l);
+                words.push((sx + (seg - lw) / 2, y + 2 + (24 - lh) / 2, l));
                 b.tint(id + 14 + i, id + 14 + i, 0);
                 b.hit(id + 14 + i, [sx, y, seg, 28], Action::Set(r.key, value));
                 sx += seg;
+            }
+            b.put(
+                id + 1,
+                x + 2 + offset,
+                selected_y + 2,
+                glass_ui::drop_rim(rect(widths[pick], 24, t.seg_on, 6.)?).continuous(true),
+            );
+            for (i, (x, y, l)) in words.into_iter().enumerate() {
+                b.put(id + 2 + i, x, y, l);
             }
             if island {
                 let top = y + 68;
@@ -1485,6 +1672,52 @@ fn card(
     *y += top + 16;
     Ok(())
 }
+const fn step_row(title: &'static str, label: &'static str) -> Row {
+    Row {
+        key: "setup_next",
+        title,
+        caption: "Or pick a page on the left to stop",
+        ctl: Ctl::Button(label),
+    }
+}
+static STEPS: [Row; 4] = [
+    step_row("Step 1 of 4", "Next"),
+    step_row("Step 2 of 4", "Next"),
+    step_row("Step 3 of 4", "Next"),
+    step_row("Step 4 of 4", "Done"),
+];
+static PLANS: Row = Row {
+    key: "open_modepicker",
+    title: "Power plans",
+    caption: "Speed, fans and heat for each",
+    ctl: Ctl::Button("Open ModePicker"),
+};
+/// The first-run setup's step under its page's picture: a question, the page's own row (under its
+/// own id, so nothing else has to know it), and Next.
+fn setup_body(b: &mut B, s: &Store, v: &View, step: usize) -> Result<u32> {
+    let ask = &catalog::SETUP[step];
+    let mut y = 0;
+    // The last ids of the page: no page has this many rows.
+    let base = row_base(v.page, 97);
+    b.text(base + 1, 8, y, 26, ask.title, 17., 600, CW - 16, b.t.ink)?;
+    y += 28;
+    b.text(base + 2, 8, y, 18, ask.text, 13., 400, CW - 16, b.t.muted)?;
+    y += 30;
+    let mut rows = pages()[v.page].sections.iter().flat_map(|s| s.rows);
+    let (n, r) = (rows.by_ref().enumerate())
+        .find(|(_, r)| r.key == ask.key)
+        .unwrap_or((98, &PLANS));
+    let id = row_base(v.page, n);
+    let next = &STEPS[step];
+    for (i, (id, r)) in [(id, r), (row_base(v.page, 99), next)]
+        .into_iter()
+        .enumerate()
+    {
+        let build: Build = Box::new(move |b: &mut B| row(b, id, r, s, v, CW));
+        card(b, base + 10 + i * 2, &mut y, "", vec![(id, build)])?;
+    }
+    Ok(y)
+}
 /// A test page's `words`: it fails to build.
 #[cfg(test)]
 pub(crate) const UNBUILDABLE: &str = "unbuildable";
@@ -1531,7 +1764,8 @@ fn page_body(b: &mut B, s: &Store, v: &View) -> Result<u32> {
             .iter()
             .enumerate()
             .map(|(i, &f)| {
-                let id = RESULT + i * 40;
+                // (A list that left from below its top has keys of its own, so it fades whole.)
+                let id = RESULT + v.turn % 8 * 100_000 + i * 40;
                 let build: Build = Box::new(move |b: &mut B| {
                     let t = b.t;
                     let page = &pages()[f.page];
@@ -1583,8 +1817,11 @@ fn page_body(b: &mut B, s: &Store, v: &View) -> Result<u32> {
         } else {
             format!("{} Results", found.len())
         };
-        card(b, 299_000, &mut y, &header, rows)?;
+        card(b, 299_100 + v.turn % 8 * 2, &mut y, &header, rows)?;
         return Ok(y);
+    }
+    if let Some(step) = v.setup {
+        return setup_body(b, s, v, step);
     }
     let page = &pages()[v.page];
     #[cfg(test)]
@@ -1727,6 +1964,9 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
         tints: body.tints,
     };
     let mut tiles = Vec::new();
+    let (mut link_id, mut hint_id) = (None, None);
+    let title_id = if browsing { TITLES + v.turn % 8 } else { TITLE };
+    let mut parts = vec![title_id];
     if let Some(h) = tall.filter(|_| v.bare) {
         let blank = rect(CW, h, t.card, 17.)?.continuous(true).leaving(Appear {
             ms: 220.,
@@ -1737,45 +1977,42 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
     if let Some(preview) = preview {
         let (w, h) = preview.node.size();
         let (n, hint) = if v.compare {
-            (0, "Restore backdrop")
+            (1, "Restore backdrop")
         } else if t.light {
-            (1, "Try dark backdrop")
+            (2, "Try dark backdrop")
         } else {
-            (2, "Try light backdrop")
+            (3, "Try light backdrop")
         };
         let x = CX + (CW - w) / 2;
         tiles = preview.tiles;
+        parts.extend(preview.node.key());
         // A desktop-sized image is a region, not a pressable control. Give
         // its caption the button layer so pressing anywhere scales the hint
         // without disturbing the Dock hover springs inside the picture.
         let frame = Node::leaf(w, h, Paint::Empty)?.with_children(vec![(0, 0, preview.node)])?;
-        b.put(298_002, x, TOP, frame);
+        b.put(PREVIEW, x, TOP, frame);
+        let link_key = LINK + h as usize;
         b.hit(
-            298_001,
+            link_key,
             [x, TOP, w, h + 16],
             Action::Button("compare_preview"),
         );
         // Put the hint below the preview, clear of the side Dock and the full-width bar.
         // Each wording is a layer of its own: the old one is gone before the new one comes.
         let label = (b.label(hint, 11., 500, 142, t.muted)?)
-            .keyed(HINT + n)
-            .entering(Appear {
-                ms: 120.,
-                scale: 1.,
-                ..Appear::ENTER
-            })
-            .leaving(Appear {
-                ms: 80.,
-                scale: 1.,
-                curve: glass_ui::Curve::Out,
-                ..Appear::EXIT
-            });
+            .keyed(link_key + 1000 * n)
+            .entering(LINK_IN)
+            .leaving(LINK_OUT);
         let (lw, lh) = label.size();
         let link = Node::leaf(142, lh, Paint::Empty)?
             .accessible(hint, Role::Button)
+            .entering(LINK_IN)
+            .leaving(LINK_OUT)
             .with_children(vec![(142 - lw, 0, label)])?;
         let y = TOP + h + 16_u32.saturating_sub(lh) / 2;
-        b.put(298_001, CX + CW - 142, y, link);
+        b.put(link_key, CX + CW - 142, y, link);
+        (link_id, hint_id) = (Some(link_key), Some(link_key + 1000 * n));
+        parts.push(link_key);
     }
     if browsing && !warn {
         let title = if v.collapsed {
@@ -1942,12 +2179,16 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
         b.put(RIDE, ROW_X + 40 - HALO, top, column);
     }
     // Header: the page title on the content's left edge, close on the right.
-    let title = if v.query.trim().is_empty() {
-        pages()[v.page].name
-    } else {
-        "Search"
+    let title = match v.setup {
+        _ if !v.query.trim().is_empty() => "Search",
+        Some(_) => "First-run setup",
+        None => pages()[v.page].name,
     };
-    b.text(TITLE, CX, 16, 32, title, 20., 600, CW - 165, t.ink)?;
+    let title = (b.label(title, 20., 600, CW - 165, t.ink)?)
+        .entering(LINK_IN)
+        .leaving(LINK_OUT);
+    let y = 16 + 32_u32.saturating_sub(title.size().1) / 2;
+    b.put(title_id, CX, y, title);
     if warn {
         b.hit(WARN, [CX + 350, 16, 116, 32], Action::Button("retry_write"));
         b.text(
@@ -1990,18 +2231,32 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
             b.put(RING_SIDE, x, y, node);
         }
     }
+    let list = (page_nodes.iter())
+        .filter_map(|(_, y, n)| Some((n.key()?, *y)))
+        .collect();
     let page_nodes = page_nodes
         .into_iter()
-        .map(|(x, y, n)| (x, y, page_motion(n, y, v.slide)))
+        .map(|(x, y, n)| (x, y, n.leaving(ROWS_GO)))
         .collect();
+    let [view_id, rows_id] = v.list();
     let rows = Node::leaf(CW, height.max(view), Paint::Empty)?
-        .keyed(ROWS)
+        .keyed(rows_id)
         .with_children(page_nodes)?
         .viewport(view)?
-        .keyed(VIEW);
+        .keyed(view_id)
+        .entering(if v.slide == 0. {
+            Appear {
+                scale: 1.,
+                ..Appear::ENTER
+            }
+        } else {
+            // Its rows come one after the other (`App::draw`).
+            Appear::NONE
+        })
+        .leaving(ROWS_GO);
     b.nodes.push((CX, top, rows));
     if v.plate {
-        let glass = [SIDE, FIELD, VIEW].map(Some);
+        let glass = [SIDE, FIELD, view_id].map(Some);
         b.nodes.retain(|(_, _, n)| glass.contains(&n.key()));
         b.hits.clear();
     }
@@ -2040,6 +2295,10 @@ pub fn frame(ui: &Ui, t: Theme, s: &Store, v: &View, warn: bool) -> Result<Frame
         top,
         view,
         panel_h,
+        list,
+        link: link_id,
+        hint: hint_id,
+        parts,
         rows: body.rows,
     })
 }
@@ -2363,7 +2622,7 @@ fn preview_interactions_are_bounded_and_read_only() -> Result<()> {
                 ..Default::default()
             };
             let f = frame(&ui, t, &store, &v, false)?;
-            let hit = f.find(298_001).ok_or("missing preview")?;
+            let hit = f.link.and_then(|id| f.find(id)).ok_or("missing preview")?;
             assert!(matches!(hit.action, Action::Button("compare_preview")));
             assert!(f.tiles.len() >= 4);
             for &[x, y, w, h] in &f.tiles {
@@ -2413,6 +2672,23 @@ fn grabs_key_has_a_row_only_when_installed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn match_windows_theme_shows_for_velvet_only() -> Result<()> {
+    let root = crate::fixture_root("velvet-theme-row")?;
+    let mut s = Store::open(&root, None)?;
+    let pages = pages();
+    let row = pages
+        .iter()
+        .flat_map(|p| p.sections)
+        .flat_map(|x| x.rows)
+        .find(|r| r.key == "velvet_theme")
+        .ok_or("row")?;
+    assert!(!hidden(row, &s));
+    s.set(catalog::SCENE, "aurora");
+    assert!(hidden(row, &s));
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+#[test]
 fn hidden_calendar_rows_take_no_space() -> Result<()> {
     let ui = Ui::new_proof()?;
     let root = crate::fixture_root("calendar-rows")?;
@@ -2457,11 +2733,39 @@ fn hidden_calendar_rows_take_no_space() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_refused_shortcut_says_so_on_its_own_row_while_on() {
-    let both = [true, true];
-    assert!(taken_note("key_control", true, both).is_some_and(|n| n.contains("Ctrl+Alt+C")));
-    assert!(taken_note("key_center", true, both).is_some_and(|n| n.contains("Ctrl+Alt+M")));
-    assert_eq!(taken_note("key_control", false, both), None, "switched off");
-    assert_eq!(taken_note("key_control", true, [false, true]), None);
-    assert_eq!(taken_note("key_apps", true, both), None);
+fn a_refused_shortcut_says_so_on_its_own_row_while_on() -> Result<()> {
+    let all = [true; 5];
+    let rows = || pages().iter().flat_map(|p| p.sections).flat_map(|s| s.rows);
+    for (i, (key, _, _)) in TOLD.into_iter().enumerate() {
+        // The keys the row names are the ones in the note.
+        let row = rows().find(|r| r.key == key).ok_or("a row")?;
+        let note = taken_note(key, true, all).ok_or("a note")?;
+        assert!(row.caption.starts_with(&note[..10]), "{key}: {note}");
+        assert_eq!(taken_note(key, false, all), None, "switched off");
+        let mut others = all;
+        others[i] = false;
+        assert_eq!(taken_note(key, true, others), None);
+    }
+    assert_eq!(taken_note("key_apps", true, all), None);
+    // On the page itself, with no saved value: "Selected text" is on by default, the pin is off.
+    let ui = Ui::new_proof()?;
+    let root = crate::fixture_root("keys-taken")?;
+    let s = Store::open(&root, None)?;
+    let page = pages().iter().position(|p| p.name == "Keyboard Shortcuts");
+    let mut v = View {
+        page: page.ok_or("page")?,
+        tall: true,
+        ..Default::default()
+    };
+    let mut shown = |i: usize, taken: bool| -> Result<Vec<u8>> {
+        v.keys_taken = [false; 5];
+        v.keys_taken[i] = taken;
+        let f = frame(&ui, Theme::new(&s, 0xc9d6e8), &s, &v, false)?;
+        Ok(ui.offscreen(&f.tree, 100)?)
+    };
+    assert!(shown(4, true)? != shown(4, false)?);
+    assert!(shown(2, true)? == shown(2, false)?);
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
 }

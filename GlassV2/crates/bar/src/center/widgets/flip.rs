@@ -274,6 +274,7 @@ impl Board<'_> {
     }
     /// Every widget on its front at once: hidden, edited, or the board is laid out anew.
     pub(super) fn front_now(&mut self) {
+        self.pull_over();
         for f in std::mem::take(&mut self.flips) {
             if let Some(t) = self.tiles.get(f.index) {
                 self.redraw[t.kind] = true;

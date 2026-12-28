@@ -209,6 +209,7 @@ pub(crate) fn page(route: Route) -> Option<Page> {
         Route::Focus => Page::Focus,
         Route::Logo => Page::Logo,
         Route::Tray => Page::Tray,
+        Route::AppGlass => Page::AppGlass,
         _ => return None,
     })
 }
@@ -242,7 +243,10 @@ pub(crate) fn initial(s: &Settings, time: Time) -> State {
 }
 pub(crate) fn same_style(a: &Settings, b: &Settings) -> bool {
     let keep = |(k, _): &(&String, &String)| {
-        !matches!(k.as_str(), "cc_layout" | "cal_week" | "logo_essentials")
+        !matches!(
+            k.as_str(),
+            "cc_layout" | "cal_week" | "logo_essentials" | "bar_app_glass"
+        )
             // A lyric timing fix, saved by the open music card itself.
             && !k.starts_with("lyrics_offset_")
     };
@@ -271,10 +275,13 @@ fn titles<'a>(mut menus: &'a [glass_sys::app_menus::Menu], path: &[usize]) -> Ve
     }
     out
 }
-/// An app that never answers opens its menu without its rows (ms).
+/// An app that never answers opens its menu without its rows, Windows the logo menu with the
+/// numbers of last time, its meters read at the press (ms). A reading that lands later leaves
+/// the open menu's numbers as they are (`settled`).
 const MENU_WAIT: u64 = 1000;
-/// The app menu's rows are read at the click. It opens once they are here, at its final size;
-/// before, it opened empty and grew. Until then it holds the time it waits to.
+/// The app menu's rows are read at the click, the logo menu's numbers at the press. It opens
+/// once they are here, at its final size; before, it opened empty and grew, or with old
+/// numbers that switched. Until then it holds the time it waits to.
 #[derive(Default)]
 pub(crate) struct MenuWait(Option<u64>);
 impl MenuWait {
@@ -340,12 +347,27 @@ fn an_open_title_keeps_its_list_when_the_rows_are_read_again() {
     assert_ne!(titles(&before, &[0]), titles(&after[1..], &[0]));
     assert_ne!(titles(&before, &[0]), titles(&[], &[0]));
 }
+/// [`refresh`] for a page that opens: the logo menu waited for its numbers ([`MenuWait`]), and
+/// a second reading would change them on screen.
+pub(crate) fn reopen(w: &Worker, s: &mut State, settings: &Settings) {
+    if s.page == Page::Logo {
+        s.busy = w.request();
+    } else {
+        refresh(w, s, false, settings)
+    }
+}
 pub(crate) fn refresh(w: &Worker, s: &mut State, menu: bool, settings: &Settings) {
     s.busy = if menu { w.request_menus() } else { w.request() };
     // The switches and the logo menu read Windows' state on their own thread.
     if matches!(
         s.page,
-        Page::Center | Page::Logo | Page::Confirm | Page::Battery | Page::Power | Page::Buttons
+        Page::Center
+            | Page::Logo
+            | Page::Confirm
+            | Page::Battery
+            | Page::Power
+            | Page::Buttons
+            | Page::Display
     ) {
         w.request_system(matches!(s.page, Page::Logo | Page::Confirm));
     }
@@ -414,6 +436,50 @@ fn unpinned_tray_icons_wait_behind_the_chevron() {
         ("steam.exe".into(), String::new())
     );
 }
+/// The logo menu that is up keeps its numbers: a late reading must not switch them under
+/// the pointer (B102). `up`: it is on screen.
+fn settled(
+    new: &mut glass_sys::controls::system::Status,
+    old: &glass_sys::controls::system::Status,
+    up: bool,
+) {
+    if up && !new.device.is_empty() && !old.device.is_empty() {
+        new.meters = old.meters.clone();
+        new.recent = old.recent.clone();
+        new.line = old.line.clone();
+    }
+}
+#[test]
+fn the_open_logo_menu_keeps_its_numbers() {
+    use glass_sys::controls::system::{Meter, Status};
+    let status = |device: &str, full: f32| Status {
+        device: device.into(),
+        line: format!("up {full}"),
+        meters: std::array::from_fn(|_| Meter {
+            fraction: Some(full),
+            detail: String::new(),
+        }),
+        toggles: [Some(full > 0.63); 8],
+        ..Status::default()
+    };
+    let old = status("G14", 0.64);
+    for (old, up, kept) in [
+        (&old, true, true),
+        (&old, false, false),
+        (&status("", 0.), true, false),
+    ] {
+        let mut new = status("G14", 0.62);
+        settled(&mut new, old, up);
+        assert_eq!(new.meters[0].fraction == Some(0.64), kept);
+        assert_eq!(new.line == "up 0.64", kept);
+        // The switches are always today's.
+        assert_eq!(new.toggles, [Some(false); 8]);
+    }
+    // A read that cannot be asked for holds nothing back.
+    let mut wait = MenuWait::default();
+    wait.step(true, 10, || false);
+    assert_eq!(wait.until(false, 10), None);
+}
 /// The microphones a panel read came with (6).
 fn inputs(s: &mut State, update: &glass_sys::controls::Update) -> bool {
     let list = update.inputs.as_ref();
@@ -425,7 +491,7 @@ pub(crate) fn sync(
     d: &mut Data,
     settings: &Settings,
     open: bool,
-    wait: &mut MenuWait,
+    [menu_wait, logo_wait]: [&mut MenuWait; 2],
 ) -> bool {
     let now = std::time::Instant::now();
     if s.pressed.is_some() {
@@ -459,12 +525,17 @@ pub(crate) fn sync(
     if let Some(on) = update.scanning {
         changed |= s.search(on, now);
     }
-    if let Some(status) = update.system {
+    if let Some(mut status) = update.system {
+        // (A reading without the logo menu's part has no device.)
+        if !status.device.is_empty() {
+            logo_wait.answered();
+        }
+        settled(&mut status, &s.system, open && s.page == Page::Logo);
         changed |= s.absorb_system(status, now);
     }
     if let Some(menus) = update.menus {
         changed = true;
-        wait.answered();
+        menu_wait.answered();
         d.menu_labels = menu_labels(&menus);
         // (The open list stays while its titles do: "Maximize" may be "Restore" by now.)
         if titles(&s.menus, &s.path) != titles(&menus, &s.path) {
@@ -583,6 +654,10 @@ pub(crate) fn input(
         // Right click on a tray icon: the app's own menu.
         Event::Context(id) => match frame.find(id).map(|h| h.action) {
             Some(Action::TrayIcon(i, _)) => Action::TrayIcon(i, true),
+            // On an app's speaker or slider: only that app makes sound, or all again.
+            Some(Action::AppMute(i) | Action::Only(i) | Action::Level(Level::App(i))) => {
+                Action::Only(i)
+            }
             _ => return Ok(Change::None),
         },
         Event::Cancel => {
@@ -742,6 +817,72 @@ fn click_gate_and_direct_slider() -> Result<()> {
         },
     )?;
     assert!(got == Some(Command::Mute(false)));
+    Ok(())
+}
+
+/// A right click on an app's speaker or slider asks for "only this app" and sends no mute.
+#[test]
+fn a_right_click_on_an_apps_row_makes_it_the_only_one() -> Result<()> {
+    use control_center::{fixtures::sample, render::render};
+    use glass_sys::app_sound::{AppSound, Session};
+    use std::time::{Duration, Instant};
+    let ui = glass_ui::Ui::new_proof()?;
+    let motion = glass_ui::Motion::resolve(
+        glass_ui::Preset::Snappy,
+        "menus",
+        |_| None,
+        true,
+        false,
+        false,
+    );
+    let mut state = sample();
+    state.live = true;
+    state.open(Page::Sound);
+    let pid = state.data.apps[0].pid;
+    let (sound, fake) = AppSound::fake(vec![
+        Session::fake(pid, r"C:\x\one.exe"),
+        Session::fake(pid + 1, r"C:\x\two.exe"),
+    ]);
+    state.hear(true, || sound.clone(), || || ());
+    let start = Instant::now();
+    while !state.heard() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let frame = render(&ui, &state, theme(&Settings::default(), Route::Sound), 760)?;
+    let host = ui.host(glass_ui::Kind::Bar, &frame.tree, 100, false)?;
+    let muted = || -> Vec<u32> {
+        let world = fake.world();
+        let on = world.sessions.iter().filter(|s| s.muted);
+        on.map(|s| s.pid).collect()
+    };
+    let mut expected = vec![pid + 1];
+    for wanted in [
+        (|a| matches!(a, Action::AppMute(0))) as fn(Action) -> bool,
+        |a| matches!(a, Action::Level(Level::App(0))),
+    ] {
+        let hit = frame.hits.iter().find(|h| wanted(h.action)).ok_or("hit")?;
+        input(
+            &frame,
+            &host,
+            0.,
+            &Event::Context(hit.id),
+            &mut state,
+            motion,
+            |_| panic!("no command of the page"),
+        )?;
+        let start = Instant::now();
+        while muted() != expected {
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", muted());
+            std::thread::sleep(Duration::from_millis(5));
+            state.heard();
+        }
+        // The second click takes it back once the page knows of the first.
+        while expected.is_empty() == state.heard() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        expected.clear();
+    }
     Ok(())
 }
 

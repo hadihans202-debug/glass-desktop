@@ -31,7 +31,22 @@ pub struct Shown {
     pub bt: Vec<(String, String, Option<u8>)>,
     pub bt_hist: BTreeMap<String, Vec<u8>>,
     pub apps_by_battery: bool,
+    /// The quieter apps are listed too (until the page is left).
+    pub apps_more: bool,
+    /// The two lists as last shown, while the pointer is on the page: no row leaves its place
+    /// from under it.
+    pub held: Option<[Vec<AppUse>; 2]>,
+    /// The same for the list of a live page (Processor, Memory, Graphics). Empty: not held.
+    pub held_live: Vec<crate::stats::Hog>,
+    /// The apps (lowercase) that passed another one an odd number of times: such a row is a new
+    /// one, which fades out and in again instead of sliding through the others.
+    pub passed: std::collections::BTreeSet<String>,
+    /// The listed apps' own icons, by exe name (lowercase).
+    pub app_icons: BTreeMap<String, glass_sys::pilot_data::Image>,
     pub paused: Vec<String>,
+    /// The calmed apps, and the ones that may be (exe names, lowercase). Never stored or logged.
+    pub calm: Vec<String>,
+    pub calm_offer: Vec<String>,
     /// The Wi-Fi check: each step's result (None: not checked yet), and whether it runs.
     pub net: Option<[Option<bool>; 5]>,
     pub net_running: bool,
@@ -607,9 +622,30 @@ pub fn health_dropped(seen: Option<u8>, now: u8) -> bool {
 
 // ---- Refresh rate ----
 
-/// The rate the main screen should run: a game or a "max" rule keeps it high, a rule picks
-/// its rate, else the charger gets the highest and the battery 60 Hz. None: leave it.
-pub fn want_hz(p: &Panel, ac: bool, game: bool, rule: Option<i32>) -> Option<i32> {
+/// (Screen, its rate before a game, the rate the game brought along.)
+pub type GameBack = (String, i32, i32);
+/// "120|60|<screen>"
+pub fn game_back(s: &str) -> Option<GameBack> {
+    let mut p = s.splitn(3, '|');
+    let (before, own) = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    Some((p.next()?.to_owned(), before, own))
+}
+/// A game's own rate (`own`, 0: none or no longer): what to set now, and what to keep for the
+/// way back. One the screen does not offer is none; one he changed himself meanwhile stays.
+pub fn game_hz(p: &Panel, own: i32, back: Option<GameBack>) -> (Option<i32>, Option<GameBack>) {
+    let back = back.filter(|b| b.0 == p.device);
+    if own > 0 && p.rates.contains(&own) {
+        let before = back.map_or(p.hz, |b| b.1);
+        let set = (own != p.hz).then_some(own);
+        return (set, Some((p.device.clone(), before, own)));
+    }
+    let undo = back.filter(|b| b.2 == p.hz && b.1 != p.hz && p.rates.contains(&b.1));
+    (undo.map(|b| b.1), None)
+}
+/// The rate the main screen should run: a game's `own` wins, else a game or a "max" rule keeps it
+/// high, a rule picks its rate, else the charger gets the highest and the battery 60 Hz. None:
+/// leave it.
+pub fn want_hz(p: &Panel, ac: bool, game: bool, rule: Option<i32>, own: i32) -> Option<i32> {
     let max = *p.rates.iter().max()?;
     let low = if p.rates.contains(&60) {
         60
@@ -617,6 +653,7 @@ pub fn want_hz(p: &Panel, ac: bool, game: bool, rule: Option<i32>) -> Option<i32
         *p.rates.iter().min()?
     };
     let t = match rule {
+        _ if p.rates.contains(&own) => own,
         _ if game => max,
         Some(0) => max,
         Some(hz) if p.rates.contains(&hz) => hz,
@@ -712,13 +749,19 @@ pub fn merge_apps(a: &crate::stats::Apps) -> Vec<AppUse> {
         f(e);
     };
     for h in &a.cpu {
-        add(h, &|e| e.cpu += h.cpu);
+        add(h, &|e| {
+            e.cpu += h.cpu;
+            e.mem = e.mem.max(h.bytes);
+        });
     }
     for h in &a.memory {
         add(h, &|e| e.mem = e.mem.max(h.bytes));
     }
     for h in a.gpu.iter().flatten() {
         add(h, &|e| e.gpu = e.gpu.max(h.bytes));
+    }
+    for h in &a.open {
+        add(h, &|e| e.mem = e.mem.max(h.bytes));
     }
     m.into_values().collect()
 }
@@ -732,6 +775,30 @@ pub fn sort_apps(v: &mut [AppUse], battery: bool) {
         }
     };
     v.sort_by(|a, b| key(b).total_cmp(&key(a)));
+}
+/// The apps of both lists that pass another: all but the longest run that kept its order, and
+/// those that went over the row between the two parts of the page (`.1`: under it).
+pub fn passing(old: &[(String, bool)], new: &[(String, bool)]) -> Vec<String> {
+    let both = new
+        .iter()
+        .filter_map(|n| Some((old.iter().position(|o| o.0 == n.0)?, n)));
+    let (kept, mut out): (Vec<_>, Vec<_>) = both.partition(|(i, n)| old[*i].1 == n.1);
+    // For each: how long the run in order that ends with it is, and the one before it in it.
+    let mut runs: Vec<(usize, Option<usize>)> = Vec::new();
+    for (i, k) in kept.iter().enumerate() {
+        let before = (0..i)
+            .filter(|&j| kept[j].0 < k.0)
+            .max_by_key(|&j| runs[j].0);
+        runs.push((before.map_or(1, |j| runs[j].0 + 1), before));
+    }
+    let mut stays = vec![false; kept.len()];
+    let mut at = (0..kept.len()).max_by_key(|&i| runs[i].0);
+    while let Some(i) = at {
+        stays[i] = true;
+        at = runs[i].1;
+    }
+    out.extend(kept.iter().zip(stays).filter(|k| !k.1).map(|k| *k.0));
+    out.into_iter().map(|(_, n)| n.0.clone()).collect()
 }
 /// A process and everything it started, children before parents. `procs`: (pid, parent).
 /// Windows reuses numbers, so a child counts only if it `started` after its parent.
@@ -1158,16 +1225,38 @@ mod tests {
             hz,
             rates: vec![60, 120, 240],
         };
-        assert_eq!(want_hz(&p(240), false, false, None), Some(60));
-        assert_eq!(want_hz(&p(60), true, false, None), Some(240));
+        assert_eq!(want_hz(&p(240), false, false, None, 0), Some(60));
+        assert_eq!(want_hz(&p(60), true, false, None, 0), Some(240));
         assert_eq!(
-            want_hz(&p(60), false, true, None),
+            want_hz(&p(60), false, true, None, 0),
             Some(240),
             "games keep high"
         );
-        assert_eq!(want_hz(&p(240), false, false, Some(0)), None, "max rule");
-        assert_eq!(want_hz(&p(240), true, false, Some(120)), Some(120));
-        assert_eq!(want_hz(&p(60), false, false, None), None);
+        assert_eq!(want_hz(&p(240), false, false, Some(0), 0), None, "max rule");
+        assert_eq!(want_hz(&p(240), true, false, Some(120), 0), Some(120));
+        assert_eq!(want_hz(&p(60), false, false, None, 0), None);
+        // A game's own rate wins, unless the screen does not have it.
+        assert_eq!(want_hz(&p(240), true, true, Some(0), 120), Some(120));
+        assert_eq!(want_hz(&p(60), true, true, None, 144), Some(240));
+        // It is set once, and what was there before comes back.
+        let kept = |before, own| Some((String::new(), before, own));
+        assert_eq!(game_hz(&p(240), 120, None), (Some(120), kept(240, 120)));
+        let back = kept(240, 120);
+        assert_eq!(game_hz(&p(120), 120, back.clone()), (None, back.clone()));
+        assert_eq!(
+            game_hz(&p(120), 60, back.clone()),
+            (Some(60), kept(240, 60))
+        );
+        assert_eq!(game_hz(&p(120), 0, back.clone()), (Some(240), None));
+        assert_eq!(game_hz(&p(60), 0, back), (None, None), "his own pick stays");
+        assert_eq!(game_hz(&p(240), 144, None), (None, None), "not offered");
+        let other = Some(("other".to_owned(), 60, 240));
+        assert_eq!(game_hz(&p(240), 0, other), (None, None), "another screen");
+        assert_eq!(
+            game_back(r"240|120|\\.\D|1"),
+            Some((r"\\.\D|1".into(), 240, 120))
+        );
+        assert_eq!(game_back("junk"), None);
         let r = rules_parse("Chrome=0;bad;vlc=60");
         assert_eq!(rules_text(&r), "chrome=0;vlc=60");
         assert_eq!(rule_next(rule_next(rule_next(None))), None);
@@ -1205,6 +1294,7 @@ mod tests {
             cpu: vec![hog("chrome", 20., 0), hog("code", 5., 0)],
             memory: vec![hog("chrome", 0., 3 << 30), hog("slack", 0., 1 << 30)],
             gpu: Some(vec![hog("code", 0., 200 << 20)]),
+            ..Apps::default()
         };
         let mut v = merge_apps(&a);
         assert_eq!(v.len(), 3);
@@ -1212,6 +1302,15 @@ mod tests {
         assert_eq!(v[0].name, "chrome");
         sort_apps(&mut v, true);
         assert_eq!(v[0].name, "code", "the RTX costs the most");
+        // Busy but not among the biggest: its memory comes from the processor list.
+        let small = Apps {
+            cpu: vec![hog("sync", 0.4, 166 << 20)],
+            memory: vec![hog("big", 0., 300 << 20)],
+            ..Apps::default()
+        };
+        let small = merge_apps(&small);
+        let sync = small.iter().find(|u| u.name == "sync");
+        assert_eq!(sync.map(|u| u.mem), Some(166 << 20));
         let procs = [(2, 1), (3, 2), (4, 9), (5, 1)];
         assert_eq!(tree(&procs, 1, |p| Some(u64::from(p))), vec![3, 5, 2, 1]);
         // Windows reuses numbers: 2 is older than the 1 running now, so 1 never started it.
@@ -1224,6 +1323,26 @@ mod tests {
         assert_eq!(tree(&procs, 1, started), vec![5, 1]);
         // A start time that can't be read proves nothing.
         assert_eq!(tree(&procs, 1, |_| None), vec![1]);
+    }
+
+    #[test]
+    fn only_the_app_that_passes_another_gets_a_new_row() {
+        // ("|" stands for the row between the two parts.)
+        let list = |s: &str| {
+            let mut under = false;
+            let names = s.split(' ').filter_map(|n| {
+                under |= n == "|";
+                (n != "|").then(|| (n.to_owned(), under))
+            });
+            names.collect::<Vec<_>>()
+        };
+        let passes = |a: &str, b: &str| passing(&list(a), &list(b));
+        assert_eq!(passes("a b c", "a b c").len(), 0);
+        assert_eq!(passes("a b c", "b a c").len(), 1);
+        assert_eq!(passes("a b c d", "d a b c"), ["d"]);
+        assert_eq!(passes("a b c", "x a c").len(), 0, "one new, one gone");
+        assert_eq!(passes("a b | c", "a | b c"), ["b"], "over the row between");
+        assert_eq!(passing(&[], &list("a b")).len(), 0);
     }
 
     #[test]

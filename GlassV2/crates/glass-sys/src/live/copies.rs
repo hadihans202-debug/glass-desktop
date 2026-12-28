@@ -3,6 +3,7 @@
 //! window showing or closing; while one is up its title is read every 2 s (V1's rate).
 use super::{COPIES, Copying, RECORDING, Signal};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -129,15 +130,91 @@ impl Drop for Hook {
     }
 }
 
+/// One copy window between readings: enough to tell, once it is gone, whether it can have finished.
+/// (Explorer tells no result.)
+#[derive(Clone, Copy)]
+struct Seen {
+    /// The last title's percent and when the title first said it; `None`: it showed none (an error
+    /// or a question stands there, or it is still calculating).
+    percent: Option<(u8, Instant)>,
+    /// The different percent before it.
+    was: Option<(u8, Instant)>,
+    read: Instant,
+    /// When the window came up.
+    born: Instant,
+}
+/// A window that went away with less than this, at the speed seen, had not finished. (Not 100:
+/// titles round down, so a steady copy that ended comes to 98 or more.)
+/// shortcut: a copy cancelled in its last 3 % counts as done; the countdown's Cancel is left then.
+const COPIED: u8 = 97;
+/// Explorer is read this often while a copy window is up.
+const EVERY: Duration = Duration::from_secs(2);
+impl Seen {
+    fn finished(&self, now: Instant) -> bool {
+        let Some((p, at)) = self.percent else {
+            return false;
+        };
+        // Up for less than one reading: too short for a speed, and it showed no error.
+        if now - self.born < EVERY {
+            return true;
+        }
+        // A short copy can jump from far below to gone between two readings: go on at the speed
+        // seen (with one percent only, since the window came up).
+        let (q, then) = self.was.unwrap_or((0, self.born));
+        let time = (at - then).as_secs_f32();
+        let speed = if time > 0. {
+            f32::from(p.saturating_sub(q)) / time
+        } else {
+            0.
+        };
+        let more = speed * (now - self.read).min(EVERY).as_secs_f32();
+        f32::from(p) + more >= f32::from(COPIED)
+    }
+}
+#[derive(Default)]
+struct Windows {
+    seen: HashMap<isize, Seen>,
+    /// Copy windows that went away unfinished, ever.
+    lost: u64,
+}
+impl Windows {
+    fn step(&mut self, now: Instant, list: &[(isize, Option<u8>)]) {
+        self.seen.retain(|id, w| {
+            let there = list.iter().any(|l| l.0 == *id);
+            self.lost += u64::from(!there && !w.finished(now));
+            there
+        });
+        for &(id, p) in list {
+            let w = self.seen.entry(id).or_insert(Seen {
+                percent: None,
+                was: None,
+                read: now,
+                born: now,
+            });
+            match (p, w.percent) {
+                (Some(p), Some((q, _))) if p == q => {}
+                (Some(p), before) => (w.percent, w.was) = (Some((p, now)), before.or(w.was)),
+                (None, before) => (w.percent, w.was) = (None, before.or(w.was)),
+            }
+            w.read = now;
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Copies {
     next: Option<Instant>,
+    windows: Windows,
 }
 impl Copies {
     pub(super) fn due(&self) -> Option<Instant> {
         self.next
     }
+    /// Copy windows that have gone away unfinished, counted since the start.
+    pub(super) fn lost(&self) -> u64 {
+        self.windows.lost
+    }
     pub(super) fn read(&mut self, now: Instant) -> Option<Copying> {
+        let mut list = Vec::new();
         let mut jobs = 0;
         let mut least: Option<u8> = None;
         let mut h = HWND::default();
@@ -156,11 +233,14 @@ impl Copies {
             let mut buf = [0u16; 256];
             // SAFETY: as above.
             let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0) as usize;
-            if let Some(p) = percent(&String::from_utf16_lossy(&buf[..n])) {
+            let p = percent(&String::from_utf16_lossy(&buf[..n]));
+            if let Some(p) = p {
                 least = Some(least.map_or(p, |l| l.min(p)))
             }
+            list.push((h.0 as isize, p));
         }
-        self.next = (jobs > 0).then(|| now + Duration::from_secs(2));
+        self.windows.step(now, &list);
+        self.next = (jobs > 0).then(|| now + EVERY);
         (jobs > 0).then_some(Copying {
             jobs,
             percent: least,
@@ -170,6 +250,69 @@ impl Copies {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_copy_that_can_have_ended_counts_as_finished() {
+        use super::Windows;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        // Readings 2 s apart, then the window is gone 2 s after the last one.
+        let lost = |readings: &[&[(isize, Option<u8>)]]| {
+            let mut w = Windows::default();
+            for (i, list) in readings.iter().chain([&&[][..]]).enumerate() {
+                w.step(start + Duration::from_secs(2 * i as u64), list);
+            }
+            w.lost
+        };
+        // Near the end, or short and fast.
+        assert_eq!(lost(&[&[(1, Some(40))], &[(1, Some(97))]]), 0);
+        assert_eq!(
+            lost(&[&[(1, Some(25))], &[(1, Some(50))], &[(1, Some(75))]]),
+            0
+        );
+        // Stopped by an error or a question and then cancelled; never a percent; cancelled early.
+        assert_eq!(lost(&[&[(1, Some(45))], &[(1, None)]]), 1);
+        assert_eq!(lost(&[&[(1, Some(95))], &[(1, None)]]), 1);
+        assert_eq!(lost(&[&[(1, None)]]), 1);
+        assert_eq!(lost(&[&[(1, Some(20))], &[(1, Some(30))]]), 1);
+        // Stood still, then cancelled: no speed to go on.
+        assert_eq!(
+            lost(&[&[(1, Some(75))], &[(1, Some(75))], &[(1, Some(75))]]),
+            1
+        );
+        // Two windows: the one that is cancelled is judged, not the lowest number.
+        assert_eq!(
+            lost(&[&[(1, Some(95)), (2, Some(10))], &[(1, Some(96))]]),
+            1
+        );
+    }
+    #[test]
+    fn a_steady_copy_that_ended_is_finished_and_one_cancelled_late_is_not() {
+        use super::Windows;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // A copy of `ms`, its window up `shown` ms after its start and read every 2 s from then.
+        let steady = |ms: u64, shown: u64| {
+            let mut w = Windows::default();
+            for t in (shown..ms).step_by(2000) {
+                w.step(at(t), &[(1, Some((t * 100 / ms) as u8))]);
+            }
+            w.step(at(ms), &[]);
+            w.lost
+        };
+        for secs in 3..=19 {
+            assert_eq!(steady(secs * 1000, 0), 0, "{secs} s");
+            assert_eq!(steady(secs * 1000, 1100), 0, "{secs} s, shown late");
+        }
+        // Up for less than one reading.
+        assert_eq!(steady(2500, 1000), 0);
+        // An hour-long copy, cancelled at 92 %.
+        let mut w = Windows::default();
+        w.step(at(0), &[(1, Some(91))]);
+        w.step(at(36_000), &[(1, Some(92))]);
+        w.step(at(38_000), &[]);
+        assert_eq!(w.lost, 1);
+    }
     #[test]
     fn copy_titles() {
         use super::percent;

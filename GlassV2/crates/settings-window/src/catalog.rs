@@ -204,6 +204,43 @@ pub const COLOURS: [(&str, &str); 10] = [
     ("Sunset", "sunset"),
     ("Ruby", "ruby"),
 ];
+/// The moving wallpaper's picture (desktop-extras velvet.rs), chosen on picture tiles.
+pub const SCENE: &str = "wall_scene";
+/// One step of the first-run setup: it stands on its own page, so that page's picture shows
+/// each choice as it is made.
+pub struct Step {
+    pub page: &'static str,
+    /// The page's row the step asks about; "" is the power plans, kept by ModePicker.
+    pub key: &'static str,
+    pub title: &'static str,
+    pub text: &'static str,
+}
+pub const SETUP: [Step; 4] = [
+    Step {
+        page: "Appearance",
+        key: "glass_colour",
+        title: "Pick a glass colour",
+        text: "Menus, the Dock and panels take it on.",
+    },
+    Step {
+        page: "Dock",
+        key: "dock_position",
+        title: "Where should the Dock be?",
+        text: "Your apps, one click away.",
+    },
+    Step {
+        page: "Menu Bar",
+        key: "bar_style",
+        title: "Pick a menu bar style",
+        text: "Small islands, or one bar across the top.",
+    },
+    Step {
+        page: "Battery and Power",
+        key: "",
+        title: "Set your power plans",
+        text: "ModePicker keeps one plan for plugged in and one for battery.",
+    },
+];
 static BUILT_IN: &[Page] = &[
     Page {
         name: "General",
@@ -222,6 +259,12 @@ static BUILT_IN: &[Page] = &[
                         "G-Helper restores its own level on plug and wake",
                         &[("Off", "0"), ("Low", "1"), ("Med", "2"), ("High", "3")],
                         "0",
+                    ),
+                    sw(
+                        "glass_sounds",
+                        "Glass sounds",
+                        "Soft sounds for a timer, a download, a dropped file, switches and errors. Quiet in games and calls",
+                        true,
                     ),
                     sw(
                         "volume_click",
@@ -245,12 +288,20 @@ static BUILT_IN: &[Page] = &[
             ),
             sec(
                 "Files",
-                &[sw(
-                    "file_tools",
-                    "File tools",
-                    "Smaller, convert, zip and more, from the shelf, desktop stacks and Spotlight",
-                    true,
-                )],
+                &[
+                    sw(
+                        "file_tools",
+                        "File tools",
+                        "Smaller, convert, zip and more, from the shelf, desktop stacks and Spotlight",
+                        true,
+                    ),
+                    sw(
+                        "lift_subject",
+                        "Lift subjects",
+                        "Hold on a picture in Quick Look. Needs File tools",
+                        true,
+                    ),
+                ],
             ),
             sec(
                 "Weather",
@@ -279,15 +330,27 @@ static BUILT_IN: &[Page] = &[
                     ch(
                         "appearance",
                         "Appearance",
-                        "Auto: light from sunrise to sunset",
+                        "Windows' look. Auto: light from sunrise to sunset. Glass follows what is behind it",
                         &[("Light", "light"), ("Dark", "dark"), ("Auto", "auto")],
                         "dark",
                     ),
                     sw(
                         "oled_protection",
                         "OLED protection",
-                        "Black bar, pixel shift, dimming and soft highlights",
+                        "Black bar, small shifts and soft highlights",
                         true,
+                    ),
+                    sw(
+                        "oled_rest",
+                        "Rest the bar, Dock and widgets",
+                        "Dim when you are away. Fade when one window stays still for 10 minutes",
+                        true,
+                    ),
+                    sw(
+                        "flash_guard",
+                        "Soften sudden white at night",
+                        "From sunset to sunrise. Looks at the screen in memory only",
+                        false,
                     ),
                 ],
             ),
@@ -320,10 +383,28 @@ static BUILT_IN: &[Page] = &[
                         true,
                     ),
                     sw(
+                        "press_light",
+                        "Light where you press",
+                        "A soft light spreads through the glass from your click",
+                        true,
+                    ),
+                    sw(
+                        "saver_glass",
+                        "Glass in Energy Saver",
+                        "One still picture instead of live glass. Off: solid panels",
+                        true,
+                    ),
+                    sw(
                         "solid_glass",
                         "Reduce transparency",
                         "Solid panels instead of see-through glass, everywhere",
                         false,
+                    ),
+                    sw(
+                        "glass_fog",
+                        "Fog on cold and rainy days",
+                        "On Control Center and Notification Center. Wipe it off with the pointer. Reads the weather for your city",
+                        true,
                     ),
                 ],
             ),
@@ -450,6 +531,12 @@ static BUILT_IN: &[Page] = &[
                         "3D laptop",
                         "Opens and turns in About This Laptop",
                     ),
+                    sw(
+                        "hold_to_shut_down",
+                        "Little lid on Shut Down",
+                        "A small laptop closes; let go early to stop",
+                        true,
+                    ),
                     speed!("anim_scroll", "Scrolling", "Momentum and soft edges"),
                     speed!(
                         "anim_glass_colour",
@@ -470,7 +557,7 @@ static BUILT_IN: &[Page] = &[
                     speed!(
                         "anim_live_bubbles",
                         "Activity bubbles",
-                        "Bubbles fan out beside the island",
+                        "Drops stretch and snap apart",
                     ),
                     anim(
                         "anim_battery_charge",
@@ -787,6 +874,12 @@ static BUILT_IN: &[Page] = &[
                         ],
                         "dark",
                     ),
+                    Row {
+                        key: "bar_app_glass",
+                        title: "Glass per app",
+                        caption: "Right-click an app\u{2019}s name in the menu bar to add it. To remove one, click, delete it from the text, press Enter",
+                        ctl: Ctl::List(""),
+                    },
                     ch(
                         "bar_status",
                         "Status icons",
@@ -818,6 +911,12 @@ static BUILT_IN: &[Page] = &[
                         "music_bars_sound",
                         "Music bars move with the sound",
                         "Off: the bars move whenever music plays, without listening to the sound",
+                        true,
+                    ),
+                    sw(
+                        "pause_on_headphones_out",
+                        "Pause when headphones come out",
+                        "The island offers Resume for a minute",
                         true,
                     ),
                 ],
@@ -986,6 +1085,12 @@ static BUILT_IN: &[Page] = &[
                         true,
                     ),
                     sw(
+                        "dock_sound_marks",
+                        "Show which app makes sound",
+                        "A small speaker on its icon, crossed when muted",
+                        true,
+                    ),
+                    sw(
                         "hide_taskbar",
                         "Hide the Windows taskbar",
                         "While the Dock and the menu bar are both on",
@@ -1018,14 +1123,14 @@ static BUILT_IN: &[Page] = &[
         glyph: '\u{e9e9}',
         color: 0xff8e8e93,
         group: false,
-        words: "tiles toggles layout calendar week controls",
+        words: "tiles toggles layout calendar week controls display hdr hz warmth",
         sections: &[sec(
             "",
             &[
                 sw(
                     "live_controls",
                     "Change settings from Control Center",
-                    "Wi-Fi, Bluetooth, sound and brightness. Off: the panel only shows them",
+                    "Wi-Fi, Bluetooth, sound, brightness, refresh rate, HDR, night light and scale. Off: the panel only shows them",
                     // On, as the shell reads a missing live_controls (bar/src/panels.rs `live_in`).
                     true,
                 ),
@@ -1039,7 +1144,7 @@ static BUILT_IN: &[Page] = &[
                 button(
                     "cc_layout",
                     "Tile layout",
-                    "Arrange tiles in Control Center with Edit",
+                    "Drag tiles in Control Center with Edit",
                     "Reset",
                 ),
             ],
@@ -1194,6 +1299,12 @@ static BUILT_IN: &[Page] = &[
                         &[("In the island", "island"), ("Card with preview", "card")],
                         "island",
                     ),
+                    sw(
+                        "live_speak",
+                        "Hold to speak",
+                        "Your words while you hold the key (Keyboard Shortcuts)",
+                        true,
+                    ),
                     sw("live_privacy", "Mic and camera", "", true),
                     sw("live_timer", "Timers", "", true),
                     sw("live_stopwatch", "Stopwatch", "", true),
@@ -1206,14 +1317,38 @@ static BUILT_IN: &[Page] = &[
                     ),
                     sw("live_copy", "File copies", "", true),
                     sw("live_charging", "Charging", "", true),
+                    sw(
+                        "live_battery_fill",
+                        "Battery fills when you plug in",
+                        "A card with liquid up to your level",
+                        true,
+                    ),
                     sw("live_battery", "Low battery", "", true),
                     sw("live_calendar", "Next meeting", "", true),
+                    sw(
+                        "mirror_chip",
+                        "Camera mirror on a meeting",
+                        "A small button on the meeting's pill shows how you look",
+                        true,
+                    ),
                     sw("live_bluetooth", "Bluetooth device connected", "", true),
                     sw("live_earbuds", "Earbuds battery", "", true),
                     sw("live_focus", "Focus on and off", "", true),
                     sw("live_game", "Game mode", "", true),
                     sw("live_copied", "Copied to clipboard", "", true),
                     sw("live_shelf", "File shelf", "", true),
+                    sw(
+                        "shelf_shots",
+                        "New screenshots on the shelf",
+                        "The newest three, ready to drag. Needs File shelf",
+                        true,
+                    ),
+                    sw(
+                        "phone_send",
+                        "Send a file to your phone",
+                        "A Phone button on the shelf shows a code to scan. Private networks only. Windows may ask about its firewall once",
+                        true,
+                    ),
                     sw(
                         "live_port",
                         "Port you plugged into",
@@ -1223,6 +1358,55 @@ static BUILT_IN: &[Page] = &[
                     sw("live_rain", "Rain coming", "", true),
                     sw("live_vpn", "VPN", "", true),
                     sw("live_hotspot", "Hotspot", "", true),
+                    sw(
+                        "ai_status",
+                        "AI helpers",
+                        "A helper in a terminal shows when it works, needs you or is done",
+                        true,
+                    ),
+                    sw(
+                        "ai_ask",
+                        "Ask on the island",
+                        "Allow or Deny a helper\u{2019}s command with a click. Needs set-up first, see below",
+                        false,
+                    ),
+                    button(
+                        "ai_ask_lines",
+                        "Set up Ask on the island",
+                        "Shows the lines to add to Claude Code. Glass never changes its settings",
+                        "Show lines",
+                    ),
+                ],
+            ),
+            sec(
+                "Teleprompter",
+                &[
+                    button(
+                        "prompter_edit",
+                        "Your script",
+                        "Saved on this laptop only",
+                        "Edit script\u{2026}",
+                    ),
+                    slider(
+                        "prompter_speed",
+                        "Speed",
+                        "Words a minute",
+                        (80, 220, 130),
+                        "",
+                    ),
+                    ch(
+                        "prompter_size",
+                        "Text size",
+                        "",
+                        &[("Small", "18"), ("Medium", "22"), ("Large", "28")],
+                        "22",
+                    ),
+                    sw(
+                        "prompter_auto",
+                        "Open by itself in a call",
+                        "When you have a script",
+                        false,
+                    ),
                 ],
             ),
             sec(
@@ -1338,6 +1522,18 @@ static BUILT_IN: &[Page] = &[
                     &[("Always", "always"), ("Never", "never")],
                     "always",
                 ),
+                sw(
+                    "login_code_chip",
+                    "Copy login codes",
+                    "A message with a one-time code gets a Copy button",
+                    true,
+                ),
+                sw(
+                    "message_time_chip",
+                    "Remind me button",
+                    "A message that names a time gets a button to be reminded then. Only the time is saved, never its words",
+                    true,
+                ),
                 button(
                     "win_notifications",
                     "Which apps can notify you",
@@ -1451,7 +1647,7 @@ static BUILT_IN: &[Page] = &[
         glyph: '\u{f0e2}',
         color: 0xff30b0c7,
         group: false,
-        words: "widgets wallpaper desktop menu screen time stacks dim",
+        words: "widgets wallpaper desktop menu screen time stacks dim aurora ocean sky fireflies depth rain snow",
         sections: &[
             sec(
                 "",
@@ -1496,13 +1692,47 @@ static BUILT_IN: &[Page] = &[
                 ],
             ),
             sec(
-                "Velvet wallpaper",
+                "Moving wallpaper",
                 &[
                     sw(
                         "velvet_wallpaper",
-                        "Velvet in Glass",
-                        "Use Glass to animate your desktop",
+                        "Moving wallpaper",
+                        "Glass animates your desktop. Off: your Windows picture",
                         false,
+                    ),
+                    ch(
+                        SCENE,
+                        "Scene",
+                        "Picking one also turns it on",
+                        &[
+                            ("Velvet", "velvet"),
+                            ("Depth photo", "depth"),
+                            ("Living sky", "sky"),
+                            ("Aurora", "aurora"),
+                            ("Colour drift", "drift"),
+                            ("Ocean", "ocean"),
+                            ("Fireflies", "fireflies"),
+                        ],
+                        "velvet",
+                    ),
+                    sw(
+                        "depth_motion",
+                        "Depth follows the pointer",
+                        "Your Windows picture leans a little",
+                        true,
+                    ),
+                    ch(
+                        "depth_clock",
+                        "Clock in the picture",
+                        "",
+                        &[("Off", "off"), ("Behind", "behind"), ("In front", "front")],
+                        "behind",
+                    ),
+                    button(
+                        "depth_subject",
+                        "Main subject",
+                        "Wrong or not found? Draw a box around it",
+                        "Choose\u{2026}",
                     ),
                     button(
                         "velvet_preview",
@@ -1518,8 +1748,8 @@ static BUILT_IN: &[Page] = &[
                     ),
                     slider(
                         "velvet_motion",
-                        "Wave motion",
-                        "Set to 0 for still waves",
+                        "Motion",
+                        "Set to 0 for a still picture",
                         (0, 100, 42),
                         "%",
                     ),
@@ -1537,7 +1767,7 @@ static BUILT_IN: &[Page] = &[
                     sw(
                         "velvet_theme",
                         "Match Windows theme",
-                        "Light by day and dark at night while Velvet is on",
+                        "Light by day and dark at night while the moving wallpaper is on",
                         true,
                     ),
                     sw(
@@ -1545,6 +1775,23 @@ static BUILT_IN: &[Page] = &[
                         "Match Windows accent",
                         "Use Velvet colours for the Windows accent",
                         false,
+                    ),
+                ],
+            ),
+            sec(
+                "Weather",
+                &[
+                    sw(
+                        "window_weather",
+                        "Rain and snow on the desktop",
+                        "Follows the weather. Set your city in General first",
+                        true,
+                    ),
+                    button(
+                        "weather_try",
+                        "Try it",
+                        "Snow for 20 seconds, then rain for 20",
+                        "Show",
                     ),
                 ],
             ),
@@ -1562,7 +1809,7 @@ static BUILT_IN: &[Page] = &[
                 sw(
                     "spotlight_web",
                     "Web results",
-                    "\"Search the web\" at the end of the results",
+                    "\"Search the web\" in Spotlight, and Search, Translate and Define for selected text",
                     true,
                 ),
                 sw("spotlight_rates", "Currency conversion", "", true),
@@ -1588,8 +1835,26 @@ static BUILT_IN: &[Page] = &[
                 sw(
                     "spotlight_winsettings",
                     "Settings pages",
-                    "Windows and Glass pages in results",
+                    "Windows and Glass pages and options",
                     true,
+                ),
+                sw(
+                    "spotlight_laptop",
+                    "Laptop commands",
+                    "Dark mode, sound, brightness and more, with their switch in the row",
+                    true,
+                ),
+                sw(
+                    "spotlight_clips",
+                    "Clipboard history",
+                    "What you copy, in memory until you sign out. A password an app did not mark can be kept too",
+                    false,
+                ),
+                button(
+                    "spotlight_clips_clear",
+                    "Clear clipboard history",
+                    "Forgets every copy now",
+                    "Clear",
                 ),
             ],
         )],
@@ -1619,6 +1884,12 @@ static BUILT_IN: &[Page] = &[
                     "games_moments",
                     "Clips and screenshots",
                     "On a game's page",
+                    true,
+                ),
+                sw(
+                    "games_profiles",
+                    "Power, FPS cap and screen per game",
+                    "Set on a game's page, given back after. For games started in the Games window. The FPS cap can need admin",
                     true,
                 ),
                 info(
@@ -1657,6 +1928,42 @@ static BUILT_IN: &[Page] = &[
                     false,
                 ),
                 sw("key_grab", "Grab", "Ctrl+Alt+Q", true),
+                sw(
+                    "key_pill",
+                    "Selected text",
+                    "Ctrl+Alt+X. Search, translate, define and more. On some keyboards Ctrl+Alt is AltGr",
+                    true,
+                ),
+                sw(
+                    "key_prompter",
+                    "Teleprompter",
+                    "Ctrl+Alt+J, once you have written a script",
+                    true,
+                ),
+                sw(
+                    "key_pin",
+                    "Pin a piece of a window",
+                    "Ctrl+Alt+K. Always in Spotlight too: type pin",
+                    false,
+                ),
+                ch(
+                    "speak_key",
+                    "Hold to speak",
+                    "Words stay on this laptop. Let go to open them in Spotlight. Other apps do not get the key while this is on",
+                    &[("Off", "Off"), ("F9", "F9"), ("Ctrl+Alt+Z", "Ctrl+Alt+Z")],
+                    "Off",
+                ),
+                ch(
+                    "speak_language",
+                    "Spoken language",
+                    "English only, with that Windows language installed",
+                    &[
+                        ("As Windows", "Same as Windows"),
+                        ("English (UK)", "English (UK)"),
+                        ("English (US)", "English (US)"),
+                    ],
+                    "Same as Windows",
+                ),
             ],
         )],
     },
@@ -1696,7 +2003,12 @@ static BUILT_IN: &[Page] = &[
                     "shot_mode",
                     "Ctrl+Shift+5 captures",
                     "",
-                    &[("Area", "Area"), ("Window", "Window"), ("Screen", "Screen")],
+                    &[
+                        ("Area", "Area"),
+                        ("Window", "Window"),
+                        ("Screen", "Screen"),
+                        ("Scrolling", "Scrolling"),
+                    ],
                     "Area",
                 ),
                 ch(
@@ -1757,6 +2069,17 @@ static BUILT_IN: &[Page] = &[
                         "Release unused panels when a game starts.",
                         true,
                     ),
+                    ch(
+                        "memory",
+                        "Memory",
+                        "Closed panels stay ready (Fast), leave after 10 minutes (Balanced) or after 30 seconds (Small). Once gone they open slower.",
+                        &[
+                            ("Fast", "fast"),
+                            ("Balanced", "balanced"),
+                            ("Small", "small"),
+                        ],
+                        "fast",
+                    ),
                     button(
                         "release_panels",
                         "Release closed panels",
@@ -1780,6 +2103,12 @@ static BUILT_IN: &[Page] = &[
                     info("about_glass", "Glass", "A macOS-style desktop for Windows"),
                     info("about_build", "Version", ""),
                     button("show_whats_new", "What\u{2019}s new", "", "Show"),
+                    button(
+                        "show_setup",
+                        "First-run setup",
+                        "Glass colour, Dock side, menu bar style, power plans",
+                        "Show",
+                    ),
                     button(
                         "open_folder",
                         "Settings folder",
@@ -1933,6 +2262,29 @@ pub struct Found {
     pub row: usize,
 }
 pub const PAGE: usize = usize::MAX;
+/// Everyday words for a row that its own text does not say.
+fn aliases(key: &str) -> &'static str {
+    match key {
+        crate::LIQUID => "blur see-through clear transparency",
+        "glass_colour" => "tint",
+        SCENE | "velvet_wallpaper" => "live animated background wallpaper",
+        "bar_24h" => "time format",
+        "flash_guard" => "flashbang bright",
+        "oled_rest" | "oled_protection" => "burn-in",
+        "spotlight_clips" => "copy paste",
+        "speak_key" => "dictation voice microphone",
+        "key_pill" => "selection",
+        "prompter_edit" => "teleprompter autocue",
+        "games_profiles" => "fps refresh rate hz gpu",
+        "glass_fog" => "rain snow weather mist",
+        "bar_app_glass" => "clearer more solid hidden different apps",
+        "ai_ask" | "ai_ask_lines" => "claude code hook permission approve",
+        "phone_send" => "qr share iphone android",
+        "memory" => "ram gpu release",
+        "message_time_chip" => "reminder",
+        _ => "",
+    }
+}
 /// Every word must match. Ranks: pages whose name starts with the first word, then that page's
 /// rows, then row titles starting with it, then titles containing it, then captions, options, keywords.
 pub fn search(query: &str) -> Vec<Found> {
@@ -1958,8 +2310,12 @@ pub fn search(query: &str) -> Vec<Found> {
             for (r, row) in section.rows.iter().enumerate() {
                 let title = row.title.to_lowercase();
                 let rest = format!(
-                    "{} {} {} {}",
-                    row.caption, section.header, page.name, row.key
+                    "{} {} {} {} {}",
+                    row.caption,
+                    section.header,
+                    page.name,
+                    row.key,
+                    aliases(row.key)
                 )
                 .to_lowercase()
                 .replace('_', " ");
@@ -2000,6 +2356,15 @@ pub fn search(query: &str) -> Vec<Found> {
     // Stable: equal ranks keep catalogue order, each page before its rows.
     out.sort_by_key(|v| v.0);
     out.into_iter().map(|v| v.1).take(40).collect()
+}
+/// Where the row of `key` stands (its first place).
+pub fn find_row(key: &str) -> Option<Found> {
+    pages().iter().enumerate().find_map(|(page, p)| {
+        p.sections.iter().enumerate().find_map(|(section, s)| {
+            let row = s.rows.iter().position(|r| r.key == key)?;
+            Some(Found { page, section, row })
+        })
+    })
 }
 pub fn row(f: Found) -> &'static Row {
     &pages()[f.page].sections[f.section].rows[f.row]
@@ -2171,6 +2536,7 @@ fn parity_pages_keep_live_rows() {
                 "anim_battery_simple",
                 "gfx_free_game",
                 "appearance_battery",
+                "memory",
                 "release_panels",
             ][..],
         ),
@@ -2213,6 +2579,20 @@ fn parity_pages_keep_live_rows() {
     }
 }
 
+/// "Dark" is Windows' look, not dark glass: over a white page Settings stays light.
+#[test]
+fn appearance_says_what_glass_follows() {
+    let row = (pages().iter().flat_map(|p| p.sections))
+        .flat_map(|s| s.rows)
+        .find(|r| r.key == "appearance")
+        .expect("appearance");
+    assert!(
+        row.caption.contains("Glass follows what is behind it"),
+        "{}",
+        row.caption
+    );
+}
+
 #[test]
 fn velvet_opt_in_and_oled_defaults() {
     let get = |key: &str| {
@@ -2247,7 +2627,7 @@ fn one_liquid_glass_slider_and_no_row_of_a_removed_key() {
     let rows = || pages().iter().flat_map(|p| p.sections).flat_map(|s| s.rows);
     let glass: Vec<_> = rows()
         .map(|r| r.key)
-        .filter(|k| k.starts_with("glass_"))
+        .filter(|k| k.starts_with("glass_") && !["glass_sounds", "glass_fog"].contains(k))
         .collect();
     assert_eq!(glass, ["glass_colour", "glass_liquid"]);
     let row = rows().find(|r| r.key == "glass_liquid").expect("slider");
@@ -2368,7 +2748,7 @@ fn restored_v1_rows_exist() {
         ("Focus", &["open_focus"][..]),
         ("Calendar", &["calendar_1", "calendar_8"][..]),
         ("Desktop and Widgets", &["edit_widgets"][..]),
-        ("About", &["show_whats_new"][..]),
+        ("About", &["show_whats_new", "show_setup"][..]),
     ] {
         let p = pages().iter().find(|p| p.name == page).expect("page");
         for key in keys {
@@ -2529,6 +2909,27 @@ fn new_feature_rows_are_on_and_live() {
             "live (at once)",
         ),
         (
+            "pause_on_headphones_out",
+            "Pause when headphones come out",
+            "live (bar reloads)",
+        ),
+        ("ai_status", "AI helpers", "live (bar reloads)"),
+        (
+            "login_code_chip",
+            "Copy login codes",
+            "live (Notification Center reloads)",
+        ),
+        (
+            "hold_to_shut_down",
+            "Little lid on Shut Down",
+            "live (bar reloads)",
+        ),
+        (
+            "dock_sound_marks",
+            "Show which app makes sound",
+            "live (Dock, at once)",
+        ),
+        (
             "steam_downloads",
             "Steam and Epic downloads",
             "live (bar reloads)",
@@ -2556,6 +2957,263 @@ fn new_feature_rows_are_on_and_live() {
         assert_eq!(row.title, title);
         assert!(matches!(row.ctl, Ctl::Switch(true) | Ctl::Anim(_)), "{key}");
         assert_eq!(crate::store::status(key), status, "{key}");
+    }
+}
+/// The round 5 rows: the owner's default, a reader in the part that acts on it, the right page
+/// and a status that says when it takes effect.
+#[test]
+fn round_five_rows_have_their_defaults_and_readers() {
+    let velvet = include_str!("../../desktop-extras/src/velvet.rs");
+    let care = include_str!("../../desktop-extras/src/cli.rs");
+    let bar = include_str!("../../bar/src/activities.rs");
+    let island = include_str!("../../bar/src/config.rs");
+    for (page, key, def, reader, status) in [
+        (
+            "Appearance",
+            "saver_glass",
+            true,
+            include_str!("../../glass-sys/src/tint.rs"),
+            "live (within a second or two)",
+        ),
+        (
+            "Appearance",
+            "press_light",
+            true,
+            include_str!("../../glass-ui/src/liquid.rs"),
+            "live (next click)",
+        ),
+        (
+            "Appearance",
+            "oled_rest",
+            true,
+            care,
+            "live (shell reloads)",
+        ),
+        (
+            "Appearance",
+            "flash_guard",
+            false,
+            care,
+            "live (shell reloads)",
+        ),
+        (
+            "General",
+            "glass_sounds",
+            true,
+            include_str!("../../glass-sys/src/sounds.rs"),
+            "live (at once)",
+        ),
+        (
+            "General",
+            "lift_subject",
+            true,
+            include_str!("../../glass-sys/src/file_tools/lift.rs"),
+            "live (next picture)",
+        ),
+        (
+            "Desktop and Widgets",
+            "velvet_wallpaper",
+            false,
+            velvet,
+            "live (shell reloads)",
+        ),
+        (
+            "Desktop and Widgets",
+            "depth_motion",
+            true,
+            velvet,
+            "live (shell reloads)",
+        ),
+        (
+            "Desktop and Widgets",
+            "window_weather",
+            true,
+            include_str!("../../desktop-extras/src/weather.rs"),
+            "live (shell reloads)",
+        ),
+        (
+            "Island and Live Activities",
+            "live_battery_fill",
+            true,
+            bar,
+            "live (bar reloads)",
+        ),
+        (
+            "Island and Live Activities",
+            "mirror_chip",
+            true,
+            bar,
+            "live (bar reloads)",
+        ),
+        (
+            "Island and Live Activities",
+            "live_speak",
+            true,
+            island,
+            "live (bar reloads)",
+        ),
+        (
+            "Island and Live Activities",
+            "prompter_auto",
+            false,
+            include_str!("../../bar/src/preview.rs"),
+            "live (bar reloads)",
+        ),
+        (
+            "Spotlight",
+            "spotlight_clips",
+            false,
+            include_str!("../../glass-sys/src/file_tools/clips.rs"),
+            "live (bar reloads)",
+        ),
+        (
+            "Games",
+            "games_profiles",
+            true,
+            include_str!("../../games-window/src/model.rs"),
+            "live (next Games open)",
+        ),
+    ] {
+        let p = pages().iter().find(|p| p.name == page).expect("page");
+        let row = p
+            .sections
+            .iter()
+            .flat_map(|s| s.rows)
+            .find(|r| r.key == key)
+            .unwrap_or_else(|| panic!("{page}: {key}"));
+        assert!(matches!(row.ctl, Ctl::Switch(d) if d == def), "{key}");
+        assert!(reader.contains(key), "{key} has no reader");
+        assert_eq!(crate::store::status(key), status, "{key}");
+    }
+    // The bar keeps only the keys on its own list.
+    for key in [
+        "live_battery_fill",
+        "mirror_chip",
+        "live_speak",
+        "speak_key",
+        "speak_language",
+        "prompter_auto",
+        "spotlight_clips",
+        "spotlight_clips_clear",
+        "bar_app_glass",
+        "ai_ask",
+        "phone_send",
+        "shelf_shots",
+    ] {
+        assert!(bar::config::island_key(key), "{key}: dropped by the bar");
+        assert!(
+            crate::store::targets(key)[0].1,
+            "{key}: not sent to the bar"
+        );
+    }
+}
+/// The round 5b rows: the owner's defaults (asking about a helper's command starts off), where
+/// each is saved and when it counts.
+#[test]
+fn round_5b_rows_have_their_defaults_and_places() {
+    let bar = "live (bar reloads)";
+    for (page, key, def, status) in [
+        ("Appearance", "glass_fog", true, "live (next panel opens)"),
+        (
+            "Notifications",
+            "message_time_chip",
+            true,
+            "live (Notification Center reloads)",
+        ),
+        ("Island and Live Activities", "shelf_shots", true, bar),
+        ("Island and Live Activities", "phone_send", true, bar),
+        ("Island and Live Activities", "ai_ask", false, bar),
+    ] {
+        let found = find_row(key).unwrap_or_else(|| panic!("{key} row"));
+        assert_eq!(pages()[found.page].name, page, "{key}");
+        assert!(
+            matches!(row(found).ctl, Ctl::Switch(d) if d == def),
+            "{key}"
+        );
+        assert_eq!(crate::store::status(key), status, "{key}");
+        assert_eq!(crate::store::targets(key)[0].1, status == bar, "{key}");
+    }
+    let list = row(find_row("bar_app_glass").expect("row"));
+    assert_eq!(list.ctl, Ctl::List(""));
+    assert!(crate::store::targets("bar_app_glass")[0].1);
+    // Fog is asked for unless switched off, and the weather is read for it.
+    let sky = include_str!("../../glass-sys/src/live/sky.rs");
+    assert!(sky.contains("\"glass_fog\""));
+    // Each word of the memory choice is one its reader knows.
+    let memory = row(find_row("memory").expect("row"));
+    let Ctl::Choice(options, "fast") = memory.ctl else {
+        panic!("memory starts at Fast")
+    };
+    let secs = |v: &str| glass_sys::memory::keep(&format!("memory={v}")).map(|d| d.as_secs());
+    let kept: Vec<_> = options.iter().map(|o| secs(o.1)).collect();
+    assert_eq!(kept, [None, Some(600), Some(30)]);
+}
+/// A choice stores the very words its reader looks for, or a click does nothing.
+#[test]
+fn round_five_choices_store_their_readers_words() {
+    for (key, def, reader) in [
+        (
+            SCENE,
+            "velvet",
+            include_str!("../../desktop-extras/src/velvet/scene.rs"),
+        ),
+        (
+            "depth_clock",
+            "behind",
+            include_str!("../../desktop-extras/src/velvet/depth.rs"),
+        ),
+        ("speak_key", "Off", include_str!("../../bar/src/extras.rs")),
+        (
+            "speak_language",
+            "Same as Windows",
+            include_str!("../../glass-sys/src/dictate.rs"),
+        ),
+        ("shot_mode", "Area", include_str!("../../hud/src/logic.rs")),
+    ] {
+        let row = pages()
+            .iter()
+            .flat_map(|p| p.sections)
+            .flat_map(|s| s.rows)
+            .find(|r| r.key == key)
+            .unwrap_or_else(|| panic!("{key} row"));
+        let Ctl::Choice(options, d) = row.ctl else {
+            panic!("{key}: not a choice")
+        };
+        assert_eq!(d, def, "{key}");
+        for (_, value) in options.iter().filter(|o| o.1 != def) {
+            let word = format!("\"{value}\"");
+            assert!(
+                reader.contains(&word) || reader.contains(&word.to_lowercase()),
+                "{key}: {value}"
+            );
+        }
+    }
+}
+#[test]
+fn everyday_words_find_the_right_row() {
+    let first = |q: &str| {
+        search(q)
+            .into_iter()
+            .find(|f| f.section != PAGE)
+            .map(|f| row(f).key)
+    };
+    assert_eq!(first("blur"), Some("glass_liquid"));
+    assert_eq!(first("lyrics"), Some("lyrics"));
+    assert_eq!(first("ruby"), Some("glass_colour"));
+    assert_eq!(first("24-hour"), Some("bar_24h"));
+    assert_eq!(first("fireflies"), Some(SCENE));
+    assert_eq!(first("zzz"), None);
+}
+#[test]
+fn every_setup_step_asks_about_a_row_of_its_page() {
+    for step in &SETUP {
+        let page = pages().iter().find(|p| p.name == step.page).expect("page");
+        let found = page
+            .sections
+            .iter()
+            .flat_map(|s| s.rows)
+            .any(|r| r.key == step.key);
+        assert!(found || step.key.is_empty(), "{}", step.title);
     }
 }
 #[test]

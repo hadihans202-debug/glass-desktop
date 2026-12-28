@@ -5,6 +5,10 @@
 //! One worker thread owns a [`Picker`]. The UI pushes mode requests into the shared [`Requests`]
 //! (newest wins) and forwards [`Event`]s; the worker calls [`Picker::work`] and [`Picker::tick`].
 
+mod timed;
+pub use glass_sys::status::{charge_eta, duration};
+pub use timed::{Timed, Until};
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -30,6 +34,14 @@ const AUTO_PLAN_MS: u64 = 3 * SEC;
 const KEY_GAP_MS: u64 = 400;
 const SEC: u64 = 1000;
 const MIN: u64 = 60 * SEC;
+/// "Pause charging when hot": the limit while paused (the battery is above it, so it rests),
+/// and the longest one pause lasts.
+const HEAT_LIMIT: i32 = 40;
+const HEAT_MAX: u64 = 60 * MIN;
+/// state.txt: when the pause began. It stays until the right limit was written again.
+const HEAT_KEY: &str = "heat_pause";
+/// Only while the pause runs: what the island and Control Center say "paused" from.
+const HEAT_ON: &str = "heat_on";
 
 /// G-Helper only has direct hotkeys for slots 0-4.
 pub fn has_hotkey(mode: i32) -> bool {
@@ -143,6 +155,8 @@ pub enum Origin {
     Manual,
     /// The plan last picked for this power source, after a plug or unplug.
     Power,
+    /// The mode from before a timed one.
+    Back,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +396,8 @@ pub enum Notice {
     CalibrationDone {
         before: i32,
     },
+    /// A timed mode's way back kept failing: this mode stays.
+    TimedGaveUp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -396,6 +412,8 @@ pub enum Reason {
     Selected,
     External,
     Power,
+    /// A timed mode ended.
+    Timed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,14 +543,28 @@ impl State {
     pub fn set_time(&mut self, key: &str, ms: u64) {
         self.set(key, ms as i64 * 10_000 + TICKS_AT_UNIX);
     }
+    /// `set_time` that says whether it is on disk (never in a read-only state).
+    pub fn try_set_time(&mut self, key: &str, ms: u64) -> bool {
+        let ticks = ms as i64 * 10_000 + TICKS_AT_UNIX;
+        self.values.insert(key.to_owned(), ticks.to_string());
+        let saved = self.save();
+        if !saved {
+            self.values.remove(key);
+        }
+        saved
+    }
     pub fn remove(&mut self, key: &str) {
         if self.values.remove(key).is_some() {
             self.save();
         }
     }
-    fn save(&self) {
-        let (Some(path), false) = (&self.path, self.read_only) else {
-            return;
+    /// False: nothing reached the disk. (A state in memory only counts as saved.)
+    fn save(&self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(path) = &self.path else {
+            return true;
         };
         let text: String = self
             .values
@@ -548,9 +580,10 @@ impl State {
             drop(f);
             std::fs::rename(&tmp, path)
         })();
-        if let Err(e) = written {
+        if let Err(e) = &written {
             self.log("state_save", e.raw_os_error().unwrap_or(-1).into());
         }
+        written.is_ok()
     }
     /// errors.log beside state.txt: a fixed kind and a number only, never names or paths.
     pub fn log(&self, kind: &'static str, code: i64) {
@@ -575,28 +608,14 @@ impl State {
     }
 }
 
-/// "1h 05m" / "45m".
-pub fn duration(minutes: f64) -> String {
-    let m = minutes as i64;
-    if m >= 60 {
-        format!("{}h {:02}m", m / 60, m % 60)
-    } else {
-        format!("{m}m")
-    }
-}
-
-/// Time until the charge limit is reached; None when unknown or already there.
-pub fn charge_eta(full_mwh: f64, now_mwh: f64, limit: i32, rate_mw: f64) -> Option<String> {
-    let to_go = full_mwh * f64::from(limit) / 100.0 - now_mwh;
-    (to_go > 0.0 && rate_mw > 0.0).then(|| duration(to_go / rate_mw * 60.0))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     ChargeSoon,
     ChargeLate,
     /// Switch to the plan last picked for the new power source.
     AutoPlan,
+    /// A timed mode is over.
+    TimedEnd,
 }
 
 pub struct Picker<B: Backend> {
@@ -610,10 +629,16 @@ pub struct Picker<B: Backend> {
     jobs: Vec<(u64, Job)>,
     /// The last request [`Picker::work`] took; a newer one is still queued.
     taken: u64,
+    /// The timed mode in force, and one still being switched to (by request).
+    timed: Option<Timed>,
+    wanted: Option<(u64, Timed)>,
     reasserted: u64,
     warned_low: bool,
     warned_critical: bool,
     warned_weak: bool,
+    /// The charge limit is at [`HEAT_LIMIT`]; with G-Helper's own limit as it was then.
+    heat: bool,
+    heat_base: Option<i32>,
 }
 
 impl<B: Backend> Picker<B> {
@@ -629,19 +654,26 @@ impl<B: Backend> Picker<B> {
             history: VecDeque::new(),
             jobs: Vec::new(),
             taken: 0,
+            timed: None,
+            wanted: None,
             reasserted: now,
             warned_low: false,
             warned_critical: false,
             warned_weak: false,
+            heat: false,
+            heat_base: None,
         };
-        p.refresh(now);
         let b = p.backend.battery();
+        p.load_timed(b.ac, now);
+        p.refresh(now);
         p.ac = b.ac;
         match b.ac {
             Some(true) => p.state.remove("session_start"),
             Some(false) if p.state.get("session_start").is_none() => p.session_start(now, &b),
             _ => {}
         }
+        // A pause that a crash or a power cut left behind: the right limit goes back at once.
+        p.end_pause();
         // G-Helper applies its saved limit at startup and again a little later
         if p.charge_target().is_some() {
             p.schedule(Job::ChargeSoon, now + 30 * SEC);
@@ -688,6 +720,10 @@ impl<B: Backend> Picker<B> {
                 {
                     self.state.set("limit_ghelper", c);
                 }
+                // A new limit picked in G-Helper is his answer: the pause is over.
+                if self.heat && self.companion_limit() != self.heat_base {
+                    self.end_pause();
+                }
             }
             Err(f) => {
                 self.live = None;
@@ -698,6 +734,7 @@ impl<B: Backend> Picker<B> {
 
     fn see(&mut self, mode: Option<i32>, reason: Reason, now: u64) {
         let Some(m) = mode else { return };
+        self.timed_seen(m, now);
         if self.known == Some(m) {
             return;
         }
@@ -723,7 +760,9 @@ impl<B: Backend> Picker<B> {
     pub fn work(&mut self, wait: Duration, now: u64) -> Option<Done> {
         let (id, r) = self.queue.take(wait)?;
         self.taken = id;
-        Some(self.run(id, r, now))
+        let d = self.run(id, r, now);
+        self.timed_done(&d);
+        Some(d)
     }
 
     fn run(&mut self, id: u64, r: Request, now: u64) -> Done {
@@ -779,7 +818,19 @@ impl<B: Backend> Picker<B> {
             }
             if let Err(f) = self.backend.send_gpu(g, before.gpu) {
                 self.state.log("send_gpu", f as i64);
-                return done(Outcome::Failed(f), before.mode);
+                // The mode may have switched before the GPU failed.
+                let mut actual = before.mode;
+                if let Ok(after) = self.backend.read() {
+                    actual = after.mode;
+                    let reason = match r.origin {
+                        Origin::Manual => Reason::Selected,
+                        Origin::Power => Reason::Power,
+                        Origin::Back => Reason::Timed,
+                    };
+                    self.see(actual, reason, now);
+                    self.live = Some(after);
+                }
+                return done(Outcome::Failed(f), actual);
             }
             if mux {
                 return done(Outcome::RestartNeeded, before.mode);
@@ -808,8 +859,13 @@ impl<B: Backend> Picker<B> {
                 let reason = match r.origin {
                     Origin::Manual => Reason::Selected,
                     Origin::Power => Reason::Power,
+                    Origin::Back => Reason::Timed,
                 };
                 self.see(actual, reason, now);
+                // G-Helper puts its own limit back with a new mode.
+                if self.heat {
+                    self.schedule(Job::ChargeSoon, now + 6 * SEC);
+                }
                 return done(Outcome::Confirmed, actual);
             }
         }
@@ -822,6 +878,7 @@ impl<B: Backend> Picker<B> {
     pub fn choose(&mut self, plan: Plan, ac: Option<bool>) -> Option<(u64, bool)> {
         let queued = self.queue_plan(plan, ac, Origin::Manual)?;
         self.jobs.retain(|j| j.1 != Job::AutoPlan); // the user's pick wins
+        self.drop_timed();
         if let Some(ac) = ac {
             self.state.set(pick_key(ac), format!("{plan:?}"));
         }
@@ -859,15 +916,32 @@ impl<B: Backend> Picker<B> {
             .live
             .as_ref()
             .is_some_and(|r| hero_plans(ac, r).iter().any(|p| p.0 == plan));
-        if offered {
-            self.queue_plan(plan, Some(ac), Origin::Power);
+        if offered && self.queue_plan(plan, Some(ac), Origin::Power).is_some() {
+            self.drop_timed();
         }
     }
 
-    /// A mode slot with the GPU that pairs with it (V1 `--mode`), same return as [`Picker::choose`].
-    pub fn switch(&mut self, mode: i32) -> (u64, bool) {
-        let (gpu, note) = self.auto_gpu(mode);
+    /// A mode slot with `gpu` or, without one, the GPU that pairs with it (V1 `--mode`), in one
+    /// request. Same return as [`Picker::choose`].
+    pub fn switch(&mut self, mode: i32, gpu: Option<i32>) -> (u64, bool) {
+        self.drop_timed();
+        let (gpu, note) = match gpu {
+            Some(g) => self.asked_gpu(g),
+            None => self.auto_gpu(mode),
+        };
         (self.queue.push(Request::manual(Some(mode), gpu)), note)
+    }
+    /// A GPU asked for with nobody there to answer: what needs a question or a restart is left out.
+    fn asked_gpu(&mut self, target: i32) -> (Option<i32>, bool) {
+        let game = self.backend.game_running();
+        match gpu_step(self.gpu(), target, game) {
+            GpuStep::Switch => (Some(target), false),
+            GpuStep::ConfirmEco if self.backend.screen_on_rtx() => (None, true),
+            GpuStep::ConfirmEco if self.rtx_apps().is_none_or(|a| a.is_empty()) => {
+                (Some(target), false)
+            }
+            _ => (None, false),
+        }
     }
 
     fn auto_gpu(&mut self, mode: i32) -> (Option<i32>, bool) {
@@ -905,6 +979,7 @@ impl<B: Backend> Picker<B> {
         step
     }
     pub fn gpu_request(&mut self, target: i32) -> u64 {
+        self.timed_gpu_picked();
         self.queue.push(Request::manual(None, Some(target)))
     }
     pub fn rtx_apps(&mut self) -> Option<Vec<(String, u64)>> {
@@ -918,14 +993,21 @@ impl<B: Backend> Picker<B> {
                 return self.on_percent(old, pct, now).into_iter().collect();
             }
             Event::Resume => {
+                self.end_pause();
                 self.refresh(now);
                 if self.charge_target().is_some() {
                     self.schedule(Job::ChargeSoon, now + 10 * SEC);
                 }
             }
-            Event::ConfigChanged => self.refresh(now),
+            Event::ConfigChanged => {
+                self.refresh(now);
+                if self.heat {
+                    self.schedule(Job::ChargeSoon, now + 6 * SEC);
+                }
+            }
             Event::Exit => {
                 while self.work(Duration::ZERO, now).is_some() {}
+                self.end_pause();
                 let _ = self.reapply();
             }
         }
@@ -941,12 +1023,22 @@ impl<B: Backend> Picker<B> {
             .map(|j| j.1)
             .collect();
         self.jobs.retain(|j| j.0 > now);
-        if due.iter().any(|j| *j != Job::AutoPlan) {
+        if due
+            .iter()
+            .any(|j| matches!(j, Job::ChargeSoon | Job::ChargeLate))
+        {
             let _ = self.reapply();
         }
         if due.contains(&Job::AutoPlan) {
             self.auto_plan(now);
         }
+        // A pause that ran its hour (also when nothing looks any more), or one that could not
+        // be ended yet.
+        let over = (self.state.time(HEAT_KEY)).is_none_or(|t| now.saturating_sub(t) >= HEAT_MAX);
+        if !self.heat || over {
+            self.end_pause();
+        }
+        let gave_up = self.end_timed(now);
         // G-Helper puts its own limit back now and then
         if now.saturating_sub(self.reasserted) >= 5 * MIN {
             self.reasserted = now;
@@ -961,7 +1053,7 @@ impl<B: Backend> Picker<B> {
         {
             let _ = self.end_trip();
         }
-        self.calib_advance(now).into_iter().collect()
+        gave_up.into_iter().chain(self.calib_advance(now)).collect()
     }
 
     fn on_ac(&mut self, ac: bool, now: u64) -> Vec<Notice> {
@@ -970,6 +1062,7 @@ impl<B: Backend> Picker<B> {
         }
         self.ac = Some(ac);
         self.warned_weak = false;
+        self.end_pause();
         let b = self.backend.battery();
         let mut out = Vec::new();
         if ac {
@@ -999,7 +1092,9 @@ impl<B: Backend> Picker<B> {
             self.schedule(Job::ChargeSoon, now + 6 * SEC);
             self.schedule(Job::ChargeLate, now + 20 * SEC);
         }
-        self.schedule(Job::AutoPlan, now + AUTO_PLAN_MS);
+        if !self.timed_on_ac(now) {
+            self.schedule(Job::AutoPlan, now + AUTO_PLAN_MS);
+        }
         out
     }
 
@@ -1021,7 +1116,13 @@ impl<B: Backend> Picker<B> {
                     None
                 }
             }
-            Some(true) if !self.warned_weak && pct < old && b.rate_mw.is_some_and(|r| r < 0) => {
+            // (Paused for heat, the battery may help the charger: that is not a weak one.)
+            Some(true)
+                if !self.heat
+                    && !self.warned_weak
+                    && pct < old
+                    && b.rate_mw.is_some_and(|r| r < 0) =>
+            {
                 self.warned_weak = true;
                 Some(Notice::WeakCharger(pct))
             }
@@ -1065,8 +1166,53 @@ impl<B: Backend> Picker<B> {
     fn charge_target(&self) -> Option<i32> {
         if self.held() {
             Some(100)
+        } else if self.heat {
+            Some(HEAT_LIMIT)
         } else {
             self.chosen_limit()
+        }
+    }
+    pub fn heat_paused(&self) -> bool {
+        self.heat
+    }
+    /// Charging rests while the laptop is hot: never on battery, under a trip charge or a
+    /// calibration, or when the pause cannot be written down first. His own limit is not
+    /// touched.
+    pub fn heat_pause(&mut self, now: u64) {
+        if self.heat || self.held() || self.ac != Some(true) {
+            return;
+        }
+        if !self.state.try_set_time(HEAT_KEY, now) {
+            return;
+        }
+        (self.heat, self.heat_base) = (true, self.companion_limit());
+        self.state.set(HEAT_ON, 1);
+        if self.reapply().is_err() {
+            self.end_pause();
+        }
+    }
+    /// Writes the limit that counts now. The note in state.txt goes only once the right number
+    /// is on the laptop; until then every tick tries again.
+    pub fn end_pause(&mut self) {
+        if !self.heat && self.state.get(HEAT_KEY).is_none() {
+            return;
+        }
+        self.heat = false;
+        self.state.remove(HEAT_ON);
+        // G-Helper unreadable: his own pick beats the 80 guess.
+        let own = i32::try_from(self.state.long("limit_chosen"))
+            .ok()
+            .filter(|l| self.live.is_none() && LIMITS.contains(l));
+        let limit = self
+            .charge_target()
+            .or(own)
+            .unwrap_or_else(|| self.saved_limit());
+        // With G-Helper unreadable and nothing picked here, 80 is a guess: written, not final.
+        let sure = self.charge_target().is_some() || self.live.is_some();
+        match self.backend.set_charge(limit) {
+            Ok(()) if sure => self.state.remove(HEAT_KEY),
+            Ok(()) => {}
+            Err(f) => self.state.log("charge", f as i64),
         }
     }
     /// Writes the held or chosen limit again (G-Helper re-applies its own on power changes).
@@ -1076,7 +1222,12 @@ impl<B: Backend> Picker<B> {
         };
         self.backend
             .set_charge(t)
-            .inspect_err(|f| self.state.log("charge", *f as i64))
+            .inspect_err(|f| self.state.log("charge", *f as i64))?;
+        if !self.heat {
+            self.state.remove(HEAT_KEY);
+            self.state.remove(HEAT_ON);
+        }
+        Ok(())
     }
     fn release(&mut self) -> Result<(), Fault> {
         if self.held() {
@@ -1093,7 +1244,11 @@ impl<B: Backend> Picker<B> {
         if self.held() {
             return Err(LimitError::Held);
         }
+        // A picked limit ends the pause; if the write fails, the next tick ends it.
+        self.heat = false;
         self.backend.set_charge(pct).map_err(LimitError::Device)?;
+        self.state.remove(HEAT_KEY);
+        self.state.remove(HEAT_ON);
         self.state.set("limit_chosen", pct);
         match self.companion_limit() {
             Some(c) => self.state.set("limit_ghelper", c),
@@ -1103,6 +1258,7 @@ impl<B: Backend> Picker<B> {
     }
     /// Charge to 100 % once; the limit returns on the first plug-in after 30 min away, or after 36 h.
     pub fn start_trip(&mut self, now: u64) -> Result<(), Fault> {
+        self.heat = false; // 100 is written next
         self.state.set_time("trip_start", now);
         self.state.remove("trip_unplug");
         self.reapply()
@@ -1136,6 +1292,7 @@ impl<B: Backend> Picker<B> {
         self.state.set("calib_before", health);
         self.state.remove("calib_full");
         self.state.set("calib_step", 1);
+        self.heat = false; // 100 is written next
         let _ = self.reapply();
         Some(self.calib_advance(now).unwrap_or(Notice::Calibration(1)))
     }
@@ -1219,6 +1376,8 @@ pub struct Fake {
     pub config: Option<Reading>,
     pub read_fault: Fault,
     pub write_fault: Option<Fault>,
+    /// Fails the graphics write only.
+    pub gpu_fault: Option<Fault>,
     pub charge_fault: Option<Fault>,
     pub battery: Battery,
     pub game: bool,
@@ -1247,6 +1406,7 @@ impl Fake {
             }),
             read_fault: Fault::Unavailable,
             write_fault: None,
+            gpu_fault: None,
             charge_fault: None,
             battery: Battery {
                 percent: Some(50),
@@ -1313,6 +1473,9 @@ impl Backend for Fake {
         self.sent(false, mode)
     }
     fn send_gpu(&mut self, target: i32, _current: i32) -> Result<(), Fault> {
+        if let Some(f) = self.gpu_fault {
+            return Err(f);
+        }
         self.sent(true, target)
     }
     fn set_charge(&mut self, percent: i32) -> Result<(), Fault> {
@@ -1364,6 +1527,123 @@ mod tests {
         assert_eq!(parse_config(r#"{"performance_mode":2,"nested":{}"#), None);
         let r = parse_config(r#"{"performance_mode":-1}"#).expect("json");
         assert_eq!((r.mode, r.gpu, r.charge_limit), (None, UNKNOWN, None));
+    }
+
+    #[test]
+    fn a_heat_pause_writes_40_and_every_way_out_writes_the_limit_again() {
+        let paused = || {
+            let mut p = picker(Fake::new(BALANCED, STANDARD));
+            p.heat_pause(T0);
+            assert_eq!(p.backend.charges_set, [40]);
+            assert!(p.heat_paused() && p.state.time(HEAT_KEY) == Some(T0));
+            assert!(p.state.get(HEAT_ON).is_some());
+            p.backend.charges_set.clear();
+            p
+        };
+        let over = |p: &Picker<Fake>, writes: &[i32]| {
+            assert_eq!(p.backend.charges_set, writes);
+            assert!(!p.heat_paused() && p.state.get(HEAT_KEY).is_none());
+            assert!(p.state.get(HEAT_ON).is_none());
+        };
+        // With nothing picked here, G-Helper's own limit comes back.
+        let mut p = paused();
+        p.end_pause();
+        over(&p, &[80]);
+        // His own comes back, and the pause is written again over G-Helper's.
+        let mut p = picker(Fake::new(BALANCED, STANDARD));
+        assert_eq!(p.set_limit(60), Ok(60));
+        p.heat_pause(T0);
+        p.tick(T0 + 5 * MIN);
+        p.on(Event::ConfigChanged, T0 + 6 * MIN);
+        p.tick(T0 + 7 * MIN);
+        p.end_pause();
+        assert_eq!(p.backend.charges_set, [60, 40, 40, 40, 60]);
+        for event in [Event::Resume, Event::Exit, Event::Ac(false)] {
+            let mut p = paused();
+            p.on(event, T0 + MIN);
+            over(&p, &[80]);
+        }
+        let mut p = paused();
+        p.tick(T0 + 59 * MIN);
+        assert!(p.heat_paused());
+        p.backend.charges_set.clear();
+        p.tick(T0 + 60 * MIN);
+        over(&p, &[80]);
+        let mut p = paused();
+        assert_eq!(p.set_limit(90), Ok(90));
+        over(&p, &[90]);
+        let mut p = paused();
+        assert_eq!(p.start_trip(T0), Ok(()));
+        over(&p, &[100]);
+        let mut p = paused();
+        p.calib_start(90, T0);
+        over(&p, &[100]);
+        // G-Helper's limit changed: his answer.
+        let mut p = paused();
+        p.backend.config.as_mut().expect("config").charge_limit = Some(75);
+        p.on(Event::ConfigChanged, T0 + MIN);
+        over(&p, &[75]);
+    }
+
+    #[test]
+    fn no_heat_pause_unplugged_held_unsaved_or_refused() {
+        let mut p = picker(Fake::new(BALANCED, STANDARD));
+        p.on(Event::Ac(false), T0);
+        p.heat_pause(T0);
+        assert!(!p.heat_paused() && p.backend.charges_set.is_empty());
+        let mut p = picker(Fake::new(BALANCED, STANDARD));
+        assert_eq!(p.start_trip(T0), Ok(()));
+        p.heat_pause(T0);
+        assert_eq!(p.backend.charges_set, [100]);
+        // A state that cannot be saved (preview, or a locked file) writes no 40.
+        let dir = std::env::temp_dir().join(format!("mp-heat-{}", std::process::id()));
+        let state = State::open(&dir, true);
+        let mut p = Picker::new(Fake::new(BALANCED, STANDARD), state, Arc::default(), T0);
+        p.heat_pause(T0);
+        assert!(!p.heat_paused() && p.backend.charges_set.is_empty());
+        // A laptop that refuses the write: no pause, and the note stays until it takes one.
+        let mut p = picker(Fake::new(BALANCED, STANDARD));
+        p.backend.charge_fault = Some(Fault::Unavailable);
+        p.heat_pause(T0);
+        assert!(!p.heat_paused() && p.state.get(HEAT_KEY).is_some());
+        p.backend.charge_fault = None;
+        p.tick(T0 + 30 * SEC);
+        assert_eq!(p.backend.charges_set, [80]);
+        assert!(p.state.get(HEAT_KEY).is_none());
+    }
+
+    #[test]
+    fn a_pause_left_behind_is_ended_at_start_and_kept_until_the_number_is_sure() {
+        let left = || {
+            let mut s = State::memory();
+            s.set_time(HEAT_KEY, T0 - MIN);
+            s
+        };
+        let fake = Fake::new(BALANCED, STANDARD);
+        let p = Picker::new(fake, left(), Arc::default(), T0);
+        assert_eq!(p.backend.charges_set, [80]);
+        assert!(p.state.get(HEAT_KEY).is_none());
+        // G-Helper unreadable: 80 is a guess, so it is tried again until G-Helper reads.
+        let mut fake = Fake::new(BALANCED, STANDARD);
+        let good = fake.config.take();
+        let mut p = Picker::new(fake, left(), Arc::default(), T0);
+        assert_eq!(p.backend.charges_set, [80]);
+        assert!(p.state.get(HEAT_KEY).is_some());
+        p.backend.config = good;
+        p.backend.config.as_mut().expect("config").charge_limit = Some(60);
+        p.on(Event::ConfigChanged, T0 + SEC);
+        p.backend.charges_set.clear();
+        p.tick(T0 + 30 * SEC);
+        assert_eq!(p.backend.charges_set, [60]);
+        assert!(p.state.get(HEAT_KEY).is_none());
+        // Unreadable, but he picked 60 here: that is written, not the guess.
+        let mut fake = Fake::new(BALANCED, STANDARD);
+        fake.config = None;
+        let mut picked = left();
+        picked.set("limit_chosen", 60);
+        let p = Picker::new(fake, picked, Arc::default(), T0);
+        assert_eq!(p.backend.charges_set, [60]);
+        assert!(p.state.get(HEAT_KEY).is_some());
     }
 
     #[test]
@@ -1457,9 +1737,29 @@ mod tests {
         assert_eq!(work(&mut p).outcome, Outcome::Confirmed);
         assert_eq!(p.backend.gpus_sent, [STANDARD]);
         let mut cli = picker(Fake::new(SILENT, ECO));
-        cli.switch(3);
+        cli.switch(3, None);
         assert_eq!(work(&mut cli).outcome, Outcome::Confirmed);
         assert_eq!(cli.backend.gpus_sent, [STANDARD]);
+        // `--gpu` wins over the pairing, and goes in the same request.
+        let mut own = picker(Fake::new(BALANCED, STANDARD));
+        own.switch(TURBO, Some(ECO));
+        let done = work(&mut own);
+        assert_eq!(done.request, Request::manual(Some(TURBO), Some(ECO)));
+        assert_eq!(own.backend.gpus_sent, [ECO]);
+        // Eco with a screen or an app on the RTX, a restart, the one it has: only the mode goes.
+        let asked = |screen, apps, now, want| {
+            let mut fake = Fake::new(BALANCED, now);
+            (fake.screen_on_rtx, fake.rtx_apps) = (screen, apps);
+            let mut p = picker(fake);
+            p.switch(TURBO, Some(want));
+            assert_eq!(work(&mut p).request, Request::manual(Some(TURBO), None));
+        };
+        let app = || Some(vec![("Blender".to_owned(), 1)]);
+        asked(true, Some(Vec::new()), STANDARD, ECO);
+        asked(false, app(), STANDARD, ECO);
+        asked(false, app(), STANDARD, ULTIMATE);
+        asked(false, app(), ULTIMATE, STANDARD);
+        asked(false, app(), STANDARD, STANDARD);
         let mut fake = Fake::new(3, ECO);
         fake.lag = None;
         let mut p = picker(fake);

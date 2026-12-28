@@ -1,15 +1,15 @@
 //! When to ask the cloud (owner, 2026-12-19: "i dont want to run out of usage, and make it instant
 //! on major events"). Major events ask at once (a burst becomes one more request 5 s later);
-//! timed checks come at a random 10-20 min; a timed check whose state fingerprint hasn't changed
+//! timed checks come at a random 20-60 min; a timed check whose state fingerprint hasn't changed
 //! since the last request sends nothing. Minor events wait for the next timed check.
 use crate::Rng;
 use std::time::{Duration, Instant};
 
-pub const MIN_GAP: Duration = Duration::from_secs(10 * 60);
-pub const MAX_GAP: Duration = Duration::from_secs(20 * 60);
+pub const MIN_GAP: Duration = Duration::from_secs(20 * 60);
+pub const MAX_GAP: Duration = Duration::from_secs(60 * 60);
 pub const COALESCE: Duration = Duration::from_secs(5);
 
-/// The next timed check: uniformly random between 10 and 20 minutes from `now`.
+/// The next timed check: uniformly random between 20 and 60 minutes from `now`.
 pub fn next_check(now: Instant, rng: &mut Rng) -> Instant {
     let spread = (MAX_GAP - MIN_GAP).as_secs();
     now + MIN_GAP + Duration::from_secs(rng.below(spread + 1))
@@ -161,13 +161,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jitter_stays_in_10_to_20_minutes_and_varies() {
+    fn jitter_stays_in_20_to_60_minutes_and_varies() {
         let (now, mut rng) = (Instant::now(), Rng::new(7));
         let gaps: Vec<Duration> = (0..2000).map(|_| next_check(now, &mut rng) - now).collect();
-        assert!(gaps.iter().all(|g| (600..=1200).contains(&g.as_secs())));
+        assert!(gaps.iter().all(|g| (1200..=3600).contains(&g.as_secs())));
         let (lo, hi) = (gaps.iter().min(), gaps.iter().max());
         assert!(
-            lo < Some(&Duration::from_secs(11 * 60)) && hi > Some(&Duration::from_secs(19 * 60))
+            lo < Some(&Duration::from_secs(22 * 60)) && hi > Some(&Duration::from_secs(58 * 60))
         );
     }
 

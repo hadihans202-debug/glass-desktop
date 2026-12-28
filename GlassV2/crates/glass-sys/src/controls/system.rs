@@ -127,6 +127,8 @@ impl Power {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Open {
+    /// Where Windows' warmth slider is, when the Display page cannot offer its own.
+    NightLightSettings,
     Settings,
     WifiSettings,
     BluetoothSettings,
@@ -201,6 +203,8 @@ pub struct Status {
     pub recent: Vec<Recent>,
     /// Window titles that look unsaved ('*' or '●' first), at most 5. Shown, never logged.
     pub unsaved: Vec<String>,
+    /// The Display page's values; read only when this snapshot is asked for.
+    pub display: Option<crate::display::Display>,
 }
 impl Status {
     pub fn get(&self, t: Toggle) -> Option<bool> {
@@ -237,6 +241,7 @@ pub fn read(full: bool) -> Status {
         s.toggles[t as usize] = state(t);
     }
     s.staged = update_staged();
+    s.display = crate::display::read();
     if full {
         let (device, line) = card();
         s.device = device;
@@ -444,7 +449,8 @@ fn card() -> (String, String) {
         format!("{windows} \u{b7} up {} \u{b7} Glass V2", short_uptime(up)),
     )
 }
-fn meters() -> [Meter; 3] {
+/// The three quick meters alone, without the slow parts of `read`.
+pub fn meters() -> [Meter; 3] {
     let mut m: [Meter; 3] = Default::default();
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) + "\\";
     let (mut free, mut total) = (0u64, 0u64);
@@ -784,23 +790,7 @@ pub(super) fn apply(t: Toggle, on: bool, permit: &Permit) -> windows::core::Resu
                 return Ok(());
             }
             let n = night_flipped(&d).ok_or(E_NOTIMPL)?;
-            // Never overwrite a concurrent update to the schedule.
-            if night_data().as_ref() != Some(&d) {
-                return Err(E_FAIL.into());
-            }
-            permit.check()?;
-            // SAFETY: our own user's value, the same format it was read in.
-            unsafe {
-                RegSetKeyValueW(
-                    HKEY_CURRENT_USER,
-                    NIGHT,
-                    w!("Data"),
-                    REG_BINARY.0,
-                    Some(n.as_ptr().cast()),
-                    n.len() as u32,
-                )
-                .ok()?
-            }
+            write_blob(NIGHT, &d, &n, &|| permit.check())?;
             if state(t) == Some(on) {
                 Ok(())
             } else {
@@ -927,13 +917,16 @@ fn airplane(on: bool, permit: &Permit) -> windows::core::Result<()> {
     Ok(())
 }
 fn night_data() -> Option<Vec<u8>> {
+    blob(NIGHT)
+}
+fn blob(key: PCWSTR) -> Option<Vec<u8>> {
     let mut buf = [0u8; 512];
     let mut n = buf.len() as u32;
     // SAFETY: bounded binary output.
     unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            NIGHT,
+            key,
             w!("Data"),
             RRF_RT_REG_BINARY,
             None,
@@ -944,6 +937,102 @@ fn night_data() -> Option<Vec<u8>> {
         .ok()?;
     }
     Some(buf[..n as usize].to_vec())
+}
+/// Writes a night light record, unless it changed since it was read (never overwrite a newer
+/// schedule or state).
+fn write_blob(
+    key: PCWSTR,
+    old: &[u8],
+    new: &[u8],
+    check: &dyn Fn() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if blob(key).as_deref() != Some(old) {
+        return Err(E_FAIL.into());
+    }
+    check()?;
+    // SAFETY: our own user's value, the same format it was read in.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key,
+            w!("Data"),
+            REG_BINARY.0,
+            Some(new.as_ptr().cast()),
+            new.len() as u32,
+        )
+        .ok()
+    }
+}
+const WARM: PCWSTR = w!(
+    r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.settings\windows.data.bluelightreduction.settings"
+);
+/// Where the warmth sits in the settings record: a Bond record inside a record, field 40 (header
+/// `CF 28`), kelvin times two as two 7-bit bytes, low part first. Found only when the header is
+/// there exactly once and the number is a real one (1200 to 6500 K); never guessed.
+fn warmth_at(d: &[u8]) -> Option<(usize, u32)> {
+    const START: [u8; 4] = [0x43, 0x42, 0x01, 0x00];
+    let inner = d
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == START)
+        .nth(1)?
+        .0
+        + 4;
+    let mut found = d
+        .get(inner..)?
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| *w == [0xCF, 0x28]);
+    let at = inner + found.next()?.0 + 2;
+    if found.next().is_some() {
+        return None;
+    }
+    let (&low, &high) = (d.get(at)?, d.get(at + 1)?);
+    if low < 0x80 || high >= 0x80 {
+        return None;
+    }
+    let kelvin = (u32::from(low & 0x7f) | u32::from(high) << 7) / 2;
+    (1200..=6500).contains(&kelvin).then_some((at, kelvin))
+}
+/// 0 (6500 K) to 100 (1200 K).
+pub fn night_warmth(d: &[u8]) -> Option<u8> {
+    Some(((6500 - warmth_at(d)?.1 + 26) / 53) as u8)
+}
+/// The record with another warmth: two bytes changed in place, and the time stamp (bytes 10 to
+/// 14) moved on by at least 2 s, which Windows wants before it reads it.
+pub fn night_warmed(d: &[u8], percent: u8, now: u64) -> Option<Vec<u8>> {
+    let at = warmth_at(d)?.0;
+    let number = (6500 - 53 * u32::from(percent.min(100))) * 2;
+    let stamp = d.get(10..15)?;
+    if stamp[..4].iter().any(|b| *b < 0x80) || stamp[4] >= 0x80 {
+        return None;
+    }
+    let old = stamp
+        .iter()
+        .enumerate()
+        .fold(0u64, |v, (i, b)| v | u64::from(b & 0x7f) << (7 * i));
+    let new = now.max(old + 2);
+    let mut n = d.to_vec();
+    n[at] = (number & 0x7f) as u8 | 0x80;
+    n[at + 1] = (number >> 7) as u8;
+    for (i, b) in n[10..15].iter_mut().enumerate() {
+        *b = (new >> (7 * i)) as u8 & 0x7f | if i < 4 { 0x80 } else { 0 };
+    }
+    Some(n)
+}
+pub(crate) fn warmth() -> Option<u8> {
+    night_warmth(&blob(WARM)?)
+}
+pub(crate) fn set_warmth(
+    percent: u8,
+    check: &dyn Fn() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    let d = blob(WARM).ok_or(E_NOTIMPL)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs());
+    let n = night_warmed(&d, percent, now).ok_or(E_NOTIMPL)?;
+    write_blob(WARM, &d, &n, check)
 }
 /// Night light's saved state flipped (format from nightlight-cli, MIT; V1 NightFlipped).
 /// shortcut: undocumented format; if a Windows update changes it, the switch reports failure and
@@ -1253,6 +1342,7 @@ pub(super) fn open(o: &Open, permit: &Permit) -> windows::core::Result<()> {
         Open::SoundSettings => "ms-settings:sound",
         Open::DisplaySettings => "ms-settings:display",
         Open::CameraSettings => "ms-settings:camera",
+        Open::NightLightSettings => "ms-settings:nightlight",
         Open::FocusSettings => "ms-settings:quiethours",
         Open::Store => "ms-windows-store:",
         Open::Updates => "ms-settings:windowsupdate",
@@ -1365,6 +1455,36 @@ mod tests {
             looks_unsaved("*notes.txt - Notepad") && looks_unsaved("\u{25cf} main.rs - VS Code")
         );
         assert!(!looks_unsaved("Inbox") && !looks_unsaved(""));
+    }
+    #[test]
+    fn warmth_changes_two_bytes_and_the_time() {
+        // Outer header, a 5-byte stamp at 10, the inner record with field 40 = 4000 K.
+        let mut d = vec![0x43, 0x42, 0x01, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x2a, 0x06];
+        d.extend([0x80 | 100, 0x80, 0x80, 0x80, 0x01]);
+        d.extend([0x43, 0x42, 0x01, 0x00, 0x0a, 0xCF, 0x28]);
+        d.extend([0x80 | (8000 & 0x7f) as u8, (8000 >> 7) as u8, 0x00]);
+        assert_eq!(night_warmth(&d), Some(47));
+        for percent in [0u8, 50, 100] {
+            let n = night_warmed(&d, percent, 0).expect("patched");
+            assert_eq!((night_warmth(&n), n.len()), (Some(percent), d.len()));
+            // The stamp goes up even when the clock is behind it.
+            assert_eq!(n[10], 0x80 | 102);
+        }
+        let later = night_warmed(&d, 10, 1_800_000_000).expect("patched");
+        let stamp = (0..5).fold(0u64, |v, i| v | u64::from(later[10 + i] & 0x7f) << (7 * i));
+        assert_eq!(stamp, 1_800_000_000);
+        let none = |bytes: &[u8]| {
+            assert_eq!(night_warmth(bytes), None);
+            assert_eq!(night_warmed(bytes, 5, 0), None);
+        };
+        let mut missing = d.clone();
+        missing[20] = 0;
+        none(&missing);
+        none(&[d.clone(), vec![0xCF, 0x28]].concat());
+        let mut hot = d.clone();
+        (hot[22], hot[23]) = (0x80, 0x01);
+        none(&hot);
+        none(&[]);
     }
     #[test]
     fn switches_round_trip_and_plans() {

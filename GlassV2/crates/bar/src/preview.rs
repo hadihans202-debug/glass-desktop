@@ -5,8 +5,11 @@ use crate::{
     live::{Sources, clock},
     *,
 };
+use glass_sys::error_log::Call as _;
 use glass_sys::presenter;
 use glass_sys::preview::{self, Display};
+use glass_sys::tint::AppLook;
+use glass_sys::when_done;
 use glass_ui::{Event, Host, Input, Kind, Node, Preset, Transform, Ui, windows_motion};
 use std::time::{Duration, Instant};
 #[derive(Default)]
@@ -108,6 +111,16 @@ fn cached_state_does_not_ack_a_cycle() {
     assert!(f.check.is_none());
 }
 const SKIP_DELAYS: [u64; 5] = [60, 120, 240, 480, 600];
+/// A skip still waits for its song. The new song empties the notice, but the polling runs on,
+/// so without this the next press would say "Requesting" at once.
+fn skip_waits(notice: &str) -> bool {
+    matches!(notice, "Next track" | "Previous track")
+}
+#[test]
+fn only_a_skip_still_waiting_is_called_slow() {
+    assert!(skip_waits("Next track") && skip_waits("Previous track"));
+    assert!(!skip_waits("") && !skip_waits("Play or pause"));
+}
 fn sync_today(cc: &mut control_center::state::State, today: control_center::calendar::Date) {
     if cc.today != today && cc.calendar.selected == cc.today && !cc.back() {
         cc.calendar.selected = today
@@ -179,9 +192,18 @@ fn pill_opens(kind: activities::Kind) -> Option<Opens> {
         Calendar => Opens::Menu(Route::Clock),
         Rain => Opens::Out(Outside::Weather),
         Copied => Opens::Out(Outside::Clipboard),
-        Copy => Opens::Out(Outside::CopyWindow),
         _ => return None,
     })
+}
+/// The AI helper's pill or bubble, if that is what stands at `id`.
+fn helper_at(p: &Placement, id: usize) -> Option<activities::Kind> {
+    let item = if id == Route::Song.key() {
+        p.alternate()?
+    } else {
+        p.items
+            .get(id.checked_sub(129).filter(|i| (1..=7).contains(i))?)?
+    };
+    (item.kind == activities::Kind::Ai).then_some(item.kind)
 }
 /// The recording card's two buttons.
 fn recording_button(button: usize) -> Option<Outside> {
@@ -201,6 +223,7 @@ fn open_outside(out: Outside, fixture: bool) {
         Outside::CopyWindow => _ = island_actions::show_copy_window(),
         Outside::Steam => _ = island_actions::open_downloads(island_actions::Store::Steam),
         Outside::Epic => _ = glass_sys::epic::open_launcher(),
+        Outside::Helper(window) => _ = glass_sys::ai_door::bring(window),
         Outside::StopRecording => _ = island_actions::sharex(island_actions::ShareX::StopRecording),
         Outside::RecordingFolder => _ = island_actions::sharex(island_actions::ShareX::OpenFolder),
         Outside::Clock => _ = WidgetLink::Clock.open(),
@@ -370,20 +393,12 @@ fn the_bar_rim_looks_under_itself_only_when_windows_moved() {
     assert!(rim.look(90_000, || true) && !rim.clear, "covered: at once");
     assert_eq!(rim.due, None);
 }
-/// Where a page's rows start. The tray page without a header starts at the plate's edge.
-// shortcut: told from its missing X, until `Frame` carries its own top.
-fn body_top(page: Page, has_close: bool) -> u32 {
-    if page == Page::Tray && !has_close {
-        control_center::ui::OUTER
-    } else {
-        control_center::render::TOP
-    }
-}
 /// An app menu hangs under the title clicked (`title`), else under the app's name.
 fn menu_anchor(layout: &Placement, route: Route, title: Option<usize>) -> Option<Rect> {
-    if route == Route::App
-        && let Some(pill) = layout.rect(route)
+    if matches!(route, Route::App | Route::AppGlass)
+        && let Some(pill) = layout.rect(Route::App)
     {
+        let title = title.filter(|_| route == Route::App);
         let titles = &layout.menu_bounds;
         return Some(match title {
             Some(i) => titles.get(i).copied().unwrap_or(pill),
@@ -409,6 +424,14 @@ fn panel_pin(y: f32) -> bool {
 fn released_on(r: control_center::ui::Rect, at: [f32; 2], scroll: u32) -> bool {
     let (x, y) = (at[0], at[1] + scroll as f32);
     x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32
+}
+/// The Confirm page's buttons the little lid holds back.
+fn shuts_down(action: Action) -> bool {
+    use glass_sys::controls::Power;
+    matches!(
+        action,
+        Action::Power(Power::ShutDown | Power::UpdateShutDown)
+    )
 }
 /// A wheel turn over a slider, 5 % a notch (a touchpad's small steps add up): the pointer x
 /// that stands for the new level. None: not a slider. Some(None): no whole step yet.
@@ -529,6 +552,60 @@ fn a_dragged_more_icons_tile_is_faint_until_let_go() {
     assert_eq!(drag_dim(Event::Release(7), None), None);
 }
 /// `deadline` draws the bar again; the look for ShareX's picker each second only wakes the loop.
+/// Nothing to draw yet: the feed has said nothing and the bar is younger than 1.5 s.
+fn first_wait(known: bool, now: u64) -> bool {
+    !known && now < 1500
+}
+#[test]
+fn a_new_bar_waits_for_its_first_reading() {
+    assert!(first_wait(false, 0));
+    assert!(!first_wait(false, 1500));
+    assert!(!first_wait(true, 0));
+    let source = include_str!("preview.rs").replace("\r\n", "\n");
+    let run = &source[source.find("\npub fn run(").expect("run")..];
+    let run = &run[..run.find("\n}\n").expect("end")];
+    assert!(run.contains("let redraw = !waits_first"));
+    assert!(run.contains("deadline = start + Duration::from_millis(1500);"));
+}
+/// Every decoration in the loop is left out when it fails, never a reason to end the bar.
+#[test]
+fn no_decoration_can_end_the_bar() {
+    let source = include_str!("preview.rs").replace("\r\n", "\n");
+    let run = &source[source.find("\npub fn run(").expect("run")..];
+    let run = &run[..run.find("\n}\n").expect("end")];
+    for call in [
+        "squash_keys(",
+        "animations::rise(",
+        "animations::slide(",
+        "animations::pour(",
+        "animations::rim(",
+        "arrive(draw::",
+        "gleam_sweep(",
+        "charge_card::drift(",
+        "ask_card::ring(",
+        "phone_card::ring(",
+        "apply_level(",
+        "apply_call(",
+        "fx.apply(",
+        ".apply(&p.host,",
+    ] {
+        let mut found = 0;
+        for (at, _) in run.match_indices(call) {
+            found += 1;
+            // Inside an `adorn(` whose bracket is still open here.
+            let open = run[..at].rfind("adorn(").is_some_and(|from| {
+                let depth = run[from..at].chars().fold(0, |d, c| match c {
+                    '(' => d + 1,
+                    ')' => d - 1,
+                    _ => d,
+                });
+                depth > 0
+            });
+            assert!(open, "{call} outside adorn");
+        }
+        assert!(found > 0, "{call} gone");
+    }
+}
 #[test]
 fn the_look_for_a_picker_never_redraws_the_bar() {
     let source = include_str!("preview.rs").replace("\r\n", "\n");
@@ -651,7 +728,15 @@ fn presenting_leaves_no_song_in_the_control_center() {
 fn card_press(kind: Panel, song_card: bool) -> bool {
     match kind {
         Panel::Player | Panel::Song => song_card,
-        Panel::Shelf | Panel::Friday(..) | Panel::Clock(_) | Panel::Menu(Route::Privacy) => true,
+        Panel::Shelf
+        | Panel::Friday(..)
+        | Panel::Clock(_)
+        | Panel::Closing(_)
+        | Panel::Charge
+        | Panel::Mirror
+        | Panel::Ask
+        | Panel::Phone
+        | Panel::Menu(Route::Privacy) => true,
         _ => false,
     }
 }
@@ -800,13 +885,17 @@ fn focused(kind: Panel) -> bool {
             | Panel::Shelf
             | Panel::Call(true)
             | Panel::Clock(_)
+            | Panel::Closing(true)
+            | Panel::Mirror
     )
 }
 /// `to` is the hover card `from`, pinned: the same picture.
 fn pins(from: Panel, to: Panel) -> bool {
     matches!(
         (from, to),
-        (Panel::Song, Panel::Player) | (Panel::Call(false), Panel::Call(true))
+        (Panel::Song, Panel::Player)
+            | (Panel::Call(false), Panel::Call(true))
+            | (Panel::Closing(false), Panel::Closing(true))
     )
 }
 // The hover host is WS_EX_NOACTIVATE. Promote via current() so `Popup::pin`
@@ -915,6 +1004,40 @@ struct Cover {
     turn: Option<bool>,
 }
 const COVER_WAIT_MS: u64 = 1_200;
+/// How long the song on screen stays when the player reports `new` (ms): a gap between two
+/// songs, or another player whose cover is not decoded yet (some 50 ms after the title).
+fn song_stays(old: &Data, new: &Data) -> Option<u64> {
+    if old.title.is_empty() {
+        None
+    } else if new.title.is_empty() {
+        Some(1000)
+    } else {
+        (new.media_id != old.media_id && new.artwork.is_none()).then_some(300)
+    }
+}
+#[test]
+fn another_players_song_waits_for_its_cover() {
+    let song = |player: &str, title: &str, cover: bool| {
+        let mut d = Data::fixture(true);
+        (d.media_id, d.title) = (player.into(), title.into());
+        d.artwork = cover.then(|| Image {
+            width: 1,
+            height: 1,
+            pixels: vec![1; 4].into(),
+        });
+        d
+    };
+    let old = song("a", "one", true);
+    let stays = |new| song_stays(&old, &new);
+    assert_eq!(stays(song("b", "two", false)), Some(300));
+    assert_eq!(stays(song("b", "two", true)), None);
+    assert_eq!(stays(song("a", "two", false)), None, "that is Cover's job");
+    assert_eq!(stays(song("b", "", false)), Some(1000));
+    assert_eq!(
+        song_stays(&song("a", "", false), &song("b", "two", false)),
+        None
+    );
+}
 impl Cover {
     /// Every snapshot passes through here; `on` is the switch with its motion live.
     fn read(&mut self, d: &mut Data, on: bool, now: u64) {
@@ -986,29 +1109,83 @@ fn an_open_card_stays_when_its_pill_changes_width() {
         assert_eq!(card_spot(Some((kind, [10, 4])), kind, [30, 4]), [30, 4]);
     }
 }
+/// The pill's words have been in sight: mounted for longer than their wait (280 ms) and fade
+/// (120 ms).
+fn words_seen(since: Option<u64>, now: u64) -> bool {
+    since.is_some_and(|t| now >= t + 400)
+}
+#[test]
+fn words_count_as_seen_only_after_their_wait_and_fade() {
+    assert!(!words_seen(None, 0));
+    assert!(!words_seen(Some(100), 300));
+    assert!(words_seen(Some(100), 500));
+}
+/// When the words now mounted began to show; `fresh`: they replaced none.
+fn words_start(since: Option<u64>, fresh: bool, now: u64) -> u64 {
+    since.filter(|_| !fresh).unwrap_or(now)
+}
+#[test]
+fn three_quick_songs_never_count_unshown_words_as_seen() {
+    let mut since = None;
+    for now in [0, 200, 420] {
+        let worded = words_seen(since, now);
+        assert!(!worded, "{now}");
+        since = Some(words_start(since, !worded, now));
+    }
+    assert_eq!(words_start(Some(100), false, 900), 100);
+}
+/// The logo menu's numbers are read as soon as the pointer is on the logo, so a click finds them
+/// there.
+// shortcut: only the meters are read as the menu is asked for; its other words are from the last
+// full read, and a later one waits for the next opening (`panels::settled`).
+fn logo_wanted(h: &Interaction) -> bool {
+    [h.hover, h.card, h.pressed].contains(&Some(Route::Logo))
+}
+#[test]
+fn the_pointer_on_the_logo_reads_its_numbers() {
+    let mut wait = panels::MenuWait::default();
+    let (mut h, mut asked) = (Interaction::default(), 0);
+    let mut step = |h: &Interaction, now| {
+        wait.step(logo_wanted(h), now, || {
+            asked += 1;
+            true
+        });
+        asked
+    };
+    assert_eq!(step(&h, 0), 0);
+    h.hover = Some(Route::Logo);
+    assert_eq!(step(&h, 10), 1, "the pointer alone asks");
+    (h.pressed, h.card) = (Some(Route::Logo), Some(Route::Logo));
+    assert_eq!(step(&h, 20), 1, "the click asks no second time");
+    assert_eq!(step(&Interaction::default(), 30), 1);
+    assert_eq!(step(&h, 40), 2, "back again: read again");
+}
 /// The popup's cover turns only on the song card: a call card reuses its key for mute.
 fn song_flip(kind: Panel, flip: Option<bool>) -> Option<bool> {
     flip.filter(|_| matches!(kind, Panel::Song | Panel::Player))
 }
+/// Their opacity (ms, value) over the 350 ms turn, seen only while the cover is nearly its full
+/// width. No key at 0: they start from what is on screen.
+const DEPTH: &[(f32, f32)] = &[(80., 0.), (230., 0.), (350., 1.)];
 /// The cover's flat shadow and light cannot turn with it: returns how many sit out the turn.
 fn cover_depth(host: &Host, turn: glass_ui::Motion) -> Result<usize> {
     let mut hidden = 0;
     if turn.live && !turn.instant && !turn.fade {
-        // Gone for the first half of the turn, back in on the second.
-        let back = glass_ui::Appear {
-            ms: 175.,
-            delay: 175.,
-            scale: 1.,
-            ..glass_ui::Appear::ENTER
-        };
         for id in [846, 847, 848, draw::SHINE_CLIP] {
             if host.layer(id).is_ok() {
-                host.transition(id, back, false, turn)?;
+                crate::moments::keyframes(host, id, "Opacity", DEPTH, 0., turn)?;
                 hidden += 1;
             }
         }
     }
     Ok(hidden)
+}
+#[test]
+fn the_covers_shadow_fades_both_ways_around_the_edge_of_its_turn() {
+    // Not gone within a frame of the click, out around the edge (175 ms), back as the turn ends.
+    assert!(DEPTH[0].0 >= 60. && DEPTH[0].1 == 0.);
+    assert!(DEPTH[1].0 > 175. && DEPTH[1].1 == 0.);
+    assert_eq!(DEPTH[2], (350., 1.));
 }
 /// Repaint through `animate_tree`, turning the cover `id` over when the song changed.
 fn turn_cover(
@@ -1190,6 +1367,11 @@ struct Popup<'a> {
     shown_mode: Option<(bool, glass_sys::controls::RepeatMode)>,
     /// The song (player, title, artist) the cover last shone for.
     shone: Option<(String, String, String)>,
+    /// The shutdown countdown its ring runs to, and whether its symbol breathes.
+    count: Option<(u64, bool)>,
+    /// The download card: when its waves start their next drift, and whether "Done" shone.
+    drift_due: u64,
+    swept: bool,
     /// The pointer is on this card.
     over: bool,
     /// The button tinted under it (`Popup::tint`).
@@ -1283,7 +1465,9 @@ impl<'a> Popup<'a> {
         } else {
             Kind::Bar
         };
-        let host = ui.host(role, &node, fixture_percent, false)?;
+        let host = ui
+            .host(role, &node, fixture_percent, false)
+            .call("bar.popup")?;
         let body = host.anchored(CARD, [pivot, 0.])?;
         let mut p = Self {
             kind,
@@ -1298,6 +1482,9 @@ impl<'a> Popup<'a> {
             sweep: None,
             shown_mode: None,
             shone: None,
+            drift_due: 0,
+            swept: false,
+            count: None,
             over: false,
             lit: None,
             held: None,
@@ -1325,6 +1512,7 @@ impl<'a> Popup<'a> {
         self.sweep = None;
         self.shown_mode = None;
         self.shone = None;
+        self.count = None;
         self.over = false;
         self.lit = None;
         self.held = None;
@@ -1426,6 +1614,20 @@ impl<'a> Popup<'a> {
         self.sweep = Some((now, (t, playing && !still)));
         Ok(())
     }
+    /// The shutdown countdown's ring, started once: the card's redraws leave it alone.
+    fn count_to(
+        &mut self,
+        end: u64,
+        now: u64,
+        (alive, fps): (bool, u32),
+        motion: glass_ui::Motion,
+    ) -> Result<()> {
+        if self.count != Some((end, alive)) {
+            self.count = Some((end, alive));
+            draw::count_down(&self.host, end.saturating_sub(now), (alive, fps), motion)?;
+        }
+        Ok(())
+    }
     /// Hover tint on an island card's buttons: the bar redraws on every hover, so the engine
     /// leaves them alone.
     fn tint(&mut self, id: Option<usize>, motion: glass_ui::Motion) -> Result<()> {
@@ -1486,13 +1688,8 @@ impl<'a> Popup<'a> {
     }
     fn install(&mut self, f: &Frame) -> Result<()> {
         use control_center::render::{ROWS, VIEWPORT};
-        let page = if self.kind == Panel::Menu(Route::Tray) {
-            Page::Tray
-        } else {
-            Page::Center
-        };
-        let close = f.hits.iter().any(|h| matches!(h.action, Action::Close));
-        let top = body_top(page, close);
+        // Where the scrolled rows start (lower in Edit, higher on the tray page).
+        let top = f.top;
         self.keys = f.install(&self.host)?;
         self.keys.truncate(f.hits.len());
         let (w, h) = f.tree.size();
@@ -1519,6 +1716,10 @@ impl<'a> Popup<'a> {
     /// A click on the card that hover opened, or on its pill: the same card stays, on its way
     /// in or out as it is, and only takes the keyboard from here on.
     fn pin(&mut self, kind: Panel, hidden: bool) -> Result<()> {
+        if (self.kind, kind) == (Panel::Closing(true), Panel::Closing(false)) {
+            // Another window took the front: the countdown stays, without the keyboard.
+            (self.kind, self.focus) = (kind, None);
+        }
         if !pins(self.kind, kind) {
             return Ok(());
         }
@@ -1530,9 +1731,19 @@ impl<'a> Popup<'a> {
         Ok(())
     }
     fn open(&mut self, motion: glass_ui::Motion, hidden: bool) -> Result<()> {
-        self.closing = None;
-        self.body.press(1., motion)?;
-        self.body.opacity(1., motion)?;
+        if self.closing.take().is_some() {
+            // Words and glass come back first; the press after it, or the transition may
+            // restart the scale from 1 and cut the spring.
+            let back = glass_ui::Appear {
+                scale: 1.,
+                ..glass_ui::Appear::ENTER
+            };
+            self.host.transition(CARD, back, false, motion)?;
+            self.body.press(1., motion)?;
+        } else {
+            self.body.press(1., motion)?;
+            self.body.opacity(1., motion)?;
+        }
         if !hidden {
             if focused(self.kind) {
                 if self.focus.is_none() {
@@ -1554,10 +1765,13 @@ impl<'a> Popup<'a> {
             control_center::grid::Grid::parse(""),
             panels::day(clock(false).0),
         );
-        self.effects
-            .apply(&self.host, &f, &still, None, s.fps, |preset, name| {
-                resolve(s, d, preset, name)
-            })?;
+        adorn(
+            "skipped: resting effects",
+            self.effects
+                .apply(&self.host, &f, &still, None, s.fps, |preset, name| {
+                    resolve(s, d, preset, name)
+                }),
+        );
         for &id in &f.pulse {
             if self.host.layer(id).is_ok() {
                 let mut off = resolve(s, d, Preset::Default, "wifi_search");
@@ -1567,14 +1781,19 @@ impl<'a> Popup<'a> {
         }
         Ok(())
     }
-    /// Scale to 0.96 and fade; `closed` turns true when the compositor reports both landed.
+    /// Scale to 0.96 while the words fade before the glass; `closed` turns true when the
+    /// compositor reports both landed.
     fn close(&mut self, motion: glass_ui::Motion) -> Result<()> {
         if self.closing.is_none() {
             self.focus = None;
             let body = &mut self.body;
-            self.closing = Some(self.host.batched(|_| {
-                body.press(0.96, motion)?;
-                body.opacity(0., motion)
+            let out = glass_ui::Appear {
+                scale: 1.,
+                ..glass_ui::Appear::EXIT
+            };
+            self.closing = Some(self.host.batched(|h| {
+                h.leave(CARD, out, motion)?;
+                body.press(0.96, motion)
             })?);
         }
         Ok(())
@@ -1699,12 +1918,14 @@ impl<'a> Window<'a> {
         node: Node,
         hidden: bool,
     ) -> Result<Self> {
-        let mut host = ui.host(
-            Kind::Bar,
-            &node,
-            if hidden { display.percent } else { 0 },
-            false,
-        )?;
+        let mut host = ui
+            .host(
+                Kind::Bar,
+                &node,
+                if hidden { display.percent } else { 0 },
+                false,
+            )
+            .call("bar.window")?;
         host.place([0, y], 0., 0)?;
         // A click on an empty part closes what the bar opened.
         host.catch_empty();
@@ -1754,6 +1975,8 @@ impl<'a> Window<'a> {
         {
             self.keys.extend([id + 15, id + 18])
         }
+        self.keys.extend(draw::resume_at(&self.layout));
+        self.keys.extend(draw::mirror_at(&self.layout));
         let tray = (0..self.layout.tray.len()).map(|i| crate::TRAY_ID + i);
         self.keys.extend(tray);
         let areas = self
@@ -1771,12 +1994,14 @@ impl<'a> Window<'a> {
         self.host.regions(&areas)?;
         Ok(())
     }
-    /// Press feel for FRIDAY's Send / Keep local inside her island.
+    /// Press feel for the island's own buttons: FRIDAY's Send / Keep local, and Resume.
     fn press_ask(&mut self, input: Event, motion: glass_ui::Motion) -> Result<()> {
         match input {
             Event::Press(id)
-                if draw::friday_at(&self.layout)
-                    .is_some_and(|f| id == f.0 + 15 || id == f.0 + 18)
+                if (draw::resume_at(&self.layout) == Some(id)
+                    || draw::mirror_at(&self.layout) == Some(id)
+                    || draw::friday_at(&self.layout)
+                        .is_some_and(|f| id == f.0 + 15 || id == f.0 + 18))
                     && self.host.layer(id).is_ok() =>
             {
                 self.host.press(id, true, 0.96, motion)?;
@@ -1796,9 +2021,9 @@ impl<'a> Window<'a> {
     fn pump(&mut self, popup: &mut Option<Popup<'a>>) -> Result<Option<(usize, Event)>> {
         let bar = (&mut self.input, &mut self.host, &self.keys[..]);
         Ok(if let Some(p) = popup {
-            Input::pump(&mut [bar, (&mut p.input, &mut p.host, &p.keys)])?
+            Input::pump(&mut [bar, (&mut p.input, &mut p.host, &p.keys)]).call("bar.pump")?
         } else {
-            Input::pump(&mut [bar])?
+            Input::pump(&mut [bar]).call("bar.pump")?
         })
     }
     fn event(&self, event: (usize, Event), s: &Settings, h: &mut Interaction, now: u64) -> bool {
@@ -1841,6 +2066,10 @@ impl<'a> Window<'a> {
             }
             (0, Event::Press(id)) => {
                 h.pressed = route(id);
+                // The card opens on the release: what its opening asks about is woken now.
+                if h.pressed.is_some() && !cfg!(test) {
+                    glass_ui::expect_panel();
+                }
                 h.no_tip |= h.tray_hover.is_some();
             }
             // "Done · essay.pdf" pulled off the island, once per press.
@@ -1883,20 +2112,36 @@ impl<'a> Window<'a> {
                 let open = |h: &Interaction| (h.card, h.shelf, h.clock_card, h.pinned);
                 let before = open(h);
                 let ask = draw::friday_at(&self.layout).map(|f| f.0);
+                let resume = draw::resume_at(&self.layout) == Some(id);
+                let mirror = draw::mirror_at(&self.layout) == Some(id);
                 if h.peek
                     && (id == Route::Search.key()
                         || id == Route::Song.key()
                         || id == Route::Privacy.key()
                         || (130..=136).contains(&id)
+                        || resume
+                        || mirror
                         || ask.is_some_and(|base| id == base + 15 || id == base + 18))
                 {
                     // Over a game Search, the island and the privacy dots are shown, not used.
+                } else if resume {
+                    h.resume = matches!(event.1, Event::Activate(_));
+                } else if mirror {
+                    h.mirror_asked = matches!(event.1, Event::Activate(_));
                 } else if ask.is_some_and(|base| id == base + 15 || id == base + 18) {
                     h.friday_out = h.activities.friday_choice(if ask == Some(id - 15) {
                         crate::friday::Command::Send
                     } else {
                         crate::friday::Command::Local
                     });
+                } else if let Some(item) = helper_at(&self.layout, id) {
+                    // In front or beside: its window comes; a right click sends it away.
+                    if matches!(event.1, Event::Context(_)) {
+                        h.activities.context(item, now);
+                    } else {
+                        h.open_out = h.activities.ai_tap().map(Outside::Helper);
+                    }
+                    (h.card, h.fan) = (None, false);
                 } else if (130..=136).contains(&id)
                     && let Some(item) = self.layout.items.get(id - 129)
                 {
@@ -1920,7 +2165,9 @@ impl<'a> Window<'a> {
                         h.card = None;
                         h.enter(None, now);
                         h.call_peek.toggle();
-                    } else if item.kind == activities::Kind::Download {
+                    } else if item.kind == activities::Kind::Download
+                        && h.activities.clock_face(item.kind, now).is_none()
+                    {
                         h.open_out = h.activities.download_target(&item.label);
                     } else if item.kind == activities::Kind::Undo {
                         let desktop = h.activities.desktop_confirmation();
@@ -1933,6 +2180,8 @@ impl<'a> Window<'a> {
                         } else if desktop {
                             glass_sys::widget_data::WidgetLink::Desktop.open();
                         }
+                    } else if item.kind == activities::Kind::Speak {
+                        h.speak_hushed = true;
                     } else if item.kind == activities::Kind::Friday {
                         h.friday_out = h.activities.friday_tap();
                         if h.presenting && friday_card_open(h) {
@@ -1949,6 +2198,10 @@ impl<'a> Window<'a> {
                                 && panels::live(s)
                                 && glass_sys::file_tools::enabled(),
                             page: None,
+                            phone: h.shelf
+                                && preview::in_shell()
+                                && panels::live(s)
+                                && s.options.get("phone_send").is_none_or(|v| v != "0"),
                         };
                         (h.card, h.clock_card, h.pinned) = (None, None, false);
                         h.call_peek = CallPeek::Closed;
@@ -1989,8 +2242,9 @@ impl<'a> Window<'a> {
                     h.enter(Some(Route::Privacy), now);
                     h.own_menu(Route::Privacy);
                 } else if let Some(r) = route(id) {
+                    // A click on the date opens Notification Center; a right click, the calendar.
                     if matches!(r, Route::Notifications | Route::Grab)
-                        || (r == Route::Clock && matches!(event.1, Event::Context(_)))
+                        || (r == Route::Clock && matches!(event.1, Event::Activate(_)))
                     {
                         if preview::in_shell() && panels::live(s) && !h.peek {
                             if r == Route::Grab {
@@ -2013,6 +2267,11 @@ impl<'a> Window<'a> {
                         (h.shelf, h.clock_card) = (false, None);
                         h.enter(None, now);
                         glass_ui::open_power_user();
+                    } else if matches!(event.1, Event::Context(_)) && r == Route::App && !h.peek {
+                        // "Glass over <App>": the loop knows which app.
+                        h.app_glass_asked = true;
+                    } else if matches!(event.1, Event::Context(_)) && r == Route::Clock {
+                        h.click(s, r)
                     } else if matches!(event.1, Event::Context(_)) && r.status() {
                         // V1: a right click opens that icon's own menu, grouped or not.
                         h.own_menu(r)
@@ -2023,7 +2282,11 @@ impl<'a> Window<'a> {
                 // An open menu keeps the front on a press on the bar, so a click that opened
                 // nothing of its own closes it here. Her ask card's buttons answer in place.
                 let answered = ask.is_some_and(|base| id == base + 15 || id == base + 18);
-                if before != (None, false, None, false) && open(h) == before && !h.peek && !answered
+                if before != (None, false, None, false)
+                    && open(h) == before
+                    && !h.peek
+                    && !answered
+                    && !h.app_glass_asked
                 {
                     (h.card, h.shelf, h.clock_card, h.pinned) = (None, false, None, false);
                     (h.over_card, h.leave_until) = (false, 0);
@@ -2031,6 +2294,15 @@ impl<'a> Window<'a> {
             }
             // Capture lost in the middle of a tray drag.
             (0, Event::Cancel) => h.tray_drag = None,
+            // The countdown to a shutdown: its button and every key stop it. A click beside the
+            // button gives it the keyboard.
+            (1, input) if h.activities.closing_at().is_some() => match input {
+                Event::Activate(CARD) => h.closing_keys = true,
+                Event::Activate(_) | Event::Close | Event::Character(_) | Event::Focus(_) => {
+                    h.activities.when_cancel()
+                }
+                _ => {}
+            },
             (0, Event::Close) if h.call_peek.visible(now) => h.call_peek = CallPeek::Closed,
             (0, Event::Close) => return true,
             (1, Event::Hover(id)) if h.call_peek.visible(now) => {
@@ -2038,6 +2310,15 @@ impl<'a> Window<'a> {
             }
             (1, Event::Close) if h.call_peek.visible(now) => h.call_peek = CallPeek::Closed,
             (1, Event::Activate(_)) if h.call_peek.visible(now) => h.call_peek = CallPeek::Pinned,
+            // "Not finished": OK, any click on it and Esc put it away.
+            (1, Event::Activate(_) | Event::Close)
+                if h.card.is_none()
+                    && h.clock_card.is_none()
+                    && !friday_card_open(h)
+                    && h.activities.closing().is_some() =>
+            {
+                h.activities.when_noted()
+            }
             // The microphone card: only its button acts, a click beside it keeps the card.
             (1, Event::Activate(id)) if h.card == Some(Route::Privacy) => {
                 h.mic_set = [true, false]
@@ -2053,6 +2334,19 @@ impl<'a> Window<'a> {
                 if h.clock_card == Some(activities::Kind::Recording) {
                     h.open_out = recording_button(id - draw::CLOCK_BUTTON);
                     h.clock_card = None;
+                } else if let Some(kind @ (activities::Kind::Download | activities::Kind::Copy)) =
+                    h.clock_card
+                {
+                    if id == draw::CLOCK_BUTTON + 1 {
+                        h.activities.when_toggle(now);
+                    } else {
+                        h.open_out = if kind == activities::Kind::Copy {
+                            Some(Outside::CopyWindow)
+                        } else {
+                            h.activities.download_place()
+                        };
+                        h.clock_card = None;
+                    }
                 } else if let Some(kind) = h.clock_card
                     && !h.activities.clock_press(kind, id - draw::CLOCK_BUTTON, now)
                 {
@@ -2106,6 +2400,9 @@ impl<'a> Window<'a> {
                     }
                 } else if let Some(f) = row(draw::SHELF_ROW).filter(|_| clicked).and_then(file) {
                     h.open_out = Some(Outside::Reveal(f));
+                } else if let Some(i) = row(draw::SHELF_PHONE) {
+                    h.phone_asked = file(i);
+                    h.shelf = false;
                 } else if let Some(i) = row(draw::SHELF_X) {
                     h.shelf = h.activities.unshelve(Some(i), now) || job;
                 }
@@ -2438,6 +2735,8 @@ fn dismissed(h: &mut Interaction) {
         h.friday_out = h.activities.friday_tap();
     }
     (h.shelf, h.clock_card) = (false, None);
+    h.activities.when_noted();
+    h.closing_keys = false;
     h.card = None;
     h.pinned = false;
     h.over_card = false;
@@ -2453,6 +2752,8 @@ fn drop_ended(h: &mut Interaction, layout: &Placement, now: u64) {
     h.clock_card = h.clock_card.filter(|&k| {
         // (No share left: the timer rang, its pill says so.)
         (h.activities.clock_face(k, now)).is_some_and(|f| f.2 != Some(0.))
+            // A finished download's card says "Done" until the download leaves the list.
+            || k == activities::Kind::Download && h.activities.download_face().is_some()
     });
 }
 fn changed_screen(a: Display, b: Display) -> bool {
@@ -2460,6 +2761,63 @@ fn changed_screen(a: Display, b: Display) -> bool {
 }
 pub fn quit() -> Result<()> {
     Ok(preview::Watch::quit()?)
+}
+/// Which look the app in front gets (`bar_app_glass`), 400 ms after it came: a switch that
+/// comes back at once draws nothing.
+#[derive(Default)]
+struct AppLooks {
+    wanted: AppLook,
+    set: AppLook,
+    due: Option<u64>,
+}
+impl AppLooks {
+    /// `front`: None keeps the look (a window of Glass). The look to set now, if any.
+    fn follow(&mut self, front: Option<AppLook>, now: u64) -> Option<AppLook> {
+        if let Some(look) = front.filter(|&l| l != self.wanted) {
+            (self.wanted, self.due) = (look, Some(now + 400));
+        }
+        if self.wanted == self.set {
+            self.due = None;
+        }
+        self.due.take_if(|t| now >= *t)?;
+        self.set = self.wanted;
+        Some(self.set)
+    }
+    /// His own choice counts at once.
+    fn choose(&mut self, look: AppLook) {
+        (self.wanted, self.set, self.due) = (look, look, None);
+    }
+}
+#[test]
+fn an_app_look_waits_and_a_bounce_changes_nothing() {
+    let mut a = AppLooks::default();
+    assert_eq!(a.follow(Some(AppLook::Solid), 0), None);
+    assert_eq!(a.follow(Some(AppLook::Same), 200), None);
+    assert_eq!(a.follow(None, 900), None, "bounced back");
+    assert_eq!(a.follow(Some(AppLook::Hidden), 1000), None);
+    assert_eq!(a.follow(None, 1399), None);
+    assert_eq!(
+        a.follow(None, 1400),
+        Some(AppLook::Hidden),
+        "Glass in front keeps it"
+    );
+    a.choose(AppLook::Clear);
+    assert_eq!(a.follow(Some(AppLook::Clear), 2000), None);
+}
+/// The ShareX picker is not looked for while a game hides the bar, so its wait never runs out
+/// there (a zero wait would spin).
+fn blocked_wait(wait: u64) -> Duration {
+    Duration::from_millis(wait.max(1))
+}
+#[test]
+fn a_game_never_waits_zero() {
+    assert!(!blocked_wait(0).is_zero());
+    let source = include_str!("preview.rs").replace("\r\n", "\n");
+    let run = &source[source.find("\npub fn run(").expect("run")..];
+    let run = &run[..run.find("\n}\n").expect("end")];
+    assert!(run.contains("if blocked {\n            picker.active = false;"));
+    assert!(run.contains("!blocked && (picker.active || picker.wait().is_zero())"));
+    assert!(run.contains("Input::wait_events(None, &signals, blocked_wait(wait))"));
 }
 #[derive(Default)]
 struct SleepTimer {
@@ -2661,10 +3019,12 @@ impl ShelfWatch {
                             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                             && f.parent().is_some_and(|p| p.is_dir())
                     });
-                    let missing: Vec<_> = missing.collect();
+                    let mut missing: Vec<_> = missing.collect();
                     if !missing.is_empty()
                         && let Ok(mut gone) = gone.lock()
                     {
+                        // Two looks can overlap (one delete wakes the watcher twice): name it once.
+                        missing.retain(|m| !gone.contains(m));
                         gone.extend(missing);
                         wake();
                     }
@@ -2715,10 +3075,94 @@ fn video_edge_at_double_scale() {
     assert!(show(1800, 100, 200, false));
     assert!(!show(1801, 100, 200, false));
 }
+static NOTE: std::sync::OnceLock<fn(&'static str, Option<i32>)> = std::sync::OnceLock::new();
+/// Where the reason the bar went or was rebuilt, or left a decoration out, is written (fixed
+/// words and a code only). Set by the shell.
+pub fn on_note(write: fn(&'static str, Option<i32>)) {
+    let _ = NOTE.set(write);
+}
+fn note(reason: &'static str) {
+    note_code(reason, None)
+}
+fn note_code(reason: &'static str, code: Option<i32>) {
+    if let Some(write) = NOTE.get() {
+        write(reason, code)
+    }
+}
+/// A decoration that fails is noted and left out: it must never end the bar (B118).
+pub(crate) fn adorn<T, E: Into<Box<dyn std::error::Error>>>(
+    what: &'static str,
+    done: std::result::Result<T, E>,
+) {
+    if let Err(e) = done {
+        let e = e.into();
+        note_code(what, glass_sys::search::hresult(e.as_ref()));
+    }
+}
+#[test]
+fn a_failed_decoration_is_noted_and_left_out() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let node = Node::leaf(8, 8, glass_ui::Paint::Empty)?;
+    let host = ui.host(Kind::Bar, &node, 100, false)?;
+    let motion = glass_ui::Motion::resolve(Preset::Default, "island", |_| None, true, false, false);
+    let missing = host.arrive(999_999, [0., 4.], motion);
+    assert!(missing.is_err());
+    adorn("skipped: a test", missing);
+    Ok(())
+}
+/// The bar that should be on screen and is not (the game gate refused its show at a moment
+/// that has passed, a park that was never undone) is shown again. Asked once per pass of the
+/// loop, so by events only; over a game the gate still refuses.
+fn heal(w: &Window) -> Result<()> {
+    if w.host.shown() {
+        return Ok(());
+    }
+    w.host.show_inactive()?;
+    note(if w.host.shown() {
+        "bar was not on screen: shown again"
+    } else {
+        "bar not on screen: a full screen holds it"
+    });
+    Ok(())
+}
+type Shots = std::sync::Arc<std::sync::Mutex<Vec<(std::path::PathBuf, Option<crate::Image>)>>>;
+/// Watches the screenshot folders (Windows, Lightshot, ShareX), once for the life of the bar.
+fn watch_shots(shots: &Shots, rest: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use glass_sys::shot_folders;
+    let mut seen = Vec::new();
+    for (dir, deep, lightshot) in [
+        (shot_folders::screenshots(), false, false),
+        (shot_folders::lightshot_folder(), false, true),
+        (shot_folders::sharex_dir(), true, false),
+    ] {
+        let Some(dir) = dir.filter(|d| !seen.contains(d)) else {
+            continue;
+        };
+        seen.push(dir.clone());
+        let (shots, wake) = (shots.clone(), preview::wake());
+        shot_folders::watch_folder(dir, deep, lightshot, rest.clone(), move |path| {
+            // An old file renamed or moved in is not a new screenshot.
+            let made = std::fs::metadata(&path).and_then(|m| m.created());
+            let fresh = made.is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() <= 30));
+            if !fresh {
+                return;
+            }
+            let picture = shot_folders::thumb(&path, 64).map(|i| crate::Image {
+                width: i.width,
+                height: i.height,
+                pixels: i.pixels,
+            });
+            if let Ok(mut list) = shots.lock() {
+                list.push((path, picture));
+            }
+            wake();
+        });
+    }
+}
 pub fn run(profile: config::Profile) -> Result<()> {
     let mut s = profile.initial.clone();
     let manual = profile.games.clone();
-    let ui = Ui::new()?;
+    let ui = Ui::new().call("bar.ui")?;
     // This thread's dropdowns and pages are menus glass; the bar's own tree switches to the
     // bar's level while it is drawn and mounted (bar_glass below).
     glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
@@ -2733,6 +3177,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
     let mut popup: Option<Popup> = None;
     // A replaced menu keeps running its close while the next one opens.
     let mut leaving: Option<Popup> = None;
+    // The tone of the card that opened last: the next one's first guess.
+    let mut last_tone: Option<glass_ui::Tone> = None;
     // One Control Center host made up front and kept parked between opens (H-B2-4).
     let mut parked: Option<Popup> = None;
     let mut pressure_check: Option<u64> = None;
@@ -2774,6 +3220,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
     let mut pill: Option<Host> = None;
     let mut menu_index = None;
     let mut menu_wait = panels::MenuWait::default();
+    let mut logo_wait = panels::MenuWait::default();
     let mut loader = lyrics::Loader::default();
     let mut script_choice = lyrics::ScriptChoice::default();
     let mut paste = lyrics::Paste::default();
@@ -2793,6 +3240,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
     let mut feedback = ModeFeedback::default();
     let start = Instant::now();
     let mut deadline = start;
+    // Whether the feed has answered at all.
+    let mut known = false;
     let mut reduce = s.reduce;
     let mut epoch = glass_ui::preferences_epoch();
     // The Glass slider (glass_sys::tint): a change redraws the bar and its open card.
@@ -2809,6 +3258,37 @@ pub fn run(profile: config::Profile) -> Result<()> {
         presenter::load();
     }
     let mut mirror = presenter::Follow::default();
+    // The camera mirror, the key to speak, the tile on the pointer and what ModePicker's lid
+    // was told.
+    let mut camera: Option<draw::mirror_card::Mirror> = None;
+    let camera_asked = if preview::in_shell() {
+        preview::listen("mirror")?
+    } else {
+        None
+    };
+    let mut asked_mirror = false;
+    // When the battery card's waves start their next drift (0: no card moving).
+    let mut waves_due = 0u64;
+    let mut speak = crate::extras::Speak::default();
+    let mut lid_sends = crate::extras::LidSends::default();
+    let mut tile = crate::cc_drag::TileDrag::default();
+    // The charge card: what it says, when it is read again, and the count of its percent.
+    let mut charge: Option<draw::charge_card::Says> = None;
+    let (mut charge_due, mut charge_limit) = (0u64, None);
+    let mut counting: Option<(u64, u8, u8, u32)> = None;
+    // Another app heard him while muted: the island says it, and shakes once.
+    let _muted = preview::in_shell()
+        .then(|| glass_sys::muted_talk::watch_island(preview::wake()))
+        .flatten();
+    let mut muted_seen = glass_sys::muted_talk::island_generation();
+    let mut shake = false;
+    // OLED care: what the black sheets show now.
+    let _rest = preview::in_shell().then(|| glass_sys::rest::subscribe(preview::wake()));
+    let mut resting = [0f32; 2];
+    let mut in_call = false;
+    if preview::in_shell() {
+        glass_sys::file_tools::clips::apply(&glass_sys::settings_text());
+    }
     // Spotlight's "Ask FRIDAY" row rings here: this part holds her link.
     let asked = glass_sys::preview::listen("friday")?;
     // Settings > Focus "Open Focus".
@@ -2830,6 +3310,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
         .chain(focus_change.as_ref().map(|c| c.signals()[0]))
         .chain(focus_page.as_ref().map(|c| c.signals()[0]))
         .chain(grab_asked.as_ref().map(|c| c.signals()[0]))
+        .chain(camera_asked.as_ref().map(|c| c.signals()[0]))
         .collect();
     // FRIDAY runs as her own private program next to Glass, when installed.
     let friday_exe = glass_sys::friday_link::installed_companion();
@@ -2837,6 +3318,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
     // Any assistant program may show its state on the island through this door.
     let mut door: Option<glass_sys::rings_door::Door> = None;
     let mut door_wanted = false;
+    // And any AI helper that works in a terminal or an app through this one.
+    let mut helpers: Option<glass_sys::ai_door::Door> = None;
     // Real island sources (calls, copies, downloads, VPN, hotspot, earbuds) and meetings.
     let live_sources = !s.options.contains_key("live_fixture");
     if live_sources
@@ -2859,6 +3342,13 @@ pub fn run(profile: config::Profile) -> Result<()> {
     let ports = (live_sources && glass_sys::ports::drawn_laptop())
         .then(|| crate::port_feed::PortFeed::start(preview::wake(), glass_sys::ports::Ports::read))
         .flatten();
+    // The little laptop of a held Shut Down, while the Confirm page is up.
+    let mut little: Option<control_center::lid::Held> = None;
+    let headphones = (live_sources && preview::in_shell())
+        .then(|| glass_sys::headphones::Watch::start(preview::wake()))
+        .flatten();
+    // Listened to only while "Shut down when done" is on.
+    let mut lid: Option<when_done::Lid> = None;
     // What the last reading was asked for, and whether the next one is only remembered.
     let mut port_marks = None;
     let mut port_retry = None;
@@ -2891,6 +3381,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
     // The song card button tinted right now.
     let mut tinted_button: Option<usize> = None;
     let mut played = [0u32; 3];
+    // Since when the pill has had the song's words on it.
+    let mut words_since: Option<u64> = None;
     // Alive 12: unlocks seen, and the day last greeted (saved, so a restart is quiet).
     let mut unlocked = glass_sys::screen::unlocks();
     // Not a bar setting (`s.options` drops it): read where it is written.
@@ -2916,11 +3408,36 @@ pub fn run(profile: config::Profile) -> Result<()> {
     let mut rim = Rim::default();
     let mut window_tone = None;
     let mut handed = false;
+    // Allow or Deny AI helpers: the server (Some(None): it could not start) and the request on show.
+    let mut ai_ask: Option<Option<glass_sys::ai_ask::Server>> = None;
+    let mut asking: Option<draw::ask_card::Asking> = None;
+    let mut phone: Option<draw::phone_card::Phone> = None;
+    let (mut phone_seen, mut phone_tick) = (None, false);
+    let mut app_looks = AppLooks::default();
+    // A bar that started again in the same process still has its last look set.
+    glass_sys::tint::set_app_look(AppLook::Same);
+    // The bar slid off for an app whose glass is "Hidden", and the top edge that calls it back.
+    let (mut away, mut away_edge) = (false, VideoEdge::default());
+    // It has just come back: its clicks too.
+    let mut back = false;
+    // How long the parked panel may stay (Settings > memory); Some(None): as long as before.
+    let mut parked_until: Option<Option<u64>> = None;
+    // New screenshots, read and made small on their own threads; in memory only.
+    let shots = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shots_rest = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut shot_landed = false;
+    if preview::in_shell() && !s.options.contains_key("live_fixture") {
+        watch_shots(&shots, &shots_rest);
+    }
     loop {
         let mut event = if let Some(w) = &mut window {
+            // The pump below draws the whole tree again on a new device.
+            if w.host.device_lost() {
+                note("bar redrawn: graphics device lost");
+            }
             w.pump(&mut popup)?
         } else {
-            Input::pump(&mut [])?
+            Input::pump(&mut []).call("bar.pump")?
         };
         if sources.watch.stopped() {
             return Ok(());
@@ -2931,20 +3448,46 @@ pub fn run(profile: config::Profile) -> Result<()> {
         {
             p.over = !matches!(event, Some((_, Event::Hover(None))));
             if matches!(p.kind, Panel::Song | Panel::Player) {
-                p.lean(resolve(&s, &d, Preset::Press, "art_flip"))?;
+                adorn(
+                    "skipped: card lean",
+                    p.lean(resolve(&s, &d, Preset::Press, "art_flip")),
+                );
             }
+        }
+        // Control Center's fog wipes under the pointer; nothing is drawn again for it.
+        if let (Some((1, Event::Move(_))), Some(p)) = (event, &mut popup)
+            && p.effects.foggy()
+        {
+            adorn("skipped: fog wipe", p.effects.wipe(p.input.position()));
         }
         if matches!(event, Some((1, Event::Move(_)))) {
             event = None;
         }
         let now = start.elapsed().as_millis() as u64;
+        // The ask and phone cards answer themselves: nothing under them hears these clicks.
+        let mut card_click = None;
+        if let Some((1, input @ (Event::Activate(_) | Event::Context(_) | Event::Close))) = event
+            && let Some(p) = popup
+                .as_mut()
+                .filter(|p| matches!(p.kind, Panel::Ask | Panel::Phone))
+        {
+            if let Event::Activate(id) = input
+                && !p.closing()
+            {
+                card_click = Some((p.kind, id, p.input.take_by_hand()));
+            }
+            event = None;
+        }
         playback_clock.tick(now, h.player.playing(d.playing));
         // A changed clock or time zone is seen on the next pass, not at the next minute.
         let wall = preview::time();
         let wall = (wall.wHour, wall.wMinute, wall.wDay);
         let moved_on = std::mem::replace(&mut shown_wall, wall) != wall;
-        let (mut snapshot, held, foreground) =
-            sources.read(&manual, picker.active || picker.wait().is_zero())?;
+        let (mut snapshot, held, foreground) = sources.read(
+            &manual,
+            !blocked && (picker.active || picker.wait().is_zero()),
+        )?;
+        known |= snapshot.is_some();
         use glass_sys::desktop::FullscreenKind;
         if let Some(k) = held {
             video = k == FullscreenKind::Video;
@@ -2953,7 +3496,12 @@ pub fn run(profile: config::Profile) -> Result<()> {
         // Check window events, and recheck while it is up in case its destroy
         // event is missed. Capture is not a game or a power-mode change.
         let was_capturing = picker.active;
-        picker.update(sources.stirred, glass_sys::desktop::capture_overlay);
+        // A game has no picker to get out of the way of, and costs no look for one.
+        if blocked {
+            picker.active = false;
+        } else {
+            picker.update(sources.stirred, glass_sys::desktop::capture_overlay);
+        }
         let capturing = picker.active;
         // Do not tear down the bar or start game tracking for a picker. An
         // ordinary window move also must not invalidate the entire bar.
@@ -3018,8 +3566,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 d.position_ms = new.position_ms;
                 d.duration = new.duration;
                 snapshot = None;
-            } else if new.title.is_empty() && !d.title.is_empty() {
-                let until = blank.as_ref().map_or(now + 1000, |v| v.0);
+            } else if let Some(wait) = song_stays(&d, new) {
+                let until = blank.as_ref().map_or(now + wait, |v| v.0.min(now + wait));
                 blank = Some((
                     until,
                     Data {
@@ -3047,6 +3595,9 @@ pub fn run(profile: config::Profile) -> Result<()> {
         }
         if let Some(new) = snapshot.as_mut() {
             let flip = resolve(&s, new, Preset::Smooth, "art_flip");
+            if let Some(back) = glass_sys::controls::take_skip() {
+                cover.previous = back.then_some(now);
+            }
             cover.read(new, flip.live && !flip.instant, now);
         }
         if let Some((until, _)) = &blank {
@@ -3095,6 +3646,111 @@ pub fn run(profile: config::Profile) -> Result<()> {
         }
         changed |= cc.expire_focus();
         changed |= h.activities.expire_confirmation(now);
+        // Not under an open timer card: it would close while he reads it.
+        if h.clock_card != Some(activities::Kind::Timer) {
+            changed |= h.activities.expire_timer(now);
+        }
+        // Allow or Deny AI helpers: only with Settings "Ask on the island" on.
+        let asks = preview::in_shell()
+            && panels::live(&s)
+            && !s.options.contains_key("live_fixture")
+            && s.options.get("ai_ask").is_some_and(|v| v == "1");
+        if !asks {
+            changed |= asking.take().is_some();
+            ai_ask = None;
+        } else if ai_ask.is_none() {
+            // Refused (an old bar still holds the pipe): tried again at the next start.
+            ai_ask = Some(glass_sys::ai_ask::Server::start(preview::wake()).ok());
+        }
+        if let Some(server) = ai_ask.as_ref().and_then(Option::as_ref) {
+            let resting = blocked || glass_sys::screen::off() || presenter::active();
+            server.rest(resting);
+            if asking.is_some() && (resting || server.gone()) {
+                (asking, changed) = (None, true);
+            }
+            if !resting
+                && asking.is_none()
+                && let Some(ask) = server.next()
+            {
+                match draw::ask_card::lines(&ask.text, draw::ask_card::columns(&ui)?) {
+                    Some(lines) => {
+                        asking = Some(draw::ask_card::Asking {
+                            ask,
+                            lines,
+                            since: now,
+                            shown: None,
+                        });
+                        // In place of any card.
+                        (h.card, h.shelf, h.clock_card, h.pinned) = (None, false, None, false);
+                        h.call_peek = CallPeek::Closed;
+                        (camera, changed) = (None, true);
+                    }
+                    // Too long to be read whole: the helper's own prompt asks.
+                    None => server.answer(None),
+                }
+            }
+            if let Some((Panel::Ask, id, by_hand)) = card_click
+                && let Some(a) = &asking
+                && let Some(answer) = a.answer(id, by_hand, now)
+            {
+                server.answer(answer);
+                (asking, changed) = (None, true);
+            }
+        }
+        // Send to phone: the card holds the port, so whatever takes its place closes it.
+        if phone.is_some()
+            && (matches!(
+                card_click,
+                Some((Panel::Phone, draw::phone_card::CANCEL, _))
+            ) || blocked
+                || glass_sys::screen::off()
+                // (A viewer on the same Wi-Fi could scan the code.)
+                || presenter::active()
+                || h.call_peek.visible(now)
+                || asking.is_some()
+                || h.card.is_some()
+                || h.shelf
+                || h.clock_card.is_some()
+                || camera.is_some()
+                || phone.as_mut().is_some_and(|m| m.over(now)))
+        {
+            (phone, changed) = (None, true);
+        }
+        let seen = phone.as_ref().map(|m| m.view(now).key());
+        if seen != phone_seen {
+            phone_tick = seen.is_some_and(|k| k.0 == Ok(glass_sys::phone_send::State::Sent));
+            (phone_seen, changed) = (seen, true);
+        }
+        // New screenshots join the shelf.
+        shots_rest.store(
+            s.options.get("shelf_shots").is_some_and(|v| v == "0")
+                || s.options.get("live_shelf").is_some_and(|v| v == "0")
+                || blocked && !video,
+            std::sync::atomic::Ordering::Release,
+        );
+        let new_shots = shots.lock().map(|mut l| std::mem::take(&mut *l));
+        for (file, picture) in new_shots.unwrap_or_default() {
+            let quiet = blocked || presenter::active();
+            h.activities.shot(file, picture, now, quiet);
+            (shot_landed, changed) = (!quiet, true);
+        }
+        // "Different glass for different apps": the bar and the Dock follow the app in front.
+        if preview::in_shell() && !blocked {
+            let front = if d.app_key.is_empty() {
+                (d.app == "Desktop").then_some(AppLook::Same)
+            } else {
+                let value = s.options.get("bar_app_glass").map_or("", String::as_str);
+                Some(
+                    config::app_glass(value)
+                        .get(&d.app_key)
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            };
+            if let Some(look) = app_looks.follow(front, now) {
+                glass_sys::tint::set_app_look(look);
+            }
+        }
         let unlocks = glass_sys::screen::unlocks();
         if unlocks != unlocked && live_sources {
             unlocked = unlocks;
@@ -3143,6 +3799,11 @@ pub fn run(profile: config::Profile) -> Result<()> {
             && now >= at
         {
             if !locked && index < SKIP_DELAYS.len() {
+                // 445 ms after the click the player has not answered: say so.
+                if index == 3 && skip_waits(h.player.notice) {
+                    h.player.slow = true;
+                    changed = true;
+                }
                 sources.status.check_track();
                 skip_checks = Some((now + SKIP_DELAYS[index], index + 1));
             } else {
@@ -3151,6 +3812,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 // the player. Never leave a predicted icon inverted forever.
                 h.player.toggle = false;
                 h.player.notice = "";
+                h.player.slow = false;
                 playback_clock.unskip(&mut d);
                 changed = true;
             }
@@ -3163,6 +3825,10 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 (h.grab, changed) = (true, true);
             }
         }
+        // Taken before the branches that skip the rest of the pass, or its event stays set and
+        // the wait spins. Under a game or a picker it is dropped, never opened later.
+        asked_mirror |= camera_asked.as_ref().is_some_and(|c| c.requested());
+        asked_mirror &= !blocked && !capturing;
         if control.as_ref().is_some_and(|c| c.requested()) && !blocked {
             h.click(&s, Route::Center);
             changed = true;
@@ -3171,6 +3837,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
             h.open_focus();
             changed = true;
         }
+        h.activities.charge_card = s.live.battery_fill && preview::in_shell();
         if let Some(next) = live.as_ref().and_then(glass_sys::live::Feed::take) {
             recording = next.mic_active;
             d.mic_apps.clone_from(&next.mic_apps);
@@ -3201,7 +3868,11 @@ pub fn run(profile: config::Profile) -> Result<()> {
         // V1 Countdown: the chime at once (also in a game), and a banner, which the
         // Notification Center holds until no game holds the screen.
         if h.activities.timer_rang(now) {
-            glass_sys::live::chime();
+            if glass_sys::sounds::enabled() {
+                glass_sys::sounds::play(glass_sys::sounds::Sound::TimerDone);
+            } else {
+                glass_sys::live::chime();
+            }
             let _ = glass_sys::preview::ask("lid-timer");
             let _ = glass_sys::preview::ask(if h.activities.in_session() {
                 "break-done"
@@ -3266,6 +3937,25 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 .flatten();
             if door.is_none() {
                 changed |= h.activities.assistant(None, now);
+            }
+        }
+        let want = live_sources && preview::in_shell() && s.live.enabled(activities::Kind::Ai);
+        if want != helpers.is_some() {
+            // (A name that cannot be read is asked for again: it does not fail in practice.)
+            helpers = want
+                .then(glass_sys::ai_door::name)
+                .and_then(|n| n.ok())
+                .map(|n| glass_sys::ai_door::Door::open(n, preview::wake()));
+            if helpers.is_none() {
+                changed |= h.activities.ai(None, now);
+            }
+        }
+        // Not behind a game or a dark screen: "done" is said when it can be seen.
+        if let Some(door) = &helpers {
+            let rests = blocked || glass_sys::screen::off();
+            door.rest(rests);
+            if !rests && let Some(said) = door.take() {
+                changed |= h.activities.ai(Some(said), now);
             }
         }
         let mut voiced = None;
@@ -3377,7 +4067,9 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 && crate::animations::lively(&s, &new, Preset::Default, "art_flip").is_some()
             {
                 moment += 1;
-                if let Some(v) = draw::Slide::between(&d, &new, cover.forward, now, moment) {
+                if let Some(mut v) = draw::Slide::between(&d, &new, cover.forward, now, moment) {
+                    v.worded = words_seen(words_since, now);
+                    v.room = window.as_ref().map_or(0, |w| w.layout.music.w);
                     h.player.slide = Some(v);
                 }
                 if let Some(v) = draw::Pour::between(&d, &new, now, moment) {
@@ -3386,6 +4078,23 @@ pub fn run(profile: config::Profile) -> Result<()> {
             }
             d = new;
             d.menu_labels = panels::menu_labels(&cc.menus);
+        }
+        // (Also behind a game or a full-screen video: the music would go on from the speakers.)
+        if headphones.as_ref().is_some_and(|w| w.gone())
+            && cc.live
+            && !d.media_id.is_empty()
+            && glass_sys::headphones::pauses(
+                on(&s, "pause_on_headphones_out"),
+                d.playing,
+                glass_sys::desktop::game_foreground() || glass_sys::desktop::game_holds_screen(),
+                recording || h.activities.active_call().is_some(),
+            )
+        {
+            worker.set_live(true);
+            if worker.submit_player(Media::Pause, &d.media_id, &d.title) {
+                h.activities.headphones_out(d.media_id.clone(), now);
+                changed = true;
+            }
         }
         if presents {
             presenter::expire();
@@ -3412,6 +4121,26 @@ pub fn run(profile: config::Profile) -> Result<()> {
         let dark = glass_sys::screen::off();
         changed |= was_dark && !dark;
         was_dark = dark;
+        let when = h.activities.when_on() && live_sources && preview::in_shell();
+        if when {
+            let game = blocked && !video || peek || glass_sys::desktop::game_foreground();
+            let around = when_done::Around {
+                game,
+                lid: lid.as_ref().is_some_and(when_done::Lid::closed),
+                video: blocked && video,
+            };
+            if h.activities.when_tick(now, around, &mut when_done::Windows) {
+                // Someone who is typing keeps his keys: only a countdown nobody sits at takes them.
+                h.closing_keys = h.activities.closing_at().is_some() && when_done::away();
+                changed = true;
+            }
+        }
+        changed |= h.activities.when_back(now, !when_done::away());
+        if !when {
+            lid = None;
+        } else if lid.is_none() {
+            lid = when_done::Lid::watch(preview::wake()).ok();
+        }
         if let Some(feed) = &ports {
             if dark || !s.live.enabled(activities::Kind::Port) {
                 // Whatever happens now is no news later.
@@ -3518,6 +4247,9 @@ pub fn run(profile: config::Profile) -> Result<()> {
             worker.request_menus();
         }
         if let Some(mut new) = profile.take() {
+            if preview::in_shell() {
+                glass_sys::file_tools::clips::apply(&glass_sys::settings_text());
+            }
             cc.live = panels::live(&new);
             worker.set_live(cc.live && !locked);
             if !panels::same_style(&s, &new) {
@@ -3566,33 +4298,37 @@ pub fn run(profile: config::Profile) -> Result<()> {
             h.call_peek = CallPeek::Closed;
         }
         if capturing && !blocked {
+            // A picker is up: bar, islands and card stay as they are (B148). Nothing is
+            // shown, raised or rebuilt until it closes; its own window lies above them.
+            // The mirror is left out of captures, so the camera is given back.
+            camera = None;
+            // And the key to speak: it holds Esc, which is the picker's way out.
+            speak.register(None);
+            speak.run = None;
+            h.activities.speaking(None);
             // (a style that changes under a picker leaves no bar up in its picture)
             old_bar = None;
             if !was_capturing {
-                if let Some(w) = &window {
-                    w.host.park();
-                }
-                popup = None;
-                leaving = None;
-                h.card = None;
-                h.enter(None, now);
-                worker.watch(None);
+                h.picker_up(now);
+                cc.pressed = None;
+            }
+            // Esc is the picker's: a card in front hands the keyboard back.
+            if let Some(focus) = popup.as_ref().and_then(|p| p.focus.as_ref()) {
+                focus.give_back();
             }
             pill = None;
-            Input::wait_events(None, &signals, picker.wait())?;
+            Input::wait_events(None, &signals, picker.wait()).call("bar.wait")?;
             continue;
         }
+        // Redrawn, never shown again here: that would raise it. `heal` covers a lost show.
         if was_capturing && !blocked {
-            if let Some(w) = &window {
-                w.host.show_inactive()?;
-            }
             changed = true;
         }
         let video_watch = blocked
             && video
             && !capturing
             && s.options.get("bar_fullscreen").is_none_or(|v| v != "hide");
-        if !video_watch {
+        if !video_watch && (blocked || !away) {
             edge_wake.disarm();
         }
         let revealed = peek
@@ -3610,7 +4346,14 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 false
             };
         if blocked && !revealed {
+            // Nothing below runs in a game or full screen: the camera and the key to speak
+            // are given back here.
+            camera = None;
+            speak.register(None);
+            speak.run = None;
+            h.activities.speaking(None);
             old_bar = None;
+            cc.hear(false, glass_sys::app_sound::AppSound::shared, preview::wake);
             port_quiet = true;
             port_marks = None;
             if window.is_some() || fullscreen.is_some() || capturing {
@@ -3620,7 +4363,13 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 cc.pressed = None;
                 popup = None;
                 parked = None;
-                window = None;
+                if window.take().is_some() {
+                    note(if video {
+                        "bar hidden: full-screen video"
+                    } else {
+                        "bar hidden: game or full screen"
+                    });
+                }
                 leaving = None;
                 h = Interaction {
                     activities: std::mem::take(&mut h.activities),
@@ -3631,6 +4380,9 @@ pub fn run(profile: config::Profile) -> Result<()> {
             let mut wait = h
                 .activities
                 .timer_end(now)
+                .into_iter()
+                .chain(h.activities.when_next(now))
+                .min()
                 .map_or(3_600_000, |t| t.saturating_sub(now).max(1));
             // Sleep timer and Keep awake expire here too (after the teardown above, which
             // revokes the permit).
@@ -3698,11 +4450,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
             } else {
                 pill = None;
             }
-            Input::wait_events(
-                None,
-                &signals,
-                Duration::from_millis(wait).min(picker.wait()),
-            )?;
+            Input::wait_events(None, &signals, blocked_wait(wait)).call("bar.wait")?;
             continue;
         }
         pill = None;
@@ -3744,7 +4492,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
             &mut d,
             &s,
             h.card.is_some(),
-            &mut menu_wait,
+            [&mut menu_wait, &mut logo_wait],
         ) {
             changed = true
         }
@@ -3822,6 +4570,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
         if let Some(w) = &window
             && changed_screen(w.display, display)
         {
+            note("bar rebuilt: display changed");
             popup = None;
             parked = None;
             window = None;
@@ -3870,13 +4619,19 @@ pub fn run(profile: config::Profile) -> Result<()> {
             && card_press(p.kind, song)
         {
             let press = resolve(&s, &d, Preset::Press, "press");
-            p.press(input, h.player.lyric_menu, press)?;
+            adorn(
+                "skipped: card press",
+                p.press(input, h.player.lyric_menu, press),
+            );
         }
         // (The song card's follows `h.player.hovered`, a menu's its own effects.)
         if let (Some((1, Event::Hover(id))), Some(p)) = (event, &mut popup)
             && (card_press(p.kind, false) || matches!(p.kind, Panel::Call(..)))
         {
-            p.tint(id, resolve(&s, &d, Preset::Snappy, "press"))?;
+            adorn(
+                "skipped: card tint",
+                p.tint(id, resolve(&s, &d, Preset::Snappy, "press")),
+            );
         }
         // A tools tile presses and tints its own layer, then acts as the button it stands for.
         event = tile_click(event, popup.as_ref().map(|p| p.kind));
@@ -3997,11 +4752,9 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     }
                 }
                 Event::Focus(id) => {
-                    if let Some(hit) = p.panel.as_ref().and_then(|f| f.find(*id))
-                        && let close = p.panel.as_ref().is_some_and(|f| {
-                            f.hits.iter().any(|h| matches!(h.action, Action::Close))
-                        })
-                        && let top = body_top(cc.page, close)
+                    if let Some(f) = &p.panel
+                        && let Some(hit) = f.find(*id)
+                        && let top = f.top
                         && hit.r.y >= top
                     {
                         let y = (hit.r.y - top) as f32 * p.host.scale();
@@ -4013,8 +4766,31 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 _ => {}
             }
         }
+        // A lid that closed passes its button on: only with nothing else waiting, so an Esc or a
+        // let go that came late in a slow pass is heard first.
+        let mut lid_shut = false;
+        if !popup
+            .as_ref()
+            .is_some_and(|p| p.panel.is_some() && !p.closing())
+            || cc.page != Page::Confirm
+            || h.card.is_none()
+            || dismiss
+        {
+            little = None;
+        } else if event.is_none()
+            && let Some(id) =
+                control_center::lid::due(&mut little, start.elapsed().as_millis() as u64)
+        {
+            event = Some((1, Event::Activate(id)));
+            lid_shut = true;
+        }
         // Control Center's Keep awake tile, mirrored to Settings (on = Always, V1's chips).
         let mut tile_awake = None;
+        // A panel that goes puts the tile back.
+        if cc.held.is_some() && (h.card.is_none() || dismiss || cc.page != Page::Center) {
+            cc.put_back([0.; 2]);
+        }
+        changed |= std::mem::take(&mut tile.dirty);
         if let (Some((1, input)), Some(p)) = (&event, &mut popup)
             && let Some(frame) = &p.panel
         {
@@ -4028,11 +4804,28 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 && p.host.layer(id).is_ok()
             {
                 let m = resolve(&s, &d, Preset::Snappy, "press");
-                p.host
-                    .ease(id, "Opacity", faint, 100., glass_ui::Curve::Out, m)?;
+                adorn(
+                    "skipped: tray tile fade",
+                    p.host
+                        .ease(id, "Opacity", faint, 100., glass_ui::Curve::Out, m),
+                );
             }
             if input == Event::Cancel {
                 h.tray_drag = None;
+            }
+            // Edit: a tile on the pointer. (Escape puts it back and does nothing else.)
+            if cc.page == Page::Center && !dismiss && !p.closing() {
+                use crate::cc_drag::Did;
+                let at = p.input.position();
+                if let Some(did) = tile.input(&mut cc, frame, &p.host, input, at)? {
+                    // The drag keeps the Release: a press left set stops the panel's updates.
+                    cc.pressed = None;
+                    if did == Did::Save {
+                        profile.save_layout(cc.grid.text());
+                    }
+                    changed |= did != Did::Nothing;
+                    input = Event::Hover(None);
+                }
             }
             let tile = match input {
                 Event::Drag(id, ..) | Event::Release(id) => frame.find(id),
@@ -4072,6 +4865,26 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 // Escape on a sub-page: one page back (V1).
                 cc.dispatch(Action::Back, 0, |command| worker.submit(command));
                 action = Some(Action::Back);
+            } else if !dismiss
+                && !p.closing()
+                && h.card.is_some()
+                && !lid_shut
+                && cc.little_lid
+                && cc.page == Page::Confirm
+                && let Some(make) = control_center::lid::maker()
+                && control_center::lid::input(
+                    &mut little,
+                    make,
+                    &input,
+                    matches!(input, Event::Press(id) | Event::Activate(id)
+                        if frame.find(id).is_some_and(|t| shuts_down(t.action))),
+                    matches!(input, Event::Drag(id, ..)
+                        if frame.find(id).is_some_and(|t| released_on(t.r, p.input.position(), 0))),
+                    start.elapsed().as_millis() as u64,
+                )
+            {
+                // The lid has it: the button acts when the lid is down.
+                cc.pressed = None;
             } else if !dismiss && !p.closing() && h.card.is_some() {
                 match panels::input(
                     frame,
@@ -4122,6 +4935,27 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             }
                             Action::Essentials if cc.live => profile.save_essentials(cc.essentials),
                             Action::Week => profile.save_week(cc.calendar.week),
+                            Action::AppGlass(look) if cc.live => {
+                                let key = cc.app_glass.key.clone();
+                                let value = s.options.get("bar_app_glass");
+                                let mut looks = config::app_glass(value.map_or("", String::as_str));
+                                if look == AppLook::Same {
+                                    looks.remove(&key);
+                                } else {
+                                    looks.insert(key, look);
+                                }
+                                let value = config::app_glass_value(&looks);
+                                s.options.insert("bar_app_glass".into(), value.clone());
+                                // Settings lists the apps from the shared file.
+                                if preview::in_shell()
+                                    && let Ok(mut shared) = glass_core::shared()
+                                {
+                                    let _ = shared.set("bar_app_glass", &value);
+                                }
+                                profile.save_app_glass(value);
+                                app_looks.choose(look);
+                                glass_sys::tint::set_app_look(look);
+                            }
                             Action::Presenter if cc.live => presenter::set(if cc.presenting {
                                 presenter::Mode::Manual
                             } else {
@@ -4249,7 +5083,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 (playback_clock.elapsed, h.player.elapsed_ms) = (0, 0);
             }
             h.player.notice = "Seek";
-            p.host.fill_track(857, f)?;
+            adorn("skipped: seek fill", p.host.fill_track(857, f));
             if matches!(event, Some((1, Event::Drag(..))))
                 && !changed
                 && fullscreen.is_none()
@@ -4278,9 +5112,6 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 feedback.press(&mut h.player, id, now);
                 changed = true;
             }
-            if sent && id == 861 {
-                cover.previous = Some(now);
-            }
             if sent && matches!(id, 861..=863) {
                 if id != 862 {
                     // Skip supersedes any predicted play state of the old track.
@@ -4304,12 +5135,16 @@ pub fn run(profile: config::Profile) -> Result<()> {
         {
             let motion = resolve(&s, &d, Preset::Press, "press");
             match *input {
-                Event::Press(draw::CALL_BUTTON) => {
-                    p.host.press(draw::CALL_BUTTON, true, 0.95, motion)?
-                }
+                Event::Press(draw::CALL_BUTTON) => adorn(
+                    "skipped: call button press",
+                    p.host.press(draw::CALL_BUTTON, true, 0.95, motion),
+                ),
                 Event::Release(draw::CALL_BUTTON)
                 | Event::Activate(draw::CALL_BUTTON)
-                | Event::Cancel => p.host.press(draw::CALL_BUTTON, false, 0.95, motion)?,
+                | Event::Cancel => adorn(
+                    "skipped: call button release",
+                    p.host.press(draw::CALL_BUTTON, false, 0.95, motion),
+                ),
                 _ => {}
             }
         }
@@ -4338,7 +5173,45 @@ pub fn run(profile: config::Profile) -> Result<()> {
             h.player.sleep_minutes = sleep.minutes;
         }
         if let (Some(w), Some((0, input))) = (&mut window, event) {
-            w.press_ask(input, resolve(&s, &d, Preset::Press, "press"))?;
+            adorn(
+                "skipped: ask press",
+                w.press_ask(input, resolve(&s, &d, Preset::Press, "press")),
+            );
+        }
+        // The buttons of the cards these drivers own.
+        if let Some((1, input)) = event
+            && let Some(p) = popup.as_ref().filter(|p| !p.closing())
+        {
+            use draw::mirror_card::{EFFECTS_BUTTON, JOIN_BUTTON};
+            match (p.kind, input) {
+                (Panel::Call(_), Event::Activate(draw::PROMPT_BUTTON)) => {
+                    if !locked && !capturing && preview::in_shell() {
+                        let _ = glass_sys::preview::launch_surface("prompter");
+                    }
+                    event = None;
+                }
+                (Panel::Charge, Event::Activate(_)) => {
+                    h.activities.drop_charge();
+                    h.own_menu(Route::Battery);
+                    (event, changed) = (None, true);
+                }
+                (Panel::Mirror, Event::Activate(id)) => {
+                    if id == JOIN_BUTTON {
+                        let link = camera.take().and_then(|m| m.link);
+                        h.open_out = link.map(Outside::Join);
+                    } else if id == EFFECTS_BUTTON {
+                        use glass_sys::controls::{Command, Open};
+                        worker.submit(Command::Open(Open::CameraSettings));
+                        camera = None;
+                    }
+                    (event, changed) = (None, true);
+                }
+                (Panel::Mirror, Event::Close) => {
+                    camera = None;
+                    (event, changed) = (None, true);
+                }
+                _ => {}
+            }
         }
         let was_session = h.activities.in_session();
         if let (Some(w), Some(event)) = (&window, event)
@@ -4357,6 +5230,41 @@ pub fn run(profile: config::Profile) -> Result<()> {
             h.activities.focus_changed("Focus off", now);
             changed = true;
         }
+        if std::mem::take(&mut h.app_glass_asked) {
+            if cc.live && !d.app_key.is_empty() {
+                let value = s.options.get("bar_app_glass").map_or("", String::as_str);
+                let look = config::app_glass(value).get(&d.app_key).copied();
+                cc.open_app_glass(&d.app_key, &d.app, look.unwrap_or_default());
+                h.own_menu(Route::AppGlass);
+            } else {
+                h.click(&s, Route::App);
+            }
+            changed = true;
+        }
+        if let Some(file) = h.phone_asked.take()
+            && panels::live(&s)
+        {
+            let start = draw::phone_card::Phone::start(&file, now, preview::wake());
+            (phone, changed) = (Some(start), true);
+        }
+        if std::mem::take(&mut h.resume) {
+            // A toggle: only while that same player still rests.
+            if let Some(player) = h.activities.resume(now)
+                && cc.live
+                && !locked
+                && player == d.media_id
+                && !d.playing
+            {
+                worker.submit_player(Media::Toggle, &player, &d.title);
+            }
+            changed = true;
+        }
+        cc.hear(
+            cc.live && live_sources && popup.is_some() && cc.page == Page::Sound,
+            glass_sys::app_sound::AppSound::shared,
+            preview::wake,
+        );
+        changed |= cc.heard();
         if let Some(out) = h.open_out.take()
             && panels::live(&s)
             && !peek
@@ -4399,6 +5307,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
             // The shelf's order is the page order of a PDF: 1, 2, 10 within one drop.
             glass_sys::file_tools::name_order(&mut files);
             h.activities.shelve(files, now);
+            glass_sys::sounds::play(glass_sys::sounds::Sound::FileDrop);
             changed = true;
         }
         // A shelf row dragged out: copied wherever it lands, then off the shelf (V1 DragOut).
@@ -4471,6 +5380,20 @@ pub fn run(profile: config::Profile) -> Result<()> {
             }
             park(&mut parked, leaving.take());
         }
+        // "Give memory back": a parked panel kept longer than the setting allows goes.
+        if parked.is_none() {
+            parked_until = None;
+        } else if parked_until.is_none() {
+            let keep = glass_sys::memory::keep(&glass_sys::settings_text());
+            parked_until = Some(keep.map(|t| now + t.as_millis() as u64));
+        }
+        if parked_until.flatten().is_some_and(|t| now >= t) && popup.is_none() && !interaction {
+            (parked, parked_until) = (None, None);
+            ui.trim_closed_panel();
+            draw::forget();
+            // Best effort: a refusal only keeps a few pages.
+            let _ = glass_sys::memory::release_idle_heap();
+        }
         // Even a dropped host leaves labels and D2D scratch in the shared UI.
         // Recheck parked hosts, but only sample once for a dropped menu.
         if live_sources && popup.is_none() && leaving.is_none() {
@@ -4484,6 +5407,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     }) {
                         parked = None;
                         ui.trim_closed_panel();
+                        draw::forget();
+                        let _ = glass_sys::memory::release_idle_heap();
                         glass_sys::memory::MENU_RETIRED
                             .store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -4536,13 +5461,249 @@ pub fn run(profile: config::Profile) -> Result<()> {
             h.card == Some(Route::Center),
             || glass_sys::companion::installed().is_some(),
         );
-        let redraw = window.is_none()
-            || interaction
-            || changed
-            || fullscreen.is_some()
-            || epoch != glass_ui::preferences_epoch()
-            || tinted(tint)
-            || Instant::now() >= deadline;
+        // The key to speak: held, the words come on the island; let go, Spotlight has them.
+        let may_speak = preview::in_shell()
+            && panels::live(&s)
+            && !s.options.contains_key("live_fixture")
+            && s.live.enabled(activities::Kind::Speak)
+            && !blocked
+            && !locked;
+        let keys = s.options.get("speak_key").map(String::as_str);
+        speak.register(may_speak.then(|| crate::extras::speak_keys(keys)).flatten());
+        if std::mem::take(&mut h.speak_hushed) || (!may_speak && speak.run.is_some()) {
+            speak.run = None;
+            h.activities.speaking(None);
+            changed = true;
+        }
+        let held = speak
+            .key
+            .as_ref()
+            .is_some_and(glass_sys::mission::Toggle::pressed);
+        if held && speak.run.is_none() {
+            let call = h.activities.active_call().is_some();
+            let sharing = glass_sys::notifications::sharing();
+            match crate::extras::refusal(call, d.mic_muted, sharing) {
+                Some(why) => h.activities.say_line(why, '\u{e720}', 6000, now),
+                None => {
+                    let language = s.options.get("speak_language");
+                    speak.run = glass_sys::dictate::Dictation::start(
+                        speak.vk(),
+                        language.map_or("Same as Windows", String::as_str),
+                        preview::wake(),
+                    );
+                    if speak.run.is_some() {
+                        speak.take_esc();
+                        h.activities
+                            .speaking(Some((crate::friday::Phase::Listening, "One moment".into())));
+                    } else {
+                        h.activities
+                            .say_line("Speech did not start", '\u{e720}', 3000, now);
+                    }
+                }
+            }
+            changed = true;
+        }
+        // Esc ends the run and the microphone at once, and the island leaves with no word.
+        if speak.esc_pressed() && speak.run.is_some() {
+            speak.run = None;
+            h.activities.speaking(None);
+            changed = true;
+        }
+        if let Some(line) = speak.run.as_ref().and_then(|r| r.said()) {
+            use glass_sys::rings_door::State;
+            if line.state == State::Listening {
+                // The newest words, as many as the island holds.
+                let skip = line.words.chars().count().saturating_sub(32);
+                let tail: String = line.words.chars().skip(skip).collect();
+                let tail = if tail.is_empty() {
+                    "Listening\u{2026}".into()
+                } else {
+                    tail
+                };
+                h.activities
+                    .speaking(Some((crate::friday::Phase::Listening, tail)));
+                if let Some(w) = &mut window {
+                    adorn(
+                        "skipped: heard line",
+                        w.fx.hear(&w.host, &s, &d, line.level),
+                    );
+                }
+            } else if line.state == State::Thinking {
+                // The key is up and the words are on their way: the run goes on.
+                h.activities
+                    .speaking(Some((crate::friday::Phase::Thinking, "One moment".into())));
+            } else {
+                speak.run = None;
+                h.activities.speaking(None);
+                if line.state == State::Down {
+                    h.activities.say_line(&line.words, '\u{e720}', 3000, now);
+                } else if line.state == State::Answer {
+                    if glass_sys::notifications::sharing() {
+                        let why = "Not while you share the screen";
+                        h.activities.say_line(why, '\u{e720}', 6000, now);
+                    } else if glass_sys::search::say(&line.words) {
+                        h.activities.say_line("Got it", '\u{e73e}', 1500, now);
+                        let _ = glass_sys::preview::trigger_live("spotlight");
+                    }
+                }
+            }
+            changed = true;
+        }
+        if !crate::extras::keep_esc(speak.run.is_some(), glass_sys::dictate::key_down(0x1b)) {
+            speak.esc.clear();
+        }
+        let heard = glass_sys::muted_talk::island_generation();
+        if std::mem::replace(&mut muted_seen, heard) != heard && h.activities.muted_nudge(now) {
+            (shake, changed) = (true, true);
+        }
+        // The teleprompter comes by itself as a call starts, when he switched that on.
+        let call = h.activities.active_call().is_some();
+        if call
+            && !std::mem::replace(&mut in_call, call)
+            && preview::in_shell()
+            && panels::live(&s)
+            && s.options
+                .get("prompter_auto")
+                .is_some_and(|v| v == "1" || v == "on")
+            && !blocked
+            && !locked
+            && !capturing
+            && crate::extras::script()
+            && crate::extras::closed(crate::extras::STRIP)
+        {
+            let _ = glass_sys::preview::launch_surface("prompter");
+        }
+        in_call = call;
+        for done in h.activities.sounds.drain(..) {
+            glass_sys::sounds::play(done);
+        }
+        if preview::in_shell() && panels::live(&s) && !s.options.contains_key("live_fixture") {
+            let timer = h.activities.lid_timer(now);
+            let download = h.activities.lid_download();
+            lid_sends.step(timer, download, now, |w, l| {
+                glass_sys::picker_link::send(glass_sys::picker_link::LID, w, l)
+            });
+        } else {
+            // Nothing is sent, so nothing waits to be said again.
+            lid_sends = Default::default();
+        }
+        // The camera mirror: the meeting pill's chip, Control Center and Spotlight open it.
+        if std::mem::take(&mut h.mirror_asked) | std::mem::take(&mut asked_mirror) {
+            if camera.take().is_none()
+                && preview::in_shell()
+                && panels::live(&s)
+                && !s.options.contains_key("live_fixture")
+                && !blocked
+                && !locked
+                && !capturing
+            {
+                let link = h.activities.meeting_link(now).map(Into::into);
+                camera = Some(draw::mirror_card::Mirror::new(link, now));
+                (h.card, h.shelf, h.clock_card, h.pinned) = (None, false, None, false);
+                h.call_peek = CallPeek::Closed;
+            }
+            changed = true;
+        }
+        if camera.as_ref().is_some_and(|m| {
+            m.expired(now)
+                || blocked
+                || locked
+                || dark
+                || h.card.is_some()
+                || (foreground && !tray_held && !on_ui)
+        }) {
+            (camera, changed) = (None, true);
+        }
+        if let Some(m) = &mut camera
+            && let Some(p) = popup
+                .as_mut()
+                .filter(|p| p.kind == Panel::Mirror && !p.closing())
+        {
+            use draw::mirror_card::{LEVEL, PICTURE, QUIET, RING};
+            changed |= m.failed();
+            if let Some(cam) = &m.camera {
+                let mic = cam.mic();
+                if mic != m.mic {
+                    (m.mic, changed) = (mic, true);
+                }
+                let level = cam.level().clamp(0., 1.);
+                if cam.frame(&mut m.frame)
+                    && let Some(image) = &mut m.image
+                {
+                    image.draw(&m.frame)?;
+                    let motion = resolve(&s, &d, Preset::Snappy, "popup");
+                    let out = glass_ui::Curve::Out;
+                    if !std::mem::replace(&mut m.shown, true) {
+                        p.host.ease(PICTURE, "Opacity", 1., 220., out, motion)?;
+                    }
+                    let grown = 1. + level * 0.08;
+                    adorn("skipped: camera ring", p.host.anchored(RING, [0.5, 0.5]));
+                    adorn(
+                        "skipped: camera ring",
+                        p.host.ease(RING, "Scale.X", grown, 80., out, motion),
+                    );
+                    adorn(
+                        "skipped: camera ring",
+                        p.host.ease(RING, "Scale.Y", grown, 80., out, motion),
+                    );
+                    adorn("skipped: camera level", p.host.anchored(LEVEL, [0., 0.5]));
+                    adorn(
+                        "skipped: camera level",
+                        p.host
+                            .ease(LEVEL, "Scale.X", level.max(0.02), 80., out, motion),
+                    );
+                    let quiet = if m.hear(level, now) { 1. } else { 0. };
+                    p.host.ease(QUIET, "Opacity", quiet, 220., out, motion)?;
+                }
+            }
+        }
+        // The charge card reads the battery once a second while it is up, and only then.
+        if h.activities.charge_until(now).is_none() {
+            (charge, charge_due, counting) = (None, 0, None);
+        } else if now >= charge_due {
+            if charge_due == 0 {
+                charge_limit = glass_sys::energy::charge_limit();
+            }
+            charge_due = now + 1000;
+            let paused = glass_sys::energy::charging_paused();
+            let said = draw::charge_card::says(glass_sys::status::cell(), charge_limit, paused);
+            changed |= said != charge;
+            charge = said;
+        }
+        if popup
+            .as_ref()
+            .is_some_and(|p| p.kind == Panel::Charge && p.over && !p.closing())
+        {
+            h.activities.hold_charge(now);
+        }
+        // The waves drift for as long as the card stays (the battery read wakes this).
+        if waves_due != 0 && now >= waves_due {
+            waves_due = 0;
+            if let Some(p) = popup
+                .as_ref()
+                .filter(|p| p.kind == Panel::Charge && !p.closing())
+            {
+                adorn(
+                    "skipped: battery waves",
+                    draw::charge_card::drift(&p.host, s.fps),
+                );
+                waves_due = now + draw::charge_card::DRIFT_MS;
+            }
+        }
+        // A bar just started is not drawn from empty data: the feed's first sample wakes
+        // this loop, and 1.5 s is the longest it waits (B118).
+        let waits_first = first_wait(known, now);
+        if waits_first {
+            deadline = start + Duration::from_millis(1500);
+        }
+        let redraw = !waits_first
+            && (window.is_none()
+                || interaction
+                || changed
+                || fullscreen.is_some()
+                || epoch != glass_ui::preferences_epoch()
+                || tinted(tint)
+                || Instant::now() >= deadline);
         // (A menu that was open is still on its way out: that end wakes this loop too.)
         if !going(&popup, &leaving) && grab.as_ref().is_some_and(glass_ui::Done::finished) {
             grab = None;
@@ -4587,6 +5748,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
             let (time, due) = clock(s.clock.seconds);
             let was = bar_glass();
             let (layout, node) = render(&ui, display.width, &s, &d, time, &h, now)?;
+            h.glow = layout.glow;
             let hidden: Vec<Page> = layout
                 .hidden(&s)
                 .into_iter()
@@ -4610,7 +5772,10 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     turn_cover(&mut w.host, 610, flip, flip_motion, node, movement)?;
                 }
                 window_tone = s.tone;
-                w.fx.apply(&mut w.host, Some(&w.layout), &layout, &s, &d, &h)?;
+                adorn(
+                    "skipped: bar effects",
+                    w.fx.apply(&mut w.host, Some(&w.layout), &layout, &s, &d, &h),
+                );
                 glass_sys::tint::draw_as(was);
                 w.layout = layout;
                 w.regions()?;
@@ -4628,7 +5793,10 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     node,
                     false,
                 )?;
-                w.fx.apply(&mut w.host, None, &w.layout, &s, &d, &h)?;
+                adorn(
+                    "skipped: bar effects",
+                    w.fx.apply(&mut w.host, None, &w.layout, &s, &d, &h),
+                );
                 w.host.show_inactive()?;
                 if let Some((old, gone @ None)) = &mut old_bar {
                     *gone = Some(old.fade_out(resolve(&s, &d, Preset::Default, "glass_colour"))?);
@@ -4683,12 +5851,55 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 panels::refresh(&worker, &mut cc, true, &s);
                 cc.busy
             });
-            let menu_until = menu_wait.until(!cc.menus.is_empty(), now);
+            // The logo menu's numbers are read as the pointer comes onto the logo: it opens with
+            // today's, not with the last ones that switch under the pointer.
+            let logo_menu = Panel::Menu(Route::Logo);
+            let up = popup
+                .as_ref()
+                .is_some_and(|p| p.kind == logo_menu && !p.closing());
+            let wanted = logo_wanted(&h);
+            logo_wait.step(wanted && !up, now, || {
+                // The meters are cheap: read here, so a wait that runs out has today's.
+                cc.system.meters = glass_sys::controls::system::meters();
+                // Always sent; the menu waits for it only when it was never read (no device).
+                worker.request_system(true) && cc.system.device.is_empty()
+            });
+            let waits = [
+                (app_menu, menu_wait.until(!cc.menus.is_empty(), now)),
+                (logo_menu, logo_wait.until(false, now)),
+            ];
             // An open menu card goes first; FRIDAY's card comes back after it.
             // Over a game only what he opens himself: no FRIDAY or call card.
-            let desired = (h.card.is_none() && !peek)
-                .then(|| draw::friday_panel(&w.layout, &h, &s.live.friday))
-                .flatten()
+            // Another card opened: the line that nothing was shut down has been passed over.
+            if h.card.is_some() || h.clock_card.is_some() {
+                h.activities.when_noted();
+            }
+            let closing_card = {
+                let middle = crate::Rect {
+                    x: display.width / 2,
+                    w: 0,
+                    ..w.layout.music
+                };
+                let island = Some(w.layout.music).filter(|r| r.w > 0);
+                (Panel::Closing(h.closing_keys), island.unwrap_or(middle))
+            };
+            let desired = h
+                .activities
+                .closing_at()
+                .map(|_| closing_card)
+                // A call card he opened is not covered by the two cards below.
+                .or_else(|| {
+                    (!peek && (asking.is_some() || phone.is_some()))
+                        .then(|| call_card(&mut h, &w.layout, now))
+                        .flatten()
+                })
+                .or_else(|| (asking.is_some() && !blocked).then_some((Panel::Ask, closing_card.1)))
+                .or_else(|| phone.is_some().then_some((Panel::Phone, closing_card.1)))
+                .or_else(|| {
+                    (h.card.is_none() && !peek)
+                        .then(|| draw::friday_panel(&w.layout, &h, &s.live.friday))
+                        .flatten()
+                })
                 .or_else(|| {
                     h.shelf = h.shelf && draw::shelf_panel(&w.layout, true).is_some();
                     h.card
@@ -4696,15 +5907,30 @@ pub fn run(profile: config::Profile) -> Result<()> {
                         .then(|| draw::shelf_panel(&w.layout, h.shelf))
                         .flatten()
                 })
+                .or_else(|| camera.is_some().then_some((Panel::Mirror, closing_card.1)))
+                .or_else(|| {
+                    (h.card.is_none()
+                        && h.clock_card.is_none()
+                        && !peek
+                        && !blocked
+                        && !capturing
+                        && charge.is_some())
+                    .then_some((Panel::Charge, closing_card.1))
+                })
                 .or_else(|| {
                     h.clock_card
                         .filter(|_| h.card.is_none() && w.layout.music.w > 0)
                         .map(|k| (Panel::Clock(k), w.layout.music))
                 })
                 .or_else(|| (!peek).then(|| call_card(&mut h, &w.layout, now)).flatten())
+                // (Only the countdown goes before everything else.)
+                .or_else(|| {
+                    (h.card.is_none() && !peek && h.activities.closing().is_some())
+                        .then_some(closing_card)
+                })
                 .or_else(|| {
                     current(&h, &d, now)
-                        .filter(|kind| menu_until.is_none() || *kind != app_menu)
+                        .filter(|kind| !waits.iter().any(|w| w.0 == *kind && w.1.is_some()))
                         .filter(|kind| {
                             kind.route() != Route::Song || w.layout.alternate().is_none()
                         })
@@ -4715,16 +5941,23 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             }
                             .map(|anchor| (kind, anchor))
                         })
-                        // A tip waits while a banner hangs where it would.
-                        // shortcut: it comes with the bar's next redraw once the banner has
-                        // left, wake the bar then if that is ever felt as late.
+                        // A tip waits while a banner or a ModePicker card is where it would hang.
+                        // shortcut: it comes with the bar's next redraw once that has left,
+                        // wake the bar then if that is ever felt as late.
                         .filter(|(kind, anchor)| {
                             let px = |v: u32| (v * display.percent / 100) as i32;
                             let (mid, reach) = (px(anchor.x + anchor.w / 2), px(TIP_REACH));
                             !matches!(kind, Panel::Tip(_))
-                                || !crate::center::banner_in(mid - reach, mid + reach)
+                                || !(crate::center::banner_in(mid - reach, mid + reach)
+                                    || crate::center::card_in(mid - reach, mid + reach))
                         })
                 });
+            // Allow and Deny wake a moment after the card shows, not after the request came.
+            if let Some(a) = &mut asking {
+                a.shown = desired
+                    .is_some_and(|d| d.0 == Panel::Ask)
+                    .then(|| a.shown.unwrap_or(now));
+            }
             let pop = resolve(
                 &s,
                 &d,
@@ -4742,7 +5975,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 // A new card asks what it opens over, once its size is known, and is made again
                 // where its first guess was wrong; an open one keeps its tone.
                 let kept = popup.as_ref().filter(|p| p.kind == kind).map(|p| p.tone);
-                let mut tone = kept.unwrap_or_else(glass_ui::Tone::windows);
+                let mut tone = kept.or(last_tone).unwrap_or_else(glass_ui::Tone::windows);
                 let mut first = true;
                 let (frame, content, hits, lyric_shown, xy, pivot, grow) = loop {
                     let look = s.toned(tone);
@@ -4767,7 +6000,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             } else {
                                 // Keep the last good snapshot while the worker refreshes.
                                 // Clearing here showed an empty page on every reopen.
-                                panels::refresh(&worker, &mut cc, false, &s)
+                                panels::reopen(&worker, &mut cc, &s)
                             }
                         }
                         cc.charge = d.battery;
@@ -4789,6 +6022,9 @@ pub fn run(profile: config::Profile) -> Result<()> {
                         cc.song.clone_from(&d.title);
                         cc.artist.clone_from(&d.artist);
                         cc.running = glass_sys::cut_off::line();
+                        cc.little_lid = control_center::lid::maker().is_some()
+                            && resolve(&s, &d, Preset::Snappy, "menus").live
+                            && s.options.get("hold_to_shut_down").is_none_or(|v| v != "0");
                         cc_presents(&mut cc, d.presenting);
                         cc.playing = d.playing;
                         let height = preview::screen_height().saturating_sub(w.y.max(0) as u32)
@@ -4828,6 +6064,13 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             }
                             hits = Some(vec![(draw::CALL_BUTTON, draw::CALL_RECT)]);
                         }
+                        let script =
+                            preview::in_shell() && panels::live(&s) && crate::extras::script();
+                        if script {
+                            let rect = draw::prompt_rect(live.is_some() && !app_muted);
+                            hits.get_or_insert_default()
+                                .push((draw::PROMPT_BUTTON, rect));
+                        }
                         draw::panel_content(
                             &ui,
                             kind,
@@ -4839,8 +6082,25 @@ pub fn run(profile: config::Profile) -> Result<()> {
                                 &status,
                                 live.map(|c| c.muted),
                                 app_muted,
+                                script,
                             )),
                         )?
+                    } else if let (Panel::Charge, Some(says)) = (kind, &charge) {
+                        let charger = h.activities.charger;
+                        hits = Some(Vec::new());
+                        draw::charge_card::charge_card(&ui, &look, says, charger)?
+                    } else if let (Panel::Mirror, Some(m)) = (kind, &camera) {
+                        let (node, list) = draw::mirror_card::mirror_card(&ui, &look, m)?;
+                        hits = Some(list);
+                        node
+                    } else if let (Panel::Ask, Some(a)) = (kind, &asking) {
+                        let (node, list) = draw::ask_card::card(&ui, &look, a, a.armed(now))?;
+                        hits = Some(list);
+                        node
+                    } else if let (Panel::Phone, Some(m)) = (kind, &phone) {
+                        let (node, list) = draw::phone_card::card(&ui, &look, &m.view(now))?;
+                        hits = Some(list);
+                        node
                     } else if kind == Panel::Shelf {
                         // Others see the screen: the job's line only, no file names.
                         let rows = if d.presenting {
@@ -4862,6 +6122,10 @@ pub fn run(profile: config::Profile) -> Result<()> {
                         node
                     } else if let Panel::Clock(k) = kind {
                         let (node, list) = draw::clock_card(&ui, &look, &h.activities, k, now)?;
+                        hits = Some(list);
+                        node
+                    } else if let (Panel::Closing(_), Some(says)) = (kind, h.activities.closing()) {
+                        let (node, list) = draw::closing_card(&ui, &look, says, now)?;
                         hits = Some(list);
                         node
                     } else {
@@ -4911,8 +6175,11 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             (d.lyrics.index(ms), page.map(|v| (v.0, v.2)))
                         });
                     let size = content.size();
-                    let grow =
-                        matches!(kind, Panel::Friday(_, false)) && !s.live.friday.answer_below;
+                    let grow = matches!(
+                        kind,
+                        Panel::Charge | Panel::Mirror | Panel::Ask | Panel::Phone
+                    ) || matches!(kind, Panel::Friday(_, false))
+                        && !s.live.friday.answer_below;
                     let (xy, pivot) =
                         friday_xy(display, w.y, anchor, w.layout.height, size.0, grow);
                     let open = popup.as_ref().filter(|p| !p.closing());
@@ -4950,7 +6217,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     let flip = song_flip(p.kind, flip);
                     turn_cover(&mut p.host, 855, flip, flip_motion, content, movement)?;
                     if flip.is_some() {
-                        cover_depth(&p.host, flip_motion)?;
+                        adorn("skipped: cover depth", cover_depth(&p.host, flip_motion));
                     }
                     if p.closing() {
                         p.open(pop, false)?
@@ -4975,11 +6242,17 @@ pub fn run(profile: config::Profile) -> Result<()> {
                         }
                         other => {
                             parked = other;
+                            // A new window is not hidden from sharing yet: the camera stops, and
+                            // the mirror's card hides and checks before it opens it again.
+                            if let Some(m) = &mut camera {
+                                m.stop();
+                            }
                             Popup::new(&ui, kind, content, xy, pivot, 0)?
                         }
                     };
                     p.room = if frame.is_some() { size.1 } else { 0 };
                     p.tone = tone;
+                    last_tone = Some(tone);
                     p.shone = shone;
                     p.input.report_moves(song(kind));
                     if grow {
@@ -4990,12 +6263,49 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     p.open(pop, false)?;
                     if let Some(card) = layered {
                         let layers = resolve(&s, &d, Preset::Default, "island_layers");
-                        island_layers(&p.host, &card, layers, pop)?;
+                        adorn(
+                            "skipped: island layers",
+                            island_layers(&p.host, &card, layers, pop),
+                        );
+                    }
+                    if let (Panel::Charge, Some(says)) = (kind, &charge) {
+                        let rise = resolve(&s, &d, Preset::Gentle, "popup");
+                        adorn(
+                            "skipped: battery motion",
+                            draw::charge_card::motion(&mut p.host, says.percent, rise, s.fps),
+                        );
+                        waves_due = if rise.live && !rise.instant && !rise.fade {
+                            now + draw::charge_card::DRIFT_MS
+                        } else {
+                            0
+                        };
+                        let from = draw::charge_card::count_from(says.percent);
+                        if rise.live && !rise.instant && !rise.fade && from != says.percent {
+                            let ink = draw::charge_card::ink(&s.toned(p.tone), says.weak);
+                            counting = Some((now, from, says.percent, ink));
+                        }
+                    }
+                    if kind == Panel::Clock(activities::Kind::Download) {
+                        let rise = resolve(&s, &d, Preset::Gentle, "popup");
+                        adorn(
+                            "skipped: liquid arrival",
+                            p.host.arrive(draw::charge_card::LIQUID, [0., 40.], rise),
+                        );
                     }
                     popup = Some(p);
                 }
                 if let Some(p) = popup.as_mut().filter(|p| matches!(p.kind, Panel::Call(_))) {
                     p.call_target = h.activities.active_call().map(|c| (c.since, c.muted));
+                }
+                if let (Some(p), Panel::Closing(_), Some(end)) =
+                    (&mut popup, kind, h.activities.closing_at())
+                {
+                    let motion = resolve(&s, &d, Preset::Default, "live_bubbles");
+                    let alive = crate::animations::lively(&s, &d, Preset::Default, "live_bubbles");
+                    adorn(
+                        "skipped: count up",
+                        p.count_to(end, now, (alive.is_some(), s.fps), motion),
+                    );
                 }
                 if let (Some(p), Some(list)) = (&mut popup, hits) {
                     p.keys = list.iter().map(|h| h.0).chain([CARD]).collect();
@@ -5005,6 +6315,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 }
                 if let (Some(p), Some(f)) = (&mut popup, frame) {
                     p.install(&f)?;
+                    let settle = resolve(&s, &d, Preset::Smooth, "menus");
+                    tile.installed(&mut cc, &f, &mut p.host, settle)?;
                     if matches!(action, Some(Action::Open(_) | Action::Back))
                         && let Some(scroll) = p.input.scroller()
                     {
@@ -5014,25 +6326,35 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             resolve(&s, &d, Preset::Default, "menus"),
                         )?;
                     }
-                    p.effects
-                        .apply(&p.host, &f, &cc, action, s.fps, |preset, name| {
-                            resolve(&s, &d, preset, name)
-                        })?;
+                    adorn(
+                        "skipped: panel effects",
+                        p.effects
+                            .apply(&p.host, &f, &cc, action, s.fps, |preset, name| {
+                                resolve(&s, &d, preset, name)
+                            }),
+                    );
+                    let fog = p.effects.foggy();
+                    p.input
+                        .report_moves(matches!(kind, Panel::Song | Panel::Player) || fog);
+                    p.input.report_bare_moves(fog);
                     p.panel = Some(f);
                 }
                 if let Some(p) = &mut popup
                     && matches!(kind, Panel::Song | Panel::Player)
                 {
-                    p.shine(
-                        &cover,
-                        h.player.moving(),
-                        resolve(&s, &d, Preset::Default, "art_flip"),
-                    )?;
+                    adorn(
+                        "skipped: cover gleam",
+                        p.shine(
+                            &cover,
+                            h.player.moving(),
+                            resolve(&s, &d, Preset::Default, "art_flip"),
+                        ),
+                    );
                     if std::mem::take(&mut listening.transition) {
                         let slide = resolve(&s, &d, Preset::Default, "menus");
                         for &id in &p.keys {
                             if (880..=903).contains(&id) && p.host.layer(id).is_ok() {
-                                p.host.reveal(id, false, slide)?
+                                adorn("skipped: list reveal", p.host.reveal(id, false, slide));
                             }
                         }
                     }
@@ -5041,7 +6363,10 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     let rate = eq.then_some(s.fps);
                     if p.eq != rate {
                         for i in 0..crate::animations::BAR_PERIODS.len() {
-                            crate::animations::bar(&p.host, draw::EQ + i, i, s.fps, eq)?
+                            adorn(
+                                "skipped: music bar",
+                                crate::animations::bar(&p.host, draw::EQ + i, i, s.fps, eq),
+                            );
                         }
                         p.eq = rate;
                     }
@@ -5051,7 +6376,10 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     if let Some(was) = p.shown_mode.replace(mode) {
                         for (id, changed) in [(960, was.0 != mode.0), (964, was.1 != mode.1)] {
                             if changed && p.host.layer(id).is_ok() {
-                                p.host.reveal(id, false, lyric_motion)?;
+                                adorn(
+                                    "skipped: mode reveal",
+                                    p.host.reveal(id, false, lyric_motion),
+                                );
                             }
                         }
                     }
@@ -5072,7 +6400,10 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             };
                             for &id in changed {
                                 if p.host.layer(id).is_ok() {
-                                    p.host.reveal(id, false, lyric_motion)?;
+                                    adorn(
+                                        "skipped: lyric reveal",
+                                        p.host.reveal(id, false, lyric_motion),
+                                    );
                                 }
                             }
                         }
@@ -5081,14 +6412,19 @@ pub fn run(profile: config::Profile) -> Result<()> {
                             p.sweep = None;
                         }
                         let ms = h.player.lyric_ms(&d);
-                        p.karaoke(&ui, &d, (now, ms), playing, lyric_motion)?;
+                        adorn(
+                            "skipped: karaoke",
+                            p.karaoke(&ui, &d, (now, ms), playing, lyric_motion),
+                        );
                     }
                     // The seek bar runs on the compositor between samples (H-B1-3).
                     if d.duration > 0 && h.player.seek.is_none() && p.host.layer(857).is_ok() {
                         let at = h.player.position_ms(&d) as f32 / (d.duration as f32 * 1000.);
                         let rate = if playing { 1. / d.duration as f32 } else { 0. };
-                        p.host
-                            .fill_seek(857, at.clamp(0., 1.), rate, lyric_motion)?;
+                        adorn(
+                            "skipped: seek run",
+                            p.host.fill_seek(857, at.clamp(0., 1.), rate, lyric_motion),
+                        );
                     }
                 }
             } else if let Some(p) = &mut popup {
@@ -5111,8 +6447,11 @@ pub fn run(profile: config::Profile) -> Result<()> {
             }
             for timer in [
                 h.next(now),
-                menu_until,
+                waits[0].1,
+                waits[1].1,
                 island_wake(&h.activities, now, dark),
+                h.activities.when_next(now),
+                h.activities.when_back_next(now),
                 h.player.sleep_until.filter(|&t| t > now),
                 (paste.pending() || loader.pending() || script_choice.pending())
                     .then_some(now + 60),
@@ -5128,6 +6467,19 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 cover.until,
                 wifi_since.map(|t| t + ((now - t) / WIFI_STEP_MS + 1) * WIFI_STEP_MS),
                 (mute_until > now).then_some(mute_until),
+                (charge_due != 0).then_some(charge_due),
+                asking
+                    .as_ref()
+                    .and_then(|a| a.shown)
+                    .map(|t| t + draw::ask_card::ARM_MS)
+                    .filter(|&t| t > now),
+                phone.as_ref().and_then(|m| m.next(now)),
+                app_looks.due.filter(|&t| t > now),
+                parked_until.flatten().filter(|&t| t > now),
+                camera
+                    .as_ref()
+                    .map(|m| m.since + draw::mirror_card::LONGEST_MS),
+                lid_sends.next(),
             ]
             .into_iter()
             .flatten()
@@ -5138,13 +6490,96 @@ pub fn run(profile: config::Profile) -> Result<()> {
         if let Some(at) = pressure_check {
             deadline = deadline.min(start + Duration::from_millis(at));
         }
+        if redraw
+            && std::mem::take(&mut shake)
+            && let Some(w) = &window
+            && w.host.layer(Route::Song.key()).is_ok()
+        {
+            let keys = [
+                ([1.04, 1.], 90.),
+                ([0.97, 1.], 180.),
+                ([1.02, 1.], 270.),
+                ([1., 1.], 360.),
+            ];
+            let motion = resolve(&s, &d, Preset::Snappy, "island");
+            adorn(
+                "skipped: pill squash",
+                w.host
+                    .squash_keys(Route::Song.key(), [0.5, 0.5], &keys, motion),
+            );
+        }
+        // OLED care: the sheets over the bar's words, kept through a redraw and eased when the
+        // answer changes. The pointer on the bar, an open card or a lit rim lifts them.
+        if let Some(w) = &window {
+            let lifted = h.hover.is_some()
+                || h.tray_hover.is_some()
+                || popup.as_ref().is_some_and(|p| !p.closing())
+                || h.activities.rim(now).is_some();
+            let want = crate::animations::sheet(glass_sys::rest::level(), lifted);
+            let changed_rest = want != resting;
+            if redraw || changed_rest {
+                if redraw {
+                    // (A new tree starts from what showed.)
+                    crate::animations::rest(&w.host, resting, 0.)?;
+                }
+                if changed_rest {
+                    let into = want[0] > resting[0];
+                    crate::animations::rest(&w.host, want, if into { 300. } else { 180. })?;
+                }
+                resting = want;
+            }
+        }
+        // The camera starts only once its card is out of screen sharing and recording.
+        if let Some(m) = &mut camera
+            && let Some(p) = popup
+                .as_mut()
+                .filter(|p| p.kind == Panel::Mirror && !p.closing())
+        {
+            use draw::mirror_card::{HIDDEN_REFUSED, LEVEL, PICTURE, QUIET};
+            if m.camera.is_none() && m.why.is_none() {
+                let hwnd = p.host.hwnd();
+                let opened = draw::mirror_card::open_hidden(
+                    || glass_sys::search::keep_from_captures(hwnd, true),
+                    || p.host.capture_excluded().unwrap_or(false),
+                    || glass_sys::mirror::Camera::open(preview::wake()),
+                );
+                if opened.is_none() {
+                    m.why = Some(HIDDEN_REFUSED);
+                    deadline = Instant::now();
+                }
+                m.camera = opened;
+            }
+            // A card drawn again has new layers: its picture is bound again.
+            if redraw && m.why.is_none() && p.host.layer(PICTURE).is_ok() {
+                let side = glass_sys::mirror::SIDE as u32;
+                let image = p.host.live_image(PICTURE, [side, side])?;
+                if m.shown {
+                    image.draw(&m.frame)?;
+                } else {
+                    p.host.seed(PICTURE, 1., 0.)?;
+                }
+                m.image = Some(image);
+                p.host.seed(QUIET, 1., if m.quiet { 1. } else { 0. })?;
+                // The level rests empty until something is heard.
+                adorn("skipped: camera level", p.host.anchored(LEVEL, [0., 0.5]));
+                let at_once = resolve(&s, &d, Preset::Snappy, "popup");
+                adorn(
+                    "skipped: camera level",
+                    p.host
+                        .ease(LEVEL, "Scale.X", 0.02, 0., glass_ui::Curve::Out, at_once),
+                );
+            }
+        }
         // One-off island moments, played once on the layers this redraw mounted.
         if redraw
             && std::mem::take(&mut rise)
             && let Some(w) = &window
             && let Some(motion) = crate::animations::lively(&s, &d, Preset::Default, "layout")
         {
-            crate::animations::rise(&w.host, &w.layout, &s, motion)?;
+            adorn(
+                "skipped: unlock rise",
+                crate::animations::rise(&w.host, &w.layout, &s, motion),
+            );
         }
         if redraw {
             let hosts = [
@@ -5165,17 +6600,38 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 if now_playing[0] != played[0]
                     && let Some(v) = &h.player.slide
                 {
-                    crate::animations::slide(host, v.forward, motion)?;
+                    adorn(
+                        "skipped: song slide",
+                        crate::animations::slide(host, v.forward, v.worded, motion),
+                    );
                 }
                 if now_playing[1] != played[1] && now_playing[1] != 0 {
-                    crate::animations::pour(host, motion)?;
+                    adorn(
+                        "skipped: colour pour",
+                        crate::animations::pour(host, motion),
+                    );
                 }
-                if now_playing[2] != played[2] && now_playing[2] != 0 {
-                    let motion = resolve(&s, &d, Preset::Default, "island");
-                    crate::animations::rim(host, motion)?;
+                if now_playing[2] != played[2]
+                    && now_playing[2] != 0
+                    && let Some(motion) = crate::animations::edge_light(&s, &d)
+                {
+                    adorn("skipped: rim light", crate::animations::rim(host, motion));
                 }
             }
+            // New words over a pill that showed none wait again before they count as seen, and
+            // as much longer as `animations::slide` held them for the bars to slide away.
+            let fresh =
+                now_playing[0] != played[0] && h.player.slide.as_ref().is_some_and(|v| !v.worded);
+            let wait = if fresh {
+                (window.as_ref()).map_or(0, |w| crate::animations::words_hold(&w.host) as u64)
+            } else {
+                0
+            };
             played = now_playing;
+            words_since = window
+                .as_ref()
+                .filter(|w| w.host.layer(611).is_ok())
+                .map(|_| words_start(words_since, fresh, now + wait));
         }
         // Hover tint on the song card's buttons (the card redraws on hover, so the engine
         // does not tint them).
@@ -5190,7 +6646,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     if let Some(id) = id
                         && matches!(p.host.feedback(id), glass_ui::Feedback::Engine(_))
                     {
-                        p.host.hover(id, on, motion)?;
+                        adorn("skipped: card hover", p.host.hover(id, on, motion));
                     }
                 }
                 tinted_button = h.player.hovered;
@@ -5220,7 +6676,7 @@ pub fn run(profile: config::Profile) -> Result<()> {
         voice.poll_call(listen, Instant::now(), s.fps);
         // A new level only moves the assistant's bars: no redraw.
         if let (Some(level), Some(w)) = (voiced, &mut window) {
-            w.fx.hear(&w.host, &s, &d, level)?;
+            adorn("skipped: heard level", w.fx.hear(&w.host, &s, &d, level));
         }
         if (redraw || voice.dirty)
             && let Some(w) = &window
@@ -5228,27 +6684,30 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 .alternate()
                 .is_some_and(activities::Item::call_meter)
         {
-            voice.apply_call(&w.host)?;
+            adorn("skipped: call meter", voice.apply_call(&w.host));
         }
         if (redraw || voice.dirty)
             && let Some(p) = popup
                 .as_ref()
                 .filter(|p| matches!(p.kind, Panel::Call(_)) && !p.closing())
         {
-            voice.apply_call_strip(&p.host)?;
+            adorn("skipped: call strip", voice.apply_call_strip(&p.host));
         }
         if sound.dirty || (redraw && metering) {
             if let Some(w) = &window {
-                sound.apply_level(&w.host)?;
+                adorn("skipped: sound level", sound.apply_level(&w.host));
             }
             if let Some(p) = popup
                 .as_ref()
                 .filter(|p| matches!(p.kind, Panel::Song | Panel::Player))
             {
-                sound.apply_level(&p.host)?;
+                adorn("skipped: card sound level", sound.apply_level(&p.host));
             }
         }
         if let Some(w) = &window {
+            if !blocked {
+                heal(w)?;
+            }
             if sources.stirred || fullscreen.is_some() || rim.looked == 0 {
                 rim.moved(now.max(1));
             }
@@ -5317,9 +6776,189 @@ pub fn run(profile: config::Profile) -> Result<()> {
             if revealed {
                 other = other.min(Instant::now() + Duration::from_millis(100));
             }
+            // Esc is still held after the run: look again soon to give it back.
+            if speak.run.is_none() && !speak.esc.is_empty() {
+                other = other.min(Instant::now() + Duration::from_millis(50));
+            }
             other = other.min(voice.due().unwrap_or(other));
+            // A closing or opening lid is drawn every frame (not in `deadline`: that is the bar).
+            let now = start.elapsed().as_millis() as u64;
+            if let Some(l) = &little
+                && let Some(p) = popup.as_mut().filter(|p| !p.closing())
+                && p.host.layer(control_center::lid::KEY).is_ok()
+            {
+                let picture = control_center::lid::picture(l.lid.as_ref(), now, p.host.scale())?;
+                p.host.replace(
+                    control_center::lid::KEY,
+                    picture.keyed(control_center::lid::KEY),
+                )?;
+                glass_ui::flush_frame()?;
+                if l.lid.moving(now) {
+                    other = Instant::now();
+                }
+            }
+            // A tile held near an end of the rows scrolls them.
+            if cc.held.is_some()
+                && let Some(p) = popup.as_mut().filter(|p| !p.closing())
+                && let at = p.input.position()
+                && let Some(scroll) = p.input.scroller()
+                && let Some(f) = &p.panel
+                && f.max_scroll > 0
+            {
+                let scale = p.host.scale();
+                // Already DIP (`Input::position`).
+                let [x, y] = at;
+                let room = p.host.layer(control_center::render::VIEWPORT)?.Size()?.Y / scale;
+                let top = f.top as f32;
+                let step = crate::cc_drag::edge_step(y, top, top + room);
+                let next = (cc.scroll as f32 + step).clamp(0., f.max_scroll as f32) as u32;
+                if next != cc.scroll {
+                    cc.scroll = next;
+                    scroll.drag_to(next as f32 * scale)?;
+                    tile.scrolled(&mut cc, f, [x, y]);
+                    glass_ui::flush_frame()?;
+                    other = Instant::now();
+                }
+            }
+            if redraw && let Some(p) = popup.as_ref().filter(|p| !p.closing()) {
+                let motion = resolve(&s, &d, Preset::Bouncy, "popup");
+                match (p.kind, &asking, &phone) {
+                    (Panel::Ask, Some(a), _) => adorn(
+                        "skipped: ask ring",
+                        draw::ask_card::ring(&p.host, a.since, now, motion),
+                    ),
+                    (Panel::Phone, _, Some(m)) => {
+                        adorn(
+                            "skipped: phone ring",
+                            draw::phone_card::ring(&p.host, m.since, now, motion),
+                        );
+                        if std::mem::take(&mut phone_tick)
+                            && p.host.layer(draw::phone_card::TICK).is_ok()
+                        {
+                            adorn(
+                                "skipped: phone tick",
+                                p.host.arrive(draw::phone_card::TICK, [0., 10.], motion),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A new screenshot hops into the shelf pill.
+            if redraw
+                && std::mem::take(&mut shot_landed)
+                && let Some(w) = &window
+                && w.host.layer(draw::SHOT_PICTURE).is_ok()
+            {
+                let motion = resolve(&s, &d, Preset::Bouncy, "island");
+                adorn(
+                    "skipped: screenshot hop",
+                    w.host.arrive(draw::SHOT_PICTURE, [0., 12.], motion),
+                );
+            }
+            // The download card: waves only while bytes move, one sweep when it is done.
+            if let Some(p) = popup
+                .as_mut()
+                .filter(|p| p.kind == Panel::Clock(activities::Kind::Download) && !p.closing())
+                && let Some(face) = h.activities.download_face()
+            {
+                let lively = crate::animations::lively(&s, &d, Preset::Default, "live_bubbles");
+                let flows = face.flows && !blocked && lively.is_some();
+                // A drift ends on a whole wavelength by itself: nothing stops it.
+                if flows && now >= p.drift_due {
+                    adorn(
+                        "skipped: download waves",
+                        draw::charge_card::drift(&p.host, s.fps),
+                    );
+                    p.drift_due = now + draw::charge_card::DRIFT_MS;
+                }
+                if face.done && !std::mem::replace(&mut p.swept, true) {
+                    let motion = resolve(&s, &d, Preset::Gentle, "popup");
+                    adorn(
+                        "skipped: done gleam",
+                        p.host.gleam_sweep(draw::charge_card::GLEAM, motion),
+                    );
+                }
+                if p.drift_due > now {
+                    other = other.min(start + Duration::from_millis(p.drift_due));
+                }
+            }
+            // "Hidden" glass over this app: the bar slides off (its strip stays) until the
+            // pointer touches the top edge.
+            if let Some(w) = &window {
+                let hide = !blocked && glass_sys::tint::app_hidden() && {
+                    let screen = preview::display();
+                    let strip = ((s.height(false) + 6) * screen.percent / 100) as i32;
+                    let busy = popup.as_ref().is_some_and(|p| !p.closing()) || h.card.is_some();
+                    let at = glass_sys::widget_data::pointer();
+                    !away_edge.shown(now, at, screen.pixels, strip, busy)
+                };
+                if hide != away || hide && redraw {
+                    let up = if hide {
+                        let screen = preview::display();
+                        -(((s.height(false) + 6) * screen.percent / 100) as f32)
+                    } else {
+                        0.
+                    };
+                    let ms = if hide == away { 0. } else { 150. };
+                    let motion = resolve(&s, &d, Preset::Snappy, "menus");
+                    let curve = if hide {
+                        glass_ui::Curve::Leave
+                    } else {
+                        glass_ui::Curve::Out
+                    };
+                    w.host.ease(BAR_ROOT, "Offset.Y", up, ms, curve, motion)?;
+                    back |= away && !hide;
+                    away = hide;
+                    if hide {
+                        w.host.regions(&[])?;
+                    }
+                }
+                if hide {
+                    // A moving pointer is read ten times a second; a resting one wakes us.
+                    let at = glass_sys::widget_data::pointer();
+                    let wait = if at == pointed {
+                        edge_wake.arm();
+                        1000
+                    } else {
+                        pointed = at;
+                        100
+                    };
+                    other = other.min(Instant::now() + Duration::from_millis(wait));
+                }
+            }
+            if let Some(w) = window
+                .as_mut()
+                .filter(|_| !away && std::mem::take(&mut back))
+            {
+                w.regions()?;
+            }
+            // The charge card's percent counts up once, as the liquid rises.
+            if let Some((since, from, to, ink)) = counting {
+                let shown = popup
+                    .as_mut()
+                    .filter(|p| p.kind == Panel::Charge && !p.closing())
+                    .filter(|p| p.host.layer(draw::charge_card::PERCENT).is_ok());
+                if let Some(p) = shown {
+                    let t = (now.saturating_sub(since) as f32 / 900.).min(1.);
+                    let eased = 1. - (1. - t).powi(3);
+                    let value = from + (f32::from(to - from) * eased).round() as u8;
+                    let words = draw::charge_card::percent(&ui, value, ink)?;
+                    p.host.replace(draw::charge_card::PERCENT, words)?;
+                    glass_ui::flush_frame()?;
+                    if t < 1. {
+                        other = Instant::now();
+                    } else {
+                        counting = None;
+                    }
+                } else {
+                    counting = None;
+                }
+            }
             // (Not in `deadline`: a look for ShareX's picker and for a game is not a redraw.)
-            other = other.min(Instant::now() + picker.wait());
+            if !blocked {
+                other = other.min(Instant::now() + picker.wait());
+            }
             // (not in `deadline`: a window being dragged asks for a look at the rim ten times a
             // second, never for the bar to be drawn again)
             if let Some(due) = rim.due.filter(|_| !blocked && window.is_some()) {
@@ -5329,7 +6968,11 @@ pub fn run(profile: config::Profile) -> Result<()> {
             // is nothing to the bar. (A message sent beside one is seen in a second at most.)
             let resting =
                 popup.is_none() && leaving.is_none() && old_bar.is_none() && grab.is_none();
-            let seen = glass_ui::display_generation();
+            let seen = (
+                glass_ui::display_generation(),
+                glass_sys::rest::generation(),
+                glass_sys::muted_talk::island_generation(),
+            );
             loop {
                 let meter = sound.due();
                 let timed_out = Input::wait_timed(
@@ -5338,7 +6981,8 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     meter
                         .map_or(other, |m| m.min(other))
                         .saturating_duration_since(Instant::now()),
-                )?;
+                )
+                .call("bar.wait")?;
                 if !timed_out
                     && resting
                     && preview::only_hooks_woke(&signals)
@@ -5348,7 +6992,11 @@ pub fn run(profile: config::Profile) -> Result<()> {
                     && (epoch, seen)
                         == (
                             glass_ui::preferences_epoch(),
-                            glass_ui::display_generation(),
+                            (
+                                glass_ui::display_generation(),
+                                glass_sys::rest::generation(),
+                                glass_sys::muted_talk::island_generation(),
+                            ),
                         )
                 {
                     continue;
@@ -5364,13 +7012,13 @@ pub fn run(profile: config::Profile) -> Result<()> {
                 }
                 if sound.dirty {
                     if let Some(w) = &window {
-                        sound.apply_level(&w.host)?;
+                        adorn("skipped: sound level", sound.apply_level(&w.host));
                     }
                     if let Some(p) = popup
                         .as_ref()
                         .filter(|p| matches!(p.kind, Panel::Song | Panel::Player))
                     {
-                        sound.apply_level(&p.host)?;
+                        adorn("skipped: card sound level", sound.apply_level(&p.host));
                     }
                 }
             }
@@ -5399,10 +7047,8 @@ fn copied_copy_and_recording_pills_open_their_own_thing() -> Result<()> {
         pill_opens(Copied),
         Some(Opens::Out(Outside::Clipboard))
     ));
-    assert!(matches!(
-        pill_opens(Copy),
-        Some(Opens::Out(Outside::CopyWindow))
-    ));
+    // A copy has its own card (with "Shut down when done"), which opens its window.
+    assert!(pill_opens(Copy).is_none());
     let mut deck = activities::Deck::default();
     deck.live(
         glass_sys::live::Snapshot {
@@ -5449,6 +7095,62 @@ fn hidden_preview() -> Result<()> {
     let (p, node) = render(&ui, 1280, &s, &data, Time::SAMPLE, &h, 0)?;
     let w = Window::new(&ui, display, 38, p, node, true)?;
     assert!(!w.host.visible());
+    // "Headphones out": a click on Resume asks once; not over a game, not with the right button.
+    let mut out = Interaction {
+        activities: activities::Deck::preview("headphones_out", 0),
+        ..Default::default()
+    };
+    let (p, node) = render(&ui, 1280, &s, &Data::fixture(false), Time::SAMPLE, &out, 0)?;
+    let mut pill = Window::new(&ui, display, 38, p, node, true)?;
+    let resume = draw::resume_at(&pill.layout).ok_or("no Resume")?;
+    pill.regions()?;
+    assert!(pill.keys.contains(&resume), "it can be clicked");
+    pill.event((0, Event::Context(resume)), &s, &mut out, 0);
+    assert!(!out.resume);
+    out.peek = true;
+    pill.event((0, Event::Activate(resume)), &s, &mut out, 0);
+    assert!(!out.resume);
+    out.peek = false;
+    pill.event((0, Event::Activate(resume)), &s, &mut out, 0);
+    assert!(out.resume);
+    // An AI helper beside the song or in front: a click asks for its window, a finished one goes
+    // with it, a right click sends it away, and over a game it does nothing.
+    for playing in [true, false] {
+        let mut d = Data::fixture(false);
+        d.playing = playing;
+        if playing {
+            d.title = "One".into();
+        }
+        let mut ai = Interaction::default();
+        let said = glass_sys::ai_door::Say::parse("done glass");
+        ai.activities.ai(said.clone(), 0);
+        let (p, node) = render(&ui, 1280, &s, &d, Time::SAMPLE, &ai, 0)?;
+        let at = p.items.iter().position(|i| i.kind == activities::Kind::Ai);
+        assert_eq!(at, Some(usize::from(playing)));
+        let pill = Window::new(&ui, display, 38, p, node, true)?;
+        let id = if playing { 130 } else { Route::Song.key() };
+        assert_eq!(helper_at(&pill.layout, id), Some(activities::Kind::Ai));
+        assert_eq!(helper_at(&pill.layout, 131), None);
+        let there = |h: &Interaction| {
+            let all = h.activities.ordered(&s.live, &d, 1);
+            all.iter().any(|i| i.kind == activities::Kind::Ai)
+        };
+        ai.peek = true;
+        pill.event((0, Event::Activate(id)), &s, &mut ai, 0);
+        assert!(there(&ai), "over a game");
+        ai.peek = false;
+        pill.event((0, Event::Activate(id)), &s, &mut ai, 0);
+        assert!(
+            !there(&ai) && ai.open_out.is_none(),
+            "seen; it had no window"
+        );
+        ai.activities
+            .ai(glass_sys::ai_door::Say::parse("needs_you glass"), 0);
+        pill.event((0, Event::Activate(id)), &s, &mut ai, 0);
+        assert!(there(&ai), "it still waits");
+        pill.event((0, Event::Context(id)), &s, &mut ai, 0);
+        assert!(!there(&ai));
+    }
     for (route, target) in [
         (Route::Wifi, Route::Center),
         (Route::Clock, Route::Clock),
@@ -5456,7 +7158,13 @@ fn hidden_preview() -> Result<()> {
     ] {
         assert!(!w.event((0, Event::Press(route.key())), &s, &mut h, 0));
         assert_eq!(h.pressed, Some(route));
-        w.event((0, Event::Activate(route.key())), &s, &mut h, 0);
+        // (The date opens its calendar by a right click; a left one opens Notification Center.)
+        let click = if route == Route::Clock {
+            Event::Context(route.key())
+        } else {
+            Event::Activate(route.key())
+        };
+        w.event((0, click), &s, &mut h, 0);
         assert_eq!(h.card, Some(target));
         let kind = Panel::Menu(target);
         let content = panel(&ui, kind, &s, &data, &h.player)?;
@@ -5537,6 +7245,18 @@ fn cc_room_close_on_done_and_parked_reuse() -> Result<()> {
     }
     assert!(spare, "a short page leaves room that closes the menu");
     p.open(m, true)?;
+    // B83: the words leave before the glass, also with Reduce motion, and an opening half
+    // way through brings them back.
+    let fades = |p: &Popup, id| -> Result<bool> {
+        let layer = p.host.layer(id)?;
+        Ok(layer.TryGetAnimationController(&"Opacity".into()).is_ok())
+    };
+    for motion in [m, glass_ui::Motion { fade: true, ..m }] {
+        p.close(motion)?;
+        assert!(fades(&p, CARD)? && fades(&p, PAGE_EDGE)? && !fades(&p, PLATE_EDGE)?);
+        p.open(motion, true)?;
+        assert!(!p.closing() && fades(&p, PAGE_EDGE)?);
+    }
     p.close(m)?;
     assert!(p.closing() && !p.closed());
     let start = Instant::now();
@@ -6484,6 +8204,178 @@ mod island_tests {
         }
     }
     const PILL: (usize, Event) = (0, Event::Activate(101 + 1));
+    #[derive(Default)]
+    struct Count(u32);
+    impl when_done::ShutDown for Count {
+        fn shut_down(&mut self) -> bool {
+            self.0 += 1;
+            true
+        }
+    }
+    /// A deck with one download: running, or finished.
+    fn loading(deck: &mut activities::Deck, finished: bool, now: u64) {
+        let one = glass_sys::live::Download {
+            key: r"C:\x\a.crdownload".into(),
+            name: "a.zip".into(),
+            source: "Browser",
+            done: 4,
+            total: 10,
+            speed: 0.,
+            finished,
+        };
+        let live = glass_sys::live::Snapshot {
+            downloads: vec![one],
+            work: vec![(7, finished)],
+            ..Default::default()
+        };
+        deck.live(live, now);
+    }
+    /// That deck in its countdown, which ends at 80 000.
+    fn closing(act: &mut Count) -> Interaction {
+        let mut h = Interaction::default();
+        loading(&mut h.activities, false, 0);
+        h.activities.when_toggle(0);
+        loading(&mut h.activities, true, 0);
+        assert!(h.activities.when_tick(20_000, Default::default(), act));
+        assert_eq!(h.activities.closing(), Some(Ok(80_000)));
+        h
+    }
+    #[test]
+    fn a_running_downloads_card_has_the_shutdown_switch() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let (o, d) = (Default::default(), Data::fixture(false));
+        let mut h = Interaction::default();
+        loading(&mut h.activities, false, 0);
+        send(&ui, &mut h, PILL, 5000)?;
+        assert_eq!(h.clock_card, Some(Kind::Download));
+        assert_eq!(h.open_out, None, "the card has a button for that");
+        let glyph = |h: &Interaction| h.activities.ordered(&o, &d, 5000)[0].glyph;
+        let plain = glyph(&h);
+        let switch = (1, Event::Activate(draw::CLOCK_BUTTON + 1));
+        send(&ui, &mut h, switch, 5000)?;
+        assert!(
+            h.activities.when_on() && glyph(&h) != plain,
+            "seen on the pill"
+        );
+        assert_eq!(h.clock_card, Some(Kind::Download), "the card stays");
+        send(&ui, &mut h, switch, 5000)?;
+        assert!(!h.activities.when_on() && glyph(&h) == plain);
+        send(&ui, &mut h, (1, Event::Activate(draw::CLOCK_BUTTON)), 5000)?;
+        assert!(matches!(h.open_out.take(), Some(Outside::Reveal(_))));
+        assert_eq!(h.clock_card, None);
+        // Presenter mode: the card stays (it has the switch) and names no file.
+        h.clock_card = Some(Kind::Download);
+        h.present(true);
+        assert_eq!(h.clock_card, Some(Kind::Download));
+        let line = |h: &Interaction| {
+            let face = h.activities.clock_face(Kind::Download, 5000);
+            face.expect("a running download").0
+        };
+        assert_eq!(line(&h), "Download · 40%");
+        h.present(false);
+        assert!(line(&h).contains("a.zip"));
+        // Finished: the click shows the file, as before.
+        loading(&mut h.activities, true, 5000);
+        send(&ui, &mut h, PILL, 5000)?;
+        assert!(h.clock_card.is_none() && h.open_out.is_some());
+        // A new start of Glass has a new deck: nothing is remembered.
+        assert!(!activities::Deck::default().when_on());
+        Ok(())
+    }
+    #[test]
+    fn not_finished_is_passed_over_by_a_click_and_never_holds_first_place() -> Result<()> {
+        let mut act = Count::default();
+        let mut h = Interaction::default();
+        loading(&mut h.activities, false, 0);
+        h.activities.when_toggle(0);
+        // The download leaves the list unfinished.
+        h.activities.live(Default::default(), 0);
+        assert!(h.activities.when_tick(20_000, Default::default(), &mut act));
+        assert!(matches!(h.activities.closing(), Some(Err(_))));
+        assert_eq!(
+            h.activities.closing_at(),
+            None,
+            "no countdown: menus open over it"
+        );
+        dismissed(&mut h);
+        assert_eq!(h.activities.closing(), None);
+        // No click at all: it goes by itself half a minute after he is back.
+        loading(&mut h.activities, false, 30_000);
+        h.activities.when_toggle(30_000);
+        h.activities.live(Default::default(), 30_000);
+        assert!(h.activities.when_tick(50_000, Default::default(), &mut act));
+        assert!(!h.activities.when_back(50_000, false));
+        assert!(
+            !h.activities.when_back(9_000_000, false),
+            "all night if nobody comes"
+        );
+        assert!(!h.activities.when_back(9_000_000, true));
+        assert!(!h.activities.when_back(9_029_999, true));
+        assert!(h.activities.when_back(9_030_000, true));
+        assert_eq!(h.activities.closing(), None);
+        assert_eq!(h.activities.when_back_next(9_030_000), None);
+        // The countdown itself is not passed over by a click outside.
+        let mut h = closing(&mut act);
+        dismissed(&mut h);
+        assert_eq!(h.activities.closing_at(), Some(80_000));
+        Ok(())
+    }
+    #[test]
+    fn every_key_and_cancel_on_the_countdown_card_stop_the_shutdown() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut act = Count::default();
+        let cancels = [
+            (1, Event::Activate(draw::CLOCK_BUTTON)),
+            (1, Event::Close),
+            (1, Event::Character(b'x'.into())),
+            (1, Event::Focus(draw::CLOCK_BUTTON)),
+            PILL,
+        ];
+        for event in cancels {
+            let mut h = closing(&mut act);
+            let front = &h
+                .activities
+                .ordered(&Default::default(), &Data::default(), 20_000)[0];
+            assert_eq!(front.kind, Kind::Closing);
+            send(&ui, &mut h, event, 30_000)?;
+            assert_eq!(h.activities.closing(), None, "{event:?}");
+            assert!(!(h.activities).when_tick(80_000, Default::default(), &mut act));
+        }
+        // The pointer passing, or a click beside the button, stops nothing; the click gives the
+        // card the keyboard, a click elsewhere takes it back and the countdown stays.
+        let mut h = closing(&mut act);
+        send(&ui, &mut h, (1, Event::Hover(Some(CARD))), 30_000)?;
+        assert!(!h.closing_keys);
+        send(&ui, &mut h, (1, Event::Activate(CARD)), 30_000)?;
+        assert!(h.closing_keys && focused(Panel::Closing(true)));
+        assert!(pins(Panel::Closing(false), Panel::Closing(true)));
+        dismissed(&mut h);
+        assert!(!h.closing_keys && !focused(Panel::Closing(false)));
+        assert_eq!(h.activities.closing(), Some(Ok(80_000)));
+        assert_eq!(act.0, 0);
+        assert!(h.activities.when_tick(80_000, Default::default(), &mut act) && act.0 == 1);
+        Ok(())
+    }
+    #[test]
+    fn the_countdown_wakes_a_dark_bar_and_a_failure_is_said() -> Result<()> {
+        let mut act = Count::default();
+        let mut h = Interaction::default();
+        loading(&mut h.activities, false, 0);
+        assert_eq!(h.activities.when_next(0), None, "nothing to wake for");
+        h.activities.when_toggle(0);
+        h.activities.live(Default::default(), 1000);
+        assert_eq!(h.activities.when_next(1000), Some(21_000));
+        assert!(h.activities.when_tick(21_000, Default::default(), &mut act));
+        let item = &h
+            .activities
+            .ordered(&Default::default(), &Data::default(), 21_000)[0];
+        assert_eq!(item.label, "Not finished: nothing was shut down");
+        assert_eq!((h.activities.when_next(21_000), act.0), (None, 0));
+        let h = closing(&mut act);
+        assert_eq!(h.activities.when_next(20_000), Some(80_000));
+        assert_eq!(h.activities.next(20_300), Some(21_000), "and once a second");
+        Ok(())
+    }
     #[test]
     fn the_song_card_remembers_the_button_under_the_pointer() -> Result<()> {
         let ui = Ui::new_proof()?;
@@ -7000,6 +8892,7 @@ mod island_tests {
         let tools = draw::ShelfTools {
             on: true,
             page: None,
+            phone: true,
         };
         let (node, hits) = draw::shelf_card(&ui, &s, &file, None, &tools)?;
         let mut p = Popup::new(&ui, Panel::Shelf, node, [0, 0], 0.5, 100)?;
@@ -7070,11 +8963,52 @@ mod menu_tests {
         );
     }
     #[test]
-    fn the_tray_page_without_a_header_starts_at_the_plate_edge() {
-        use control_center::{render::TOP, ui::OUTER};
-        assert_eq!(body_top(Page::Tray, false), OUTER);
-        assert_eq!(body_top(Page::Tray, true), TOP);
-        assert_eq!(body_top(Page::Sound, false), TOP);
+    fn edit_scrolled_in_a_low_panel_presses_what_is_under_the_pointer() -> Result<()> {
+        use glass_ui::diagnostics::{Gesture, post_fixture};
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let mut cc = control_center::fixtures::sample();
+        cc.editing = true;
+        let kind = Panel::Menu(Route::Center);
+        let theme = panels::panel_theme(&s, Route::Center, glass_ui::Tone::Light);
+        let f = control_center::render::render(&ui, &cc, theme, 560)?;
+        assert!(f.max_scroll > 0 && f.top > control_center::render::TOP);
+        let mut p = Popup::new(&ui, kind, room(f.tree.clone(), 640)?, [0, 0], 0.5, 100)?;
+        p.room = 640;
+        p.install(&f)?;
+        let scale = p.host.scale();
+        let end = f.max_scroll as f32 * scale;
+        p.input.scroller().ok_or("scrolls")?.drag_to(end)?;
+        // The compositor moves the rows: wait until the tracker reads there.
+        let start = Instant::now();
+        while p.input.scroller().ok_or("scrolls")?.position()? < end - 1. {
+            assert!(start.elapsed() < Duration::from_secs(3), "never scrolled");
+            Input::pump(&mut [])?;
+            Input::wait(&p.host, Duration::from_millis(5))?;
+        }
+        let reset = f.find(1100).ok_or("reset")?;
+        let lowest = f.hits.iter().max_by_key(|h| h.r.y).ok_or("tile")?;
+        for (hit, moved) in [(reset, 0), (*lowest, f.max_scroll)] {
+            let px = |v: u32| (v as f32 * scale).round() as u32;
+            let (x, y) = (hit.r.x + hit.r.w / 2, hit.r.y + hit.r.h / 2 - moved);
+            post_fixture(&p.host, Gesture::Press, px(x), px(y))?;
+            post_fixture(&p.host, Gesture::Release, px(x), px(y))?;
+            let mut pressed = None;
+            for _ in 0..50 {
+                if let Some((_, Event::Press(id))) =
+                    Input::pump(&mut [(&mut p.input, &mut p.host, &p.keys)])?
+                {
+                    pressed = Some(id);
+                    break;
+                }
+            }
+            assert_eq!(pressed, Some(hit.id), "at {x},{y}");
+            // Its release is taken before the next press.
+            for _ in 0..5 {
+                Input::pump(&mut [(&mut p.input, &mut p.host, &p.keys)])?;
+            }
+        }
+        Ok(())
     }
     #[test]
     fn right_click_on_a_status_icon_opens_its_own_menu() -> Result<()> {
@@ -7443,6 +9377,10 @@ fn review_fixes_are_wired_into_the_bar_loop() {
         // A click on a hover card pins that card, before anything asks if it is a new one.
         "= desired {\n                if let Some(p) = &mut popup {\n                    p.pin(kind, false)?;",
         "w.host.backing(rim.clear && !blocked)",
+        // The song's words count as seen only after their real wait, and another player's
+        // song waits for its cover.
+        "words_start(words_since, fresh, now + wait)",
+        "song_stays(&d, new)",
         // A window that moves elsewhere looks at the rim, it never redraws the bar.
         "if let Some(due) = rim.due.filter(|_| !blocked && window.is_some()) {\n                other = other",
         // Island moments stay off tooltips and the call card.
@@ -7457,10 +9395,10 @@ fn review_fixes_are_wired_into_the_bar_loop() {
         "h.tray_out.take()\n            && !peek",
         "greets(&mut greet_until",
         // The cover's shine: a pointer move leans it and never redraws the bar.
-        "p.lean(resolve(&s, &d, Preset::Press, \"art_flip\"))?;",
+        "p.lean(resolve(&s, &d, Preset::Press, \"art_flip\")),",
         "if matches!(event, Some((1, Event::Move(_)))) {\n            event = None;",
         // It sweeps when the card opens and when a new song has settled.
-        "p.shine(\n                        &cover,\n                        h.player.moving(),",
+        "p.shine(\n                            &cover,\n                            h.player.moving(),",
     ] {
         assert!(run.contains(call), "{call}");
     }
@@ -7558,8 +9496,16 @@ fn the_logo_menu_is_read_before_its_first_open_and_banners_hear_of_panels() {
         .nth(1)
         .unwrap_or_default();
     assert!(preload[..400].contains("worker.request_system(true)"));
+    // Its meters are read there and then, the rest is asked for at the press; only a menu
+    // never read before waits, and opening reads nothing a second time.
+    let waits = loop_.split("logo_wait.step(").nth(1).unwrap_or_default();
+    assert!(waits[..400].contains("cc.system.meters = glass_sys::controls::system::meters();"));
+    assert!(waits[..400].contains("worker.request_system(true) && cc.system.device.is_empty()"));
+    assert!(waits.contains("(logo_menu, logo_wait.until(false, now)),"));
+    assert!(waits.contains("panels::reopen(&worker, &mut cc, &s)"));
     assert!(loop_.contains("crate::center::panel_at("));
     assert!(loop_.contains("crate::center::banner_in("));
+    assert!(loop_.contains("crate::center::card_in("));
     // A new style: the old bar stays until the new one is on screen.
     assert!(loop_.contains("old_bar = Some((w, None));"));
     let picker = loop_.split("if capturing && !blocked {").nth(1);
@@ -7570,6 +9516,112 @@ fn the_logo_menu_is_read_before_its_first_open_and_banners_hear_of_panels() {
         v.trim_start()
             .starts_with("if let Some((old, gone @ None))")
     }));
+}
+/// Wiring the loop alone holds: the tile's pointer is already DIP, a key that is up keeps the
+/// run as "thinking", and Esc ends it.
+#[test]
+fn the_loop_passes_dip_keeps_a_thinking_run_and_listens_to_esc() {
+    let source = include_str!("preview.rs").replace("\r\n", "\n");
+    assert!(source.contains(concat!("let [x, y] ", "= at;\n")));
+    let thinking = &source[source
+        .find(concat!("line.state == State::", "Thinking {"))
+        .expect("arm")..];
+    let arm = &thinking[..thinking.find("} else {").expect("its end")];
+    assert!(arm.contains("Phase::Thinking") && !arm.contains("speak.run = None"));
+    assert!(source.contains(concat!("speak.esc_", "pressed() && speak.run.is_some()")));
+    assert!(source.contains(concat!("speak.esc.", "clear();")));
+    assert!(source.contains(concat!("v.worded = words_", "seen(words_since, now);")));
+}
+/// A panel is warned of at the press and first guesses the tone the last one had.
+#[test]
+fn a_pressed_opener_wakes_the_privacy_check_and_a_new_card_guesses_the_last_tone() {
+    let source = include_str!("preview.rs").replace("\r\n", "\n");
+    let press = &source[source.find("(0, Event::Press(id)) => {").expect("arm")..];
+    assert!(press[..400].contains(concat!("glass_ui::expect_", "panel();")));
+    assert!(source.contains(concat!(
+        "kept.or(last_tone).unwrap_or_else",
+        "(glass_ui::Tone::windows)"
+    )));
+    assert!(source.contains(concat!("last_tone = ", "Some(tone);")));
+}
+/// B148: under a picker the bar, its islands and an open card stay, and nothing raises them,
+/// also not as the picker goes.
+#[test]
+fn a_picker_hides_nothing_on_the_bar() {
+    let source = include_str!("preview.rs").replace("\r\n", "\n");
+    let run = &source[source.find("\npub fn run(").expect("run")..];
+    let from = &run[run.find("if capturing && !blocked {").expect("branch")..];
+    let branch = &from[..from.find("continue;").expect("its end")];
+    for gone in [
+        ".park()",
+        "popup = None",
+        "leaving = None",
+        "h.card = None",
+        "show_inactive",
+    ] {
+        assert!(!branch.contains(gone), "{gone}");
+    }
+    assert!(branch.contains("h.picker_up(now);") && branch.contains("give_back()"));
+    let from = &run[run.find("if was_capturing && !blocked {").expect("end")..];
+    assert!(!from[..from.find('}').expect("its end")].contains("show_inactive"));
+}
+/// The loop's early branches skip everything below them, so each gives back what it must.
+#[test]
+fn a_game_or_a_picker_gives_back_the_camera_and_the_key() {
+    let source = include_str!("preview.rs").replace("\r\n", "\n");
+    let run = &source[source.find("\npub fn run(").expect("run")..];
+    let branch = |start: &str| {
+        let from = &run[run.find(start).expect("branch")..];
+        &from[..from.find("continue;").expect("its end")]
+    };
+    for early in ["if capturing && !blocked {", "if blocked && !revealed {"] {
+        for given in [
+            "camera = None;",
+            "speak.register(None);",
+            "speak.run = None;",
+            "h.activities.speaking(None);",
+        ] {
+            assert!(branch(early).contains(given), "{early} {given}");
+        }
+    }
+    // A mirror request is read, or dropped, before them.
+    let early = &run[..run.find("if capturing && !blocked {").expect("branch")];
+    assert!(early.contains("asked_mirror &= !blocked && !capturing;"));
+    assert!(run.contains("// The drag keeps the Release"));
+}
+#[test]
+fn a_bar_left_off_screen_is_shown_again() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let (s, d, h) = (
+        Settings::default(),
+        Data::fixture(false),
+        Interaction::default(),
+    );
+    let display = Display {
+        width: 1280,
+        percent: 100,
+        pixels: 1280,
+        maximized: false,
+    };
+    let (layout, node) = render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 0)?;
+    let mut w = Window::new(&ui, display, 0, layout, node, false)?;
+    w.host.place([-32000, -32000], 0., 0)?;
+    // Made but never shown: what a refused show leaves behind.
+    assert!(!w.host.shown());
+    heal(&w)?;
+    assert!(w.host.shown(), "(fails while a full screen is in front)");
+    // Cloaked and never uncloaked: a capture that ended without its show.
+    w.host.park();
+    assert!(!w.host.shown());
+    heal(&w)?;
+    assert!(w.host.shown());
+    // Another program's close request leaves it up.
+    w.host.request_close();
+    assert!(w.host.shown());
+    let source = include_str!("preview.rs");
+    let run = &source[source.find("\npub fn run(").expect("run")..];
+    assert!(run.contains("heal(w)?;"));
+    Ok(())
 }
 #[test]
 fn the_old_style_bar_fades_out_whole() -> Result<()> {
@@ -7656,8 +9708,9 @@ fn words_leave_first(presenting: bool) -> Result<()> {
     let (_, node) = render(&ui, 1280, &s, &d, Time::SAMPLE, &after, 5000)?;
     w.host
         .animate_tree(node, resolve(&s, &d, Preset::Default, "island"))?;
-    white(&w.host, 130)?;
-    let left = white(&w.host, 150)?.ok_or("no frame")?;
+    // Gone before the bars get there, not merely before the pill has stopped.
+    white(&w.host, 50)?;
+    let left = white(&w.host, 230)?.ok_or("no frame")?;
     assert!(left < words / 10, "{left} of {words}");
     Ok(())
 }
@@ -7843,6 +9896,108 @@ mod swap_tests {
         );
         Ok(())
     }
+    /// A song whose words the pill never showed: a second song with the same artist must not
+    /// pop that name up at full white before its title (B104).
+    #[test]
+    fn a_second_song_before_the_words_were_seen_waits_whole() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let song = |title: &str| {
+            let mut d = Data::fixture(true);
+            (d.title, d.artist) = (title.into(), "Glass Tester".into());
+            d
+        };
+        let mut h = Interaction::default();
+        let mut w = a_pill(&ui, &h, &song("A first song"))?;
+        let mut seen = glass_ui::diagnostics::Observer::proof(&w.host)?;
+        ink(&w.host, &mut seen, [0, 0, 1, 1], ("rest", 400))?;
+        h.peek_until = 1 << 40;
+        redraw(
+            &ui,
+            &mut w,
+            &h,
+            &song("A much longer name of a second song"),
+        )?;
+        crate::animations::slide(&w.host, true, false, motion("art_flip"))?;
+        ink(&w.host, &mut seen, [0, 0, 1, 1], ("long", 200))?;
+        redraw(&ui, &mut w, &h, &song("Khoj"))?;
+        crate::animations::slide(&w.host, true, false, motion("art_flip"))?;
+        let r = w.layout.music;
+        let area = [r.x + 38, r.y + 5, r.end() - 42, r.y + r.h - 5].map(|v| v as usize * 2);
+        let frames = ink(&w.host, &mut seen, area, ("short", 700))?;
+        let last = frames.last().ok_or("no frame")?.1;
+        let early = frames.iter().filter(|f| f.0 < 200).map(|f| f.1).max();
+        assert!(
+            last > 100 && early.is_some_and(|n| n * 5 < last),
+            "{frames:?}"
+        );
+        Ok(())
+    }
+    /// A long title crosses the old place of the music bars, its artist does not: they still
+    /// come together (B122).
+    #[test]
+    fn a_long_title_and_its_artist_come_together() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let song = |title: &str| {
+            let mut d = Data::fixture(true);
+            (d.title, d.artist) = (title.into(), "Glass Tester".into());
+            d
+        };
+        let long = "A very long name of a second song that goes on and on";
+        let mut arrived = Vec::new();
+        for artist in [false, true] {
+            let mut h = Interaction::default();
+            let mut w = a_pill(&ui, &h, &song("Khoj"))?;
+            let mut seen = glass_ui::diagnostics::Observer::proof(&w.host)?;
+            ink(&w.host, &mut seen, [0, 0, 1, 1], ("rest", 400))?;
+            h.peek_until = 1 << 40;
+            redraw(&ui, &mut w, &h, &song(long))?;
+            let (title, name) = (w.host.held(611), w.host.held(612));
+            assert!(title > 100. && name == 0., "held: {title} and {name}");
+            crate::animations::slide(&w.host, true, false, motion("art_flip"))?;
+            let r = w.layout.music;
+            let [l, e] = if artist {
+                [r.end() - 70, r.end() - 34]
+            } else {
+                [r.x + 40, r.x + 160]
+            };
+            let area = [l, r.y + 5, e, r.y + r.h - 5].map(|v| v as usize * 2);
+            let frames = ink(&w.host, &mut seen, area, ("long", 900))?;
+            let last = frames.last().ok_or("no frame")?.1;
+            assert!(last > 60, "{artist}: {frames:?}");
+            // The cover and the bars pass through early: the last frame still without words.
+            let waiting = frames.iter().rfind(|f| f.1 * 2 < last);
+            arrived.push(waiting.map_or(0, |f| f.0));
+        }
+        assert!(arrived[0].abs_diff(arrived[1]) < 60, "{arrived:?}");
+        Ok(())
+    }
+    /// The ring of a timer: the end of "Timer done" is drawn only where the pill has come to.
+    #[test]
+    fn timer_done_is_never_drawn_past_a_short_pill() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let (s, d) = (Settings::default(), Data::fixture(false));
+        let mut h = Interaction::default();
+        h.activities.request(glass_sys::live::Request::Timer(2), 0);
+        let mut w = a_pill(&ui, &h, &d)?;
+        let mut seen = glass_ui::diagnostics::Observer::proof(&w.host)?;
+        ink(&w.host, &mut seen, [0, 0, 1, 1], ("rest", 400))?;
+        assert!(h.activities.timer_rang(2000));
+        let (new, node) = render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 2000)?;
+        let (was, now) = (w.layout.music.end(), new.music.end());
+        assert!(now > was + 8, "the pill grows: {was} -> {now}");
+        w.host.animate_tree(node, motion("island"))?;
+        w.fx.apply(&mut w.host, Some(&w.layout), &new, &s, &d, &h)?;
+        let y = new.music.y + 6;
+        let end = [was, y, now - 8, y + 14].map(|v| v as usize * 2);
+        let frames = ink(&w.host, &mut seen, end, ("done", 700))?;
+        let last = frames.last().ok_or("no frame")?.1;
+        let early = frames.iter().filter(|f| f.0 < 40).map(|f| f.1).max();
+        assert!(
+            last > 20 && early.is_some_and(|n| n * 3 < last),
+            "{was} -> {now}, {last}: {frames:?}"
+        );
+        Ok(())
+    }
     /// The island on `h` now, redrawn and animated as the bar's loop does it.
     fn redraw(ui: &Ui, w: &mut Window, h: &Interaction, d: &Data) -> Result<()> {
         let s = Settings::default();
@@ -7970,6 +10125,7 @@ mod swap_tests {
         let mut tools = draw::ShelfTools {
             on: true,
             page: None,
+            phone: false,
         };
         let card = |files: &[_], job: Option<&_>, tools: &_| {
             draw::shelf_card(&ui, &s, files, job, tools).map(|c| c.0)
@@ -8019,6 +10175,44 @@ mod swap_tests {
             .animate_tree(card(&files[1..], None, &tools)?, motion("popup"))?;
         assert!(p.host.layer(draw::SHELF_ROW).is_err() && p.host.layer(row).is_ok());
         ink(&p.host, &mut seen, body, ("removed", 500))?;
+        Ok(())
+    }
+    /// The ring runs out on the compositor, frame by frame, through the redraws of the seconds.
+    #[test]
+    fn the_countdown_ring_runs_by_itself() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let s = Settings::default();
+        let dir = std::env::var_os("GLASS_PICTURES").map(std::path::PathBuf::from);
+        let card = |now| draw::closing_card(&ui, &s, Ok(when_done::COUNT), now).map(|c| c.0);
+        let node = card(0)?;
+        let mut p = Popup::new(&ui, Panel::Closing(false), node, [0, 0], 0.5, 200)?;
+        p.open(motion("popup"), true)?;
+        let mut seen = glass_ui::diagnostics::Observer::proof(&p.host)?;
+        p.count_to(when_done::COUNT, 0, (true, 30), motion("live_bubbles"))?;
+        let (start, mut red, mut redrawn) = (Instant::now(), Vec::new(), false);
+        while start.elapsed() < Duration::from_millis(2600) {
+            Input::pump(&mut [])?;
+            Input::wait(&p.host, Duration::from_millis(2))?;
+            let at = start.elapsed().as_millis() as u64;
+            if at >= 1000 && !redrawn {
+                redrawn = true;
+                p.host.animate_tree(card(at)?, motion("popup"))?;
+                p.count_to(when_done::COUNT, at, (true, 30), motion("live_bubbles"))?;
+            }
+            let path = dir.as_ref().map(|d| d.join(format!("count-{at:04}.png")));
+            seen.inspect_fixture(path.as_deref(), |_, _, px| {
+                let ring = |p: &&[u8; 4]| p[2] > 190 && p[1] < 110 && p[0] < 110;
+                red.push((at, px.as_chunks::<4>().0.iter().filter(ring).count()));
+            })?;
+        }
+        let shown: Vec<_> = red.iter().filter(|f| f.0 > 500).collect();
+        let (first, last) = (shown[0].1, shown[shown.len() - 1].1);
+        assert!(first > 500, "no ring: {red:?}");
+        assert!(last < first && last * 10 > first * 9, "{first} to {last}");
+        assert!(
+            shown.windows(2).all(|w| w[1].1 <= w[0].1 + first / 100),
+            "it never jumps back: {shown:?}"
+        );
         Ok(())
     }
     /// The timer card's buttons answer the pointer: a tint under it, a press that is seen.
@@ -8184,4 +10378,121 @@ mod swap_tests {
         h.enter(Some(Route::Song), 6100);
         assert!(!h.song_card(6200) && h.song_card(6520));
     }
+}
+#[test]
+fn a_new_screenshot_hops_in_without_ending_the_bar() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let display = Display {
+        width: 1440,
+        percent: 200,
+        pixels: 2880,
+        maximized: false,
+    };
+    // Only names: nothing is written, and no watched screenshot folder is touched.
+    let dir = std::env::temp_dir().join("glass-shot-test");
+    let mut bad = Vec::new();
+    for case in 0..32u32 {
+        let [song, timer, light, files, compact] = std::array::from_fn(|i| case >> i & 1 != 0);
+        let run = || -> Result<()> {
+            let mut s = Settings::default();
+            // As on his PC: the OLED care sheets are on unless the settings file says no.
+            s.options.insert("oled_protection".into(), "1".into());
+            s.compact = compact;
+            if light {
+                s.looks |= crate::LIGHT;
+                s.live.light = true;
+            }
+            let mut data = Data::fixture(false);
+            data.ac = true;
+            if song {
+                data.title = "One".into();
+                data.artist = "Two".into();
+            }
+            let mut h = Interaction::default();
+            if timer {
+                h.activities
+                    .request(glass_sys::live::Request::Timer(2), 100_000);
+            }
+            if files {
+                h.activities.shelve(vec![dir.join("mine")], 1);
+            }
+            let (layout, node) = render(&ui, display.width, &s, &data, Time::SAMPLE, &h, 100_000)?;
+            let mut w = Window::new(&ui, display, 76, layout, node, true)?;
+            w.fx.apply(&mut w.host, None, &w.layout, &s, &data, &h)?;
+            // Two screenshots, the second right behind the first.
+            for (now, name) in [(110_000, "a.png"), (110_100, "b.png")] {
+                let picture = Image {
+                    width: 64,
+                    height: 40,
+                    pixels: vec![255; 64 * 40 * 4].into(),
+                };
+                h.activities.shot(dir.join(name), Some(picture), now, false);
+                let (layout, node) = render(&ui, display.width, &s, &data, Time::SAMPLE, &h, now)?;
+                let movement = redraw_motion(&s, &data, false, w.layout.music != layout.music);
+                turn_cover(&mut w.host, 610, None, movement, node, movement)?;
+                w.fx.apply(&mut w.host, Some(&w.layout), &layout, &s, &data, &h)?;
+                w.layout = layout;
+                w.regions()?;
+                if h.activities.rim(now).is_some()
+                    && let Some(motion) = crate::animations::edge_light(&s, &data)
+                {
+                    crate::animations::rim(&w.host, motion)?;
+                }
+                w.host.layer(draw::SHOT_PICTURE)?;
+                let motion = resolve(&s, &data, Preset::Bouncy, "island");
+                w.host.arrive(draw::SHOT_PICTURE, [0., 12.], motion)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            bad.push(format!("case {case:05b}: {e}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    Ok(())
+}
+#[test]
+fn the_compact_bar_has_room_for_the_islands_words() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut bad = Vec::new();
+    // (A song too; the last two have a button in the pill.)
+    for compact in [true, false] {
+        for name in ["timer", "timer.download", "headphones_out", "friday_ask"] {
+            for song in [false, true] {
+                let mut s = Settings::default();
+                s.options.insert("oled_protection".into(), "1".into());
+                s.compact = compact;
+                let mut data = Data::fixture(false);
+                if song {
+                    data.title = "One".into();
+                    data.artist = "Two".into();
+                    data.playing = true;
+                }
+                let h = Interaction {
+                    activities: activities::Deck::preview(name, 0),
+                    ..Interaction::default()
+                };
+                // The preview timer runs 74 s: plain words, the large last ten, then its end.
+                for now in [0, 60_000, 64_000, 65_500, 73_500, 74_500] {
+                    let drawn = render(&ui, 1440, &s, &data, Time::SAMPLE, &h, now);
+                    let shown = drawn.and_then(|(layout, node)| {
+                        let display = Display {
+                            width: 1440,
+                            percent: 200,
+                            pixels: 2880,
+                            maximized: false,
+                        };
+                        Window::new(&ui, display, 76, layout, node, true)
+                    });
+                    if let Err(e) = shown {
+                        bad.push(format!(
+                            "compact={compact} {name} song={song} at {now}: {e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    Ok(())
 }

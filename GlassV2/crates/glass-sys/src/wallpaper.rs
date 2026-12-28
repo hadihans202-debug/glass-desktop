@@ -136,6 +136,16 @@ fn cut(path: &Path, screen: [u32; 2], [x, y, w, h]: [i32; 4]) -> Option<Vec<u8>>
         Some(out)
     }
 }
+/// The whole desktop picture as the primary screen shows it, shrunk to `size` (give it the
+/// screen's shape, or it is cut to `size`'s). Packed BGRA; decodes the file: worker with COM.
+pub fn small([w, h]: [u32; 2]) -> Option<Vec<u8>> {
+    let (w, h) = (i32::try_from(w).ok()?, i32::try_from(h).ok()?);
+    cut(
+        &themes()?.join("TranscodedWallpaper"),
+        [w as u32, h as u32],
+        [0, 0, w, h],
+    )
+}
 /// The rectangle lies on the primary screen, whose wallpaper crop [`pixels`] knows.
 pub fn on_primary([x, y, w, h]: [i32; 4]) -> bool {
     let at = POINT {

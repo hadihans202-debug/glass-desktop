@@ -124,6 +124,93 @@ fn ends_exe(p: &str) -> bool {
     p.to_ascii_lowercase().ends_with(".exe")
 }
 
+/// What one game sets while it runs, on the charger or on battery. The default leaves all of it
+/// as it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Side {
+    /// A ModePicker slot.
+    pub mode: Option<u8>,
+    /// G-Helper's number, 0 Eco or 1 Standard; None: the one that pairs with the mode.
+    pub gpu: Option<u8>,
+    /// 0: leave.
+    pub hz: u16,
+    pub cap: Option<u32>,
+    /// As `picker_link::GAME` sends it: 0 leave, 1 off, 2.. a pattern.
+    pub lid: u16,
+}
+/// On the charger, on battery.
+pub type Profile = [Side; 2];
+/// The FPS caps on offer.
+pub const CAPS: [u32; 5] = [30, 40, 60, 90, 120];
+const SIDES: [&str; 2] = ["ac", "battery"];
+impl Side {
+    /// Fields 2.. of a `games_profile` row; what cannot be read is left alone.
+    fn read(r: &[String]) -> Self {
+        fn number<T: std::str::FromStr>(s: &str, ok: impl Fn(&T) -> bool) -> Option<T> {
+            s.parse().ok().filter(|v| ok(v))
+        }
+        Self {
+            mode: number(&r[0], |m| *m <= 4),
+            gpu: number(&r[1], |g| *g <= 1),
+            hz: number(&r[2], |h| (20..=1000).contains(h)).unwrap_or(0),
+            cap: number(&r[3], |c| CAPS.contains(c)),
+            lid: number(&r[4], |l| usize::from(*l) < LIDS).unwrap_or(0),
+        }
+    }
+    fn row(&self, game: &str, side: &str) -> Vec<String> {
+        let or = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+        vec![
+            game.into(),
+            side.into(),
+            or(self.mode.map(u32::from)),
+            or(self.gpu.map(u32::from)),
+            or((self.hz > 0).then_some(self.hz.into())),
+            or(self.cap),
+            or((self.lid > 0).then_some(self.lid.into())),
+        ]
+    }
+    /// "Turbo · Eco · 120 Hz · cap 90 · lid Flow"
+    pub fn words(&self, plans: &[(u8, String)]) -> String {
+        let mut v = vec![];
+        if let Some(m) = self.mode {
+            let name = plans.iter().find(|p| p.0 == m);
+            v.push(name.map_or("A mode not set up now".into(), |p| p.1.clone()));
+        }
+        v.extend(self.gpu.map(|g| ["Eco", "Standard"][usize::from(g)].into()));
+        v.extend((self.hz > 0).then(|| format!("{} Hz", self.hz)));
+        v.extend(self.cap.map(|c| format!("cap {c}")));
+        v.extend((self.lid > 0).then(|| match self.lid {
+            1 => "lid off".into(),
+            n => format!("lid {}", lid_name(n)),
+        }));
+        if v.is_empty() {
+            "Nothing changes".into()
+        } else {
+            v.join(" \u{b7} ")
+        }
+    }
+}
+/// How many lid light choices there are: leave, off, and the patterns.
+pub const LIDS: usize = glass_core::lid_look::NAMES.len() + 2;
+pub fn lid_name(lid: u16) -> &'static str {
+    match lid {
+        0 => "Leave",
+        1 => "Off",
+        n => glass_core::lid_look::NAMES
+            .get(usize::from(n) - 2)
+            .copied()
+            .unwrap_or("Leave"),
+    }
+}
+/// An FPS cap Glass put in the driver's profile for this program: the one from before (None:
+/// it had none) and ours.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CapBack {
+    pub exe: String,
+    pub old: Option<u32>,
+    pub set: u32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Sort {
     #[default]
@@ -265,12 +352,78 @@ impl Prefs {
     pub fn set_args(&mut self, game: &str, args: &str) -> io::Result<()> {
         self.put("games_args", game, Some(args))
     }
-    /// A ModePicker slot, or None.
-    pub fn plan(&self, game: &str) -> Option<u8> {
-        self.value_of("games_plan", game)?.parse().ok()
+    /// "Per-game profiles". Off: nothing is applied, the choices stay.
+    pub fn profiles_on(&self) -> bool {
+        self.get("games_profiles") != "0"
     }
-    pub fn set_plan(&mut self, game: &str, slot: Option<u8>) -> io::Result<()> {
-        self.put("games_plan", game, slot.map(|s| s.to_string()).as_deref())
+    /// What the game sets while it runs. A power mode chosen before there were profiles
+    /// (`games_plan`) counts for both sides until a profile is saved.
+    pub fn profile(&self, game: &str) -> Profile {
+        let rows = self.rows("games_profile", 7);
+        let of = |side: &str| {
+            let row = rows.iter().find(|r| r[0] == game && r[1] == side);
+            row.map(|r| Side::read(&r[2..]))
+        };
+        match SIDES.map(of) {
+            [None, None] => {
+                let mode = self.value_of("games_plan", game);
+                let mode = mode.and_then(|v| v.parse().ok()).filter(|m| *m <= 4);
+                [Side {
+                    mode,
+                    ..Side::default()
+                }; 2]
+            }
+            sides => sides.map(Option::unwrap_or_default),
+        }
+    }
+    pub fn set_profile(&mut self, game: &str, profile: &Profile) -> io::Result<()> {
+        let mut rows = self.rows("games_profile", 7);
+        rows.retain(|r| r[0] != game);
+        rows.extend(
+            (SIDES.iter().zip(profile))
+                .filter(|(_, side)| **side != Side::default())
+                .map(|(name, side)| side.row(game, name)),
+        );
+        self.set("games_profile", &encode(&rows))?;
+        self.put("games_plan", game, None)
+    }
+    /// The program an FPS cap is for: the one seen running, else the one the library names.
+    pub fn exe(&self, t: &Title) -> Option<String> {
+        self.value_of("games_exe", &t.key)
+            .or_else(|| Some(t.launch_info().1.to_owned()))
+            .filter(|e| glass_sys::nvidia::valid_exe(e))
+    }
+    /// Remembers the program seen running, its file name only.
+    pub fn learn_exe(&mut self, game: &str, path: &str) -> io::Result<()> {
+        let name = path.rsplit('\\').next().unwrap_or_default();
+        if glass_sys::nvidia::valid_exe(name) {
+            self.put("games_exe", game, Some(name))?;
+        }
+        Ok(())
+    }
+    pub fn caps_back(&self) -> Vec<CapBack> {
+        (self.rows("games_cap_back", 3).into_iter())
+            .filter_map(|r| {
+                Some(CapBack {
+                    old: match r[1].as_str() {
+                        "none" => None,
+                        n => Some(n.parse().ok()?),
+                    },
+                    set: r[2].parse().ok()?,
+                    exe: r[0].clone(),
+                })
+            })
+            .collect()
+    }
+    /// Owes `exe` its own cap back, or (None) no longer.
+    pub fn owe_cap(&mut self, exe: &str, back: Option<(Option<u32>, u32)>) -> io::Result<()> {
+        let mut rows = self.rows("games_cap_back", 3);
+        rows.retain(|r| !r[0].eq_ignore_ascii_case(exe));
+        rows.extend(back.map(|(old, set)| {
+            let old = old.map_or("none".into(), |o| o.to_string());
+            vec![exe.into(), old, set.to_string()]
+        }));
+        self.set("games_cap_back", &encode(&rows))
     }
     /// The cover the owner chose; survives every rescan.
     pub fn cover(&self, game: &str) -> Option<String> {
@@ -394,8 +547,9 @@ impl Prefs {
             if let Some(f) = self.hero(&from) {
                 self.set_hero(&game.key, Some(&f))?;
             }
-            if let Some(plan) = self.plan(&from) {
-                self.set_plan(&game.key, Some(plan))?;
+            let profile = self.profile(&from);
+            if profile != Profile::default() {
+                self.set_profile(&game.key, &profile)?;
             }
             if self.set_of("games_hidden").contains(&from) {
                 self.flip("games_hidden", &from)?;
@@ -412,10 +566,11 @@ impl Prefs {
         self.set("games_manual", &encode(&rows))?;
         self.forget(key)
     }
-    /// Its launch options, plan, cover and banner choices and favourite mark go with it.
+    /// Its launch options, profile, cover and banner choices and favourite mark go with it.
     fn forget(&mut self, key: &str) -> io::Result<()> {
         self.set_args(key, "")?;
-        self.set_plan(key, None)?;
+        self.set_profile(key, &Profile::default())?;
+        self.put("games_exe", key, None)?;
         self.set_cover(key, None)?;
         self.set_hero(key, None)?;
         if self.set_of("games_fav").contains(key) {
@@ -645,33 +800,77 @@ pub fn load_library(file: &Path) -> Option<Vec<Title>> {
     )
 }
 
+/// The power mode slot now, and the GPU mode (G-Helper's numbers) if it can be read.
+pub type Power = (u8, Option<u8>);
+/// What a game changed and what was there before, so it can be given back.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Receipt {
+    /// An ownership token: a newer launch replaces it.
+    pub id: String,
+    /// The mode from before, and the game's. The same: the game left the mode alone.
+    pub back: u8,
+    pub plan: u8,
+    /// The GPU mode from before, and the game's (None: whichever paired with its mode). None:
+    /// not known (an old receipt), it goes back as the mode pairs it.
+    pub gpu: Option<(u8, Option<u8>)>,
+}
 /// One look at the power mode after a game quit (V1 `RestoreStep`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
     /// Mode unreadable for a moment, or a game is still on.
     Wait,
-    /// Still on the game's plan: give the old mode back.
-    Restore,
-    /// The owner chose another mode meanwhile: leave it alone.
+    /// Still as the game set it: switch to this mode with this GPU (None: as it pairs).
+    Restore(u8, Option<u8>),
+    /// Nothing left to give back, or the owner chose another mode meanwhile: leave it alone.
     Stop,
 }
-pub fn restore_step(now: Option<u8>, plan: u8, game_on: bool) -> Step {
-    match now {
-        None => Step::Wait,
-        Some(n) if n == plan && game_on => Step::Wait,
-        Some(n) if n == plan => Step::Restore,
-        Some(_) => Step::Stop,
+pub fn restore_step(now: Option<Power>, r: &Receipt, game_on: bool) -> Step {
+    let Some((mode, gpu)) = now else {
+        return Step::Wait;
+    };
+    // A GPU mode the owner chose himself meanwhile stays.
+    let to = (r.gpu.zip(gpu)).map(|((back, set), n)| match set {
+        Some(set) if n != set => n,
+        _ => back,
+    });
+    let gpu_moves = to.is_some() && to != gpu;
+    if mode != r.plan && (r.plan != r.back || !gpu_moves) {
+        Step::Stop
+    } else if game_on {
+        Step::Wait
+    } else if mode == r.plan && r.back != r.plan {
+        Step::Restore(r.back, to.filter(|g| *g <= 1))
+    } else if gpu_moves {
+        Step::Restore(mode, to)
+    } else {
+        Step::Stop
     }
 }
-/// `games_restore`: one row `key,restore,plan`, so the way back outlives a restart.
-pub fn restore_text(key: &str, restore: u8, plan: u8) -> String {
-    encode(&[vec![key.into(), restore.to_string(), plan.to_string()]])
+/// `games_restore`: one row `id,mode back,mode,gpu back,gpu`, so the way back outlives a
+/// restart. (Before there were profiles it had only the first three.)
+pub fn restore_text(r: &Receipt) -> String {
+    let mut row = vec![r.id.clone(), r.back.to_string(), r.plan.to_string()];
+    row.extend(
+        match r.gpu {
+            Some((back, set)) => [Some(back), set],
+            None => [None; 2],
+        }
+        .map(|g| g.map(|g| g.to_string()).unwrap_or_default()),
+    );
+    encode(&[row])
 }
-pub fn parse_restore(text: &str) -> Option<(String, u8, u8)> {
-    let rows = decode(text, 3);
+pub fn parse_restore(text: &str) -> Option<Receipt> {
+    let rows = [decode(text, 5), decode(text, 3)].concat();
     let [row] = rows.as_slice() else { return None };
     (!row[0].is_empty()).then_some(())?;
-    Some((row[0].clone(), row[1].parse().ok()?, row[2].parse().ok()?))
+    // Only what can be given back: Ultimate needs a restart.
+    let gpu = |i: usize| row.get(i)?.parse().ok().filter(|g: &u8| *g <= 1);
+    Some(Receipt {
+        id: row[0].clone(),
+        back: row[1].parse().ok()?,
+        plan: row[2].parse().ok()?,
+        gpu: gpu(3).map(|back| (back, gpu(4))),
+    })
 }
 
 pub fn duration(minutes: u32) -> String {
@@ -842,15 +1041,119 @@ mod tests {
     }
     #[test]
     fn plan_restore_rule() {
-        // The plan comes back only when the mode is still the game's plan and no game is on.
-        assert_eq!(restore_step(Some(0), 0, false), Step::Restore);
-        assert_eq!(restore_step(Some(0), 0, true), Step::Wait);
-        assert_eq!(restore_step(None, 0, false), Step::Wait);
-        assert_eq!(restore_step(Some(2), 0, false), Step::Stop);
-        let t = restore_text("steam:7", 2, 0);
-        assert_eq!(parse_restore(&t), Some(("steam:7".into(), 2, 0)));
+        let receipt = |back, plan, gpu| Receipt {
+            id: "steam:7".into(),
+            back,
+            plan,
+            gpu,
+        };
+        // The mode comes back only when it is still the game's and no game is on.
+        let r = receipt(2, 0, None);
+        let at = |mode| Some((mode, Some(1)));
+        assert_eq!(restore_step(at(0), &r, false), Step::Restore(2, None));
+        assert_eq!(restore_step(at(0), &r, true), Step::Wait);
+        assert_eq!(restore_step(None, &r, false), Step::Wait);
+        assert_eq!(restore_step(at(2), &r, false), Step::Stop);
+        // The GPU goes back with it, in the same request; one he chose himself stays.
+        for set in [Some(1), None] {
+            let r = receipt(2, 1, Some((0, set)));
+            assert_eq!(restore_step(at(1), &r, false), Step::Restore(2, Some(0)));
+        }
+        let r = receipt(2, 1, Some((1, Some(1))));
+        assert_eq!(restore_step(at(1), &r, false), Step::Restore(2, Some(1)));
+        let himself = Some((1, Some(0)));
+        assert_eq!(restore_step(himself, &r, false), Step::Restore(2, Some(0)));
+        // Only the GPU was the game's: it goes back beside whatever mode is on.
+        let r = receipt(2, 2, Some((0, Some(1))));
+        assert_eq!(restore_step(at(2), &r, true), Step::Wait);
+        assert_eq!(restore_step(at(2), &r, false), Step::Restore(2, Some(0)));
+        assert_eq!(restore_step(at(4), &r, false), Step::Restore(4, Some(0)));
+        let himself = Some((2, Some(0)));
+        assert_eq!(restore_step(himself, &r, false), Step::Stop);
+        // Nothing to give back (only a cap or a rate): it still waits for the game.
+        let r = receipt(2, 2, Some((1, Some(1))));
+        assert_eq!(restore_step(at(2), &r, true), Step::Wait);
+        assert_eq!(restore_step(at(2), &r, false), Step::Stop);
+        for r in [None, Some((0, Some(1))), Some((0, None))].map(|gpu| receipt(2, 1, gpu)) {
+            assert_eq!(parse_restore(&restore_text(&r)), Some(r));
+        }
+        // One written before there were profiles.
+        assert_eq!(parse_restore("steam%3A7,2,0"), Some(receipt(2, 0, None)));
         assert_eq!(parse_restore(""), None);
         assert_eq!(parse_restore("a,1,x"), None);
+        assert_eq!(parse_restore("a,1,2,2,1").map(|r| r.gpu), Some(None));
+    }
+    #[test]
+    fn profiles_round_trip_take_over_the_old_plan_and_refuse_junk() -> io::Result<()> {
+        let mut p = Prefs::memory(&[("games_plan", "a,1|b,2|c,9")]);
+        let mode = |mode| Side {
+            mode,
+            ..Side::default()
+        };
+        assert_eq!(
+            p.profile("a"),
+            [mode(Some(1)); 2],
+            "the old plan, both sides"
+        );
+        assert_eq!(p.profile("c"), Profile::default());
+        assert_eq!(p.profile("d"), Profile::default());
+        let full = Side {
+            mode: Some(1),
+            gpu: Some(0),
+            hz: 120,
+            cap: Some(90),
+            lid: 7,
+        };
+        p.set_profile("a", &[full, Side::default()])?;
+        assert_eq!(p.profile("a"), [full, Side::default()]);
+        assert_eq!(p.get("games_plan"), "b,2|c,9", "only the saved game's goes");
+        p.set_profile("b", &Profile::default())?;
+        assert_eq!(
+            p.profile("b"),
+            Profile::default(),
+            "cleared, not the old one"
+        );
+        p.set_profile("a", &Profile::default())?;
+        assert_eq!(p.get("games_profile"), "");
+        let junk = Prefs::memory(&[(
+            "games_profile",
+            "a,ac,9,2,5,61,99|a,battery,x,,-1,,|b,ac,1,1",
+        )]);
+        assert_eq!(junk.profile("a"), Profile::default());
+        assert_eq!(junk.profile("b"), Profile::default());
+        // A moved or removed game takes its profile along, or with it.
+        let k = p.save_manual(None, r"C:\A.exe", "A", "")?;
+        p.set_profile(&k, &[full; 2])?;
+        let k2 = p.save_manual(Some(r"C:\A.exe"), r"C:\B.exe", "A", "")?;
+        assert_eq!(p.profile(&k2), [full; 2]);
+        p.learn_exe(&k2, r"C:\bin\real.exe")?;
+        p.remove_manual(&k2)?;
+        assert_eq!((p.get("games_profile"), p.get("games_exe")), ("", ""));
+        assert!(p.profiles_on());
+        let plans = [(1, "Turbo".to_owned())];
+        assert_eq!(
+            full.words(&plans),
+            "Turbo \u{b7} Eco \u{b7} 120 Hz \u{b7} cap 90 \u{b7} lid Flow"
+        );
+        assert_eq!(Side::default().words(&plans), "Nothing changes");
+        Ok(())
+    }
+    #[test]
+    fn the_program_seen_running_wins_and_only_its_name_is_kept() -> io::Result<()> {
+        let mut p = Prefs::memory(&[]);
+        let steam = title("steam:7", "S");
+        assert_eq!(p.exe(&steam), None, "not known before the first run");
+        p.learn_exe("steam:7", r"E:\Steam\common\S\Win64\S-Shipping.exe")?;
+        assert_eq!(p.exe(&steam).as_deref(), Some("S-Shipping.exe"));
+        assert!(!p.get("games_exe").contains("common"));
+        p.learn_exe("steam:7", r"E:\x\bad;name.exe")?;
+        assert_eq!(p.exe(&steam).as_deref(), Some("S-Shipping.exe"));
+        let mut own = title("manual:x", "X");
+        own.location = r"C:\Games\X.exe".into();
+        assert_eq!(p.exe(&own).as_deref(), Some("X.exe"));
+        own.location = r"C:\Games\X.lnk".into();
+        assert_eq!(p.exe(&own), None);
+        Ok(())
     }
     #[test]
     fn file_write_imports_v1_once_and_keeps_unknown_keys() {

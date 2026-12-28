@@ -1,11 +1,13 @@
 //! Separate preview session. Only explicit live mode subscribes to Windows.
 mod budget;
 pub use budget::{budget, offscreen_frames};
+mod code_chip;
 mod cue;
 mod gallery;
 pub mod grid;
 mod list;
 pub mod reminders;
+mod when_chip;
 mod widgets;
 use super::Result;
 use glass_sys::{
@@ -100,6 +102,9 @@ fn configure(o: &Options, (wallpaper, tone): (u32, u32)) {
         key => glass_core::glass_color(key),
     };
     FINISH.set((wash, o.get("glass_material") == "frosted", tone));
+    code_chip::switch(o.get("login_code_chip"));
+    when_chip::switch(o.get("message_time_chip"));
+    when_chip::rows(o.later());
 }
 fn glass(w: u32, h: u32, key: usize) -> Result<Node> {
     let (wash, frosted, tone) = FINISH.get();
@@ -524,6 +529,21 @@ fn message_least(
             y += h + 2;
         }
     }
+    // B19: a chip new on a standing banner waits until the card has grown to hold it.
+    let late = |chip: Node| match id {
+        10 => chip.entering(glass_ui::Appear {
+            delay: 120.,
+            ..glass_ui::Appear::ENTER
+        }),
+        _ => chip,
+    };
+    if let Some(code) = code_chip::chip_for(ui, n, id)? {
+        parts.push((16, y + 6, late(code)));
+        y += 34;
+    } else if let Some(when) = when_chip::chip_for(ui, n, id)? {
+        parts.push((16, y + 6, late(when)));
+        y += 34;
+    }
     if id != 10 && chat_card(n) {
         parts.push((16, y + 6, chip(ui, "Reply in app", 122, id + 2, false)?));
         y += 34;
@@ -823,42 +843,84 @@ impl Options {
             let _ = glass_core::shared().and_then(|mut store| store.set(LATER, &value));
         }
         self.values.insert(LATER.into(), value);
+        when_chip::rows(self.later());
     }
-    /// Set, move or (None) remove a card's reminder. One a day past due is dropped; 16 at most.
-    fn remind(&mut self, id: Id, due: Option<i64>, at: i64, live: bool) {
+    /// Set, move or (None) remove a card's reminder. One a day past due is dropped; 16 at most,
+    /// where a new one takes the place of the oldest already shown. False: there was no room.
+    fn remind(&mut self, id: Id, due: Option<i64>, at: i64, live: bool) -> bool {
         let mut rows = self.later();
         rows.retain(|r| r.0 != id && r.1.saturating_abs() > at - 86_400 * feed::SECOND);
-        if let Some(due) = due
-            && rows.len() < 16
-        {
-            rows.push((id, due));
+        let mut saved = true;
+        if let Some(due) = due {
+            if rows.len() >= 16
+                && let Some((i, _)) = (rows.iter().enumerate())
+                    .filter(|r| r.1.1 < 0)
+                    .min_by_key(|r| r.1.1.saturating_abs())
+            {
+                rows.remove(i);
+            }
+            saved = rows.len() < 16;
+            if saved {
+                rows.push((id, due));
+            }
         }
         self.set_later(&rows, live);
+        saved
     }
-    /// The listed cards whose time came, each once, when a banner can show them.
-    fn take_due(&mut self, cards: &[Card], at: i64, live: bool, can_show: bool) -> Vec<Card> {
+    /// The cards whose time came, for a banner: from the list, else the ones kept, and once
+    /// the list has come (`listed`) a plain note for a message that is gone. A row stays
+    /// pending until its banner is really made (`shown`).
+    fn take_due(
+        &self,
+        cards: &[Card],
+        kept: &[Card],
+        at: i64,
+        listed: bool,
+        can_show: bool,
+    ) -> Vec<Card> {
         // Not while banners are hidden (a game, the Center open): the row stays pending.
         if !can_show {
             return Vec::new();
         }
+        (self.later().iter())
+            .filter(|r| r.1 > 0 && r.1 <= at)
+            .filter_map(|r| {
+                (cards.iter().chain(kept).find(|c| c.id == r.0).cloned())
+                    .or_else(|| listed.then(|| lost_card(r.0)))
+            })
+            .collect()
+    }
+    /// The banner for this message is on its way up: its due row is done.
+    fn shown(&mut self, id: Id, at: i64, live: bool) {
         let mut rows = self.later();
-        let mut due = vec![];
-        for row in rows.iter_mut().filter(|r| r.1 > 0 && r.1 <= at) {
-            if let Some(card) = cards.iter().find(|c| c.id == row.0) {
-                due.push(card.clone());
-                row.1 = -row.1;
-            }
+        let mut done = false;
+        for row in rows
+            .iter_mut()
+            .filter(|r| r.0 == id && r.1 > 0 && r.1 <= at)
+        {
+            row.1 = -row.1;
+            done = true;
         }
-        if !due.is_empty() {
+        if done {
             self.set_later(&rows, live);
         }
-        due
+    }
+    /// The game that "After my game" rows waited for is gone: they are due now.
+    fn after_game(&mut self, at: i64, live: bool) {
+        let mut rows = self.later();
+        for row in rows.iter_mut().filter(|r| r.1 == AFTER_GAME) {
+            row.1 = at;
+        }
+        self.set_later(&rows, live);
+    }
+    fn waits_for_a_game(&self) -> bool {
+        self.later().iter().any(|r| r.1 == AFTER_GAME)
     }
     /// How long until the next one is due.
     fn next_due(&self, at: i64) -> Duration {
         self.later()
             .iter()
-            .filter(|r| r.1 > at)
+            .filter(|r| r.1 > at && r.1 != AFTER_GAME)
             .map(|r| Duration::from_millis(((r.1 - at) as u64).div_ceil(10_000)))
             .min()
             .unwrap_or(Duration::from_secs(60))
@@ -1290,6 +1352,90 @@ struct Banner<'a> {
     height: Option<u32>,
 }
 const LATER: &str = "notification_reminders";
+/// The due time of an "After my game" row, until that game's window is gone.
+const AFTER_GAME: i64 = i64::MAX;
+/// A game that stays gone this long is over (a game may remake its window).
+const GAME_OVER: Duration = Duration::from_secs(20);
+/// The game the "After my game" rows wait for: its window and process, in memory only.
+#[derive(Default)]
+struct AfterGame {
+    window: Option<(isize, u32)>,
+    gone: Option<Instant>,
+}
+impl AfterGame {
+    /// `waiting`: a row waits. `front`: the game in front now. `alive`: the watched window is
+    /// still there, the same program's. True once: the game is over.
+    fn step(
+        &mut self,
+        waiting: bool,
+        front: Option<(isize, u32)>,
+        alive: impl FnOnce((isize, u32)) -> bool,
+        now: Instant,
+    ) -> bool {
+        if !waiting {
+            *self = Self::default();
+        } else if front.is_some() {
+            (self.window, self.gone) = (front, None);
+        } else if let Some(window) = self.window {
+            if alive(window) {
+                self.gone = None;
+            } else if now.saturating_duration_since(*self.gone.get_or_insert(now)) >= GAME_OVER {
+                *self = Self::default();
+                return true;
+            }
+        }
+        false
+    }
+    /// A wake is needed only while the window is gone and the wait runs.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        Some((self.gone? + GAME_OVER).saturating_duration_since(now))
+    }
+}
+/// Only a game counts: full-screen video and slides hold banners too.
+fn is_game(listed: bool, blocked: bool, kind: impl FnOnce() -> desktop::FullscreenKind) -> bool {
+    listed || blocked && kind() == desktop::FullscreenKind::Game
+}
+/// The window in front and its process.
+fn front_window() -> Option<(isize, u32)> {
+    let front = desktop::front_window();
+    (desktop::windows().ok()?.iter())
+        .find(|w| w.hwnd.0 as isize == front)
+        .map(|w| (front, w.pid))
+}
+/// The window is still that program's. (A failed look says yes: it is asked again.)
+fn still_there((window, pid): (isize, u32)) -> bool {
+    desktop::windows().map_or(true, |all| {
+        all.iter()
+            .any(|w| w.hwnd.0 as isize == window && w.pid == pid)
+    })
+}
+/// A due reminder whose message Windows no longer lists: said, never silent.
+fn lost_card(id: Id) -> Card {
+    std::sync::Arc::new(feed::Note {
+        id,
+        app: String::new(),
+        icon: None,
+        buttons: vec![],
+        name: "Reminder".into(),
+        title: "Reminder".into(),
+        body: "The message is no longer in the list".into(),
+    })
+}
+/// How long until the ShareX look is due again: none while a game or full screen holds the
+/// desktop, and not before 5 s with the screen off.
+fn capture_wait(capture: &Capture, blocked: bool, screen_off: bool) -> Duration {
+    if blocked {
+        Duration::from_secs(60)
+    } else if screen_off {
+        capture.wait().max(Duration::from_secs(5))
+    } else {
+        capture.wait()
+    }
+}
+/// Fog on the panel: the switch, the weather, and nothing that asks for plain glass or rest.
+fn foggy(switch: &str, weather: bool, solid: bool, saver: bool, game: bool) -> bool {
+    !matches!(switch, "0" | "off" | "false") && weather && !solid && !saver && !game
+}
 /// The shared settings these panels keep.
 fn kept(k: &str) -> bool {
     k.starts_with("notify_pause_")
@@ -1300,6 +1446,8 @@ fn kept(k: &str) -> bool {
         || k.starts_with("widget_")
         || k == "lyrics"
         || k == LATER
+        || k == "message_time_chip"
+        || k == "memory"
         || k.starts_with("lyrics_")
         || k.starts_with("wsize_")
         || k.starts_with("pos_")
@@ -1309,6 +1457,7 @@ fn kept(k: &str) -> bool {
             k,
             "banner_secs"
                 | "dnd"
+                | "login_code_chip"
                 | "notify_preview"
                 | "dim_widgets"
                 | "oled_protection"
@@ -1587,15 +1736,50 @@ fn banner_limit() -> u32 {
 }
 /// The bar's open panel as (left, right) in screen pixels; a new banner keeps off it.
 static PANEL: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
-/// Wakes the banner loop: a panel that opens moves the banner on screen out of its way.
-static MOVE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+type Wake = Box<dyn Fn() + Send + Sync>;
+/// Wakes the banner loop: a panel that opens moves the banner on screen out of its way. Every
+/// run of the loop puts its own here: one that starts again is a new thread.
+static MOVE: std::sync::Mutex<Option<Wake>> = std::sync::Mutex::new(None);
+fn wake_with(wake: Wake) {
+    if let Ok(mut slot) = MOVE.lock() {
+        *slot = Some(wake);
+    }
+}
 pub(crate) fn panel_at(span: Option<(i32, i32)>) {
     let changed = PANEL
         .lock()
         .is_ok_and(|mut panel| std::mem::replace(&mut *panel, span) != span);
-    if changed && let Some(wake) = MOVE.get() {
+    if changed
+        && let Ok(slot) = MOVE.lock()
+        && let Some(wake) = &*slot
+    {
         wake()
     }
+}
+/// The loop that runs now hears of a panel, not the one before it.
+#[test]
+fn a_restarted_center_hears_of_panels() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    let heard = [0, 1].map(|_| Arc::new(AtomicUsize::new(0)));
+    for (i, count) in heard.iter().enumerate() {
+        let count = count.clone();
+        wake_with(Box::new(move || {
+            count.fetch_add(1, SeqCst);
+        }));
+        panel_at(Some((-9000 - i as i32, -8000)));
+    }
+    assert_eq!(heard.map(|h| h.load(SeqCst)), [1, 1]);
+    panel_at(None);
+    if let Ok(mut slot) = MOVE.lock() {
+        *slot = None;
+    }
+    // Set at every run, and kept in nothing that takes only the first.
+    let source = include_str!("mod.rs");
+    assert!(source.contains(concat!("    wake_with(Box::new(", "preview::wake()));")));
+    assert!(!source.contains(concat!("MOVE: std::sync::", "OnceLock")));
 }
 /// The same for ModePicker's panel, a program of its own.
 static COMPANION: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
@@ -1634,9 +1818,9 @@ fn companion_at(screen: Option<(i32, u32)>) {
 static CARDS: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
 /// The empty edge around ModePicker's cards (DIP), part of their windows.
 const COMPANION_EDGE: u32 = 12;
-/// A window came or went since they were read. Only a banner asks where they are, so they are
-/// read again when one does, not at every window event.
-static CARDS_OLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A window came or went since they were read. Only a banner and the bar's tips ask where they
+/// are, so they are read again when one does, not at every window event.
+static CARDS_OLD: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 fn cards_at(windows: &[[i32; 4]]) {
     let px = |v: u32| (v * preview::display().percent / 100) as i32;
     let (edge, top) = (px(COMPANION_EDGE), origin(WIDTH)[1]);
@@ -1649,21 +1833,27 @@ fn cards_at(windows: &[[i32; 4]]) {
         );
     }
 }
+/// ModePicker's cards as they stand now, read again if a window came or went.
+fn cards() -> Vec<(i32, i32)> {
+    // Held while they are read: the bar's thread asks too, and must not get the old places.
+    if let Ok(mut old) = CARDS_OLD.lock()
+        && std::mem::take(&mut *old)
+    {
+        cards_at(&desktop::glass_windows("ModePickerV2.exe"));
+    }
+    CARDS.lock().map(|c| c.clone()).unwrap_or_default()
+}
+/// One of ModePicker's cards stands somewhere between `left` and `right`; the bar's tips keep
+/// off it.
+pub(crate) fn card_in(left: i32, right: i32) -> bool {
+    (cards().iter()).any(|(from, to)| *from < right && *to > left)
+}
 /// What a banner keeps off: the bar's open panel, ModePicker's, and its cards.
 fn taken() -> Vec<(i32, i32)> {
     let read = |span: &std::sync::Mutex<Option<(i32, i32)>>| span.lock().ok().and_then(|p| *p);
     let companion = read(&COMPANION);
     let mut all: Vec<_> = [read(&PANEL), companion].into_iter().flatten().collect();
-    // With ModePicker's panel open its card already stands left of the banner's place, and the
-    // place read before it stepped there would push the banner onto it.
-    if companion.is_none() {
-        if CARDS_OLD.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            cards_at(&desktop::glass_windows("ModePickerV2.exe"));
-        }
-        if let Ok(cards) = CARDS.lock() {
-            all.extend(cards.iter())
-        }
-    }
+    all.extend(cards());
     all
 }
 /// The banner on screen as (left, right) in screen pixels; the bar's tips keep off it.
@@ -1790,21 +1980,24 @@ fn a_banner_steps_aside_for_a_panel_that_opens_over_it() -> Result<()> {
     let y = b.at[1] - px(8);
     let card = [d.pixels - px(401), y, d.pixels - px(4), y + px(156)];
     cards_at(&[card]);
+    // A tip of the bar waits over the card, and only over it.
+    let edge = card[0] + px(12);
+    assert!(card_in(edge - 1, edge + 1) && !card_in(edge - px(200), edge));
     let first = b.in_the_way();
     let next = Banner::new(&ui, sample_card(feed::now()), &o, 0, None)?;
     let gap = card[0] + px(12) - (next.at[0] + px(WIDTH));
     assert!(first && !next.in_the_way() && gap == px(16), "{gap}");
-    // The panel opens too and its card steps aside, beside the banner: nobody moves again.
+    // The panel opens too and its card steps aside, left of it: the banner stands left of both.
     companion_at(Some((d.pixels, d.percent)));
-    let right = d.pixels - px(804) + px(12);
+    let right = d.pixels - px(448) + px(12);
     cards_at(&[
         [d.pixels - px(444), y, d.pixels, y + px(600)],
         [right - px(397), y, right, y + px(156)],
     ]);
     let beside = Banner::new(&ui, sample_card(feed::now()), &o, 0, None)?;
-    assert!(!beside.in_the_way() && beside.at[0] == moved);
-    // Read before the card stepped aside: its old place must not count.
-    let old = d.pixels - px(388) + px(12);
+    assert!(!beside.in_the_way() && beside.at[0] + px(WIDTH) <= right - px(397) + px(12));
+    // Read before the card stepped aside: its old place in the corner pushes nothing on.
+    let old = d.pixels - px(16) + px(12);
     cards_at(&[[old - px(397), y, old, y + px(156)]]);
     assert_eq!(banner_origin(WIDTH)[0], moved, "not pushed on to the card");
     companion_at(None);
@@ -1817,6 +2010,7 @@ fn a_banner_steps_aside_for_a_panel_that_opens_over_it() -> Result<()> {
     cards_at(&[[card[0], y + px(500), card[2], y + px(800)]]);
     assert!(!b.in_the_way());
     cards_at(&[]);
+    assert!(!card_in(0, d.pixels), "no card, every tip shows");
     assert!(next.in_the_way() && !b.in_the_way(), "back to its corner");
     // Only that program's panel: not our own menus, not Settings, not another app.
     let panel = Some("ModePickerV2.exe");
@@ -1840,7 +2034,10 @@ fn edges_out(host: &Host, m: Motion) {
         let _ = host.transition(STACK, EDGES_OUT, true, m);
         // Everything on the card (`message_least`): logo, names, chips, and the lines by height.
         let line = (1usize << 55) + 10 * 4096;
-        for id in (11..=21).chain(line..line + 4096) {
+        for id in (11..=21)
+            .chain([code_chip::CODE + 10, when_chip::WHEN + 10])
+            .chain(line..line + 4096)
+        {
             if host.layer(id).is_ok() {
                 let _ = host.transition(id, WORDS_OUT, true, m);
             }
@@ -1934,7 +2131,15 @@ impl<'a> Banner<'a> {
             surface: Surface {
                 host,
                 input,
-                keys: vec![10, 11, 12, 13, 14],
+                keys: vec![
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    code_chip::CODE + 10,
+                    when_chip::WHEN + 10,
+                ],
             },
             card,
             until: Instant::now() + lasts(o, &card_ref),
@@ -1958,6 +2163,15 @@ impl<'a> Banner<'a> {
         let Surface { host, input, .. } = &mut self.surface;
         host.animate_tree(tree, o.motion("banner"))?;
         input.viewport(host, 0, host.layer(2).is_ok().then_some((2, 10)))?;
+        Ok(())
+    }
+    /// Its code was copied, or it is offered again.
+    fn code(&mut self, ui: &Ui, o: &Options) -> Result<()> {
+        if self.reply.is_none() && self.swipe.is_none() {
+            wear(self.tone);
+            self.rebuild(ui, self.held, o)?;
+            code_chip::answer(&mut self.surface.host, 10, o.motion("banner"))?;
+        }
         Ok(())
     }
     /// One more or one less waits behind it. Not under a reply, a send or a finger.
@@ -2117,6 +2331,36 @@ impl<'a> Banner<'a> {
         }
         Ok(())
     }
+    /// A picker takes the pointer (B148): only what ends a hover, a press or a swipe is heard.
+    fn under_picker(&mut self, ui: &Ui, ev: Event, o: &Options) -> Result<()> {
+        wear(self.tone);
+        match ev {
+            Event::Hover(None) => self.hover(ui, false, o)?,
+            Event::Release(_) | Event::Cancel => {
+                // (its release is lost to the picker: the card settles back, never thrown)
+                self.let_go(ui, false, o)?;
+                self.hover(ui, false, o)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+/// B148: the leave and the release that come under a picker are not lost, or the banner
+/// would be held for ever.
+#[test]
+fn a_banner_lets_go_under_a_picker() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let o = Options::default();
+    let mut b = Banner::new(&ui, sample_card(feed::now()), &o, 0, None)?;
+    b.hover(&ui, true, &o)?;
+    b.under_picker(&ui, Event::Hover(None), &o)?;
+    assert!(!b.held, "left");
+    b.hover(&ui, true, &o)?;
+    b.swipe = Some(list::Pull::new());
+    b.under_picker(&ui, Event::Cancel, &o)?;
+    assert!(!b.held && b.swipe.is_none(), "let go mid-swipe");
+    Ok(())
 }
 fn open(card: &Card, live: bool) {
     if live && !card.app.is_empty() {
@@ -2153,7 +2397,10 @@ fn protect_pending(
     banner: &mut Option<Banner<'_>>,
 ) {
     let waiting = queue.iter_mut().map(|(card, _)| card);
-    for n in center.cards.iter_mut().chain(waiting) {
+    for n in (center.cards.iter_mut())
+        .chain(&mut center.kept)
+        .chain(waiting)
+    {
         o.protect(n)
     }
     if let Some(b) = banner
@@ -2196,6 +2443,20 @@ impl Capture {
         self.next.map_or(Duration::ZERO, |t| {
             t.saturating_duration_since(Instant::now())
         })
+    }
+}
+/// B148: a picker holds the center loop before anything is hidden, built or shown.
+#[test]
+fn a_picker_holds_the_center() {
+    let source = include_str!("mod.rs").replace("\r\n", "\n");
+    let from = &source[source
+        .find(concat!("desktop::capture_", "overlay,\n"))
+        .expect("the look")..];
+    let held = &from[..from.find(concat!("A rub over ", "the fog")).expect("next")];
+    assert!(held.contains("if capture.active {") && held.contains("continue;"));
+    assert!(held.contains("under_picker(") && held.contains("give_back_keys()"));
+    for gone in ["hide", "unmount", "show", "tick"] {
+        assert!(!held.contains(&format!(".{gone}(")), "{gone}");
     }
 }
 #[test]
@@ -2302,6 +2563,11 @@ pub fn run(live: bool) -> Result<()> {
     let mut calls = HashSet::new();
     let mut center = list::Center::default();
     let mut initial = true;
+    // Windows' list has come once: a due reminder without its message can be judged.
+    let mut listed = false;
+    let mut after = AfterGame::default();
+    // A game or full screen held the desktop on the last pass.
+    let mut was_blocked = false;
     let mut current_day = feed::today();
     let mut minute = feed::now() / (60 * feed::SECOND);
     let mut cue = cue::Cue::default();
@@ -2351,9 +2617,11 @@ pub fn run(live: bool) -> Result<()> {
     // The timer that is due was a focus session.
     let mut break_due = false;
     let away_wake = std::sync::Arc::new(preview::wake());
-    let _ = MOVE.set(Box::new(preview::wake()));
+    wake_with(Box::new(preview::wake()));
     // The screen went off or came back (battery 1): one pass to rest or redraw the widgets.
     let _screen = live.then(|| glass_sys::screen::subscribe(preview::wake()));
+    // The shell says when to rest the widgets and when to wake them (OLED care).
+    let _rest = live.then(|| glass_sys::rest::subscribe(preview::wake()));
     // When a press outside closed the Notification Center: the clock's toggle for that same
     // press (it comes on the button's release) must not open it again.
     let mut away_at: Option<Instant> = None;
@@ -2389,14 +2657,61 @@ pub fn run(live: bool) -> Result<()> {
         drop(hosts);
         let current = events.generation();
         let windows_changed = current != generation;
-        capture.update(
-            windows_changed || board.restack_due() || board.visibility_due(),
-            desktop::capture_overlay,
-        );
+        if was_blocked {
+            capture.active = false;
+        } else {
+            capture.update(
+                windows_changed || board.restack_due() || board.visibility_due(),
+                desktop::capture_overlay,
+            );
+        }
+        // A picker is up: panels, banners and widgets stay as they are until it closes
+        // (B148). Arriving toasts, a timer and a break wait; nothing is shown or raised.
+        if capture.active {
+            // The picker takes the pointer and the release: hovers end, and what is in the
+            // hand is put back, never acted on.
+            if let Some((i, ev @ (Event::Hover(None) | Event::Release(_) | Event::Cancel))) = event
+            {
+                let ev = if matches!(ev, Event::Release(_)) {
+                    Event::Cancel
+                } else {
+                    ev
+                };
+                if i < nc_index {
+                    if let Some(b) = &mut banner {
+                        b.under_picker(&ui, ev, &o)?;
+                    }
+                } else if i == nc_index && center.showing {
+                    center.event(ev, &source, &mut o, live)?;
+                } else if i >= board_index {
+                    board.event(i - board_index, ev, &agenda);
+                }
+            }
+            // And Esc is the picker's: a panel or reply in front hands the keyboard back.
+            center.give_back_keys();
+            if let Some((focus, ..)) = banner.as_ref().and_then(|b| b.reply.as_ref()) {
+                focus.give_back();
+            }
+            // A panel asked for under a picker is dropped, never opened after it.
+            for k in [&center_key, &widgets_key].into_iter().flatten() {
+                k.requested();
+            }
+            // (No handles: a signal left set would spin the loop.)
+            Input::wait_events(None, &[], capture.wait())?;
+            continue;
+        }
+        // A rub over the fog: nothing else is looked at for a move.
+        if let Some((i, Event::Move(_))) = event
+            && i == nc_index
+            && center.showing
+            && !windows_changed
+        {
+            center.wipe();
+            continue;
+        }
         // Mouse capture delivers a burst of moves. Do not poll the entire desktop,
         // rebuild the agenda or wait on unrelated surfaces for each move.
         if let Some((i, ev @ Event::Drag(..))) = event
-            && !capture.active
             && !windows_changed
             && i >= board_index
             && i < board_index + board.hosts.len()
@@ -2413,7 +2728,9 @@ pub fn run(live: bool) -> Result<()> {
             if std::mem::replace(&mut stacked, events.stacking()) != events.stacking() {
                 board.restack_soon();
             }
-            CARDS_OLD.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut old) = CARDS_OLD.lock() {
+                *old = true;
+            }
         }
         let mut repaint = false;
         // The Glass slider moved (the CC's drag wakes this loop with WM_NULL).
@@ -2435,6 +2752,7 @@ pub fn run(live: bool) -> Result<()> {
             o.refocus();
             let style = o.widget_style();
             if o.reload(Options::path()) {
+                when_chip::rows(o.later());
                 center.dirty = true;
                 repaint |= style != o.widget_style();
                 board.data.player.reload(&o, false);
@@ -2450,6 +2768,7 @@ pub fn run(live: bool) -> Result<()> {
             configure(&o, tone);
             board.dirty = true;
             center.dirty = true;
+            center.clear_air(&o);
             cue.invalidate();
             if let (Some(tone), Some(s)) = (&mut center.tone, &center.surface) {
                 *tone = crate::draw::still_tone(&s.host, *tone);
@@ -2476,9 +2795,10 @@ pub fn run(live: bool) -> Result<()> {
         }
         // A failed window query (e.g. the front window closing) holds banners this pass instead of ending the loop.
         let blocked = fullscreen.active(&o.games).unwrap_or(true);
-        if blocked || capture.active {
+        was_blocked = blocked;
+        if blocked {
             center.hide();
-            center.surface = None;
+            center.unmount();
             cue = cue::Cue::default();
             event = None;
         }
@@ -2511,7 +2831,7 @@ pub fn run(live: bool) -> Result<()> {
         }
         glass_sys::presenter::expire();
         let presenting = glass_sys::presenter::active();
-        let hidden = blocked || capture.active || feed::sharing() || presenting;
+        let hidden = blocked || feed::sharing() || presenting;
         if let Some(g) = &mut gallery {
             let e = if matches!(event,Some((i,_)) if i==gallery_index) {
                 event.take().map(|v| v.1)
@@ -2554,7 +2874,7 @@ pub fn run(live: bool) -> Result<()> {
             && (i == cue_index || i == usize::MAX)
         {
             if let Event::Activate(key) = ev {
-                if blocked || capture.active || (key == 16 && hidden) {
+                if blocked || (key == 16 && hidden) {
                     board.tick(&ui, &o, &agenda, true)?;
                     continue;
                 }
@@ -2615,16 +2935,34 @@ pub fn run(live: bool) -> Result<()> {
             center.dirty = true;
         }
         let suppressed = hidden || live && !feed::available();
+        // "After my game": watched only while such a row waits.
+        let waiting_for_game = live && o.waits_for_a_game();
+        let front = (waiting_for_game
+            && is_game(desktop::game_foreground_with(&o.games), blocked, || {
+                fullscreen.kind(&o.games)
+            }))
+        .then(front_window)
+        .flatten();
+        if after.step(waiting_for_game, front, still_there, Instant::now()) {
+            o.after_game(at, live);
+            center.dirty = true;
+        }
         // "Remind me" came due (38): shown again; Focus and pause hold it like any banner.
         let mut ring = false;
-        for card in o.take_due(&center.cards, at, live, !suppressed && !center.showing) {
-            center.dirty = true;
-            if o.paused(&card.app, at).is_none() && queue.len() < 32 {
+        let mode = o.active_mode(blocked).to_owned();
+        let mode = mode.as_str();
+        let can_show = !suppressed && !center.showing;
+        for card in o.take_due(&center.cards, &center.kept, at, listed, can_show) {
+            if o.paused(&card.app, at).is_none()
+                && o.allowed(mode, &card)
+                && queue.len() < 32
+                && !queue.iter().any(|q| q.0.id == card.id)
+            {
                 queue.push_back((card, 0));
+                center.dirty = true;
                 ring = true;
             }
         }
-        let mode = o.active_mode(blocked);
         if live && preview::in_shell() {
             let was = prior_focus;
             let news = focus_change(&mut prior_focus, mode, hidden);
@@ -2696,12 +3034,14 @@ pub fn run(live: bool) -> Result<()> {
                 ring |= deliver(&ui, &o, &mut banner, &mut queue, card, &calls)?;
             }
             // A toast Windows took back (a call that ended) takes its banner along (V1 L115).
-            if banner
-                .as_ref()
-                .is_some_and(|b| taken_back(b.reply.is_some(), &b.card, &batch.cards))
-            {
+            // (One with a reminder stays: he still wants this message.)
+            if banner.as_ref().is_some_and(|b| {
+                taken_back(b.reply.is_some(), &b.card, &batch.cards)
+                    && !o.later().iter().any(|r| r.0 == b.card.id)
+            }) {
                 fading.extend(banner.take().and_then(|b| b.leave(&o)));
             }
+            listed |= !batch.denied;
             center.sync(batch.cards, batch.denied);
             if initial && !hidden && batch.denied {
                 center.show(&ui, &o)?;
@@ -2752,6 +3092,12 @@ pub fn run(live: bool) -> Result<()> {
             event = Some((0, Event::Activate(15)));
         }
 
+        if let Some(id) = code_chip::over() {
+            center.code(id);
+            if let Some(b) = banner.as_mut().filter(|b| b.card.id == id) {
+                b.code(&ui, &o)?;
+            }
+        }
         if let Some(b) = &mut banner {
             wear(b.tone);
             match event {
@@ -2779,6 +3125,19 @@ pub fn run(live: bool) -> Result<()> {
                             b.surface.host.scale(),
                             o.motion("scroll"),
                         )?;
+                    }
+                }
+                Some((0, Event::Activate(id))) if id == code_chip::CODE + 10 => {
+                    // The card stays: the code may be needed a second time.
+                    if code_chip::press(&b.card, |c| !live || glass_sys::login_code::copy(c)) {
+                        b.code(&ui, &o)?;
+                    }
+                }
+                Some((0, Event::Activate(id))) if id == when_chip::WHEN + 10 => {
+                    // The card stays and the message is not opened.
+                    if when_chip::press(&mut center, &mut o, &b.card, at, live) {
+                        b.rebuild(&ui, b.held, &o)?;
+                        when_chip::answer(&mut b.surface.host, 10, o.motion("banner"))?;
                     }
                 }
                 Some((0, Event::Activate(id))) => {
@@ -2926,6 +3285,8 @@ pub fn run(live: bool) -> Result<()> {
                     if o.paused(&card.app, at).is_none() {
                         let call = calls.contains(&card.id);
                         let edges = waiting(&queue, &o, at);
+                        // A due reminder is done once its banner is really made.
+                        o.shown(card.id, at, live);
                         let mut b = Banner::new(&ui, card, &o, edges, behind)?;
                         b.updates = updates;
                         if call {
@@ -2977,8 +3338,18 @@ pub fn run(live: bool) -> Result<()> {
                     .unwrap_or(Duration::from_secs(60)),
             )
             .min(center.tick(&ui, &o)?)
+            .min(code_chip::left().unwrap_or(Duration::from_secs(60)))
             .min(o.next_due(at))
-            .min(capture.wait())
+            .min(capture_wait(
+                &capture,
+                blocked,
+                live && glass_sys::screen::off(),
+            ))
+            .min(
+                after
+                    .wait(Instant::now())
+                    .unwrap_or(Duration::from_secs(60)),
+            )
             .min(board.wait())
             .min(agenda.wait(at))
             .min(crate::live::clock(false).1);
@@ -3521,6 +3892,111 @@ fn a_leaving_card_drops_its_words_before_the_next_ones_come() -> Result<()> {
     );
     Ok(())
 }
+/// B19: a message with a code or a time lands on its app's banner. The card grows, and its new
+/// chip shows only once there is room for it: at once, it stood cut in half at the edge that
+/// travels, and looked like a chip under the card (pictures: `GLASS_PICTURES=<dir>`).
+#[test]
+fn a_growing_banner_makes_room_before_its_chip_shows() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut o = Options::default();
+    // (With Windows' own animations off, nothing would travel here.)
+    o.values.insert("anim_follow_windows".into(), "0".into());
+    let note = |id: u32, body: &str| {
+        let mut n = sample_card(feed::now());
+        let c = std::sync::Arc::make_mut(&mut n);
+        c.id.0 = id;
+        (c.app, c.title, c.body) = ("acme".into(), "Acme".into(), body.into());
+        n
+    };
+    let mut banner = Some(Banner::new(
+        &ui,
+        note(1, "482913 is your code"),
+        &o,
+        0,
+        None,
+    )?);
+    let mut eye =
+        glass_ui::diagnostics::Observer::proof(&banner.as_ref().ok_or("no banner")?.surface.host)?;
+    let dir = std::env::var_os("GLASS_PICTURES").map(std::path::PathBuf::from);
+    // Each frame of `ms`: the card's bottom edge, and the lowest row with anything of the chip.
+    // Last: how much the chip's fill stands out from the bare card beside it, in its top rows.
+    let mut watch = |b: &Banner, name: &str, ms: u64| -> Result<Vec<(u128, usize, usize, u32)>> {
+        let (mut seen, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(&b.surface.host, Duration::from_millis(2))?;
+            let at = start.elapsed().as_millis();
+            let file = dir.as_ref().map(|d| d.join(format!("{name}-{at:04}.png")));
+            eye.inspect_fading(file.as_deref(), |w, _, px| {
+                let low = |from: usize, to: usize| {
+                    px.chunks_exact(w as usize * 4)
+                        .rposition(|row| {
+                            row[from * 4..to * 4]
+                                .iter()
+                                .skip(3)
+                                .step_by(4)
+                                .any(|a| *a > 24)
+                        })
+                        .unwrap_or(0)
+                };
+                let one = |x: usize| &px[(182 * w as usize + x) * 4..][..4];
+                let shown = (one(80).iter().zip(one(500)))
+                    .map(|(a, b)| u32::from(a.abs_diff(*b)))
+                    .sum();
+                seen.push((at, low(500, 600), low(60, 260), shown));
+            })?;
+        }
+        Ok(seen)
+    };
+    watch(banner.as_ref().ok_or("no banner")?, "rest", 900)?;
+    // Twice: a card that has already sprung once must not begin at its end size.
+    for (id, body) in [
+        (2, "Hello there"),
+        (3, "482913 is your code"),
+        (4, "Hello there"),
+        (5, "593024 is your code"),
+        (6, "Hello there"),
+        (7, "Shall we meet tomorrow at 18:00?"),
+    ] {
+        deliver(
+            &ui,
+            &o,
+            &mut banner,
+            &mut VecDeque::new(),
+            note(id, body),
+            &HashSet::new(),
+        )?;
+        let b = banner.as_ref().ok_or("no banner")?;
+        let host = &b.surface.host;
+        assert!(host.layer(1)?.Clip().is_ok() && host.layer(10)?.Clip().is_ok());
+        let (code, when) = (code_chip::CODE + 10, when_chip::WHEN + 10);
+        assert_eq!(host.layer(code).is_ok(), body.contains("code"));
+        assert_eq!(host.layer(when).is_ok(), body.contains("18:00"));
+        let chip = host.layer(code).is_ok() || host.layer(when).is_ok();
+        let seen = watch(b, &format!("grow{id}"), 700)?;
+        let (small, full) = (191, 259);
+        let on_the_way = |f: &&(u128, usize, usize, u32)| (small + 5..full - 5).contains(&f.1);
+        assert!(seen.iter().any(|f| on_the_way(&f)), "it jumped: {seen:?}");
+        let end = seen.last().ok_or("no frame")?.1;
+        assert!(
+            end.abs_diff(if chip { full } else { small }) < 3,
+            "{seen:?}"
+        );
+        assert!(seen.iter().all(|f| f.2 <= f.1), "{seen:?}");
+        if chip {
+            // The chip's own bottom row is 231.
+            let (lit, room) = (seen.last().ok_or("no frame")?.3, full - 30);
+            assert!(lit > 40, "no chip at the end: {seen:?}");
+            let early = |f: &(u128, usize, usize, u32)| (small + 5..room).contains(&f.1);
+            assert!(seen.iter().any(early), "no frame of a short card: {seen:?}");
+            assert!(
+                seen.iter().all(|f| f.3 * 4 <= lit || f.1 >= room),
+                "cut chip: {seen:?}"
+            );
+        }
+    }
+    Ok(())
+}
 #[test]
 fn a_call_stays_a_minute_with_its_buttons() -> Result<()> {
     let ui = Ui::new_proof()?;
@@ -3609,12 +4085,13 @@ fn remind_me_is_kept_fires_once_and_expires() {
     let mut o = Options::default();
     o.remind(cards[0].id, Some(now + 100), now, false);
     assert!(o.later() == vec![(cards[0].id, now + 100)]);
-    assert!(o.take_due(&cards, now, false, true).is_empty());
-    let due = o.take_due(&cards, now + 100, false, true);
+    assert!(o.take_due(&cards, &[], now, true, true).is_empty());
+    let due = o.take_due(&cards, &[], now + 100, true, true);
     assert_eq!(due.len(), 1);
     assert!(due[0].id == cards[0].id);
+    o.shown(cards[0].id, now + 100, false);
     assert!(
-        o.take_due(&cards, now + 200, false, true).is_empty(),
+        o.take_due(&cards, &[], now + 200, true, true).is_empty(),
         "once"
     );
     assert!(o.later() == vec![(cards[0].id, -(now + 100))]);
@@ -3640,12 +4117,23 @@ fn a_reminder_waits_until_a_banner_can_show() {
     let mut o = Options::default();
     let now = feed::now();
     o.remind(cards[0].id, Some(now), now - 1, false);
-    assert!(o.take_due(&cards, now, false, false).is_empty());
+    assert!(o.take_due(&cards, &[], now, true, false).is_empty());
     assert_eq!(
-        o.take_due(&cards, now, false, true).len(),
+        o.take_due(&cards, &[], now, true, true).len(),
         1,
         "still pending"
     );
+    // Taken for a banner that never came up (a game began, a paused app): still pending.
+    assert_eq!(o.take_due(&cards, &[], now, true, true).len(), 1);
+}
+#[test]
+fn no_screenshot_tool_look_is_due_in_a_game() {
+    let capture = Capture::default();
+    for off in [false, true] {
+        assert!(!capture_wait(&capture, true, off).is_zero());
+    }
+    assert_eq!(capture_wait(&capture, false, true), Duration::from_secs(5));
+    assert_eq!(capture_wait(&capture, false, false), Duration::ZERO);
 }
 #[test]
 fn a_banner_keeps_its_call() {

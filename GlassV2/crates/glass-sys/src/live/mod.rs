@@ -21,7 +21,7 @@ pub use marks::{
 pub use shelf::drag_out;
 pub use sky::{describe, rain_line};
 
-pub use downloads::{eta, size};
+pub use downloads::{browsers, eta, size};
 pub use requests::{
     Confirm, MAX_TIMER, PasteUndo, Request, chime, confirm, confirm_paste, eye_break, filetime_now,
     parse_timer, restore, restore_without_replacing, start_focus, start_stopwatch, start_timer,
@@ -105,6 +105,13 @@ pub struct Snapshot {
     pub copy: Option<Copying>,
     /// Finished ones first (kept 8 s), then the biggest.
     pub downloads: Vec<Download>,
+    /// The same downloads for "Shut down when done" (when_done.rs): a number that stays through
+    /// every rename, and whether it has finished.
+    pub work: Vec<(u64, bool)>,
+    /// Browser downloads that stopped growing a while ago (paused): not on the island.
+    pub quiet: Vec<u64>,
+    /// Copy windows that went away unfinished, counted since the start.
+    pub copy_lost: u64,
     /// The internet went or came back (bumped per settled change, true: back). Wi-Fi only.
     pub internet: Option<(u32, bool)>,
     /// The connected VPN's name.
@@ -372,6 +379,8 @@ fn run(
     tell_mute(false);
     // The browsers', Steam's and Epic's lists, shown as one.
     let (mut browsed, mut games): (Vec<Download>, Vec<Download>) = Default::default();
+    let mut browsed_work = Vec::new();
+    let mut browsed_quiet = Vec::new();
     let mut steam = launchers::Steam::default();
     let mut steam_on = false;
     let (mut epic, mut epic_games) = (crate::epic::Epic::default(), Vec::<Download>::new());
@@ -404,12 +413,11 @@ fn run(
             ) {
                 None
             } else {
-                if !crate::desktop::game_foreground()
-                    && let Ok(deadline) = clock_deadline()
-                {
+                let game = crate::desktop::game_foreground();
+                if !game && let Ok(deadline) = clock_deadline() {
                     next.clock_due = deadline;
                 }
-                Some(now + clock_wait(next.clock_due.is_some()))
+                Some(now + clock_wait(next.clock_due.is_some(), game))
             };
         }
         if bits & (CALLS | CALL_DEVICES) != 0 || calls.due().is_some_and(|t| t <= now) {
@@ -427,9 +435,10 @@ fn run(
         }
         if bits & COPIES != 0 || copying.due().is_some_and(|t| t <= now) {
             next.copy = copying.read(now);
+            next.copy_lost = copying.lost();
         }
         if dir_ready || downloads.due().is_some_and(|t| t <= now) {
-            browsed = downloads.read(now);
+            (browsed, browsed_work, browsed_quiet) = downloads.read(now);
         }
         if signal.steam.load(Ordering::Acquire) != steam_on {
             steam_on = !steam_on;
@@ -461,6 +470,10 @@ fn run(
             epic_games = list;
         }
         next.downloads = merged(&browsed, &[games.as_slice(), &epic_games].concat());
+        next.quiet.clone_from(&browsed_quiet);
+        next.work = browsed_work.clone();
+        next.work
+            .extend(games.iter().chain(&epic_games).map(launcher_work));
         if bits & NET != 0 || net.due().is_some_and(|t| t <= now) {
             (next.vpn, next.hotspot) = net.read(now);
             if let Some(online) = net.internet(now) {
@@ -494,7 +507,9 @@ fn run(
         }
         // A request is taken by the bar itself (Feed::requests): only wake it.
         if next.downloads != shown.downloads {
-            marks.publish(&shown.downloads, &next.downloads);
+            marks.publish(&shown.downloads, &next.downloads, &|key| {
+                downloads.program(key)
+            });
         }
         if next != shown || bits & REQUESTS != 0 {
             shown = next;
@@ -588,11 +603,25 @@ fn the_clock_lookup_rests_while_nobody_can_see_it() {
     assert!(clock_rests(true, false) && clock_rests(false, true));
     assert!(!clock_rests(false, false));
 }
-/// How often the Clock's scheduled timer is looked up: closely while one runs.
-fn clock_wait(timer: bool) -> Duration {
-    Duration::from_secs(if timer { 2 } else { 15 })
+/// How often the Clock's scheduled timer is looked up: closely while one runs, and hardly ever
+/// behind a game, where nothing is looked up.
+fn clock_wait(timer: bool, game: bool) -> Duration {
+    Duration::from_secs(if game {
+        60
+    } else if timer {
+        2
+    } else {
+        15
+    })
 }
 
+/// A launcher's game keeps its key for the whole download.
+fn launcher_work(d: &Download) -> (u64, bool) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    d.key.hash(&mut h);
+    (h.finish(), d.finished)
+}
 /// Finished ones first, then the biggest.
 fn merged(browsed: &[Download], games: &[Download]) -> Vec<Download> {
     let mut all = [browsed, games].concat();
@@ -657,8 +686,9 @@ mod tests {
     #[test]
     fn an_idle_clock_is_looked_up_rarely() {
         use super::clock_wait;
-        assert_eq!(clock_wait(true).as_secs(), 2);
-        assert_eq!(clock_wait(false).as_secs(), 15);
+        assert_eq!(clock_wait(true, false).as_secs(), 2);
+        assert_eq!(clock_wait(false, false).as_secs(), 15);
+        assert_eq!(clock_wait(true, true).as_secs(), 60);
     }
     #[test]
     fn short_keeps_or_ellipsizes() {

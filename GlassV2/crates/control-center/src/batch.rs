@@ -561,3 +561,435 @@ fn the_network_in_use_keeps_its_speeds_on_their_own_line() {
     let f = draw(&ui, &s);
     assert!(find(&f.tree, 30000 + 8).is_some(), "a third line");
 }
+
+#[test]
+fn a_lit_hotspot_has_its_qr_button_clear_of_its_name() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Center);
+    let grid = format!("{},hotspot:s", crate::grid::DEFAULT);
+    s.grid = crate::grid::Grid::parse(&grid);
+    let qr = |s: &State| {
+        hit(&draw(&ui, s), |a| {
+            matches!(a, Action::Launch(crate::ui::Launch::HotspotQr))
+        })
+    };
+    s.system.toggles[glass_sys::controls::Toggle::Hotspot as usize] = Some(false);
+    assert!(qr(&s).is_none(), "off: no code to show");
+    s.system.toggles[glass_sys::controls::Toggle::Hotspot as usize] = Some(true);
+    let button = qr(&s).expect("the button");
+    let frame = draw(&ui, &s);
+    let tile = frame
+        .hits
+        .iter()
+        .find(|h| {
+            matches!(
+                h.action,
+                Action::Toggle(glass_sys::controls::Toggle::Hotspot)
+            )
+        })
+        .expect("the tile");
+    // The tile's name ends 40 DIP short of its right edge; the button stands right of that.
+    assert!(button.r.x >= tile.r.right() - 40 && button.r.right() <= tile.r.right());
+}
+
+#[test]
+fn the_little_laptop_is_on_the_shut_down_question_only() {
+    struct Still;
+    impl crate::lid::HoldLid for Still {
+        fn press(&mut self, _: u64) {}
+        fn release(&mut self, _: u64) {}
+        fn cancel(&mut self, _: u64) {}
+        fn shut(&self, _: u64) -> bool {
+            false
+        }
+        fn moving(&self, _: u64) -> bool {
+            false
+        }
+        fn picture(&self, _: u64, _: f32) -> ([u32; 2], Vec<u8>) {
+            ([1, 1], vec![0; 4])
+        }
+    }
+    crate::lid::set(|| Box::new(Still));
+    let ui = Ui::new().expect("batch");
+    let height = |p: Power, little: bool| {
+        let mut s = sample();
+        s.open(Page::Confirm);
+        s.confirm = p;
+        s.little_lid = little;
+        draw(&ui, &s).tree.size().1
+    };
+    assert!(height(Power::ShutDown, true) > height(Power::ShutDown, false));
+    assert_eq!(height(Power::Restart, true), height(Power::Restart, false));
+}
+
+/// The Display page has a line only for what this screen can do.
+#[test]
+fn the_display_page_shows_what_the_screen_has() {
+    use glass_sys::{controls::Toggle, display::Auto};
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    let has = |s: &State, want: fn(&Action) -> bool| hit(&draw(&ui, s), want).is_some();
+    let warmth = |a: &Action| matches!(a, Action::Level(Level::Warmth));
+    let windows = |a: &Action| matches!(a, Action::Launch(Launch::NightLight));
+    let night = |a: &Action| matches!(a, Action::Toggle(Toggle::NightLight));
+    for inline in [false, true] {
+        s.open(Page::Display);
+        if inline {
+            s.open(Page::Center);
+            s.dispatch(Action::Open(Page::Display), 0, |_| false);
+        }
+        s.system = sample().system;
+        let on = s.system.get(Toggle::NightLight) == Some(true);
+        if on {
+            s.dispatch(Action::Toggle(Toggle::NightLight), 0, |_| false);
+        }
+        assert!(has(&s, night) && !has(&s, warmth));
+        let short = height(&ui, &s);
+        s.dispatch(Action::Toggle(Toggle::NightLight), 0, |_| false);
+        assert!(has(&s, warmth) && !has(&s, windows));
+        assert_eq!(height(&ui, &s), short + 44);
+        let rates = |a: &Action| matches!(a, Action::Rate(_));
+        let count = |f: &Frame, want: fn(&Action) -> bool| {
+            f.hits.iter().filter(|h| want(&h.action)).count()
+        };
+        let f = draw(&ui, &s);
+        assert_eq!(count(&f, rates), 2);
+        assert_eq!(count(&f, |a| matches!(a, Action::Scale(_))), 4);
+        // The light has one key: it glides from 120 to 60.
+        let light = |s: &State| draw(&ui, s).tree.rect_of(30_010).expect("light");
+        let was = light(&s);
+        s.dispatch(Action::Rate(60), 0, |_| false);
+        assert!(light(&s)[0] < was[0]);
+        let d = s.system.display.as_mut().expect("screen");
+        (d.hdr, d.warmth, d.auto) = (None, None, Auto::GHelper);
+        assert!(!has(&s, |a| matches!(a, Action::Hdr)));
+        assert!(has(&s, windows) && !has(&s, warmth));
+        // A long list goes under its name; every chip is big enough for a finger's click.
+        d_rates(&mut s, &[48, 60, 75, 90, 100, 120, 144, 165, 240]);
+        let f = draw(&ui, &s);
+        assert_eq!(count(&f, rates), 9, "the eight fastest and the one in use");
+        let small = |h: &&crate::ui::Hit| h.r.w < 24 || h.r.h < 24;
+        assert!(f.hits.iter().find(small).is_none());
+        s.system.display = None;
+        assert!(!has(&s, rates));
+    }
+}
+fn d_rates(s: &mut State, rates: &[u32]) {
+    let d = s.system.display.as_mut().expect("screen");
+    (d.rates, d.hz) = (rates.to_vec(), 48);
+}
+
+/// The choices inside a Studio effect are chips under its row, and only where there are some.
+#[test]
+fn studio_effects_show_their_choices() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Studio);
+    let of = |s: &State, i: usize| {
+        let f = draw(&ui, s);
+        let mine = |h: &&crate::ui::Hit| matches!(h.action, Action::StudioLevel(e, _) if e == i);
+        f.hits.iter().filter(mine).count()
+    };
+    assert_eq!([0, 1, 2, 3].map(|i| of(&s, i)), [3, 3, 0, 0]);
+    let tall = height(&ui, &s);
+    s.data.studio[0] = None;
+    assert_eq!(of(&s, 0), 0, "no such effect");
+    assert_eq!(height(&ui, &s), tall - 36);
+}
+
+/// Until the first read is back no effect is "Unavailable", and the answer moves no row.
+#[test]
+fn studio_rows_stand_still_when_the_first_read_comes() {
+    fn words(n: &Node) -> usize {
+        n.children().iter().map(words).sum::<usize>()
+            + usize::from(matches!(n.paint(), glass_ui::Paint::Text { .. }))
+    }
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Studio);
+    let read = draw(&ui, &s);
+    let mut s = sample();
+    s.open(Page::Studio);
+    (s.data.studio, s.studio_levels) = ([None; 4], Default::default());
+    let nothing = draw(&ui, &s);
+    s.studio_wait = true;
+    let reading = draw(&ui, &s);
+    // The four that say "Unavailable" once the read found nothing.
+    assert_eq!(words(&nothing.tree) - words(&reading.tree), 4);
+    assert_eq!(read.tree.size(), reading.tree.size());
+    // Each row's disc and symbol, and Voice focus' target.
+    let keys = (0..5).flat_map(|i| [30_002, 30_003].map(|k| k + 100 * i));
+    for k in keys.chain([30_406]) {
+        let at = read.tree.rect_of(k);
+        assert!(at.is_some() && at == reading.tree.rect_of(k), "{k}");
+    }
+}
+
+/// The keyboard's ring has a line inside that stands out from a full slider.
+#[test]
+fn the_ring_shows_on_a_full_slider() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Sound);
+    s.data.apps[0].volume = 100;
+    for light in [false, true] {
+        let t = Theme::new(light, Default::default());
+        let f = render(&ui, &s, t, 4000).expect("sound");
+        let slider = hit(&f, |a| matches!(a, Action::Level(Level::App(0)))).expect("slider");
+        s.focus = Some(slider.id);
+        let f = render(&ui, &s, t, 4000).expect("sound");
+        let border = |key| match find(&f.tree, key).expect("ring").paint() {
+            glass_ui::Paint::Rect { border, .. } => border.expect("line"),
+            _ => panic!("a line"),
+        };
+        let light_of = |c| glass_core::luminance(c) + 0.05;
+        let (line, fill) = (light_of(border(996)), light_of(t.fill));
+        assert!(line.max(fill) / line.min(fill) >= 3., "{light}");
+        assert_eq!(border(997), border(998));
+        let r = slider.r;
+        assert_eq!(f.tree.rect_of(998), Some([r.x, r.y, r.w, r.h]));
+        let within = [r.x + 2, r.y + 2, r.w - 4, r.h - 4];
+        assert_eq!(f.tree.rect_of(996), Some(within));
+        s.focus = None;
+    }
+}
+
+fn no_key_twice(f: &Frame) {
+    fn walk(n: &Node, seen: &mut std::collections::HashSet<usize>) {
+        if let Some(k) = n.key() {
+            assert!(seen.insert(k), "{k} twice");
+        }
+        n.children().iter().for_each(|c| walk(c, seen));
+    }
+    walk(&f.tree, &mut Default::default());
+}
+/// Edit, with a tile taken at its middle.
+fn taken(ui: &Ui, s: &mut State, tile: Tile) -> (Frame, [f32; 2]) {
+    let f = draw(ui, s);
+    let hit = hit(&f, |a| match a {
+        Action::Pick(t) | Action::Change(t, crate::grid::Edit::Add) => *t == tile,
+        _ => false,
+    })
+    .expect("tile");
+    let at = [hit.r.x + hit.r.w / 2, hit.r.y + hit.r.h / 2].map(|v| v as f32);
+    assert!(s.pick_up(&f, hit.id, at, 0.));
+    (f, at)
+}
+#[test]
+fn a_tile_is_dragged_to_a_new_place() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Center);
+    assert!(!s.pick_up(&draw(&ui, &s), 0, [0.; 2], 0.), "only in Edit");
+    s.editing = true;
+    let before = s.grid.text();
+    let (f, at) = taken(&ui, &mut s, Tile::Sound);
+    let g = draw(&ui, &s);
+    no_key_twice(&g);
+    assert!(find(&g.tree, crate::render::HELD).is_some());
+    assert_eq!(g.tree.size(), f.tree.size(), "nothing jumps as it is taken");
+    assert_eq!(
+        s.lifted([0.; 2]).map(|p| p[0]),
+        Some(0.),
+        "over its own place"
+    );
+    // To the first place, by the middle of the tile that is there.
+    let first = f.slots[0];
+    let to = [first.x + first.w / 2, first.y + first.h / 2].map(|v| v as f32);
+    let drag = [to[0] - at[0], to[1] - at[1]];
+    assert!(s.drag_to(&g, drag, to, 0.));
+    assert!(!s.drag_to(&g, drag, to, 0.), "drawn once");
+    assert_eq!(s.grid.text(), before, "not before he lets go");
+    let g = draw(&ui, &s);
+    no_key_twice(&g);
+    assert!(s.let_go(drag));
+    assert!(s.held.is_none() && s.grid.text() != before);
+    let g = draw(&ui, &s);
+    no_key_twice(&g);
+    assert!(find(&g.tree, crate::render::HELD).is_none());
+    let (layers, from) = s.landing(&g, 0.).expect("landing");
+    assert!(layers.iter().all(|k| find(&g.tree, *k).is_some()));
+    let slot = g
+        .slots
+        .iter()
+        .find(|p| p.tile == Tile::Sound)
+        .expect("slot");
+    let start = slot.y as f32 + from[1] + slot.h as f32 / 2.;
+    assert!((start - to[1]).abs() < 1., "it starts where he let go");
+}
+#[test]
+fn a_tray_tile_is_whole_and_under_the_pointer() {
+    use crate::{grid::GRID, render::HELD_AT};
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Center);
+    s.editing = true;
+    let tray = crate::grid::TILES.into_iter();
+    let tray: Vec<_> = tray.filter(|t| !s.grid.contains(*t)).collect();
+    assert!(
+        tray.len() >= 5,
+        "a whole line, so its first and last column"
+    );
+    for tile in tray {
+        let (_, at) = taken(&ui, &mut s, tile);
+        let by = s.lifted([0.; 2]).expect("held");
+        let size = s.held_size().expect("held").map(|v| v as f32);
+        let [x, y] = [0, 1].map(|i| HELD_AT[i] as f32 + by[i]);
+        assert!(x >= OUTER as f32 && x + size[0] <= (OUTER + GRID) as f32);
+        assert!((x..=x + size[0]).contains(&at[0]) && (y..=y + size[1]).contains(&at[1]));
+        s.put_back([0.; 2]);
+    }
+}
+/// B91: a tile let go lies over all the others, its plate and shadow right under it in the rows,
+/// on any row and however far they are scrolled. A draw on the way keeps that plate, so its fade
+/// is not cut; the next tile he takes ends it.
+#[test]
+fn a_landed_tile_keeps_its_plate_until_the_next_one() {
+    use crate::render::{LANDED, ROWS, tile_layers};
+    let ui = Ui::new().expect("batch");
+    let theme = Theme::new(false, Default::default());
+    let mut s = sample();
+    s.open(Page::Center);
+    s.editing = true;
+    let edge = glass_ui::SHADOW_REACH;
+    let tiles: Vec<_> = s.grid.tiles().collect();
+    for max_h in [4000, 420] {
+        let last = render(&ui, &s, theme, max_h).expect("edit").max_scroll;
+        for scroll in [0, last / 2, last] {
+            for &tile in &tiles {
+                s.scroll = scroll;
+                let f = render(&ui, &s, theme, max_h).expect("edit");
+                let pick = hit(&f, |a| matches!(a, Action::Pick(t) if *t == tile));
+                assert!(s.pick_up(&f, pick.expect("tile").id, [100.; 2], scroll as f32));
+                let f = render(&ui, &s, theme, max_h).expect("held");
+                assert!(find(&f.tree, LANDED).is_none(), "the last one's plate");
+                s.let_go([0.; 2]);
+                for settled in [false, true] {
+                    let f = render(&ui, &s, theme, max_h).expect("landed");
+                    no_key_twice(&f);
+                    let rows = find(&f.tree, ROWS).expect("rows").children();
+                    let top: Vec<_> = rows[rows.len() - 6..].iter().map(|n| n.key()).collect();
+                    assert_eq!(top[0], Some(LANDED), "{tile:?} {settled}");
+                    let mut layers = tile_layers(tile).map(Some);
+                    layers.sort();
+                    let mut over = top[1..].to_vec();
+                    over.sort();
+                    assert_eq!(over, layers, "{tile:?}: under its neighbours");
+                    let slot = f.slots.iter().find(|p| p.tile == tile).expect("slot");
+                    let [x, y, ..] = f.tree.rect_of(LANDED).expect("plate");
+                    assert_eq!([x + edge, y + edge], [slot.x, slot.y]);
+                    assert_eq!(f.tree.exit_ms(LANDED), Some(200.));
+                    assert_eq!(s.landed_since().is_some(), settled);
+                    assert_eq!(s.landing(&f, 0.).is_none(), settled, "it starts once");
+                    s.settled();
+                }
+            }
+        }
+    }
+}
+#[test]
+fn putting_back_restores_the_layout() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Center);
+    s.editing = true;
+    let before = s.grid.text();
+    for tile in [Tile::Focus, Tile::Mirror] {
+        let (f, _) = taken(&ui, &mut s, tile);
+        s.drag_to(&f, [0., 300.], [100., f.top as f32 + 300.], 0.);
+        no_key_twice(&draw(&ui, &s));
+        s.put_back([0., 300.]);
+        assert!(s.held.is_none() && s.grid.text() == before);
+    }
+    // A drag that ends with the page leaves nothing on the pointer.
+    taken(&ui, &mut s, Tile::Focus);
+    s.dispatch(Action::Edit, 0, |_| false);
+    assert!(s.held.is_none() && s.grid.text() == before);
+}
+#[test]
+fn a_tile_goes_to_the_tray_and_comes_from_it() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Center);
+    s.editing = true;
+    let (f, _) = taken(&ui, &mut s, Tile::Focus);
+    let strip = [100., f.top as f32 - 10.];
+    assert!(s.drag_to(&f, [0., -200.], strip, 0.));
+    let g = draw(&ui, &s);
+    assert_eq!(g.top, f.top, "the tray keeps its height under the hand");
+    assert!(s.let_go([0., -200.]) && !s.grid.contains(Tile::Focus));
+    assert!(s.landing(&draw(&ui, &s), 0.).is_none());
+    let saved = crate::grid::Grid::saved(&s.grid.text());
+    assert!(!saved.contains(Tile::Focus), "removed for good");
+    // Out of the tray, onto the grid.
+    let (f, at) = taken(&ui, &mut s, Tile::Mirror);
+    let to = [at[0], f.top as f32 + 60.];
+    assert!(s.drag_to(&f, [0., to[1] - at[1]], to, 0.));
+    no_key_twice(&draw(&ui, &s));
+    assert!(s.let_go([0., to[1] - at[1]]) && s.grid.contains(Tile::Mirror));
+    // The last tile stays.
+    s.grid = crate::grid::Grid::parse("sound:w");
+    let (f, _) = taken(&ui, &mut s, Tile::Sound);
+    s.drag_to(&f, [0., -200.], [100., 60.], 0.);
+    assert!(!s.let_go([0., -200.]) && s.grid.contains(Tile::Sound));
+}
+#[test]
+fn the_edit_strip_stays_while_the_grid_scrolls() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Center);
+    s.editing = true;
+    let f = render(&ui, &s, Theme::new(false, Default::default()), 420).expect("edit");
+    assert!(f.max_scroll > 0);
+    let view = find(&f.tree, crate::render::VIEWPORT).expect("rows");
+    assert_eq!(view.origin().1, f.top);
+    for h in &f.hits {
+        let strip = matches!(
+            h.action,
+            Action::Edit | Action::Change(_, crate::grid::Edit::Add | crate::grid::Edit::Reset)
+        );
+        assert_eq!(strip, h.r.y < f.top, "{}", h.id);
+        assert_eq!(find(view, h.id).is_none(), strip, "{}", h.id);
+    }
+    // Picked or not, the grid stands still.
+    s.dispatch(Action::Pick(Tile::Sound), 0, |_| false);
+    assert_eq!(draw(&ui, &s).top, f.top);
+}
+
+/// Tab walks a page's own controls between its tile and the tiles below it, top to bottom.
+#[test]
+fn tab_walks_the_sound_page_in_reading_order() {
+    let ui = Ui::new().expect("batch");
+    let mut s = sample();
+    s.open(Page::Center);
+    s.dispatch(Action::Open(Page::Sound), 0, |_| false);
+    assert!(s.inline());
+    s.absorb_inputs(vec![item("m", true)]);
+    let f = draw(&ui, &s);
+    let at = |want: fn(&Action) -> bool| {
+        let i = f.hits.iter().position(|h| want(&h.action));
+        i.expect("a control")
+    };
+    let page = [
+        at(|a| matches!(a, Action::Open(Page::Sound))),
+        at(|a| matches!(a, Action::Level(Level::Sound))),
+        at(|a| matches!(a, Action::Mute)),
+        at(|a| matches!(a, Action::Mic)),
+        at(|a| matches!(a, Action::Output(0))),
+        at(|a| matches!(a, Action::AppMute(0))),
+        at(|a| matches!(a, Action::Level(Level::App(0)))),
+        at(|a| matches!(a, Action::Input(0))),
+        at(|a| matches!(a, Action::Level(Level::Mic))),
+        at(|a| matches!(a, Action::Launch(Launch::Settings(Page::Sound)))),
+        at(|a| matches!(a, Action::Level(Level::Glass))),
+    ];
+    assert!(page.is_sorted(), "{page:?}");
+    // Each has the ring while the keyboard is on it.
+    for hit in &f.hits[page[2]..=page[9]] {
+        s.focus = Some(hit.id);
+        let r = hit.r;
+        let ring = draw(&ui, &s).tree.rect_of(998);
+        assert_eq!(ring, Some([r.x, r.y, r.w, r.h]));
+    }
+}

@@ -8,6 +8,9 @@ use glass_sys::rings_door::{Said, Say, State};
 use glass_ui::{Node, Preset, Ui, diagnostics::Observer};
 use std::time::{Duration, Instant};
 
+#[path = "helper_tour.rs"]
+mod helper_tour;
+
 /// Every state in the order of a conversation, with its words.
 const TOUR: [(State, &str); 7] = [
     (State::Listening, "find a quiet playlist"),
@@ -92,6 +95,7 @@ impl<'a> Bar<'a> {
             .animate_tree(node, resolve(s, d, Preset::Default, "island"))?;
         self.fx
             .apply(&mut self.host, Some(&self.p), &p, s, d, &self.h)?;
+        self.h.glow = p.glow;
         self.p = p;
         Ok(())
     }

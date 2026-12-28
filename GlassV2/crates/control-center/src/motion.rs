@@ -1,7 +1,7 @@
 //! Per-feature compositor transitions. Drag samples bypass these until release.
 use crate::{
     grid::Tile,
-    render::{ROWS, TITLE, TITLE_BACK, tile_id},
+    render::{ROWS, SWITCH, TITLE, TITLE_BACK, tile_id, tile_key},
     state::State,
     ui::{Action, Frame, Level, Page, Result},
 };
@@ -10,8 +10,8 @@ use std::collections::HashMap;
 /// What a press scales and how deep: toggles 0.85 (owner pick), rows and buttons 0.96.
 /// The layers are siblings in the canvas, so each scales about its own centre.
 pub(crate) fn press_targets(id: usize, action: Action) -> (Vec<usize>, f32) {
-    let tile = (10_000..30_000).contains(&id) && id % 1000 == 6;
-    let tile_disc = (10_000..30_000).contains(&id) && id % 1000 == 7;
+    let tile = tile_key(id) && id % 1000 == 6;
+    let tile_disc = tile_key(id) && id % 1000 == 7;
     match action {
         // Only the face moves. The gauge hit area and label stay fixed.
         Action::Date(_) => (vec![id - 1], 0.94),
@@ -19,10 +19,16 @@ pub(crate) fn press_targets(id: usize, action: Action) -> (Vec<usize>, f32) {
         Action::Level(_) | Action::TrayIcon(..) => (vec![], 1.),
         // The Wi-Fi/Bluetooth page switch stretches its knob instead (Canvas::switch).
         Action::Wifi | Action::Bluetooth if id == 2000 => (vec![], 1.),
+        // So does a switch on the Display page.
+        Action::Hdr | Action::Toggle(_) if id >= 30_000 && id % 100 == SWITCH => (vec![], 1.),
         // A split tile's disc (Focus, Studio): the disc and its glyph.
         Action::Studio(_) | Action::FocusMode(_) if tile_disc => (vec![id - 6, id - 5], 0.85),
-        // A detail row (Studio effects, Focus, power modes): its disc and glyph.
-        Action::Studio(_) | Action::FocusMode(_) | Action::Plan(_) | Action::Toggle(_)
+        // A detail row (Studio effects, Focus, power modes, an app's glass): its disc and glyph.
+        Action::Studio(_)
+        | Action::FocusMode(_)
+        | Action::Plan(_)
+        | Action::Toggle(_)
+        | Action::AppGlass(_)
             if id >= 30_000 =>
         {
             (vec![id - 4, id - 3], 0.85)
@@ -36,22 +42,36 @@ pub(crate) fn press_targets(id: usize, action: Action) -> (Vec<usize>, f32) {
             (vec![face, face + 1], 0.85)
         }
         // A tile's round button and glyph; the tile's whole-area target stays put.
-        Action::Toggle(_) | Action::Presenter | Action::Open(_) if tile => {
+        Action::Toggle(_) | Action::Presenter | Action::Open(_) | Action::Launch(_) if tile => {
             (vec![id - 5, id - 4], 0.85)
         }
         // Round glyph buttons: circle and glyph.
         Action::Wifi | Action::Bluetooth | Action::Media(_) | Action::Back | Action::Close => {
             (vec![id + 1, id + 2], 0.85)
         }
+        // "Only" beside an app's name: the pill with its word.
+        Action::Only(_) => (vec![id + 1], 0.9),
         // A tile's round buttons (Quick actions row): disc and glyph.
         Action::Open(_)
         | Action::Toggle(_)
         | Action::Appearance(_)
         | Action::Keyboard(_)
         | Action::Launch(_)
-            if (10_000..30_000).contains(&id) && id.is_multiple_of(10) =>
+            if tile_key(id) && id.is_multiple_of(10) =>
         {
             (vec![id + 1, id + 2], 0.85)
+        }
+        // A choice beside others: its word is there twice, the second on the drop (render.rs
+        // choices).
+        Action::Rate(_)
+        | Action::Scale(_)
+        | Action::StudioLevel(..)
+        | Action::KeepAwake(_)
+        | Action::Appearance(_)
+        | Action::Keyboard(_)
+            if !tile_key(id) =>
+        {
+            (vec![id, id + 1, id + 2, id + 6], 0.96)
         }
         _ => (vec![id, id + 1, id + 2], 0.96),
     }
@@ -86,6 +106,9 @@ pub(crate) fn rise(key: usize, s: &State) -> Option<Appear> {
 /// The number of the detail row this key is part of.
 fn row(key: usize, s: &State) -> Option<usize> {
     if key == crate::render::PICKED {
+        if s.page == Page::AppGlass {
+            return (crate::render::LOOKS.iter()).position(|l| l.0 == s.app_glass.look);
+        }
         return s.data.plans.iter().position(|p| p.active);
     }
     let radio = matches!(s.page, Page::Wifi | Page::Bluetooth);
@@ -142,6 +165,64 @@ pub struct Effects {
     titled: Option<usize>,
     /// The page shown last had the tiles on it.
     tiles: bool,
+    /// Edit: where the tiles stood last, across.
+    columns: Option<Vec<(Tile, u32)>>,
+    /// The Sound page's app rows sunk by "Only", and the row it is on.
+    hushed: Vec<usize>,
+    only: Option<usize>,
+    /// The page shown last and what its glass drops lay under.
+    picks: Option<(Page, Vec<(usize, usize)>)>,
+    /// The rows' soft top and bottom. `Lanes` owns the clip and leaves them their place.
+    fade: Option<glass_ui::fade::Fade>,
+    fog: Option<Fogged>,
+}
+/// The fog on this opening's plate: the plate's key, and how many children it had with it (a
+/// plate that is mounted again has lost the fog).
+struct Fogged {
+    plate: usize,
+    children: i32,
+    fog: glass_ui::fog::Fog,
+}
+/// How tall the rows' soft edge is (DIP).
+const SOFT: f32 = 16.;
+/// How a tile in Edit shows on its way to the other column.
+const DIP: [(f32, f32); 3] = [(0.2, 0.), (0.45, 0.), (1., 1.)];
+/// How much of a silenced app's row still shows.
+const HUSHED: f32 = 0.42;
+/// One property through `keys` (part of the time, value), eased, `delay` ms late, from what shows.
+/// Reduced motion: only the dimming, as a short fade, with no wait (`Host::ease`).
+fn late(
+    host: &Host,
+    id: usize,
+    name: &str,
+    keys: &[(f32, f32)],
+    ms: f32,
+    delay: f32,
+    motion: Motion,
+) -> Result<()> {
+    let Some(&(_, last)) = keys.last() else {
+        return Ok(());
+    };
+    if motion.instant || motion.fade {
+        return Ok(host.ease(id, name, last, ms, Curve::Out, motion)?);
+    }
+    let layer = host.layer(id)?;
+    let c = layer.Compositor()?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    let [x1, y1, x2, y2] = Curve::Out.bezier().unwrap_or([0., 0., 1., 1.]);
+    let (mut p1, mut p2) = (layer.Size()?, layer.Size()?);
+    (p1.X, p1.Y, p2.X, p2.Y) = (x1, y1, x2, y2);
+    let out = c.CreateCubicBezierEasingFunction(p1, p2)?;
+    for &(part, value) in keys {
+        a.InsertKeyFrameWithEasingFunction(part, value, &out)?;
+    }
+    let speed = motion.speed.clamp(0.5, 2.);
+    let mut time = a.Duration()?;
+    time.Duration = (10_000. * ms / speed) as i64;
+    a.SetDuration(time)?;
+    time.Duration = (10_000. * delay / speed) as i64;
+    a.SetDelayTime(time)?;
+    Ok(layer.StartAnimation(&name.into(), &a)?)
 }
 type Tie = Box<dyn Fn() -> Result<()>>;
 /// How far a shorter page cuts the scroll. Another page starts at its top: it does not fall in
@@ -166,6 +247,9 @@ struct Lanes {
     /// (key, top, bottom) of the tiles and the open page.
     shown: Vec<(usize, u32, u32)>,
     scrolls: bool,
+    /// The soft edges' height in that clip (px, `Fade::inset`), and the rows' final lower edge.
+    soft: f32,
+    foot: f32,
     /// The open page, and what ties its clip again once it leaves.
     drawer: Option<(usize, Tie)>,
 }
@@ -174,8 +258,11 @@ struct Lanes {
 /// compositor reads the edges from the layers where they are right now, so this holds for any
 /// spring, any speed and any interruption.
 impl Lanes {
+    /// `soft`: the height at both ends of the rows that their soft edges draw (px); `foot`: the
+    /// rows' final lower edge on the panel (px). Their layer glides there, but has its new
+    /// height at once.
     /// True when the page under a tile was not there before.
-    fn tie(&mut self, host: &Host, frame: &Frame) -> Result<bool> {
+    fn tie(&mut self, host: &Host, frame: &Frame, soft: f32, foot: f32) -> Result<bool> {
         use crate::render::{DRAWERS, TILE, VIEWPORT};
         use crate::ui::{OUTER, WIDTH};
         let parts = frame.tree.children();
@@ -186,7 +273,7 @@ impl Lanes {
             .flat_map(|v| v.children())
             .flat_map(|r| r.children())
         {
-            let tile = |k: &usize| (10_000..29_000).contains(k) && k % 1000 == TILE;
+            let tile = |k: &usize| tile_key(*k) && k % 1000 == TILE;
             if let Some(k) = n.key().filter(|k| tile(k) || DRAWERS.contains(k)) {
                 let y = n.origin().1;
                 shown.push((k, y, y + n.size().1));
@@ -195,9 +282,12 @@ impl Lanes {
         let scrolls = frame.max_scroll > 0;
         // (a device that came back has lost the clips)
         let tied = |k: usize| host.layer(k).is_ok_and(|v| v.Clip().is_ok());
+        // In Edit tiles change places and pass each other: none may cut another away.
+        let editing = (frame.hits.iter()).any(|h| matches!(h.action, Action::Pick(_)));
         if shown == self.shown
             && scrolls == self.scrolls
-            && shown.iter().all(|&(k, ..)| tied(k))
+            && (soft, foot) == (self.soft, self.foot)
+            && shown.iter().all(|&(k, ..)| tied(k) != editing)
             && (view.is_none() || tied(VIEWPORT))
         {
             return Ok(false);
@@ -211,11 +301,22 @@ impl Lanes {
             let clip = v.Compositor()?.CreateRectangleClip()?;
             clip.SetLeft(-FAR)?;
             // (it replaces the clip of `Scroll::attach`: rows never slide over the header)
-            clip.SetTop(0.)?;
+            clip.SetTop(soft)?;
             clip.SetRight(FAR)?;
+            // The soft edge at the foot takes over where the glass has come that far: while it
+            // still grows, the rows go on to its live edge as before.
             let edge = v.Compositor()?.CreateExpressionAnimationWithExpression(
-                &"p.Offset.Y + p.Size.Y - gap - v.Offset.Y".into(),
+                &if soft > 0. {
+                    "Min(p.Offset.Y + p.Size.Y - gap, foot - soft) - v.Offset.Y"
+                } else {
+                    "p.Offset.Y + p.Size.Y - gap - v.Offset.Y"
+                }
+                .into(),
             )?;
+            if soft > 0. {
+                edge.SetScalarParameter(&"soft".into(), soft)?;
+                edge.SetScalarParameter(&"foot".into(), foot)?;
+            }
             edge.SetReferenceParameter(&"p".into(), p)?;
             edge.SetReferenceParameter(&"v".into(), v)?;
             edge.SetScalarParameter(&"gap".into(), 7. * s)?;
@@ -224,10 +325,17 @@ impl Lanes {
         }
         let was = self.drawer.take();
         let mut opened = false;
-        // In Edit tiles change places and pass each other: none may cut another away.
-        let editing = (frame.hits.iter()).any(|h| matches!(h.action, Action::Pick(_)));
         for &(k, top, bottom) in &shown {
             let v = host.layer(k)?;
+            // (There is no page under a tile in Edit. No clip at all: one that cuts nothing may
+            // have drawn a streak over the panel as the sway began.)
+            if editing {
+                if let Ok(clip) = v.Clip() {
+                    // (`None` of the clip's type, which this crate cannot name)
+                    v.SetClip(false.then_some(&clip))?
+                }
+                continue;
+            }
             let c = v.Compositor()?;
             let clip = c.CreateRectangleClip()?;
             clip.SetLeft(-FAR)?;
@@ -236,7 +344,7 @@ impl Lanes {
             clip.SetBottom(FAR)?;
             let tiles = || shown.iter().filter(|t| !DRAWERS.contains(&t.0));
             let above = tiles().filter(|t| t.2 <= top).max_by_key(|t| t.2);
-            if let Some(above) = above.filter(|_| !editing) {
+            if let Some(above) = above {
                 let edge = c.CreateExpressionAnimationWithExpression(
                     &"a.Offset.Y + a.Size.Y - v.Offset.Y".into(),
                 )?;
@@ -279,7 +387,7 @@ impl Lanes {
         {
             leave()?
         }
-        (self.shown, self.scrolls) = (shown, scrolls);
+        (self.shown, self.scrolls, self.soft, self.foot) = (shown, scrolls, soft, foot);
         Ok(opened)
     }
 }
@@ -362,6 +470,149 @@ impl Effects {
         }
         self.links = Some((s.page, said));
         Ok(())
+    }
+    /// "Only this app": the silenced rows sink and dim one after another, away from the row that
+    /// plays, and come back the same way.
+    fn only(&mut self, host: &Host, s: &State, motion: Motion) -> Result<()> {
+        let rows = if s.page == Page::Sound {
+            0..s.data.apps.len()
+        } else {
+            0..0
+        };
+        let at = |j: usize| ROW + 100 * (s.data.outputs.len() + j) + crate::render::WHOLE;
+        let there = |k: &usize| host.layer(*k).is_ok();
+        let hushed: Vec<usize> = (rows.clone().filter(|&j| s.hushed(j)).map(at))
+            .filter(there)
+            .collect();
+        let only = rows.clone().find(|&j| s.only(j)).map(at).filter(there);
+        let from = only.or(self.only);
+        for k in rows.map(at).filter(there) {
+            let down = hushed.contains(&k);
+            if down == self.hushed.contains(&k) {
+                continue;
+            }
+            let away = from.map_or(0, |f| k.abs_diff(f) / 100).min(8);
+            host.anchored(k, [0.5, 0.5])?;
+            let delay = away as f32 * 35.;
+            let (ms, dim, keys): (f32, f32, &[(f32, f32)]) = if down {
+                (320., HUSHED, &[(0.5, 0.94), (1., 0.97)])
+            } else {
+                (240., 1., &[(0.6, 1.012), (1., 1.)])
+            };
+            late(host, k, "Opacity", &[(1., dim)], ms, delay, motion)?;
+            for axis in ["Scale.X", "Scale.Y"] {
+                late(host, k, axis, keys, ms, delay, motion)?
+            }
+        }
+        if let Some(k) = only.filter(|k| only != self.only && !self.hushed.contains(k)) {
+            host.anchored(k, [0.5, 0.5])?;
+            for axis in ["Scale.X", "Scale.Y"] {
+                late(host, k, axis, &[(0.35, 1.02), (1., 1.)], 320., 0., motion)?
+            }
+        }
+        (self.hushed, self.only) = (hushed, only);
+        Ok(())
+    }
+    /// Another choice: the glass drop lifts while it slides there, and what it covers now
+    /// swells with it. Never as a page opens, nor on a redraw with the same choice.
+    fn drops(
+        &mut self,
+        host: &Host,
+        frame: &Frame,
+        page: Page,
+        motion: &impl Fn(Preset, &str) -> Motion,
+    ) -> Result<()> {
+        // Every time: a layer that mounted anew has lost its clip.
+        for &(pill, _) in &frame.picks {
+            if pill != crate::render::PICKED {
+                host.clip_to_layer(pill + 1, pill)?
+            }
+        }
+        let was = self.picks.replace((page, frame.picks.clone()));
+        let Some((_, was)) = was.filter(|w| w.0 == page) else {
+            return Ok(());
+        };
+        for &(pill, word) in &frame.picks {
+            if was.iter().any(|w| w.0 == pill && w.1 != word) {
+                host.swell(pill, [1.12, 1.18], motion(Preset::Snappy, "cc_toggles"))?;
+                host.swell(word, [1.06, 1.06], motion(Preset::Press, "cc_toggles"))?;
+            }
+        }
+        Ok(())
+    }
+    /// Edit: a tile that changes column glides there as the others do, but unseen while it is
+    /// between the two, so its words never lie on another's.
+    fn crossing(&mut self, host: &Host, frame: &Frame, s: &State, motion: Motion) -> Result<()> {
+        // (The tile on the pointer is not one of them, nor when it lands.)
+        let held = |tile| s.held.as_ref().is_some_and(|h| h.tile == tile);
+        let now = s.editing.then(|| {
+            let there = frame.slots.iter().filter(|p| !held(p.tile));
+            there.map(|p| (p.tile, p.x)).collect::<Vec<_>>()
+        });
+        let was = std::mem::replace(&mut self.columns, now);
+        // (Reduced motion: nothing glides.)
+        if motion.instant || motion.fade {
+            return Ok(());
+        }
+        let (was, now) = (was.unwrap_or_default(), self.columns.iter().flatten());
+        for (tile, _) in now.filter(|(t, x)| was.iter().any(|w| w.0 == *t && w.1 != *x)) {
+            let k = tile_id(*tile);
+            for id in [k + crate::render::TILE, k + 90, k + 91] {
+                if host.layer(id).is_ok() {
+                    late(host, id, "Opacity", &DIP, 350., 0., motion)?
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The rows' soft edges, made again when the list or its frame is another one.
+    fn edges(&mut self, host: &Host) -> Result<()> {
+        use crate::render::VIEWPORT;
+        if host.layer(VIEWPORT).is_err() || host.layer(ROWS).is_err() {
+            self.fade = None;
+        } else if !matches!(&self.fade, Some(f) if f.fits(host, VIEWPORT, ROWS)) {
+            // The old one goes first.
+            self.fade = None;
+            self.fade = Some(glass_ui::fade::Fade::strips(host, VIEWPORT, ROWS, SOFT)?);
+        }
+        Ok(())
+    }
+    /// Fog on the panel's glass, once per opening, and again on a plate that mounted anew.
+    fn fog(&mut self, host: &Host, frame: &Frame, s: &State) -> Result<()> {
+        // (After its shadow.)
+        let plate = frame.tree.children().get(1).filter(|_| s.fog);
+        let Some((id, size)) = plate.and_then(|p| Some((p.key()?, p.size()))) else {
+            self.fog = None;
+            return Ok(());
+        };
+        let children = || Ok::<_, Box<dyn std::error::Error>>(host.layer(id)?.Children()?.Count()?);
+        let now = children()?;
+        if matches!(&self.fog, Some(f) if f.plate == id && now >= f.children) {
+            return Ok(());
+        }
+        self.fog = None;
+        if crate::state::fog_allowed() {
+            let size = [size.0 as f32, size.1 as f32];
+            let fog = glass_ui::fog::Fog::attach(host, id, size)?;
+            self.fog = Some(Fogged {
+                plate: id,
+                children: children()?,
+                fog,
+            });
+        }
+        Ok(())
+    }
+    /// The panel has fog: its host reports every pointer move, also over the bare plate
+    /// (`Input::report_moves`, `Input::report_bare_moves`), and hands them to [`Self::wipe`].
+    pub fn foggy(&self) -> bool {
+        self.fog.is_some()
+    }
+    /// The pointer at `at` (`Input::position`) rubs the fog away there.
+    pub fn wipe(&self, at: [f32; 2]) -> Result<()> {
+        match &self.fog {
+            Some(f) => Ok(f.fog.wipe(at)?),
+            None => Ok(()),
+        }
     }
     pub fn apply(
         &mut self,
@@ -570,7 +821,22 @@ impl Effects {
             .into_iter()
             .find(|&k| frame.tree.rect_of(k).is_some());
         let was_titled = std::mem::replace(&mut self.titled, titled);
-        let opened = self.lanes.tie(host, frame)?;
+        self.edges(host)?;
+        let view = (frame.tree.children().iter())
+            .find(|n| n.key() == Some(crate::render::VIEWPORT))
+            .map_or(0, |v| v.origin().1 + v.size().1);
+        let foot = (view as f32 * host.scale()).round();
+        // (The strip at the foot shows only where the glass already is.)
+        if let Some(fade) = &self.fade
+            && let Some(plate) = frame.tree.children().get(1).and_then(|p| p.key())
+        {
+            fade.keep_inside_foot(host.layer(plate)?, foot)?;
+        }
+        let soft = self.fade.as_ref().map_or(0., |f| f.inset());
+        let opened = self.lanes.tie(host, frame, soft, foot)?;
+        self.crossing(host, frame, s, motion(Preset::Default, "settings_page"))?;
+        self.fog(host, frame, s)?;
+        self.drops(host, frame, s.page, &motion)?;
         // A shorter page cuts the scroll position to its new end in one frame. The rows start
         // from where they stood and glide there on the spring that moves the tiles.
         let tiles = s.page == Page::Center || s.inline();
@@ -590,15 +856,17 @@ impl Effects {
             arriving(&frame.tree, s, opened, false, &mut parts);
         }
         let first = !std::mem::replace(&mut self.opened, true);
-        let rows = parts.iter().map(|p| p.0).collect();
+        let rows: Vec<usize> = parts.iter().map(|p| p.0).collect();
         let was = self.rows.replace((s.page, rows));
         let m = motion(Preset::Default, "menus");
         for (id, fresh) in parts {
             let kept = |(page, ids): &(Page, Vec<usize>)| *page != s.page && ids.contains(&id);
             if first || fresh || was.as_ref().is_some_and(kept) {
-                host.transition(id, rise(id, s).unwrap_or(Appear::ENTER), false, m)?
+                host.transition(id, rise(id, s).unwrap_or(Appear::ENTER), false, m)?;
+                self.hushed.retain(|&k| k != id);
             }
         }
+        self.only(host, s, motion(Preset::Smooth, "volume"))?;
         let wobble = s.page == Page::Center && s.editing && motion(Preset::Default, "cc_edit").live;
         if wobble || self.wobbling != 0 {
             for (i, tile) in crate::grid::TILES.into_iter().enumerate() {
@@ -606,7 +874,8 @@ impl Effects {
                 let key = tile_id(tile) + crate::render::TILE;
                 let bit = 1 << i;
                 let mounted = host.layer(key).is_ok();
-                let on = wobble && mounted;
+                // (The place of the one on the pointer stands still.)
+                let on = wobble && mounted && s.held.as_ref().is_none_or(|h| h.tile != tile);
                 if mounted && (on != (self.wobbling & bit != 0) || fps != self.wobble_fps) {
                     host.repeat(key, glass_ui::Loop::Wobble, i as f32 * 0.125, fps, on)?;
                 }
@@ -869,6 +1138,87 @@ fn interruption() -> Result<()> {
     }
     Ok(())
 }
+/// Hidden proof: "Only" on a row sinks and dims the silenced rows, the near one before the far
+/// one, leaves the owner's rows that play alone, and all of them come back. Nothing runs after.
+#[test]
+fn only_this_app_ripples_through_the_other_rows() -> Result<()> {
+    use crate::{
+        only::tests::{page, until},
+        render::render,
+        ui::Theme,
+    };
+    use glass_ui::{Input, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = |p, id: &str| Motion::resolve(p, id, |_| None, true, false, false);
+    let (mut s, _sound, _fake) = page();
+    let draw = |s: &State| render(&ui, s, Theme::new(false, Default::default()), 900);
+    let f = draw(&s)?;
+    let first = ROW + 100 * s.data.outputs.len();
+    let at = |j: usize| f.tree.rect_of(first + 100 * j + crate::render::WHOLE);
+    let rows: Vec<_> = (0..5).map(at).collect::<Option<_>>().ok_or("rows")?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &f.tree, 100, false)?;
+    let mut fx = Effects::default();
+    fx.apply(&host, &f, &s, None, 30, m)?;
+    let mut o = Observer::proof(&host)?;
+    let dir = std::env::var_os("GLASS_PICTURES").map(std::path::PathBuf::from);
+    // The light in each row's words, picture by picture.
+    let mut watch = |name: &str| -> Result<Vec<(u128, Vec<u64>)>> {
+        let (mut out, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(1100) {
+            Input::pump(&mut [])?;
+            glass_ui::flush_frame()?;
+            let ms = start.elapsed().as_millis();
+            let file = dir.as_ref().map(|d| d.join(format!("{name}-{ms:04}.png")));
+            o.inspect_fixture(file.as_deref(), |wide, _, px| {
+                let light = |&[x, y, w, h]: &[u32; 4]| -> u64 {
+                    (y..y + h.min(56))
+                        .flat_map(|y| {
+                            (x..x + w * 3 / 5).map(move |x| ((y * wide + x) * 4) as usize)
+                        })
+                        .filter_map(|i| px.get(i..i + 3)?.iter().max())
+                        .map(|&v| u64::from(v.saturating_sub(110)))
+                        .sum()
+                };
+                out.push((ms, rows.iter().map(light).collect()));
+            })?;
+        }
+        Ok(out)
+    };
+    let rest = watch("open")?.pop().ok_or("no picture")?.1;
+    assert!(rest.iter().all(|v| *v > 1000), "{rest:?}");
+    let dim = |now: &[u64], j: usize| now[j] * 10 < rest[j] * 7;
+    s.toggle_only(0);
+    s.toggle_only(1);
+    until(&mut s, |s| s.only(1));
+    let mut turn = |s: &State, name: &str| -> Result<Vec<(u128, Vec<u64>)>> {
+        let f = draw(s)?;
+        host.animate_tree(f.tree.clone(), m(Preset::Default, "menus"))?;
+        fx.apply(&host, &f, s, None, 30, m)?;
+        watch(name)
+    };
+    let run = turn(&s, "only")?;
+    let (last, end) = run.last().ok_or("no picture")?;
+    assert!(
+        [2, 3, 4].iter().all(|&j| dim(end, j)),
+        "{end:?} of {rest:?}"
+    );
+    assert!(!dim(end, 0) && !dim(end, 1), "system and the one: {end:?}");
+    assert!(*last < 1000, "still drawing at {last} ms");
+    let when = |j| run.iter().find(|f| dim(&f.1, j)).map(|f| f.0);
+    assert!(when(2) <= when(4), "{:?} {:?}", when(2), when(4));
+    // Drawn again with nothing new: they stay as they are.
+    let same = turn(&s, "same")?;
+    assert!(same.iter().all(|f| dim(&f.1, 3)));
+    s.toggle_only(1);
+    until(&mut s, |s| !s.only(1));
+    let back = turn(&s, "back")?.pop().ok_or("no picture")?.1;
+    assert!(
+        (0..5).all(|j| back[j] * 10 > rest[j] * 9),
+        "{back:?} of {rest:?}"
+    );
+    Ok(())
+}
 /// Hidden proof: a page's rows are not readable before their turn, so never over the tiles
 /// that still leave.
 #[test]
@@ -1000,9 +1350,11 @@ fn a_page_and_the_tiles_never_share_a_place() -> Result<()> {
             hits: vec![],
             pulse: vec![],
             spin: vec![],
+            picks: vec![],
             max_scroll: bottom - seen,
             reveal: 0,
             top: TOP,
+            slots: vec![],
             boxes: vec![],
         })
     };
@@ -1020,13 +1372,13 @@ fn a_page_and_the_tiles_never_share_a_place() -> Result<()> {
         let mut host = ui.host(glass_ui::Kind::Bar, &first.tree, 100, false)?;
         host.reserve([200, 400])?;
         let mut lanes = Lanes::default();
-        lanes.tie(&host, &first)?;
+        lanes.tie(&host, &first, 0., 0.)?;
         let mut o = Observer::proof(&host)?;
         let (mut shared, mut page, mut third) = (0, 0, 0);
         for (open, ms) in round {
             let f = frame(open, last, glass)?;
             host.animate_tree(f.tree.clone(), m)?;
-            lanes.tie(&host, &f)?;
+            lanes.tie(&host, &f, 0., 0.)?;
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(ms) {
                 Input::pump(&mut [])?;
@@ -1048,17 +1400,24 @@ fn a_page_and_the_tiles_never_share_a_place() -> Result<()> {
         assert!(page > 1000 && (last || third > 1000), "{page} {third}");
         assert_eq!(shared, 0, "rows of pixels with two things ({last} {glass})");
     }
-    // Scrolled, as the bar does it: nothing slides up over the header.
+    // Scrolled, as the bar does it: nothing slides up over the header, and what goes past either
+    // end melts away over the last 16.
     let long = frame(true, false, false)?;
     let host = ui.host(glass_ui::Kind::Bar, &long.tree, 100, false)?;
     let mut input = Input::default();
     input.viewport(&host, TOP, Some((VIEWPORT, ROWS)))?;
-    Lanes::default().tie(&host, &long)?;
+    let fade = glass_ui::fade::Fade::strips(&host, VIEWPORT, ROWS, SOFT)?;
+    assert_eq!(fade.inset(), SOFT * host.scale());
+    let foot = (TOP + 290) as f32 * host.scale();
+    Lanes::default().tie(&host, &long, fade.inset(), foot)?;
     let mut o = Observer::proof(&host)?;
     let scroll = input.scroller().ok_or("scroll")?;
-    scroll.drag_to(60. * host.scale())?;
+    scroll.drag_to(40. * host.scale())?;
     let header = (TOP as f32 * host.scale()) as usize;
     let (mut over, mut seen) = (0, 0);
+    // The red of the tile at the top and the green of the one at the foot, line by line.
+    let (mut top, mut foot) = (vec![], vec![]);
+    let lines = header..header + (290. * host.scale()) as usize;
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(400) {
         Input::pump(&mut [])?;
@@ -1069,10 +1428,216 @@ fn a_page_and_the_tiles_never_share_a_place() -> Result<()> {
                 over += usize::from(tile && y < header);
                 seen += usize::from(tile && y >= header);
             }
+            let line = |y: usize, x: usize, c: usize| px[(y * wide as usize + x) * 4 + c];
+            top = lines.clone().map(|y| line(y, 90, 2)).collect();
+            foot = lines.clone().rev().map(|y| line(y, 130, 1)).collect();
         })?;
     }
-    assert!(seen > 0 && scroll.position()? > 50., "{seen}");
+    for edge in [&top, &foot] {
+        let edge = &edge[..20];
+        assert!(edge[0] < 40 && edge[18] > 240, "{edge:?}");
+        assert!(edge[..16].is_sorted(), "a smooth step up: {edge:?}");
+    }
+    assert!(seen > 0 && scroll.position()? > 30., "{seen}");
     assert_eq!(over, 0, "rows of pixels over the header");
+    Ok(())
+}
+/// The soft edges follow the page: there while its rows scroll, with the clip leaving them their
+/// place, and gone where all of it fits.
+#[test]
+fn the_soft_edges_come_and_go_with_the_scrolling() -> Result<()> {
+    use crate::{fixtures::sample, render::render, ui::Theme};
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = |p, id: &str| Motion::resolve(p, id, |_| None, true, false, false);
+    let mut s = sample();
+    s.open(Page::Center);
+    let draw = |s: &State, room| render(&ui, s, Theme::new(false, Default::default()), room);
+    let f = draw(&s, 4000)?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &f.tree, 100, false)?;
+    let mut fx = Effects::default();
+    fx.apply(&host, &f, &s, None, 30, m)?;
+    let soft = |fx: &Effects| (fx.fade.as_ref().map(|f| f.inset()), fx.lanes.soft);
+    assert_eq!(soft(&fx), (Some(0.), 0.), "all of it fits");
+    let remove = Action::Change(Tile::Presenter, crate::grid::Edit::Remove);
+    for (action, room) in [
+        (Action::Open(Page::Buttons), 500),
+        (Action::Back, 420),
+        (remove, 420),
+        (Action::Back, 4000),
+    ] {
+        s.dispatch(action, 0, |_| false);
+        let f = draw(&s, room)?;
+        host.animate_tree(f.tree.clone(), m(Preset::Default, action.motion()))?;
+        fx.apply(&host, &f, &s, Some(action), 30, m)?;
+        let want = if f.max_scroll > 0 { SOFT } else { 0. };
+        assert_eq!(f.max_scroll > 0, room < 4000, "{room}");
+        assert_eq!(soft(&fx), (Some(want), want), "{room}");
+    }
+    // A page of its own that fits has no scrolled rows at all.
+    s.open(Page::Calendar);
+    let f = draw(&s, 4000)?;
+    host.set_tree(f.tree.clone())?;
+    fx.apply(&host, &f, &s, None, 30, m)?;
+    assert!(fx.fade.is_none());
+    Ok(())
+}
+/// Fog comes once per opening, only on the plate, again on a plate that mounted anew, and never
+/// on solid glass. The clip of the rows and the soft edges are as without it.
+#[test]
+fn fog_stays_on_the_plate_it_came_on() -> Result<()> {
+    use crate::{fixtures::sample, render::render, ui::Theme};
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = |p, id: &str| Motion::resolve(p, id, |_| None, true, false, false);
+    let mut s = sample();
+    s.open(Page::Center);
+    let draw = |s: &State| render(&ui, s, Theme::new(false, Default::default()), 500);
+    let f = draw(&s)?;
+    let plate = f.tree.children()[1].key().ok_or("plate")?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &f.tree, 100, false)?;
+    let on = |host: &Host| -> Result<i32> { Ok(host.layer(plate)?.Children()?.Count()?) };
+    let mut fx = Effects::default();
+    fx.apply(&host, &f, &s, None, 30, m)?;
+    let (bare, soft) = (on(&host)?, fx.lanes.soft);
+    assert!(!fx.foggy(), "a dry warm day");
+    fx.wipe([40., 40.])?;
+    s.fog = true;
+    glass_sys::tint::force_switches(Some(glass_sys::tint::SOLID));
+    fx.apply(&host, &f, &s, None, 30, m)?;
+    glass_sys::tint::force_switches(Some(0));
+    assert!(!fx.foggy(), "solid glass");
+    if !crate::state::fog_allowed() {
+        // This laptop is in Energy Saver now.
+        fx.apply(&host, &f, &s, None, 30, m)?;
+        assert!(!fx.foggy());
+        return Ok(());
+    }
+    for _ in 0..2 {
+        fx.apply(&host, &f, &s, None, 30, m)?;
+        assert!(fx.foggy());
+        assert_eq!(on(&host)?, bare + 1, "one group, once");
+        assert_eq!(fx.lanes.soft, soft);
+        fx.wipe([40., 40.])?;
+    }
+    // Another page: the same plate, the same fog.
+    s.dispatch(Action::Open(Page::Wifi), 0, |_| false);
+    let g = draw(&s)?;
+    host.animate_tree(g.tree.clone(), m(Preset::Default, "menus"))?;
+    fx.apply(&host, &g, &s, None, 30, m)?;
+    assert!(fx.foggy() && on(&host)? == bare + 1);
+    // Mounted anew, as a theme change does it: the fog went with the old glass.
+    host.layer(plate)?.Children()?.RemoveAll()?;
+    fx.apply(&host, &g, &s, None, 30, m)?;
+    assert!(fx.foggy());
+    assert_eq!(on(&host)?, 1);
+    s.fog = false;
+    fx.apply(&host, &g, &s, None, 30, m)?;
+    assert!(!fx.foggy());
+    assert_eq!(on(&host)?, 0, "nothing left behind");
+    glass_sys::tint::force_switches(None);
+    Ok(())
+}
+/// B86, B89: from the back to the front a hover plate, its word, the drop, the words on it. The
+/// words never change colour by themselves: those on the drop are cut to it and show with it.
+#[cfg(test)]
+fn words_ride_the_drop(host: &Host, f: &Frame, pill: usize, theme: crate::ui::Theme) {
+    use glass_ui::Paint;
+    fn beside(n: &Node, key: usize) -> Option<&[Node]> {
+        let all = n.children();
+        if all.iter().any(|c| c.key() == Some(key)) {
+            return Some(all);
+        }
+        all.iter().find_map(|c| beside(c, key))
+    }
+    let all = beside(&f.tree, pill).expect("drop");
+    let at = |key| all.iter().position(|n| n.key() == Some(key)).expect("part");
+    let ink = |all: &[Node], key| {
+        let n = all.iter().find(|n| n.key() == Some(key)).expect("word");
+        match n.paint() {
+            Paint::Text { argb, .. } => *argb,
+            _ => panic!("{key} is no word"),
+        }
+    };
+    let Paint::Rect { argb: fill, .. } = *all[at(pill)].paint() else {
+        panic!("drop")
+    };
+    let strip = &all[at(pill + 1)];
+    let chosen = f.picks.iter().find(|p| p.0 == pill).expect("pick").1;
+    let options = (0..9).filter(|i| f.find(pill + 10 + 10 * i).is_some());
+    let mut on = false;
+    for k in options.map(|i| pill + 10 + 10 * i) {
+        assert!(at(k) < at(k + 2) && at(k + 2) < at(pill) && at(pill) < at(pill + 1));
+        assert_eq!(ink(all, k + 2), theme.ink);
+        assert_eq!(ink(strip.children(), k + 6), crate::ui::on_ink(fill));
+        on |= chosen == k + 6;
+        let hit = f.find(k).expect("hit");
+        assert!(press_targets(k, hit.action).0.contains(&(k + 6)), "{k}");
+    }
+    assert!(on, "the word on the drop swells");
+    assert!(host.layer(pill + 1).is_ok_and(|l| l.Clip().is_ok()));
+}
+/// The drop keeps its layer and lifts only when the choice is another one: not as its page
+/// opens, not on a redraw.
+#[test]
+fn the_drop_lifts_only_for_another_choice() -> Result<()> {
+    use crate::{fixtures::sample, render::render, ui::Theme};
+    use glass_sys::tint::AppLook;
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut s = sample();
+    let asked = std::cell::RefCell::new(0);
+    // (Snappy is asked for by the drop alone when nothing is clicked.)
+    let m = |p: Preset, id: &str| {
+        *asked.borrow_mut() += usize::from(p == Preset::Snappy);
+        Motion::resolve(p, id, |_| None, true, false, false)
+    };
+    let draw = |s: &State| render(&ui, s, Theme::new(false, Default::default()), 900);
+    type Pick = fn(&mut State);
+    let pages: [(Page, usize, Pick, Pick); 3] = [
+        (
+            Page::Display,
+            30_010,
+            |s| s.dispatch(Action::Rate(120), 0, |_| false),
+            |s| s.dispatch(Action::Rate(60), 0, |_| false),
+        ),
+        (
+            Page::Buttons,
+            41_400,
+            |s| s.system.awake_mode = 0,
+            |s| s.system.awake_mode = 3,
+        ),
+        (
+            Page::AppGlass,
+            crate::render::PICKED,
+            |s| s.app_glass.look = AppLook::Same,
+            |s| s.dispatch(Action::AppGlass(AppLook::Hidden), 0, |_| false),
+        ),
+    ];
+    for (page, pill, first, second) in pages {
+        s.open(page);
+        first(&mut s);
+        let f = draw(&s)?;
+        let was = f.tree.rect_of(pill).ok_or("no drop")?;
+        let mut host = ui.host(glass_ui::Kind::Bar, &f.tree, 100, false)?;
+        let layer = host.layer(pill)?.clone();
+        let mut fx = Effects::default();
+        let mut show = |s: &State, fx: &mut Effects| -> Result<usize> {
+            let f = draw(s)?;
+            host.animate_tree(f.tree.clone(), m(Preset::Default, "menus"))?;
+            let before = *asked.borrow();
+            fx.apply(&host, &f, s, None, 30, m)?;
+            assert!(*host.layer(pill)? == layer, "the same drop");
+            if pill != crate::render::PICKED {
+                words_ride_the_drop(&host, &f, pill, Theme::new(false, Default::default()));
+            }
+            Ok(*asked.borrow() - before)
+        };
+        assert_eq!(show(&s, &mut fx)?, 0, "{page:?} opens");
+        assert_eq!(show(&s, &mut fx)?, 0, "{page:?} drawn again");
+        second(&mut s);
+        assert!(show(&s, &mut fx)? > 0, "{page:?} another choice");
+        assert_eq!(show(&s, &mut fx)?, 0, "{page:?} at rest");
+        let now = draw(&s)?.tree.rect_of(pill).ok_or("no drop")?;
+        assert_ne!(was[..2], now[..2], "{page:?}: it moved");
+    }
     Ok(())
 }
 /// The new page's words wait until the old ones in their place are gone, there and back. Of
@@ -1197,12 +1762,16 @@ fn a_shorter_page_never_jumps_while_scrolled() -> Result<()> {
         ("less", Action::Open(Page::Buttons), 900),
         // The folded list still scrolls a little: the scroller glides to its new end.
         ("less-some", Action::Open(Page::Buttons), 500),
-        ("pick", Action::Pick(Tile::Presenter), 500),
+        (
+            "remove",
+            Action::Change(Tile::Presenter, crate::grid::Edit::Remove),
+            500,
+        ),
     ] {
         let draw = |s: &State| render(&ui, s, Theme::new(true, Default::default()), room);
         let mut s = sample();
         s.open(Page::Center);
-        if name != "pick" {
+        if name != "remove" {
             s.dispatch(Action::Open(Page::Buttons), 0, |_| false);
         } else {
             s.dispatch(Action::Edit, 0, |_| false);
@@ -1213,7 +1782,7 @@ fn a_shorter_page_never_jumps_while_scrolled() -> Result<()> {
         let (mut fx, mut input) = (Effects::default(), Input::default());
         fx.apply(&host, &f, &s, None, 30, m)?;
         let ids = |f: &Frame| (f.max_scroll > 0).then_some((VIEWPORT, ROWS));
-        input.viewport(&host, TOP, ids(&f))?;
+        input.viewport(&host, f.top, ids(&f))?;
         let end = input.scroller().ok_or("scroll")?.limit();
         input.scroller().ok_or("scroll")?.drag_to(end)?;
         let mut o = Observer::proof(&host)?;
@@ -1244,7 +1813,7 @@ fn a_shorter_page_never_jumps_while_scrolled() -> Result<()> {
         let g = draw(&s)?;
         assert!(g.max_scroll < f.max_scroll, "{name}: a shorter page");
         host.animate_tree(g.tree.clone(), m(Preset::Default, action.motion()))?;
-        input.viewport(&host, TOP, ids(&g))?;
+        input.viewport(&host, g.top, ids(&g))?;
         if let (Action::Open(_), Some(scroll)) = (action, input.scroller()) {
             scroll.reveal_to(g.reveal as f32, m(Preset::Default, "menus"))?;
         }
@@ -1266,7 +1835,7 @@ fn a_shorter_page_never_jumps_while_scrolled() -> Result<()> {
             .map(|(a, b)| differs(a, b))
             .collect();
         // Glided through many frames, no frame a cut to somewhere else.
-        if name != "pick" {
+        if name != "remove" {
             assert_eq!(g.max_scroll > 0, name == "less-some", "{name}");
             let moved = steps.iter().filter(|n| **n > 5000).count();
             assert!(moved > 5, "{name}: {steps:?}");
@@ -1405,8 +1974,14 @@ fn tiles_glide_into_edit_and_out() -> Result<()> {
     let pictures = std::env::var_os("CC_EDIT_PICTURES").map(std::path::PathBuf::from);
     let ui = glass_ui::Ui::new_proof()?;
     let m = |p, id: &str| Motion::resolve(p, id, |_| None, true, false, false);
+    // All of it just fits: Edit's strip pushes the last rows past the foot.
+    let mut s = sample();
+    s.open(Page::Center);
+    let exact = render(&ui, &s, Theme::new(true, Default::default()), 4000)?;
+    let exact = exact.tree.size().1;
     // (room, scrolled to the end, More just folded)
     for (name, room, down, more) in [
+        ("exact", exact, false, false),
         ("tall", 900, false, false),
         ("short", 500, false, false),
         ("scrolled", 500, true, false),
@@ -1456,7 +2031,7 @@ fn tiles_glide_into_edit_and_out() -> Result<()> {
             s.dispatch(action, 0, |_| false);
             let g = draw(s)?;
             host.animate_tree(g.tree.clone(), m(Preset::Default, action.motion()))?;
-            input.viewport(host, TOP, ids(&g))?;
+            input.viewport(host, g.top, ids(&g))?;
             fx.apply(host, &g, s, Some(action), 30, m)?;
             f = g;
             Ok(())
@@ -1483,13 +2058,369 @@ fn tiles_glide_into_edit_and_out() -> Result<()> {
             let was = filled(before.last().ok_or("no frame")?);
             let seen: Vec<_> = after.iter().map(filled).collect();
             let end = *seen.last().ok_or("no frame")?;
-            assert!(was > 100 && end > 100, "{name} {step}: {was} {end}");
+            // (In a low panel Edit's strip takes half the room.)
+            assert!(was > 30 && end > 30, "{name} {step}: {was} {end}");
             assert!(
                 seen.iter().all(|n| *n > was.min(end) / 3),
                 "{name} {step}: a heap or an empty panel {seen:?}"
             );
+            // B92: words or pictures down to the glass's lower edge in every frame.
+            if name == "exact" {
+                let lit = |l: &[u8]| {
+                    let dark = |p: &&[u8; 4]| p[..3].iter().all(|v| *v < 120);
+                    let line = l[40 * 4..340 * 4].as_chunks::<4>().0;
+                    line.iter().filter(dark).count() > 3
+                };
+                let foot = room as usize - 30;
+                let empty: Vec<_> = (after.iter())
+                    .map(|px| {
+                        let lines = px[..foot * wide].chunks_exact(wide);
+                        lines.rev().position(lit).unwrap_or(foot)
+                    })
+                    .collect();
+                assert!(empty.iter().all(|e| *e < 90), "{step}: {empty:?}");
+            }
         }
     }
+    Ok(())
+}
+/// B96: in Edit no tile has a clip, not even one that cuts nothing; after it each has its own
+/// again. A draw that changes nothing ties nothing anew.
+#[test]
+fn tiles_have_no_clip_in_edit() -> Result<()> {
+    use crate::{
+        fixtures::sample,
+        render::{TILE, VIEWPORT, render},
+        ui::Theme,
+    };
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = |p, id: &str| Motion::resolve(p, id, |_| None, true, false, false);
+    let mut s = sample();
+    s.open(Page::Center);
+    let draw = |s: &State| render(&ui, s, Theme::new(true, Default::default()), 700);
+    let f = draw(&s)?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &f.tree, 100, false)?;
+    let mut fx = Effects::default();
+    fx.apply(&host, &f, &s, None, 30, m)?;
+    for clipped in [true, false, true] {
+        if s.editing == clipped {
+            s.dispatch(Action::Edit, 0, |_| false);
+            let f = draw(&s)?;
+            host.animate_tree(f.tree.clone(), m(Preset::Default, "settings_page"))?;
+            fx.apply(&host, &f, &s, Some(Action::Edit), 30, m)?;
+        }
+        let f = draw(&s)?;
+        let rows = host.layer(VIEWPORT)?.Clip()?;
+        fx.apply(&host, &f, &s, None, 30, m)?;
+        assert!(host.layer(VIEWPORT)?.Clip()? == rows, "tied again");
+        for slot in &f.slots {
+            let clip = host.layer(tile_id(slot.tile) + TILE)?.Clip();
+            assert_eq!(clip.is_ok(), clipped, "{:?}", slot.tile);
+        }
+    }
+    Ok(())
+}
+/// Hidden proof, B94: Mirror from the tray goes to the right place of the Live Captions row.
+/// Camera makes room in the other column and cannot be read between the two.
+#[test]
+fn a_tile_that_changes_column_is_unseen_on_the_way() -> Result<()> {
+    use crate::{
+        fixtures::sample,
+        render::{HELD, render},
+        ui::Theme,
+    };
+    use glass_ui::{Input, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = |p, id: &str| Motion::resolve(p, id, |_| None, true, false, false);
+    // (No sway: only the drag moves.)
+    let still = |p, id: &str| Motion::resolve(p, id, |_| None, id != "cc_edit", false, false);
+    let draw = |s: &State| render(&ui, s, Theme::new(true, Default::default()), 1400);
+    let mut s = sample();
+    s.open(Page::Center);
+    s.editing = true;
+    let f = draw(&s)?;
+    let wide = f.tree.size().0 as usize * 4;
+    let mut host = ui.host(glass_ui::Kind::Bar, &f.tree, 100, false)?;
+    let mut fx = Effects::default();
+    fx.apply(&host, &f, &s, None, 30, still)?;
+    let mut o = Observer::proof(&host)?;
+    let mut watch = |ms: u64| -> Result<Vec<Vec<u8>>> {
+        let (mut out, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            glass_ui::flush_frame()?;
+            o.inspect_fixture(None, |_, _, px| out.push(px.to_vec()))?;
+        }
+        Ok(out)
+    };
+    let slot = |f: &Frame| {
+        let s = f.slots.iter().find(|p| p.tile == Tile::Camera);
+        s.map(|s| [s.x, s.y].map(|v| v as i32)).ok_or("slot")
+    };
+    let from = slot(&f)?;
+    let rest = watch(400)?.pop().ok_or("no frame")?;
+    let dark = |px: &[u8], x: i32, y: i32| {
+        let p = &px[y as usize * wide + x as usize * 4..][..3];
+        p[0].max(p[1]).max(p[2]) < 110
+    };
+    let ink: Vec<_> = (8..56)
+        .flat_map(|y| (8..158).map(move |x| (x, y)))
+        .filter(|(x, y)| dark(&rest, from[0] + x, from[1] + y))
+        .collect();
+    assert!(ink.len() > 40, "{}", ink.len());
+    let read = |px: &[u8], [x, y]: [i32; 2]| {
+        let there = ink.iter().filter(|p| dark(px, x + p.0, y + p.1)).count();
+        there * 100 / ink.len()
+    };
+    let add = |a: &Action| matches!(a, Action::Change(Tile::Mirror, crate::grid::Edit::Add));
+    let cell = *f.hits.iter().find(|h| add(&h.action)).ok_or("tray")?;
+    let at = [cell.r.x + 34, cell.r.y + 30].map(|v| v as f32);
+    assert!(s.pick_up(&f, cell.id, at, 0.));
+    let g = draw(&s)?;
+    host.animate_tree(g.tree.clone(), m(Preset::Default, "settings_page"))?;
+    fx.apply(&host, &g, &s, None, 30, still)?;
+    watch(200)?;
+    let to = [from[0] + 83, from[1] + 32].map(|v| v as f32);
+    // (The drag is by its middle, whatever part of the cell he pressed.)
+    let by = s.lifted([0.; 2]).ok_or("held")?;
+    let [hx, hy] = [0, 1].map(|i| by[i] + crate::render::HELD_AT[i] as f32);
+    let drag = [to[0] - hx - 83., to[1] - hy - 32.];
+    assert!(s.drag_to(&g, drag, to, 0.));
+    let g = draw(&s)?;
+    let end = slot(&g)?;
+    assert_ne!(from[0], end[0], "it changes column");
+    host.animate_tree(g.tree.clone(), m(Preset::Default, "settings_page"))?;
+    // (Its copy stays off the way: nothing is hidden by it.)
+    host.carry(HELD, by)?;
+    fx.apply(&host, &g, &s, None, 30, still)?;
+    let seen = watch(900)?;
+    let way: Vec<_> = (seen.iter())
+        .map(|px| {
+            let at = |t: i32| [0, 1].map(|i| from[i] + (end[i] - from[i]) * t / 100);
+            (30..75).map(|t| read(px, at(t))).max()
+        })
+        .collect();
+    assert!(seen.len() > 10);
+    assert!(way.iter().all(|n| n.is_some_and(|n| n < 40)), "{way:?}");
+    let last = read(seen.last().ok_or("no frame")?, end);
+    assert!(last > 80, "whole at the end: {last}");
+    Ok(())
+}
+/// Hidden proof: a tile taken in Edit does not jump, follows the pointer, and when he lets go it
+/// goes on from there to its place: no frame without it, none a cut.
+#[test]
+fn a_dragged_tile_lands_from_the_pointer() -> Result<()> {
+    use crate::{
+        fixtures::sample,
+        render::{HELD, LANDED, render},
+        ui::Theme,
+    };
+    use glass_ui::{Input, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let pictures = std::env::var_os("CC_EDIT_PICTURES").map(std::path::PathBuf::from);
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = |p, id: &str| Motion::resolve(p, id, |_| None, true, false, false);
+    // (No sway: only the drag moves.)
+    let still = |p, id: &str| Motion::resolve(p, id, |_| None, false, false, false);
+    let draw = |s: &State| render(&ui, s, Theme::new(true, Default::default()), 1400);
+    let mut s = sample();
+    s.open(Page::Center);
+    s.editing = true;
+    let f = draw(&s)?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &f.tree, 100, false)?;
+    let mut fx = Effects::default();
+    fx.apply(&host, &f, &s, None, 30, still)?;
+    let mut o = Observer::proof(&host)?;
+    let mut shown: Option<Vec<u8>> = None;
+    let mut watch = |ms: u64, name: &str| -> Result<Vec<Vec<u8>>> {
+        let (mut out, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            glass_ui::flush_frame()?;
+            let mut size = (0, 0);
+            o.inspect_fixture(None, |w, h, px| {
+                size = (w, h);
+                out.push(px.to_vec());
+            })?;
+            if let (Some(dir), Some(px)) = (pictures.as_ref().filter(|_| size.0 > 0), out.last()) {
+                std::fs::create_dir_all(dir)?;
+                let at = start.elapsed().as_millis();
+                let path = dir.join(format!("drag-{name}-{at:03}ms.png"));
+                glass_ui::diagnostics::png(&path, size.0, size.1, px.clone())?;
+            }
+        }
+        // (a still panel sends no new frame)
+        out.extend(shown.take().filter(|_| out.is_empty()));
+        shown = out.last().cloned();
+        Ok(out)
+    };
+    let wide = f.tree.size().0 as usize * 4;
+    // The dark marks on the tile at `at`: the volume icon and its words.
+    let marks = |px: &[u8], at: [f32; 2]| {
+        let [x, y] = at.map(|v| v.round() as usize);
+        (y + 8..y + 56)
+            .flat_map(|y| px[y * wide + (x + 8) * 4..][..320 * 4].as_chunks::<4>().0)
+            .filter(|p| p[0].max(p[1]).max(p[2]) < 110)
+            .count()
+    };
+    watch(300, "0")?;
+    let slot = *(f.slots.iter())
+        .find(|p| p.tile == Tile::Sound)
+        .ok_or("slot")?;
+    let home = [slot.x as f32, slot.y as f32];
+    let press = [home[0] + 170., home[1] + 32.];
+    let before = watch(20, "0")?;
+    let whole = marks(before.last().ok_or("no frame")?, home);
+    assert!(whole > 40, "{whole}");
+    assert!(s.pick_up(&f, tile_id(Tile::Sound) + 93, press, 0.));
+    let g = draw(&s)?;
+    host.animate_tree(g.tree.clone(), m(Preset::Default, "settings_page"))?;
+    host.carry(HELD, s.lifted([0.; 2]).ok_or("held")?)?;
+    fx.apply(&host, &g, &s, None, 30, still)?;
+    let taken = watch(250, "1-taken")?;
+    let least = taken.iter().map(|px| marks(px, home)).min();
+    assert!(
+        least.is_some_and(|n| n * 10 > whole * 7),
+        "{least:?} {whole}"
+    );
+    // Past the last tile, in steps, as a hand does.
+    let last = g.slots.iter().max_by_key(|p| p.y).ok_or("last")?;
+    let far = last.y as f32 - home[1] - 20.;
+    let mut f = g;
+    for step in 1..=8 {
+        let drag = [6., far * step as f32 / 8.];
+        host.carry(HELD, s.lifted(drag).ok_or("held")?)?;
+        if s.drag_to(&f, drag, [press[0], press[1] + drag[1]], 0.) {
+            f = draw(&s)?;
+            host.animate_tree(f.tree.clone(), m(Preset::Default, "settings_page"))?;
+            fx.apply(&host, &f, &s, None, 30, still)?;
+        }
+        watch(30, &format!("2-step{step}"))?;
+    }
+    watch(500, "3-held")?;
+    let drag = [6., far];
+    let hand = [home[0] + drag[0], home[1] + drag[1]];
+    let held = watch(20, "3-held")?;
+    let there = marks(held.last().ok_or("no frame")?, hand);
+    assert!(there * 10 > whole * 7, "on the pointer: {there} of {whole}");
+    assert!(s.let_go(drag));
+    let g = draw(&s)?;
+    host.animate_tree(g.tree.clone(), m(Preset::Default, "settings_page"))?;
+    let (layers, from) = s.landing(&g, 0.).ok_or("landing")?;
+    for id in layers.into_iter().chain([LANDED]) {
+        host.land(id, from, m(Preset::Default, "settings_page"))?;
+    }
+    let out = m(Preset::Smooth, "menus");
+    let fade = |host: &Host| host.ease(LANDED, "Opacity", 0., 200., glass_ui::Curve::Leave, out);
+    fade(&host)?;
+    s.settled();
+    fx.apply(&host, &g, &s, None, 30, still)?;
+    let after = watch(900, "4-landed")?;
+    let slot = *(g.slots.iter())
+        .find(|p| p.tile == Tile::Sound)
+        .ok_or("slot")?;
+    let place = [slot.x as f32, slot.y as f32];
+    assert!(from[0].abs() + from[1].abs() > 5., "{from:?}");
+    let first = marks(after.first().ok_or("no frame")?, hand);
+    assert!(first * 10 > whole * 5, "it starts on the pointer: {first}");
+    let end = marks(after.last().ok_or("no frame")?, place);
+    assert!(
+        end * 10 > whole * 9,
+        "it ends in its place: {end} of {whole}"
+    );
+    // One in the middle, taken and let go where it is: its shadow, in the gap under it, fades and
+    // is not cut. (Under the last row the glass's edge cuts it.)
+    let mid = *(g.slots.iter())
+        .find(|p| p.tile == Tile::Display)
+        .ok_or("slot")?;
+    let f = draw(&s)?;
+    host.animate_tree(f.tree.clone(), m(Preset::Default, "settings_page"))?;
+    let rest = watch(300, "5-rest")?;
+    let rest = rest.last().ok_or("no frame")?;
+    let at = [mid.x, mid.y].map(|v| v as f32 + 32.);
+    assert!(s.pick_up(&f, tile_id(mid.tile) + 93, at, 0.));
+    host.animate_tree(draw(&s)?.tree, m(Preset::Default, "settings_page"))?;
+    host.carry(HELD, s.lifted([0.; 2]).ok_or("held")?)?;
+    let shade = |px: &[u8]| -> u32 {
+        let [x, y] = [mid.x as usize + 40, (mid.y + mid.h) as usize];
+        let line = |y: usize| (y * wide + x * 4)..(y * wide + (x + 200) * 4);
+        let lines = (y + 1..y + 6).flat_map(|y| rest[line(y)].iter().zip(&px[line(y)]));
+        lines.map(|(was, now)| u32::from(was.abs_diff(*now))).sum()
+    };
+    let held = shade(watch(250, "6-held")?.last().ok_or("no frame")?);
+    assert!(held > 1000, "{held}");
+    s.let_go([0.; 2]);
+    host.animate_tree(draw(&s)?.tree, m(Preset::Default, "settings_page"))?;
+    host.land(LANDED, [0.; 2], out)?;
+    fade(&host)?;
+    s.settled();
+    // B91: the pointer lies on another tile now, so the panel is drawn again at once.
+    let mut fading = watch(30, "7-fade")?;
+    s.hover = Some(tile_id(Tile::Sound) + 93);
+    host.animate_tree(draw(&s)?.tree, m(Preset::Default, "settings_page"))?;
+    fading.extend(watch(600, "7-fade-hover")?);
+    s.hover = None;
+    let seen: Vec<_> = fading.iter().map(|px| shade(px)).collect();
+    let part = |n: &&u32| (held / 10..held * 9 / 10).contains(n);
+    assert!(seen.iter().filter(part).count() >= 3, "{held} {seen:?}");
+    assert!(
+        seen.windows(2).all(|w| w[1] <= w[0] + held / 20),
+        "{seen:?}"
+    );
+    assert!(seen.last().is_some_and(|n| *n < held / 50), "{seen:?}");
+    // A redraw later has nothing of it, and nothing comes back.
+    host.animate_tree(draw(&s)?.tree, m(Preset::Default, "settings_page"))?;
+    let after = watch(150, "8-after")?;
+    assert!(after.iter().all(|px| shade(px) < held / 50));
+    // B90: carried two rows up, and Esc there: its words are with it all the way home. (Its
+    // place had moved under it, so its own layer was already on another way.)
+    let still_there = after.last().map_or(rest, |px| px);
+    let [x0, y0] = place.map(|v| v as usize);
+    let dark = |px: &[u8], x: usize, y: usize| {
+        let p = &px[y * wide + x * 4..][..3];
+        p[0].max(p[1]).max(p[2]) < 110
+    };
+    let ink: Vec<_> = (y0 + 8..y0 + 56)
+        .flat_map(|y| (x0 + 8..x0 + 328).map(move |x| (x, y)))
+        .filter(|&(x, y)| dark(still_there, x, y))
+        .collect();
+    let up = 144;
+    let words = |px: &[u8]| {
+        let at = |dy: usize| ink.iter().filter(|(x, y)| dark(px, *x, y - dy)).count();
+        (0..=up).map(at).max().unwrap_or(0) * 100 / ink.len()
+    };
+    let press = [place[0] + 170., place[1] + 32.];
+    let mut f = draw(&s)?;
+    assert!(s.pick_up(&f, tile_id(Tile::Sound) + 93, press, 0.));
+    let was = s.held.as_ref().and_then(|h| h.at);
+    for step in 0..=6 {
+        let drag = [0., -(up as f32) * step as f32 / 6.];
+        let moved = s.drag_to(&f, drag, [press[0], press[1] + drag[1]], 0.);
+        if moved || step == 0 {
+            f = draw(&s)?;
+            host.animate_tree(f.tree.clone(), m(Preset::Default, "settings_page"))?;
+            fx.apply(&host, &f, &s, None, 30, still)?;
+        }
+        host.carry(HELD, s.lifted(drag).ok_or("held")?)?;
+        watch(30, &format!("9-up{step}"))?;
+    }
+    assert!(s.held.as_ref().and_then(|h| h.at) != was, "the gap moved");
+    watch(500, "9-held")?;
+    s.put_back([0., -(up as f32)]);
+    let f = draw(&s)?;
+    host.animate_tree(f.tree.clone(), m(Preset::Default, "settings_page"))?;
+    let (layers, from) = s.landing(&f, 0.).ok_or("landing")?;
+    assert_eq!(from, [0., -(up as f32)]);
+    for id in layers.into_iter().chain([LANDED]) {
+        host.land(id, from, m(Preset::Default, "settings_page"))?;
+    }
+    fade(&host)?;
+    s.settled();
+    fx.apply(&host, &f, &s, None, 30, still)?;
+    let seen: Vec<_> = (watch(900, "9-esc")?.iter()).map(|px| words(px)).collect();
+    assert!(seen.len() > 10 && ink.len() > 40, "{}", seen.len());
+    assert!(seen.iter().all(|n| *n > 40), "{seen:?}");
     Ok(())
 }
 /// A row arrives as one piece: its name, its line below, its buttons and its slider.
@@ -1579,6 +2510,11 @@ fn press_depths() {
     assert_eq!(
         press_targets(930, Action::Edit),
         (vec![930, 931, 932], 0.96)
+    );
+    // A choice beside others sinks with its word, also with the one on the drop.
+    assert_eq!(
+        press_targets(41_420, Action::KeepAwake(1)),
+        (vec![41_420, 41_421, 41_422, 41_426], 0.96)
     );
     let quick = tile_id(Tile::Buttons) + 20;
     assert_eq!(

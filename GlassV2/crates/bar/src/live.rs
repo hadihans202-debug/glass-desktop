@@ -30,6 +30,7 @@ impl From<Sample> for Data {
             mode: sample.mode,
             media_online: !matches!(status.media, State::Offline),
             app: sample.app,
+            app_key: sample.app_key,
             logo: sample.logo.map(image),
             media_id: sample.media_id,
             title: sample.title,

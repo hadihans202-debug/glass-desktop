@@ -12,6 +12,7 @@ use crate::planner::{
 };
 use crate::stats::{self, Hog, Os};
 use crate::{core, hw};
+use glass_sys::sounds::Sound as Chime;
 use glass_ui::Tone;
 use glass_ui::{Appear, Curve, Event as Ui_, Host, Input, Kind, MenuFocus, Motion, Preset, Ui};
 use std::cell::{Cell, RefCell};
@@ -36,6 +37,9 @@ mod advice;
 mod lid;
 mod more;
 mod more2;
+mod run_use;
+pub(super) mod timed;
+mod touch;
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// The worker or a background job has something for the UI thread.
@@ -53,8 +57,12 @@ enum Msg {
     LidClosed(bool),
     Taskbar,
     EndSession,
-    /// `--mode <slot>` forwarded by a second start.
-    Mode(i32),
+    /// `--mode <slot> [--gpu <0|1>]` forwarded by a second start.
+    Mode(i32, Option<i32>),
+    /// How far a timer or a download is, from the bar (`picker_link::LID`).
+    Lid(usize, isize),
+    /// What a game brought along, plugged in and on battery (`picker_link::GAME`).
+    Game(u32, u32),
     /// Ctrl+Alt+N / T / F4 / S.
     Hotkey(i32),
 }
@@ -62,6 +70,8 @@ thread_local! {
     static INBOX: RefCell<VecDeque<Msg>> = const { RefCell::new(VecDeque::new()) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
     static MODE_MSG: Cell<u32> = const { Cell::new(0) };
+    /// `picker_link`'s two: the lid light's progress, a game's profile.
+    static LINKS: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
     /// The worker's command line and its finished signal, for WM_ENDSESSION.
     static END: RefCell<Option<(mpsc::Sender<Cmd>, mpsc::Receiver<()>)>> = const { RefCell::new(None) };
 }
@@ -82,6 +92,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_POWERBROADCAST => {
             match w.0 as u32 {
                 PBT_APMRESUMEAUTOMATIC => push(Msg::Resume),
+                PBT_APMSUSPEND => {
+                    // A heat pause must not sleep with the PC: end it before this returns.
+                    let tx = END.with(|e| e.borrow().as_ref().map(|e| e.0.clone()));
+                    if let Some(tx) = tx {
+                        let (done, ended) = mpsc::channel();
+                        if tx.send(Cmd::Sleep(done)).is_ok() {
+                            let _ = ended.recv_timeout(Duration::from_secs(2));
+                        }
+                    }
+                }
                 PBT_POWERSETTINGCHANGE => {
                     // SAFETY: for PBT_POWERSETTINGCHANGE Windows passes a POWERBROADCAST_SETTING
                     // valid for this call; all three settings carry one DWORD.
@@ -130,7 +150,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             LRESULT(0)
         }
         m if m != 0 && m == MODE_MSG.get() => {
-            push(Msg::Mode(w.0 as i32));
+            push(Msg::Mode(w.0 as i32, gpu_arg(l.0 as i32 - 1)));
+            LRESULT(0)
+        }
+        m if m != 0 && m == LINKS.get()[0] => {
+            push(Msg::Lid(w.0, l.0));
+            LRESULT(0)
+        }
+        m if m != 0 && m == LINKS.get()[1] => {
+            push(Msg::Game(w.0 as u32, l.0 as u32));
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -233,7 +261,8 @@ struct Surface<'a> {
     scale: f32,
     /// The running look at C:. It stops when this goes, however the panel goes.
     space: Option<glass_sys::space::Scan>,
-    /// When the page last turned, the rows it left behind, and `Wave::top`.
+    /// When the page last turned, the rows it left behind (none if they had gone before it), and
+    /// `Wave::top`.
     turned: Option<(Instant, Vec<usize>, u32)>,
     /// The wheel moved the rows last: the hover follows what they bring under the pointer.
     wheeled: bool,
@@ -247,13 +276,17 @@ impl Surface<'_> {
         if !moved || !self.wheeled || self.pressed.is_some() {
             return;
         }
-        let mut at = POINT::default();
-        // SAFETY: reads the pointer; the message goes to our own window on this thread.
-        unsafe {
-            if GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) == self.host.hwnd() {
-                self.ask_hover(at);
-            }
+        if let Some(at) = self.pointer() {
+            self.ask_hover(at);
         }
+    }
+    /// The pointer's place on the screen, while it is on this window.
+    fn pointer(&self) -> Option<POINT> {
+        let mut at = POINT::default();
+        // SAFETY: a read-only hit test of the pointer against our own window.
+        let on =
+            unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) == self.host.hwnd() };
+        on.then_some(at)
     }
     /// The hover of the screen point `at`, by the way of a real pointer move.
     fn ask_hover(&self, mut at: POINT) {
@@ -274,8 +307,36 @@ impl Surface<'_> {
             self.bound = ids;
         }
         let top = self.frame.scroll.map_or(0, |s| s.0);
-        self.input.viewport(&self.host, top, ids)?;
-        look::scroll_edges(&self.host, self.frame.scroll)
+        // Rows melt under the header and at the foot while more lie beyond.
+        self.input.soft_edges(look::SOFT);
+        Ok(self.input.viewport(&self.host, top, ids)?)
+    }
+    /// The page got shorter and is scrolled less far than the `was` (DIP) before: its rows glide
+    /// down to there with the page's own spring (the scroll itself steps).
+    fn ease_scroll(&mut self, was: f32, motion: Motion) -> Result<()> {
+        use windows::Foundation::{IReference, PropertyValue};
+        use windows_core::{Interface, h};
+        // (The sampled position is not at its new end yet: the limit is.)
+        let now =
+            (self.input.scroller()).map_or(Ok(0.), |s| s.position().map(|p| p.min(s.limit())))?;
+        let by = was * self.host.scale() - now;
+        // (With Reduce motion the rows step: nothing slides.)
+        let still = motion.instant || motion.fade;
+        let Some((_, _, rows)) = self.frame.scroll.filter(|_| by > 1. && !still) else {
+            return Ok(());
+        };
+        let layer = self.host.layer(rows)?;
+        let glide = layer.Compositor()?.CreateSpringScalarAnimation()?;
+        let (period, damping) = motion.preset.params();
+        glide.SetPeriod(windows::Foundation::TimeSpan {
+            Duration: (period / motion.speed / std::f32::consts::TAU * 1e7) as i64,
+        })?;
+        glide.SetDampingRatio(damping)?;
+        let share = |v| PropertyValue::CreateSingle(v)?.cast::<IReference<f32>>();
+        glide.SetInitialValue(&share(by / layer.Size()?.Y.max(1.))?)?;
+        glide.SetFinalValue(&share(0.)?)?;
+        layer.StartAnimation(h!("AnchorPoint.Y"), &glide)?;
+        Ok(())
     }
     /// Keyboard focus on a row out of view scrolls it in.
     fn scroll_to(&mut self, id: usize) -> Result<()> {
@@ -334,10 +395,16 @@ struct Popup<'a> {
     close_at: Option<Instant>,
     switching: Option<Switching>,
     secs: u64,
-    /// It stands (or is on its way) left of the panel, not in the corner.
+    /// It stands left of the panel, not in the corner.
     aside: bool,
-    /// Lifting out of the corner; once that lands it drops in beside the panel.
-    moving: Option<glass_ui::Done>,
+}
+/// A lower page comes: the card can't shrink over rows still to be read, so what goes fades out
+/// first (`turn_out`) and the page comes when that is done (`land_turn`).
+struct Turning {
+    done: glass_ui::Done,
+    gone: Vec<usize>,
+    /// Where the page that comes will be scrolled to (physical px).
+    back_to: Option<f32>,
 }
 impl Popup<'_> {
     /// Until the seconds on the plan tiles change or the popup is due to close.
@@ -417,7 +484,13 @@ struct App<'a> {
     panel: Option<Surface<'a>>,
     /// When the panel last began to close (see `by_panel`).
     panel_closed: Option<Instant>,
+    turning: Option<Turning>,
     popup: Option<Popup<'a>>,
+    /// The window a card left as it went to its other place (`step_card`), on its way out.
+    going: Option<(Host<'a>, glass_ui::Done)>,
+    /// The panel opened under the card in the corner: that one goes aside on the next pass, so
+    /// the panel's first frame does not wait for the card's new window.
+    card_due: bool,
     guard: TrayGuard,
     started: Instant,
     gpu_target: Option<i32>,
@@ -435,13 +508,16 @@ struct App<'a> {
     liquid: Option<Instant>,
     config_due: Option<Instant>,
     clear_switch: Option<Instant>,
+    /// A plan icon held down (`timed`).
+    hold: timed::Hold,
+    run_reader: run_use::Reader,
     ac: Option<bool>,
     pct: Option<i32>,
     /// Warnings that came while a game held the screen, shown after it if still true.
     held: Vec<Notice>,
     /// Cards that came while Grab was open, shown once it has closed.
     grabbed: Vec<Card>,
-    /// Grab is open (`hw::grab_open`).
+    /// Grab is open, or a Glass window is being used (`hw::screen_taken`).
     grab: fn() -> bool,
     quit: bool,
     more: more::More,
@@ -463,12 +539,12 @@ pub fn run() -> Result<()> {
     }
     let preview = hw::preview_requested();
     let args: Vec<String> = std::env::args().collect();
-    if let Some(slot) = args
-        .iter()
-        .position(|a| a == "--mode")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse::<i32>().ok())
-    {
+    let number = |name: &str| {
+        let i = args.iter().position(|a| a == name)?;
+        args.get(i + 1)?.parse::<i32>().ok()
+    };
+    if let Some(slot) = number("--mode") {
+        let gpu = number("--gpu").and_then(gpu_arg);
         return if v1 {
             // V1 owns G-Helper while it runs: its own `--mode` does the switch.
             let ok = std::process::Command::new(V1_EXE)
@@ -480,10 +556,10 @@ pub fn run() -> Result<()> {
             } else {
                 Err("V1 --mode failed".into())
             }
-        } else if forward_mode(slot) {
+        } else if forward_mode(slot, gpu) {
             Ok(())
         } else {
-            switch_and_exit(slot)
+            switch_and_exit(slot, gpu)
         };
     }
     let name = if preview {
@@ -562,6 +638,9 @@ pub fn run() -> Result<()> {
         gemini: Arc::new(Mutex::new(Gemini::new(Live::default()))),
         panel: None,
         panel_closed: None,
+        turning: None,
+        going: None,
+        card_due: false,
         popup: None,
         guard: TrayGuard::default(),
         started: Instant::now(),
@@ -574,11 +653,13 @@ pub fn run() -> Result<()> {
         liquid: None,
         config_due: None,
         clear_switch: None,
+        hold: Default::default(),
+        run_reader: Default::default(),
         ac: None,
         pct: None,
         held: Vec::new(),
         grabbed: Vec::new(),
-        grab: hw::grab_open,
+        grab: hw::screen_taken,
         quit: false,
         trimmed: None,
         parked: None,
@@ -680,24 +761,32 @@ fn v1_running() -> bool {
     }
 }
 
+/// `--gpu`: Eco or Standard. Ultimate needs a restart, so nobody gets it without being asked.
+fn gpu_arg(gpu: i32) -> Option<i32> {
+    [core::ECO, core::STANDARD].contains(&gpu).then_some(gpu)
+}
+
 /// Hands `--mode` to the instance already running (its worker owns every write); false if none.
-fn forward_mode(slot: i32) -> bool {
+/// The GPU goes along as one more than its number; 0: the one that pairs with the mode.
+fn forward_mode(slot: i32, gpu: Option<i32>) -> bool {
     // SAFETY: finds our own hidden window by class and title and posts it a number.
     unsafe {
         let msg = RegisterWindowMessageW(MODE_NAME);
         msg != 0
-            && FindWindowW(CLASS, w!("ModePicker V2"))
-                .is_ok_and(|h| PostMessageW(Some(h), msg, WPARAM(slot as usize), LPARAM(0)).is_ok())
+            && FindWindowW(CLASS, w!("ModePicker V2")).is_ok_and(|h| {
+                let gpu = LPARAM(gpu.map_or(0, |g| g as isize + 1));
+                PostMessageW(Some(h), msg, WPARAM(slot as usize), gpu).is_ok()
+            })
     }
 }
 
 const V1_EXE: &str = r"C:\Program Files\G14 Tools\ModePicker\ModePicker.exe";
 
-/// V1 `--mode <slot>`: switch with the GPU that pairs with it, wait for G-Helper, exit.
+/// V1 `--mode <slot>`: switch with `gpu` or the one that pairs with it, wait for G-Helper, exit.
 /// The exit code is the truth: a timed-out or refused switch is a failure.
-fn switch_and_exit(slot: i32) -> Result<()> {
+fn switch_and_exit(slot: i32, gpu: Option<i32>) -> Result<()> {
     let mut p = hw::picker(Arc::default());
-    let (id, _) = p.switch(slot);
+    let (id, _) = p.switch(slot, gpu);
     while let Some(d) = p.work(Duration::from_secs(1), hw::now_ms()) {
         if d.id == id {
             return if landed(d.outcome) {
@@ -750,6 +839,8 @@ fn window(preview: bool) -> Result<HWND> {
         }
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         MODE_MSG.set(RegisterWindowMessageW(MODE_NAME));
+        use glass_sys::picker_link;
+        LINKS.set([picker_link::LID, picker_link::GAME].map(picker_link::message));
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class.lpszClassName,
@@ -766,6 +857,10 @@ fn window(preview: bool) -> Result<HWND> {
         )?;
         // `--mode` from a normal start still reaches an elevated instance.
         let _ = ChangeWindowMessageFilterEx(hwnd, MODE_MSG.get(), MSGFLT_ALLOW, None);
+        // The bar and the Games window are never elevated either.
+        for msg in LINKS.get() {
+            let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+        }
         // Elevated, Explorer's (medium) tray clicks and its restart broadcast are dropped
         // by UIPI unless allowed: the icon would do nothing, or vanish after Explorer restarts.
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY, MSGFLT_ALLOW, None);
@@ -832,17 +927,25 @@ impl<'a> App<'a> {
     fn timeout(&self) -> Duration {
         let mut t = Duration::from_millis(1000);
         let now = Instant::now();
-        for d in [self.config_due, self.clear_switch, self.liquid]
+        let hold = self.hold.at();
+        for d in [self.config_due, self.clear_switch, self.liquid, hold]
             .into_iter()
             .flatten()
         {
             t = t.min(d.saturating_duration_since(now));
         }
+        if self.card_due {
+            return Duration::ZERO;
+        }
         // Batches wake the loop when they complete; their safety net is the latest wait.
+        // (A turn under a closing panel waits for that one.)
+        let closing = self.panel.as_ref().and_then(|p| p.closing.as_ref());
+        let turning = self.turning.as_ref().filter(|_| closing.is_none());
         let closing = [
-            self.panel.as_ref().and_then(|p| p.closing.as_ref()),
+            closing,
+            turning.map(|t| &t.done),
             self.popup.as_ref().and_then(|p| p.s.closing.as_ref()),
-            self.popup.as_ref().and_then(|p| p.moving.as_ref()),
+            self.going.as_ref().map(|g| &g.1),
         ];
         for b in closing.into_iter().flatten().chain(&self.settle) {
             t = t.min(b.left());
@@ -875,6 +978,9 @@ impl<'a> App<'a> {
     }
 
     fn step(&mut self, config: Option<HANDLE>) -> Result<()> {
+        if std::mem::take(&mut self.card_due) {
+            self.step_card(true);
+        }
         if let Some(p) = self.panel.as_mut().filter(|p| p.closing.is_none()) {
             p.hover_again();
         }
@@ -928,6 +1034,7 @@ impl<'a> App<'a> {
         }
         let _ = self.more_step();
         let _ = self.more_tick();
+        self.game_step();
         let _ = self.lid_step();
         let _ = self.advice_step();
         let r = self.timers();
@@ -954,6 +1061,7 @@ impl<'a> App<'a> {
     fn trim_when_idle(&mut self) {
         let shown = self.panel.is_some()
             || self.popup.is_some()
+            || self.going.is_some()
             || super::note::showing()
             || super::palette::showing();
         if !shown
@@ -980,12 +1088,13 @@ impl<'a> App<'a> {
     fn pump(&mut self) -> Result<Option<(Which, Ui_)>> {
         let mut list: Vec<(&mut Input, &mut Host<'a>, &[usize])> = Vec::new();
         let mut which = Vec::new();
-        if let Some(p) = self.panel.as_mut().filter(|p| p.closing.is_none()) {
+        // (Mid-turn the rows on it are no longer the page's.)
+        let still = self.turning.is_none();
+        if let Some(p) = (self.panel.as_mut()).filter(|p| p.closing.is_none() && still) {
             list.push((&mut p.input, &mut p.host, &p.keys));
             which.push(Which::Panel);
         }
-        let still = |p: &&mut Popup| p.s.closing.is_none() && p.moving.is_none();
-        if let Some(p) = self.popup.as_mut().filter(still) {
+        if let Some(p) = self.popup.as_mut().filter(|p| p.s.closing.is_none()) {
             list.push((&mut p.s.input, &mut p.s.host, &p.s.keys));
             which.push(Which::Popup);
         }
@@ -1012,6 +1121,7 @@ impl<'a> App<'a> {
             self.liquid = None;
             self.liquid_tail()?;
         }
+        self.hold_step(now)?;
         if self.clear_switch.is_some_and(|d| now >= d) {
             self.clear_switch = None;
             self.model.switching = None;
@@ -1028,9 +1138,17 @@ impl<'a> App<'a> {
             // unproven for a parked, cloaked window and for a DPI change while parked.
             let moving = !std::mem::take(&mut self.settle).is_empty();
             super::pictures::stop(&p.host);
+            panel::use_stop(&p.host, &p.frame);
+            // Closed mid-turn: the next open finds the same rows, and the engine shows them only
+            // as they stand.
+            for k in self.turning.take().into_iter().flat_map(|t| t.gone) {
+                // (Their slide too, not only the fade.)
+                let _ = p.host.transition(k, Appear::NONE, false, self.motion);
+            }
             if !self.model.status.game && !moving {
                 super::art::release();
                 p.host.park();
+                p.host.out_of_reads(false);
                 self.ui.trim_idle();
                 self.parked = Some((p.host, Some(Instant::now())));
             } else {
@@ -1044,33 +1162,51 @@ impl<'a> App<'a> {
         {
             self.popup = None;
         }
-        if self
-            .popup
-            .as_ref()
-            .is_some_and(|p| p.moving.as_ref().is_some_and(glass_ui::Done::finished))
-        {
-            self.drop_beside()?;
+        self.going = self.going.take().filter(|g| !g.1.finished());
+        self.land_turn()?;
+        // The panel it stood beside is gone: back to the corner, never from under the pointer.
+        if self.popup.as_ref().is_some_and(|p| {
+            p.aside
+                && p.hovered_at.is_none()
+                && p.close_at.is_none()
+                && !self.by_panel(p.s.frame.tree.size(), p.s.host.scale())
+        }) {
+            self.step_card(false);
         }
         // Fresh stats every 2 s: the tray tip and an open panel follow them.
         if now - self.stats_at >= Duration::from_secs(2) {
             self.stats_at = now;
-            let before = stat_cells(&self.model);
+            let before = counted(&self.model);
+            let order = self.apps_shown();
+            self.hold_apps();
             self.model.stats = self.sampler.snapshot();
             self.model.now_ms = hw::now_ms();
             if self.panel.is_some() {
                 self.count_from(Some(before));
+                self.pass_apps(&order);
             }
             let _ = self.tray(NIM_MODIFY);
-            // A list of apps left open past the minute it asked for: measure again.
-            if self.panel.is_some()
-                && self.model.view.wants_apps()
-                && self.model.stats.apps.is_none()
+            let open = self.panel.as_ref().is_some_and(|p| p.closing.is_none());
+            // One ask lasts a minute: a live list asks on for as long as it shows, unless the
+            // screen is off.
+            if open
+                && !glass_sys::screen::off()
+                && wants_again(self.model.view, self.model.stats.apps.is_some())
             {
                 self.sampler.want_apps();
             }
-            let open = self.panel.as_ref().is_some_and(|p| p.closing.is_none());
             if open {
                 self.redraw_panel()?;
+            }
+            if open
+                && self.model.view == View::Apps
+                && !self.model.status.game
+                && !glass_sys::screen::off()
+            {
+                self.calm_look();
+            }
+            if open && is_live(self.model.view) {
+                self.icon_look();
             }
             if fans_live(self.model.view, open, glass_sys::screen::off()) {
                 self.read_fan_speeds();
@@ -1179,6 +1315,8 @@ impl<'a> App<'a> {
             tip += &format!("{DOT}trip charge");
         } else if s.calib > 0 {
             tip += &format!("{DOT}calibrating");
+        } else if s.heat_pause {
+            tip += &format!("{DOT}charging paused, hot");
         }
         if awake {
             tip += &format!("{DOT}staying awake");
@@ -1301,8 +1439,7 @@ impl<'a> App<'a> {
             Some(Pick::GHelper) => self.act(Act::GHelper)?,
             Some(Pick::Quit) => self.quit = true,
             Some(Pick::Settings) => {
-                self.open_panel()?;
-                self.show_view(View::Alerts)?;
+                self.open_on(View::Alerts)?;
             }
             None => {}
         }
@@ -1353,7 +1490,9 @@ impl<'a> App<'a> {
             Msg::Unlock => self.lid_again(),
             Msg::LidClosed(closed) => self.lid.closed = closed,
             Msg::EndSession => self.quit = true,
-            Msg::Mode(slot) => self.send(Cmd::Mode(slot)),
+            Msg::Mode(slot, gpu) => self.send(Cmd::Mode(slot, gpu)),
+            Msg::Lid(kind, value) => self.lid_hear(kind, value),
+            Msg::Game(on_charger, on_battery) => self.more.v2.game = (on_charger, on_battery),
             Msg::Hotkey(id) => self.hotkey(id)?,
         }
         Ok(())
@@ -1370,7 +1509,9 @@ impl<'a> App<'a> {
         let power = supply_changed || s.game != self.model.status.game;
         if s.game {
             self.parked = None;
+            self.going = None;
             self.space_look(None);
+            self.forget_runs();
         }
         if let Some(m) = s.mode() {
             self.sampler.set_mode(m);
@@ -1438,6 +1579,8 @@ impl<'a> App<'a> {
                         ok = good;
                     }
                     self.finish_switch(ok)?;
+                } else if d.request.origin == core::Origin::Back {
+                    self.timed_over(&d)?;
                 } else if d.request.mode.is_none() && d.request.gpu.is_some() {
                     self.gpu_done(&d)?;
                 }
@@ -1448,8 +1591,16 @@ impl<'a> App<'a> {
                     self.show_card(c)?;
                 }
             }
-            Reply::Limit(r) => self.show_card(card::limit(&r))?,
+            Reply::Limit(r) => {
+                if matches!(r, Err(core::LimitError::Device(_))) {
+                    self.sound(Chime::Error);
+                }
+                self.show_card(card::limit(&r))?;
+            }
             Reply::Trip { on, ok } => {
+                if !ok {
+                    self.sound(Chime::Error);
+                }
                 let c = card::trip(&self.model, on, ok);
                 self.show_card(c)?;
             }
@@ -1488,6 +1639,22 @@ impl<'a> App<'a> {
 
     fn in_game(&self) -> bool {
         self.model.status.game || hw::game_screen()
+    }
+
+    /// Glass sounds, for what he did here, once it took or failed. The sound's own thread looks
+    /// at the switch, a game and a call; previews and tests are silent.
+    fn sound(&self, s: Chime) {
+        if self.more.gate.allow() {
+            glass_sys::sounds::play(s);
+        }
+    }
+    /// The same for a switch: on, or off.
+    fn toggle_sound(&self, on: bool) {
+        self.sound(if on {
+            Chime::ToggleOn
+        } else {
+            Chime::ToggleOff
+        });
     }
 
     /// A held card or warning, once the game or Grab is gone and nothing else is showing.
@@ -1539,11 +1706,14 @@ impl<'a> App<'a> {
                 format!("Preview{DOT}nothing changed"),
                 vec![card::ok("Preview mode never changes the GPU")],
             ),
-            _ => Card::info(
-                "GPU MODE",
-                "No confirmation",
-                vec![card::ok(format!("G-Helper didn't confirm {}", name(g)))],
-            ),
+            _ => {
+                self.sound(Chime::Error);
+                Card::info(
+                    "GPU MODE",
+                    "No confirmation",
+                    vec![card::ok(format!("G-Helper didn't confirm {}", name(g)))],
+                )
+            }
         };
         self.show_card(c)
     }
@@ -1558,6 +1728,9 @@ impl<'a> App<'a> {
     /// V1: the popup closes 1.6 s after a confirmed pick, 5 s after a failed one; the panel's
     /// footer goes back to normal after a while.
     fn finish_switch(&mut self, ok: bool) -> Result<()> {
+        if !ok {
+            self.sound(Chime::Error);
+        }
         let now = Instant::now();
         if let Some(p) = self.popup.as_mut().filter(|p| p.switching.is_some()) {
             p.close_at = Some(now + Duration::from_millis(if ok { 1600 } else { 5000 }));
@@ -1584,6 +1757,9 @@ impl<'a> App<'a> {
             Ui_::Activate(id) => {
                 self.press(w, None)?;
                 self.slide_done(w)?;
+                if self.hold.end() {
+                    return Ok(());
+                }
                 let act = match w {
                     Which::Panel => self.panel.as_ref().and_then(|p| p.frame.act(id)),
                     Which::Popup => self.popup.as_ref().and_then(|p| p.s.frame.act(id)),
@@ -1607,6 +1783,7 @@ impl<'a> App<'a> {
                     let to = self.back_view();
                     self.show_view(to)
                 }
+                Which::Panel if self.model.timing.is_some() => self.time_plan(None),
                 Which::Panel => {
                     self.close_panel();
                     Ok(())
@@ -1631,6 +1808,12 @@ impl<'a> App<'a> {
                     }
                 } else if ch.eq_ignore_ascii_case(&'h') {
                     return self.show_view(View::History);
+                } else if ch.eq_ignore_ascii_case(&'t') {
+                    // On a focused plan icon, what holding it does.
+                    let at = self.panel.as_ref().and_then(|p| p.hover);
+                    if let Some(plan) = at.and_then(|id| self.plan_at(id)) {
+                        return self.time_plan(Some(plan));
+                    }
                 }
                 Ok(())
             }
@@ -1642,11 +1825,22 @@ impl<'a> App<'a> {
                 {
                     p.input.set_navigation_focus(None);
                 }
+                let plan = (w == Which::Panel).then(|| self.plan_at(id)).flatten();
+                self.hold.press(plan, Instant::now());
                 self.press(w, Some(id))?;
                 self.slide(w, id, None)
             }
-            Ui_::Drag(id, ..) => self.slide(w, id, None),
+            Ui_::Context(id) if w == Which::Panel => match self.plan_at(id) {
+                Some(plan) => self.time_plan(Some(plan)),
+                None => Ok(()),
+            },
+            Ui_::Move(id) if w == Which::Panel => self.touch(Some(id)),
+            Ui_::Drag(id, ..) => {
+                self.touch((w == Which::Panel).then_some(id))?;
+                self.slide(w, id, None)
+            }
             Ui_::Release(_) | Ui_::Cancel => {
+                self.hold.end();
                 self.press(w, None)?;
                 self.slide_done(w)
             }
@@ -1690,7 +1884,9 @@ impl<'a> App<'a> {
         {
             if w == Which::Panel && knob(s, id) {
                 self.model.motion.pressed = Some(id);
-            } else if !matches!(hit.act, Act::Volume(_) | Act::SpaceName) && !motion.instant {
+            } else if !matches!(hit.act, Act::Volume(_) | Act::SpaceName | Act::GraphTouch)
+                && !motion.instant
+            {
                 let depth = if hit.r[3] >= 70 { 0.94 } else { 0.96 };
                 let _ = s.host.press(id, true, depth, motion);
                 s.pressed = Some(id);
@@ -1706,6 +1902,7 @@ impl<'a> App<'a> {
     fn hover(&mut self, w: Which, h: Option<usize>) -> Result<()> {
         match w {
             Which::Panel => {
+                self.touch(h)?;
                 let (ui, t) = (self.ui, self.theme());
                 if let Some(p) = self.panel.as_mut().filter(|p| p.hover != h) {
                     let old = std::mem::replace(&mut p.hover, h);
@@ -1776,8 +1973,7 @@ impl<'a> App<'a> {
             if self.in_game() {
                 return Ok(());
             }
-            self.open_panel()?;
-            return self.show_view(v);
+            return self.open_on(v);
         }
         self.act(a)
     }
@@ -1810,13 +2006,14 @@ impl<'a> App<'a> {
                     });
                 }
             }
-            Act::Plan(p) => {
+            Act::Timing(plan) => self.time_plan(plan)?,
+            Act::Plan(p) | Act::PlanFor(p, _) => {
                 // One request at a time (V1 ignored picks while one was pending).
                 if m.switching.as_ref().is_some_and(|s| !s.done) {
                     return Ok(());
                 }
                 let last = m.status.mode().map(|x| m.title_of(x));
-                let ac = m.ac();
+                let ask = command(&a, m);
                 self.model.switching = Some(Switching {
                     plan: p,
                     id: None,
@@ -1824,8 +2021,11 @@ impl<'a> App<'a> {
                     done: false,
                     ok: false,
                 });
+                self.model.timing = None;
                 self.clear_switch = None;
-                self.send(Cmd::Plan(p, Some(ac)));
+                if let Some(c) = ask {
+                    self.send(c);
+                }
                 // Settings › Motion › Plan switch: its own switch and speed.
                 let m = std::mem::replace(&mut self.motion, self.more.plan_motion);
                 let r = self.redraw_panel();
@@ -1845,6 +2045,8 @@ impl<'a> App<'a> {
             }
             Act::Limit(_) | Act::Trip(_) => {
                 let c = command(&a, m);
+                // His own pick ends a heat pause; none starts for half an hour.
+                self.more.heat.by_hand(hw::now_ms());
                 self.close_panel();
                 if let Some(c) = c {
                     self.send(c);
@@ -2011,8 +2213,7 @@ impl<'a> App<'a> {
                 }
             }
             Act::PickRun(i) => {
-                self.model.run_pick = Some(i);
-                self.redraw_panel()?;
+                self.pick_run(i)?;
             }
             Act::Dismiss => self.dismiss(),
             Act::Ai(t) => self.advice_tap(t)?,
@@ -2274,6 +2475,9 @@ impl<'a> App<'a> {
             }
             Back::Applied(r, titles) => {
                 self.model.tune.applying = false;
+                if let planner::Applied::Stopped { game: false, .. } = r {
+                    self.sound(Chime::Error);
+                }
                 self.show_card(card::applied(&r, &titles))?;
             }
             Back::NoGHelper => self.show_card(Card::info(
@@ -2376,10 +2580,16 @@ impl<'a> App<'a> {
     }
 
     fn open_panel(&mut self) -> Result<()> {
-        self.step_aside();
+        self.open_on(View::Home)
+    }
+    /// The panel, open on `v` from its first frame on.
+    fn open_on(&mut self, v: View) -> Result<()> {
+        self.card_due = self.popup.as_ref().is_some_and(|p| !p.aside);
         if let Some(p) = self.panel.as_mut() {
             // Opened again while it closes: it turns back from where it is.
-            if p.closing.take().is_some() {
+            let was_closing = p.closing.take().is_some();
+            if was_closing {
+                p.host.out_of_reads(false);
                 // Batches that landed while it closed skipped their trim (`trim_panel`).
                 if self.settle.is_empty() {
                     self.trim_panel()?;
@@ -2389,13 +2599,15 @@ impl<'a> App<'a> {
                 };
                 p.focus = Some(p.host.show_menu()?);
                 let _ = p.host.transition(look::ROOT, PANEL_IN, false, self.motion);
-                if self.model.view != View::Home {
-                    self.show_view(View::Home)?;
-                }
+            }
+            // "Open control panel" leaves an open page as it is.
+            if v != View::Home || (was_closing && self.model.view != View::Home) {
+                self.show_view(v)?;
             }
             return Ok(());
         }
         self.settle.clear();
+        self.turning = None;
         look::load_glass();
         self.more_motion();
         self.start_note_timer();
@@ -2404,10 +2616,18 @@ impl<'a> App<'a> {
         self.more.tab_scroll.clear();
         m.view = View::Home;
         m.run_pick = None;
+        m.timing = None;
         m.stats = self.sampler.last();
         m.now_ms = hw::now_ms();
         // The numbers count up from zero from the first frame on.
-        self.count_from(None);
+        if v == View::Home {
+            self.count_from(None);
+        } else {
+            // Home is never drawn on the way to another page (B141).
+            self.enters(v, View::Home);
+            self.model.view = v;
+            self.count_page(v);
+        }
         self.tone = Tone::windows();
         // A parked window already knows its DPI. Fit before rendering so the first
         // open and work-area changes do not install a full stale panel first.
@@ -2453,6 +2673,7 @@ impl<'a> App<'a> {
         frame.install(&host)?;
         let focus = host.show_menu()?;
         super::art::loops(&host, &frame, self.more.plan_motion.live);
+        timed::timed_ring(&host, None, &frame, self.motion)?;
         let _ = host.transition(look::ROOT, PANEL_IN, false, self.motion);
         // Rows cascade in under the rise (reduce motion: the panel's fade only).
         if !self.motion.instant && !self.motion.fade {
@@ -2477,22 +2698,39 @@ impl<'a> App<'a> {
         });
         if let Some(p) = self.panel.as_mut() {
             p.bind_scroll()?;
+            p.input.report_moves(p.frame.marks.touch.is_some());
+        }
+        if v == View::Space {
+            // The look at the disk starts only with a panel to stop it.
+            self.space_view(v);
+            self.redraw_panel()?;
         }
         self.sound_request();
         self.count_sizes();
+        self.maybe_suggest();
         Ok(())
     }
 
     fn close_panel(&mut self) {
+        let v2 = &mut self.model.more.v2;
+        v2.apps_more = false;
+        v2.held = None;
+        v2.held_live.clear();
+        v2.passed.clear();
+        self.card_due = false;
         self.stop_recording();
         self.space_look(None);
+        self.forget_runs();
+        self.model.touch_at = None;
+        self.sampler.want_gpu(false);
         let motion = self.motion;
         let Some(p) = self.panel.as_mut().filter(|p| p.closing.is_none()) else {
             return;
         };
-        let out = p
-            .host
-            .batched(|h| h.transition(look::ROOT, PANEL_OUT, true, motion));
+        // Its window is as tall as the screen: a card that goes to the corner now would take the
+        // closing panel into its glass.
+        p.host.out_of_reads(true);
+        let out = p.host.batched(|h| h.leave(look::ROOT, PANEL_OUT, motion));
         self.panel_closed = Some(Instant::now());
         match out {
             Ok(b) => {
@@ -2514,6 +2752,36 @@ impl<'a> App<'a> {
         }
     }
 
+    /// What opening `v` after `old` asks for and lets go, before it is drawn.
+    fn enters(&mut self, v: View, old: View) {
+        if v == View::Plan && old != View::Review {
+            self.model.tune.suggestion = None;
+        }
+        if matches!(v, View::Tune | View::Key | View::Check | View::Plan) {
+            self.refresh_ai();
+        }
+        if v.wants_apps() {
+            self.sampler.want_apps();
+        }
+        self.model.timing = None;
+        if v != View::Apps {
+            self.model.more.v2.apps_more = false;
+            self.model.more.v2.held = None;
+        }
+        if v != old {
+            self.model.more.v2.passed.clear();
+            self.model.more.v2.held_live.clear();
+        }
+        self.model.touch_at = None;
+        self.sampler.want_gpu(v == View::Gpu);
+        if v != View::Session {
+            self.forget_runs();
+        }
+        self.more_view(v);
+        self.space_view(v);
+    }
+
+    /// Turns to `v`. A lower page lets the old rows leave first.
     fn show_view(&mut self, v: View) -> Result<()> {
         if v == View::Home {
             self.more.trail.clear();
@@ -2533,27 +2801,39 @@ impl<'a> App<'a> {
         let back_to = (old != v)
             .then(|| tab_scroll(&mut self.more.tab_scroll, old, at, v))
             .flatten();
-        if v == View::Plan && self.model.view != View::Review {
-            self.model.tune.suggestion = None;
-        }
-        if matches!(v, View::Tune | View::Key | View::Check | View::Plan) {
-            self.refresh_ai();
-        }
-        if v.wants_apps() {
-            self.sampler.want_apps();
-        }
-        self.more_view(v);
-        self.space_view(v);
+        self.enters(v, old);
         if self.panel.is_none() {
             return Ok(());
         }
         // The new page's rows come in from the right, the old ones leave left (`animate_page`).
         self.model.view = v;
+        if old != v {
+            // What counted up was the old page's; a live page's number counts up from zero.
+            self.count_page(v);
+        }
+        if let Some(t) = &mut self.turning {
+            // What went is still going: the page that stands open then is the one that comes.
+            if old != v {
+                t.back_to = back_to;
+            }
+            self.maybe_suggest();
+            return Ok(());
+        }
         let next = self.page(None)?;
-        let Some(p) = self.panel.as_ref() else {
+        let Some(p) = self.panel.as_mut() else {
             return Ok(());
         };
         let (hover, down) = (p.hover, next.card[1] as i32 - p.frame.card[1] as i32);
+        let motion = self.motion;
+        // (Tabs keep their header and its pill, and old rows are cut under it: with full motion
+        // they need no wait.)
+        let waits = motion.fade || !(is_tab(old) && is_tab(v));
+        if old != v && waits && !motion.instant && down > 0 && p.closing.is_none() {
+            p.hover = None;
+            self.turning = Some(turn_out(p, &next, back_to, motion)?);
+            self.maybe_suggest();
+            return Ok(());
+        }
         // The old page's rows learn to leave like a page (same keys and look, no animation).
         let leaving = leaving.as_mut().map(|m| {
             m.motion.page_out = Some(down);
@@ -2568,7 +2848,7 @@ impl<'a> App<'a> {
         if let Some(p) = self.panel.as_mut() {
             p.hover = None;
         }
-        self.present_page(next, self.motion, old != v, back_to.unwrap_or(0.))?;
+        self.present_page(next, self.motion, old != v, back_to.unwrap_or(0.), false)?;
         if let Some(y) = back_to
             && let Some(s) = self.panel.as_mut().and_then(|p| p.input.scroller())
         {
@@ -2577,11 +2857,34 @@ impl<'a> App<'a> {
         self.maybe_suggest();
         Ok(())
     }
+    /// What `turn_out` took away is gone: the page that is open now comes in at its own height.
+    fn land_turn(&mut self) -> Result<()> {
+        let open = self.panel.as_ref().is_some_and(|p| p.closing.is_none());
+        let Some(t) = self.turning.take_if(|t| open && t.done.finished()) else {
+            return Ok(());
+        };
+        // Its number counts from now: nobody saw it yet.
+        self.count_page(self.model.view);
+        let (next, motion) = (self.page(None)?, self.motion);
+        self.present_page(next, motion, true, t.back_to.unwrap_or(0.), true)?;
+        let Some(p) = self.panel.as_mut() else {
+            return Ok(());
+        };
+        if let (Some(y), Some(s)) = (t.back_to, p.input.scroller()) {
+            s.drag_to(y)?;
+        }
+        // Back on the page they were of, or on one that has them too: they come in again.
+        for &(k, _) in p.frame.marks.rows.iter().filter(|r| t.gone.contains(&r.0)) {
+            p.host.transition(k, Appear::ENTER, false, motion)?;
+        }
+        Ok(())
+    }
 
     /// Re-renders the open panel for new data or hover: every change animates (FLIP, entrances,
     /// exits, label crossfades); a plan change is the owner's "Liquid" pick.
     fn redraw_panel(&mut self) -> Result<()> {
-        if self.more.drag.is_some() {
+        // (Mid-turn the page is drawn when it comes, with what is known then.)
+        if self.more.drag.is_some() || self.turning.is_some() {
             return Ok(());
         }
         self.reseat()?;
@@ -2636,18 +2939,21 @@ impl<'a> App<'a> {
     /// height. Once the compositor says the animation completed, clicks above a shorter card
     /// go through again (`trim_panel`).
     fn present(&mut self, next: Frame, motion: Motion) -> Result<()> {
-        self.present_page(next, motion, false, 0.)
+        self.present_page(next, motion, false, 0., false)
     }
     /// `turn`: another page (its rows come in as one).
     /// `back_to`: where a turned page will be scrolled to (physical px).
+    /// `bare`: as in `Wave`.
     fn present_page(
         &mut self,
         next: Frame,
         motion: Motion,
         turn: bool,
         back_to: f32,
+        bare: bool,
     ) -> Result<()> {
-        let Some(p) = self.panel.as_mut().filter(|p| p.closing.is_none()) else {
+        let still = self.turning.is_none();
+        let Some(p) = (self.panel.as_mut()).filter(|p| p.closing.is_none() && still) else {
             return Ok(());
         };
         let ran = p.turned.as_ref().map_or(f32::MAX, |(at, ..)| {
@@ -2679,21 +2985,40 @@ impl<'a> App<'a> {
                 scrolled,
                 lands,
                 top,
+                bare,
             },
         )?;
         self.settle.extend(batch);
         let old = std::mem::replace(&mut p.frame, shown);
         if turn {
-            let left = old.marks.rows.iter().map(|r| r.0).collect();
+            // (Before a bare turn the old rows went already: coming back they enter like any other.)
+            let left = if bare {
+                Vec::new()
+            } else {
+                old.marks.rows.iter().map(|r| r.0).collect()
+            };
             p.turned = Some((Instant::now(), left, wave_top(&old, &p.frame)));
         }
         p.frame.install(&p.host)?;
         p.bind_scroll()?;
+        // A new soft edge set the band's clip to the new height: rows still sliding show again.
+        if let Some((_, vp, _)) = p.frame.scroll
+            && p.frame.card[3] < old.card[3]
+        {
+            look::open_band(&p.host, vp, old.card[3] - p.frame.card[3])?;
+        }
+        look::drop_hops(&p.host, &old, &p.frame, motion)?;
+        if !turn {
+            p.ease_scroll(scrolled, motion)?;
+        }
         p.keys = p.frame.keys();
         if p.pressed.is_some_and(|k| !p.keys.contains(&k)) {
             p.pressed = None;
         }
         plan_change(&mut p.host, &old, &p.frame, self.more.plan_motion);
+        panel::use_moves(&p.host, &old, &p.frame, motion)?;
+        // Only the battery log's graph follows the pointer.
+        p.input.report_moves(p.frame.marks.touch.is_some());
         Ok(())
     }
 
@@ -2747,7 +3072,8 @@ impl<'a> App<'a> {
     }
     /// `turned`: from dark to light or back, so ink and glass cross-fade.
     fn lay_panel(&mut self, turned: Option<Motion>) -> Result<()> {
-        let Some(p) = self.panel.as_ref().filter(|p| p.closing.is_none()) else {
+        let still = self.turning.is_none();
+        let Some(p) = (self.panel.as_ref()).filter(|p| p.closing.is_none() && still) else {
             return Ok(());
         };
         let f = self.page(p.hover)?;
@@ -2765,6 +3091,7 @@ impl<'a> App<'a> {
         }
         f.install(&p.host)?;
         super::art::loops(&p.host, &f, self.more.plan_motion.live);
+        timed::timed_ring(&p.host, Some(&p.frame), &f, self.motion)?;
         p.keys = f.keys();
         p.frame = f;
         p.bind_scroll()
@@ -2782,50 +3109,63 @@ impl<'a> App<'a> {
 
     // ---- Popups ----
 
-    /// The panel is on screen, or was a moment ago: a click on its way to a header button must
-    /// not land on a card's button.
-    fn by_panel(&self) -> bool {
+    /// A card of this size (DIP) stands beside the panel: the panel is open, or closed a moment
+    /// ago with the pointer still on the corner. A click on its way to a header button must not
+    /// land on a card's button.
+    fn by_panel(&self, (w, h): (u32, u32), s: f32) -> bool {
         let just = |t: Instant| t.elapsed() < Duration::from_secs(2);
-        self.panel.is_some() || self.panel_closed.is_some_and(just)
+        let open = self.panel.as_ref().is_some_and(|p| p.closing.is_none());
+        let closed = self.panel_closed.is_some_and(just);
+        let pointer = || {
+            let mut at = POINT::default();
+            // SAFETY: read-only pointer position.
+            unsafe { GetCursorPos(&mut at) }.ok().map(|()| at)
+        };
+        let [x, y] = card_origin(self.work_area(), w, s, false);
+        let px = |v: u32| (v as f32 * s).round() as i32;
+        let card = RECT {
+            left: x,
+            top: y,
+            right: x + px(w),
+            bottom: y + px(h),
+        };
+        beside_panel(open, closed, pointer, card)
     }
-    /// The panel opens under a card in the corner: the card lifts out, then drops in beside it
-    /// (`drop_beside`). It stays there when the panel closes: its corner is where the header was.
-    fn step_aside(&mut self) {
+    /// The panel opened under a card in the corner, or the one it stood beside closed: the card
+    /// goes over to where it belongs now. That is a window of its own, which has read what lies
+    /// behind it before it shows; the old one leaves as it comes, so there is always a card.
+    fn step_card(&mut self, aside: bool) {
         let motion = self.motion;
-        let Some(p) = self
-            .popup
-            .as_mut()
-            .filter(|p| p.s.closing.is_none() && !p.aside)
-        else {
+        let moves = |p: &mut Popup| p.s.closing.is_none() && p.aside != aside;
+        let Some(mut p) = self.popup.take_if(moves) else {
             return;
         };
-        p.aside = true;
-        match p
-            .s
-            .host
-            .batched(|h| h.transition(look::ROOT, POPUP_OUT, true, motion))
-        {
-            Ok(b) => p.moving = Some(b),
-            Err(_) => self.popup = None,
+        let now = Instant::now();
+        if let Some(at) = p.hovered_at.take() {
+            p.paused += now.saturating_duration_since(at);
         }
-    }
-    fn drop_beside(&mut self) -> Result<()> {
-        let _live = look::LiveGlass::on();
-        let (t, wa) = (self.theme(), self.work_area());
-        let Some(p) = self.popup.as_mut() else {
-            return Ok(());
+        let (left, sw) = (p.left(now), p.switching.as_ref());
+        let new = self.raise_card(&p.card, sw, left, p.secs, Some(aside), |_| ());
+        let Ok((s, tone, _)) = new else {
+            return;
         };
-        p.moving = None;
-        let s = p.s.host.scale();
-        let at = card_origin(wa, p.s.frame.tree.size().0, s, true);
-        p.tone = look::tone_behind(t, &p.s.frame, s, at);
-        p.s.host.place(at, 0., 0)?;
-        self.redraw_popup()?;
-        if let Some(p) = self.popup.as_ref() {
-            p.s.host
-                .transition(look::ROOT, POPUP_IN, false, self.motion)?;
-        }
-        Ok(())
+        // Both the same way: the old one starts off to where the new one lands.
+        let way = if aside { -1. } else { 1. };
+        let enter = Appear {
+            offset: [-12. * way, 0.],
+            ..POPUP_IN
+        };
+        let _ = s.host.transition(look::ROOT, enter, false, motion);
+        let mut old = std::mem::replace(&mut p.s, s).host;
+        (p.tone, p.aside) = (tone, aside);
+        p.countdown(now, motion);
+        self.popup = Some(p);
+        let out = Appear {
+            offset: [8. * way, 0.],
+            ..POPUP_OUT
+        };
+        let done = old.batched(|h| h.leave(look::ROOT, out, motion));
+        self.going = done.ok().map(|done| (old, done));
     }
 
     fn show_card(&mut self, c: Card) -> Result<()> {
@@ -2837,63 +3177,31 @@ impl<'a> App<'a> {
             more::keep(&mut self.grabbed, c);
             return Ok(());
         }
-        let replaced = self.popup.take();
+        let mut replaced = self.popup.take();
+        let going = self.going.take();
         self.more_motion();
         // A card can come before the panel was ever opened: take the switches as they are now.
         look::load_glass();
-        let _live = look::LiveGlass::on();
-        let mut tone = Tone::windows();
-        let t = self.theme();
         let secs = c.timeout_ms / 1000;
-        let draw = |tone| {
-            let t = t.toned(tone);
-            card::render(self.ui, t, &c, &self.model, None, None, 1., secs)
-        };
-        let mut f = draw(tone)?;
-        // Kind::Bar never takes focus from the app you are in (V1 popups didn't either).
-        let mut host = self.ui.host(Kind::Bar, &f.tree, 0, false)?;
-        let s = host.scale();
-        let wa = self.work_area();
-        let aside = self.by_panel();
-        let at = card_origin(wa, f.tree.size().0, s, aside);
-        host.place(at, 0., 0)?;
         // The card it replaces stays until this one shows if this one takes over its picture.
         // Any other is gone before the screen is read, or it would be in this one's background.
-        let had = replaced.is_some();
-        let new = (f.tree.size(), aside);
-        let replaced = replaced.filter(|p| {
-            let old = (p.s.frame.tree.size(), p.aside);
-            hands_over(old, p.s.host.tone().is_some(), new)
-        });
-        if had && replaced.is_none() {
-            let _ = glass_ui::flush_frame();
-        }
-        let behind = look::tone_behind(t, &f, s, at);
-        if std::mem::replace(&mut tone, behind) != behind {
-            f = draw(tone)?;
-            host.set_tree(f.tree.clone())?;
-        }
-        f.install(&host)?;
-        host.show_inactive()?;
+        let had = replaced.is_some() || going.is_some();
+        drop(going);
+        let placed = |new| {
+            replaced = replaced.take().filter(|p| {
+                let old = (p.s.frame.tree.size(), p.aside);
+                hands_over(old, p.s.host.tone().is_some(), new)
+            });
+            if had && replaced.is_none() {
+                let _ = glass_ui::flush_frame();
+            }
+        };
+        let (s, tone, aside) = self.raise_card(&c, None, 1., secs, None, placed)?;
         drop(replaced);
-        let _ = host.transition(look::ROOT, POPUP_IN, false, self.motion);
+        let _ = (s.host).transition(look::ROOT, POPUP_IN, false, self.motion);
         let now = Instant::now();
         let popup = Popup {
-            s: Surface {
-                keys: f.keys(),
-                host,
-                frame: f,
-                input: click_input(),
-                hover: None,
-                focus: None,
-                closing: None,
-                pressed: None,
-                bound: None,
-                scale: s,
-                space: None,
-                turned: None,
-                wheeled: false,
-            },
+            s,
             tone,
             secs,
             card: c,
@@ -2903,11 +3211,66 @@ impl<'a> App<'a> {
             close_at: None,
             switching: None,
             aside,
-            moving: None,
         };
         popup.countdown(now, self.motion);
         self.popup = Some(popup);
         Ok(())
+    }
+    /// A card's own window, placed (`aside`; None: where it belongs now), with its ink picked
+    /// from what lies behind that place, and shown. `placed` hears its size and place before the
+    /// screen is read.
+    fn raise_card(
+        &self,
+        card: &Card,
+        switching: Option<&Switching>,
+        left: f32,
+        secs: u64,
+        aside: Option<bool>,
+        placed: impl FnOnce(Place),
+    ) -> Result<(Surface<'a>, Tone, bool)> {
+        let _live = look::LiveGlass::on();
+        let mut tone = Tone::windows();
+        let t = self.theme();
+        let draw = |tone| {
+            let t = t.toned(tone);
+            card::render(self.ui, t, card, &self.model, None, switching, left, secs)
+        };
+        let mut f = draw(tone)?;
+        // Kind::Bar never takes focus from the app you are in (V1 popups didn't either).
+        // (A test's window is a hidden one: it refuses to show, which is no error there.)
+        let percent = if cfg!(test) { 200 } else { 0 };
+        let mut host = self.ui.host(Kind::Bar, &f.tree, percent, false)?;
+        let s = host.scale();
+        let aside = aside.unwrap_or_else(|| self.by_panel(f.tree.size(), s));
+        let at = card_origin(self.work_area(), f.tree.size().0, s, aside);
+        host.place(at, 0., 0)?;
+        placed((f.tree.size(), aside));
+        let behind = look::tone_behind(t, &f, s, at);
+        if std::mem::replace(&mut tone, behind) != behind {
+            f = draw(tone)?;
+            host.set_tree(f.tree.clone())?;
+        }
+        f.install(&host)?;
+        let shown = host.show_inactive();
+        if !cfg!(test) {
+            shown?;
+        }
+        let s = Surface {
+            keys: f.keys(),
+            host,
+            frame: f,
+            input: click_input(),
+            hover: None,
+            focus: None,
+            closing: None,
+            pressed: None,
+            bound: None,
+            scale: s,
+            space: None,
+            turned: None,
+            wheeled: false,
+        };
+        Ok((s, tone, aside))
     }
 
     /// A picture that came after the card showed says what really lies behind it.
@@ -2962,12 +3325,7 @@ impl<'a> App<'a> {
         let Some(p) = self.popup.as_mut().filter(|p| p.s.closing.is_none()) else {
             return;
         };
-        p.moving = None;
-        match p
-            .s
-            .host
-            .batched(|h| h.transition(look::ROOT, POPUP_OUT, true, motion))
-        {
+        match p.s.host.batched(|h| h.leave(look::ROOT, POPUP_OUT, motion)) {
             Ok(b) => {
                 p.s.closing = Some(b);
                 p.countdown(Instant::now(), motion);
@@ -2975,6 +3333,40 @@ impl<'a> App<'a> {
             Err(_) => self.popup = None,
         }
     }
+}
+
+/// The rows that are not on the page `next` leave from the top down, close together (as under a
+/// card that grows): the next page waits for the last of them.
+fn turn_out(
+    p: &mut Surface,
+    next: &Frame,
+    back_to: Option<f32>,
+    motion: Motion,
+) -> Result<Turning> {
+    let stays: std::collections::HashSet<usize> = next.marks.rows.iter().map(|r| r.0).collect();
+    let mut gone = p.frame.marks.rows.clone();
+    gone.retain(|r| !stays.contains(&r.0));
+    let scrolled = p.input.scroller().and_then(|s| s.position().ok());
+    let scrolled = scrolled.unwrap_or(0.) / p.host.scale();
+    let band = p.frame.scroll.map_or(u32::MAX, |s| s.0);
+    let top = p.frame.card[1];
+    let done = p.host.batched(|h| {
+        gone.iter().try_for_each(|&(k, y)| {
+            let seen = seen_at(top + y, band, scrolled) - top as i32;
+            let out = Appear {
+                delay: look::GROW * look::lag(seen),
+                scale: 1.,
+                ..look::PAGE_OUT
+            };
+            h.transition(k, out, true, motion)
+        })
+    })?;
+    let gone = gone.iter().map(|r| r.0).collect();
+    Ok(Turning {
+        done,
+        gone,
+        back_to,
+    })
 }
 
 /// Hover fills tint (100 ms in, 200 ms out) instead of a re-render when only fills change.
@@ -3057,6 +3449,7 @@ pub(super) fn plan_hover(
 /// from the side it moved to.
 pub(super) fn plan_change(host: &mut Host, old: &Frame, new: &Frame, motion: Motion) {
     super::art::loops(host, new, motion.live);
+    let _ = timed::timed_ring(host, Some(old), new, motion);
     for (k, c) in &new.marks.tints {
         if old.marks.tints.iter().any(|(ok, oc)| ok == k && oc != c) {
             let _ = host.tint_to(*k, *c, 450., Curve::Standard, motion);
@@ -3106,6 +3499,8 @@ pub(super) struct Wave<'a> {
     pub lands: f32,
     /// `wave_top` of that turn (`animate_page` finds it itself for the render that turns).
     pub top: u32,
+    /// This render turns to a page whose old rows have gone already (`turn_out`).
+    pub bare: bool,
 }
 /// A page turn's wave goes down from the lower of the two cards' tops. Above it is only room the
 /// card makes on its way up: no old row to wait for, and measured from the new top it stood
@@ -3114,19 +3509,6 @@ fn wave_top(old: &Frame, next: &Frame) -> u32 {
     old.card[1].max(next.card[1])
 }
 
-/// How long a row waits that lies in the room the card makes, its foot `y` under the new card's
-/// top and `over` above the old one: no old page to wait for, so the rows only step up from it,
-/// the way the plate's edge rises. Turned again at once, the page before the last one may still
-/// be leaving there: then it waits for that. Data that comes later waits for the old page too.
-fn room_due(y: i32, over: i32, wave: &Wave) -> f32 {
-    if wave.since > 0. {
-        (look::CROSS - wave.since).max(0.)
-    } else if wave.going.is_empty() {
-        look::lag(over) / 2.
-    } else {
-        look::CROSS + look::lag(y)
-    }
-}
 /// Where a place `y` down the card is seen: in a scrolling band (from `band` down), higher up.
 fn seen_at(y: u32, band: u32, lands: f32) -> i32 {
     y as i32 - if y >= band { lands as i32 } else { 0 }
@@ -3147,7 +3529,12 @@ fn band_out(
         return Ok(leaves);
     };
     let stays = next.scroll.is_some_and(|s| s.1 == vp);
-    if wave.since > 0. || stays || motion.instant || motion.fade {
+    let pace = if next.card[1] < old.card[1] {
+        look::GROW
+    } else {
+        1.
+    };
+    if wave.since > 0. || wave.bare || stays || motion.instant || motion.fade {
         return Ok(leaves);
     }
     let bottom = (old.card[1] + old.card[3]) as i32;
@@ -3157,7 +3544,7 @@ fn band_out(
         // The header is not in the band, and what lies below it is not seen.
         if y >= top as i32 && shown < bottom {
             let out = Appear {
-                delay: look::lag(shown - wave.top as i32),
+                delay: pace * look::lag(shown - wave.top as i32),
                 ..look::PAGE_OUT
             };
             host.transition(k, out, true, motion)?;
@@ -3192,12 +3579,11 @@ fn rows_out(
                 look::cut_at_row(layer, host.layer(below.0)?)?;
             }
             let (at, size) = (layer.Offset()?, layer.Size()?);
-            let bounds = |y: i32| glass_ui::Bounds {
-                origin: [at.X, y as f32 * host.scale()],
+            let bounds = |by: i32| glass_ui::Bounds {
+                origin: [at.X, at.Y + by as f32 * host.scale()],
                 size: [size.X, size.Y],
             };
-            let from = (old.card[1] + y) as i32;
-            out.push((layer.clone(), bounds(from), bounds(from + by)));
+            out.push((layer.clone(), bounds(0), bounds(by)));
         }
     }
     Ok(out)
@@ -3235,6 +3621,8 @@ fn rows_in(host: &mut Host, old: &Frame, next: &Frame, motion: Motion, wave: &Wa
     let first = rows.first().map_or(0, |r| r.1);
     // Where a row of the card lies in the wave (later data goes by the card alone).
     let top = if turning { wave.top } else { next.card[1] };
+    // The room the card makes over the page it leaves.
+    let room = top as i32 - next.card[1] as i32;
     let (band, lands) = match next.scroll {
         Some((band, vp, content)) => {
             let over = host.layer(content)?.Size()?.Y - host.layer(vp)?.Size()?.Y;
@@ -3244,6 +3632,10 @@ fn rows_in(host: &mut Host, old: &Frame, next: &Frame, motion: Motion, wave: &Wa
     };
     let seen = |y: u32| seen_at(next.card[1] + y, band, lands);
     let at = |y: u32| seen(y) - top as i32;
+    let tall = |k| -> Result<u32> { Ok((host.layer(k)?.Size()?.Y / host.scale()) as u32) };
+    let spans = if room > 0 { rows.as_slice() } else { &[] };
+    let spans = spans.iter().map(|r| Ok((r.1, r.1 + tall(r.0)?)));
+    let spans = spans.collect::<Result<Vec<(u32, u32)>>>()?;
     for &&(k, y) in &rows {
         // Data that came later changed the card's height, and the rows above slide to their new
         // place: this one goes along with them, or they lie on top of each other on the way.
@@ -3260,8 +3652,22 @@ fn rows_in(host: &mut Host, old: &Frame, next: &Frame, motion: Motion, wave: &Wa
                 let tall = (host.layer(k)?.Size()?.Y / host.scale()) as u32;
                 // The lowest it is on its way: a row that rides up starts over old rows.
                 let foot = at(y + tall) - by.min(0);
-                if foot <= 0 {
-                    a.delay = room_due(seen(y + tall) - next.card[1] as i32, -foot, wave);
+                if room > 0 {
+                    let under = |y| seen(y) - next.card[1] as i32;
+                    // What lies on a card comes with it, never before.
+                    let on = spans.iter().filter(|s| s.0 <= y && s.1 >= y + tall);
+                    let (y, end) = on.min_by_key(|s| s.0).copied().unwrap_or((y, y + tall));
+                    let (foot, tall) = (foot.max(at(end) - by.min(0)), end - y);
+                    let page = next.card[3] as i32 - room;
+                    let mut due = look::grown_due(under(y), foot, room, page, motion);
+                    if foot <= 0 && !wave.going.is_empty() {
+                        // Turned again at once: the page before the last one still leaves here.
+                        due = due.max(look::CROSS + look::lag(under(y + tall)));
+                    }
+                    a.delay = (due - wave.since).max(look::lag(at(y)) - look::lag(at(first)));
+                } else if wave.bare {
+                    // No old rows to wait for: only the wave's own steps.
+                    a.delay -= look::CROSS;
                 } else {
                     // A tall row lies over old rows further down, which leave later: it waits
                     // for the lowest of them.
@@ -3293,14 +3699,21 @@ fn rows_in(host: &mut Host, old: &Frame, next: &Frame, motion: Motion, wave: &Wa
 /// How far (DIP, down) the nearest rows above and below `y` that stood on the page before move
 /// with `next`.
 fn slid(old: &Frame, next: &Frame, y: u32) -> [i32; 2] {
-    // shortcut: rows of a scrolling page are placed in its band, not on the card; follow them
-    // there too if late data on a long page ever shows an overlap.
-    if old.scroll.is_some() || next.scroll.is_some() {
+    // Rows of a scrolling page are placed in its band, not on the card.
+    // shortcut: a page that begins or stops to scroll is not followed; give it `Canvas::band` if
+    // late data on it ever shows an overlap.
+    let banded = next.scroll.is_some();
+    if old.scroll.map(|s| s.1) != next.scroll.map(|s| s.1) {
         return [0; 2];
     }
+    let up = if banded && y >= next.head {
+        0
+    } else {
+        next.card[1] as i32 - old.card[1] as i32
+    };
     let was = |k| old.marks.rows.iter().find(|r| r.0 == k).map(|r| r.1);
     let kept = || (next.marks.rows.iter()).filter_map(|r| Some((r.1, was(r.0)?)));
-    let moved = |(now, was)| (next.card[1] + now) as i32 - (old.card[1] + was) as i32;
+    let moved = |(now, was)| up + now as i32 - was as i32;
     let above = kept().filter(|r| r.0 <= y).max_by_key(|r| r.0);
     let above = above.map_or(0, moved);
     let below = kept().filter(|r| r.0 > y).min_by_key(|r| r.0);
@@ -3323,7 +3736,16 @@ pub(super) fn animate_page(
     let tree = next.tree.clone();
     let leaves = band_out(host, old, &next, motion, &wave);
     let rides = rows_out(host, old, &next, motion, &wave)?;
+    let mut hidden = Vec::new();
+    if wave.bare {
+        for r in &old.marks.rows {
+            if next.marks.rows.iter().all(|n| n.0 != r.0) {
+                hidden.push(host.layer(r.0)?.clone());
+            }
+        }
+    }
     let ride = || {
+        look::keep_gone(&hidden)?;
         let mut go = rides.iter();
         go.try_for_each(|(l, from, to)| -> Result<()> {
             Ok(glass_ui::Transform::new(l)?.flip(*from, *to, motion)?)
@@ -3348,6 +3770,11 @@ pub(super) fn animate_page(
             Ok(())
         })?;
         look::clip_to_plate(host, &next.tree)?;
+        if let Some((_, vp, _)) = next.scroll
+            && next.card[3] < old.card[3]
+        {
+            look::open_band(host, vp, old.card[3] - next.card[3])?;
+        }
         Some(done)
     } else {
         host.animate_tree(tree, motion)?;
@@ -3358,6 +3785,7 @@ pub(super) fn animate_page(
         None
     };
     rows?;
+    look::picks_in(host, old, &next, motion)?;
     if turns {
         look::cut_by_header(host, &next, old, false)?;
     }
@@ -3384,15 +3812,42 @@ pub(super) fn panel_origin(f: &Frame, s: f32) -> [i32; 2] {
     ]
 }
 
-/// The width of an app's banner (`bar::center`), in DIP. It hangs 16 DIP from the right edge, or
-/// as far left of the open panel.
-const BANNER: u32 = 356;
-/// A card `w` wide (its shadow included): 16 DIP left of the place of the bar's banner, which is
-/// the corner or beside the panel (`aside`). Never on the panel's header.
-fn card_origin(wa: RECT, w: u32, s: f32, aside: bool) -> [i32; 2] {
+/// A card stands beside the panel: it is open, or closed just now with the pointer still where
+/// the card would come.
+fn beside_panel(
+    open: bool,
+    just_closed: bool,
+    pointer: impl FnOnce() -> Option<POINT>,
+    card: RECT,
+) -> bool {
+    open || just_closed
+        && pointer().is_some_and(|at| {
+            (card.left..card.right).contains(&at.x) && (card.top..card.bottom).contains(&at.y)
+        })
+}
+
+#[test]
+fn a_card_goes_to_the_corner_once_the_pointer_has_left_it() {
+    let card = RECT {
+        left: 100,
+        top: 0,
+        right: 200,
+        bottom: 80,
+    };
+    let at = |x, y| move || Some(POINT { x, y });
+    assert!(beside_panel(true, false, at(0, 0), card));
+    assert!(beside_panel(false, true, at(150, 40), card));
+    assert!(!beside_panel(false, true, at(50, 40), card));
+    assert!(!beside_panel(false, false, at(150, 40), card));
+}
+
+/// A card `w` wide (its shadow included): top right under the menu bar, 16 DIP from the edge (V1),
+/// or as far left of the open panel (`aside`), never on its header. No room is kept for an app's
+/// banner: the bar's banner steps aside for a card (`bar::center`).
+pub(super) fn card_origin(wa: RECT, w: u32, s: f32, aside: bool) -> [i32; 2] {
     let px = |v: u32| (v as f32 * s).round() as i32;
     let panel = if aside { 12 + panel::W } else { 0 };
-    let x = wa.right - px(w - OUTER + 16) - px(panel + BANNER + 16);
+    let x = wa.right - px(panel + 16 + w - OUTER);
     [x.max(wa.left - px(OUTER)), wa.top + px(12) - px(OUTER)]
 }
 
@@ -3865,6 +4320,11 @@ fn fans_live(view: View, open: bool, screen_off: bool) -> bool {
     view == View::Fans && open && !screen_off
 }
 
+/// The page lists apps and needs readings: a live list always, the others when none is `known`.
+fn wants_again(v: View, known: bool) -> bool {
+    is_live(v) || v == View::Apps || (v.wants_apps() && !known)
+}
+
 /// nvidia-smi can wake the RTX: never asked in Eco, always in Ultimate (it drives the screen),
 /// else only when Windows' memory counter says an app is on it.
 // shortcut: an app holding memory is not proof the chip is awake, read its power state if this still wakes it.
@@ -3923,22 +4383,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn new_room_fills_at_once_unless_a_page_still_leaves_there() {
-        let wave = |since, going| Wave {
-            since,
-            going,
-            scrolled: 0.,
-            lands: 0.,
-            top: 300,
-        };
-        // Next to the old page at once, then in steps upward.
-        assert_eq!(room_due(200, 0, &wave(0., &[])), 0.);
-        let [near, far] = [40, 200].map(|over| room_due(200, over, &wave(0., &[])));
-        assert!(0. < near && near < far);
-        let later = room_due(200, 0, &wave(50., &[7]));
-        assert_eq!(later, look::CROSS - 50., "data that comes later");
-        let again = room_due(200, 0, &wave(0., &[7]));
-        assert!(again >= look::lag(200) + look::CROSS);
+    fn a_scrolled_tab_is_timed_where_it_is_seen() {
         // A tab that comes back scrolled: its rows are timed where they are seen.
         assert_eq!(seen_at(500, 300, 280.), 220);
         assert_eq!(seen_at(200, 300, 280.), 200, "the header stays");
@@ -3959,17 +4404,135 @@ pub(super) mod tests {
         let home = app.panel.as_ref().map(|p| p.frame.marks.rows.len());
         let was = app.panel.as_ref().ok_or("panel")?.frame.card[1];
         app.show_view(View::Gpu)?;
-        assert_eq!(left(&app), home);
+        // (Rows that were waited for are gone, not left behind.)
+        let waited = app.turning.is_some();
+        let behind = if waited { Some(0) } else { home };
+        old_rows_go(&mut app)?;
+        assert_eq!(left(&app), behind);
         // Data that comes while it turns joins the same wave.
         let p = app.panel.as_ref().ok_or("panel")?;
         let top = p.turned.as_ref().map(|t| t.2);
         assert_eq!(top, Some(was.max(p.frame.card[1])));
         app.show_view(View::Gpu)?;
         app.redraw_panel()?;
-        assert_eq!(left(&app), home, "still the turn from Home");
+        assert_eq!(left(&app), behind, "still the turn from Home");
         assert!(app.model.motion.page_out.is_none());
         Ok(())
     }
+    /// Waits for the old rows of a turn to a lower page; the page that comes stands then.
+    fn old_rows_go(app: &mut App) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(3);
+        while app.turning.is_some() && Instant::now() < end {
+            Input::pump(&mut [])?;
+            Input::wait(
+                &app.panel.as_ref().ok_or("panel")?.host,
+                Duration::from_millis(8),
+            )?;
+            app.land_turn()?;
+        }
+        assert!(app.turning.is_none(), "the page never came");
+        Ok(())
+    }
+
+    /// A live page's list stands still while the pointer is on the panel, and only then.
+    #[test]
+    fn a_live_page_holds_its_apps_under_the_pointer()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = Ui::new_proof()?;
+        let mut app = closing_home(&ui);
+        app.model = crate::ui::tests::model(true);
+        app.panel.as_mut().ok_or("panel")?.closing = None;
+        let over = |app: &mut App, at| {
+            if let Some(p) = app.panel.as_mut() {
+                p.hover = at;
+            }
+            app.hold_apps();
+            app.model.more.v2.held_live.len()
+        };
+        for v in [View::Cpu, View::Mem, View::Gpu] {
+            app.model.view = v;
+            assert!(over(&mut app, Some(1)) > 0, "{v:?}");
+            assert!(app.model.more.v2.held.is_none());
+            // (A hidden window has no pointer on it.)
+            assert_eq!(over(&mut app, None), 0, "{v:?}");
+        }
+        // Another page, and a closed panel, start afresh.
+        assert!(over(&mut app, Some(1)) > 0);
+        app.show_view(View::Cpu)?;
+        assert!(app.model.more.v2.held_live.is_empty());
+        old_rows_go(&mut app)?;
+        assert!(over(&mut app, Some(1)) > 0);
+        app.close_panel();
+        assert!(app.model.more.v2.held_live.is_empty());
+        Ok(())
+    }
+
+    /// B142: only the rows of the first reading were held, so later ones went on swapping.
+    #[test]
+    fn rows_that_come_later_keep_their_place_too()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = Ui::new_proof()?;
+        let mut app = closing_home(&ui);
+        app.model = crate::ui::tests::model(true);
+        app.model.status.reading.as_mut().ok_or("reading")?.gpu = core::ECO;
+        app.model.more.v2.apps_more = true;
+        let p = app.panel.as_mut().ok_or("panel")?;
+        (p.closing, p.hover) = (None, Some(1));
+        let kind = app.model.stats.apps.as_ref().ok_or("apps")?.value.cpu[0].clone();
+        // A reading, busiest first: five that stay as they are, and `more`.
+        let read = |app: &mut App, more: &[(&str, f64)]| {
+            let old = [("a", 90.), ("b", 80.), ("c", 70.), ("d", 60.), ("e", 50.)];
+            let hogs: Vec<_> = (old.iter().chain(more))
+                .map(|&(name, cpu)| Hog {
+                    name: name.into(),
+                    label: name.into(),
+                    cpu,
+                    bytes: 1 << 20,
+                    closable: true,
+                    ..kind.clone()
+                })
+                .collect();
+            if let Some(apps) = &mut app.model.stats.apps {
+                apps.value = Arc::new(stats::Apps {
+                    cpu: hogs.clone(),
+                    memory: hogs.clone(),
+                    gpu_busy: hogs,
+                    ..Default::default()
+                });
+            }
+        };
+        for v in [View::Cpu, View::Mem, View::Gpu, View::Apps] {
+            app.model.view = v;
+            (app.model.more.v2.held, app.model.more.v2.held_live) = (None, Vec::new());
+            read(&mut app, &[]);
+            app.hold_apps();
+            read(&mut app, &[("x", 3.), ("y", 2.), ("z", 1.)]);
+            let shown = app.apps_shown();
+            assert!(shown.len() >= 8, "{v:?}");
+            app.hold_apps();
+            read(&mut app, &[("z", 3.), ("y", 2.), ("x", 1.)]);
+            assert_eq!(app.apps_shown(), shown, "{v:?}: they passed each other");
+            app.hold_apps();
+            read(&mut app, &[("z", 3.), ("x", 1.)]);
+            assert_eq!(app.apps_shown(), shown, "{v:?}: one went");
+            app.hold_apps();
+            assert_eq!(app.apps_shown(), shown, "{v:?}: and is held on");
+        }
+        Ok(())
+    }
+
+    /// B142: after a minute a page left open stood still.
+    #[test]
+    fn a_live_list_is_measured_as_long_as_it_shows() {
+        for v in [View::Cpu, View::Mem, View::Gpu, View::Apps] {
+            assert!(wants_again(v, true), "{v:?}");
+        }
+        for v in [View::Tune, View::Plan, View::Home] {
+            assert!(!wants_again(v, true), "{v:?}");
+        }
+        assert!(wants_again(View::Tune, false) && !wants_again(View::Home, false));
+    }
+
     #[allow(clippy::unwrap_used)]
     /// An App on a hidden proof compositor, in preview (nothing written). Its panel and its
     /// parked window are hidden hosts, so `show_menu` refuses and nothing can reach the screen.
@@ -3995,6 +4558,9 @@ pub(super) mod tests {
             gemini: Arc::new(Mutex::new(Gemini::new(Live::default()))),
             panel: None,
             panel_closed: None,
+            turning: None,
+            going: None,
+            card_due: false,
             popup: None,
             guard: TrayGuard::default(),
             started: Instant::now() - Duration::from_secs(60),
@@ -4007,6 +4573,8 @@ pub(super) mod tests {
             liquid: None,
             config_due: None,
             clear_switch: None,
+            hold: Default::default(),
+            run_reader: Default::default(),
             ac: None,
             pct: None,
             held: Vec::new(),
@@ -4063,21 +4631,16 @@ pub(super) mod tests {
                 let [x, _] = card_origin(wa, w + 2 * OUTER, 2., aside);
                 x + 2 * (OUTER + w) as i32
             };
-            let corner = 2880 - 32 - 2 * BANNER as i32;
-            assert_eq!(
-                right(false),
-                corner - 32,
-                "a gap before a banner in the corner"
-            );
-            let banner = panel_left - 32 - 2 * BANNER as i32;
-            assert_eq!(right(true), banner - 32, "a gap before the panel's banner");
+            assert_eq!(right(false), 2880 - 32, "the corner");
+            assert_eq!(right(true), panel_left - 32, "beside the panel");
         }
 
         let ui = Ui::new_proof()?;
         let mut app = closing_home(&ui);
-        assert!(app.by_panel(), "still fading out");
+        let by_panel = |app: &App| app.by_panel((397, 156), 2.);
+        assert!(!by_panel(&app), "on its way out");
         let panel = app.panel.take();
-        assert!(!app.by_panel());
+        assert!(!by_panel(&app));
         // One in the corner, then the panel opens under it.
         let c = card::restart(None);
         let f = card::render(&ui, app.theme(), &c, &app.model, None, None, 1., 20)?;
@@ -4109,7 +4672,6 @@ pub(super) mod tests {
             switching: None,
             secs: 20,
             aside: false,
-            moving: None,
         });
         let left = |app: &App| {
             let mut r = RECT::default();
@@ -4121,29 +4683,269 @@ pub(super) mod tests {
         let corner = left(&app)?;
         // The hidden host refuses focus: the error is the end of the path, not the subject.
         let _ = app.open_panel();
-        assert!(app.popup.as_ref().is_some_and(|p| p.moving.is_some()));
-        assert_eq!(left(&app)?, corner, "it lifts out first, it does not jump");
+        // The panel comes first, the card's new window on the very next pass (`step`).
+        assert!(std::mem::take(&mut app.card_due) && app.going.is_none());
         app.stats_at = Instant::now() + Duration::from_secs(60);
-        let end = Instant::now() + Duration::from_secs(3);
-        while app.popup.as_ref().is_some_and(|p| p.moving.is_some()) && Instant::now() < end {
-            {
-                let p = app.popup.as_ref().ok_or("card")?;
-                let mut obs = glass_ui::diagnostics::Observer::proof(&p.s.host)?;
-                Input::pump(&mut [])?;
-                Input::wait(&p.s.host, Duration::from_millis(8))?;
-                let _ = obs.time()?;
-            }
-            app.timers()?;
-        }
-        let aside = card_origin(work_area(), width, 2., true)[0];
-        assert_eq!(left(&app)?, aside);
-        assert!(aside < corner);
         app.panel = panel;
         app.panel.as_mut().ok_or("panel")?.closing = None;
+        assert!(by_panel(&app));
+        let land = |app: &mut App| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while let Some((host, _)) = app.going.as_ref().filter(|_| Instant::now() < end) {
+                let mut obs = glass_ui::diagnostics::Observer::proof(host)?;
+                Input::pump(&mut [])?;
+                Input::wait(host, Duration::from_millis(8))?;
+                let _ = obs.time()?;
+                drop(obs);
+                app.timers()?;
+            }
+            assert!(app.going.is_none(), "the old window goes");
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let time = |app: &App| app.popup.as_ref().map(|p| (p.shown, p.paused));
+        let before = time(&app);
+        let start = Instant::now();
+        app.step_card(true);
+        println!("the card's new window: {:?}", start.elapsed());
+        let aside = card_origin(work_area(), width, 2., true)[0];
+        assert!(aside < corner);
+        // The new one is there while the old one leaves: never a moment without a card.
+        assert!(app.going.is_some());
+        assert_eq!(left(&app)?, aside);
+        land(&mut app)?;
+        assert_eq!((left(&app)?, time(&app)), (aside, before));
+        app.timers()?;
+        assert!(app.going.is_none() && left(&app)? == aside, "it stays");
+        // The panel closes: the card was left alone in the middle of the screen.
         app.close_panel();
-        app.panel = None;
-        assert!(app.by_panel(), "the header was there a moment ago");
-        assert_eq!(left(&app)?, aside, "it does not go back over that place");
+        app.panel_closed = None; // (where the real pointer rests is not this test's business)
+        app.timers()?;
+        assert!(app.going.is_some());
+        assert_eq!(left(&app)?, corner, "back in the corner at once");
+        land(&mut app)?;
+        assert_eq!((left(&app)?, time(&app)), (corner, before));
+        Ok(())
+    }
+
+    type Seen = std::result::Result<Vec<u8>, Box<dyn std::error::Error>>;
+    /// What a hidden window shows after `ms` (its last frame).
+    fn seen(host: &Host, ms: u64) -> Seen {
+        let mut obs = glass_ui::diagnostics::Observer::proof(host)?;
+        let end = Instant::now() + Duration::from_millis(ms);
+        let mut last = Vec::new();
+        while Instant::now() < end {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(8))?;
+            obs.inspect_fixture(None, |_, _, px| last = px.to_vec())?;
+        }
+        assert!(!last.is_empty(), "a frame");
+        Ok(last)
+    }
+    /// The share (%) of `a`'s bright pixels (the words of the dark look) that `b` lacks.
+    fn lost(a: &[u8], b: &[u8]) -> usize {
+        let lit = |p: &[u8; 4]| p[..3].iter().all(|v| *v > 150);
+        let both = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+        let words = both.filter(|p| lit(p.0));
+        let (all, gone) = words.fold((0, 0), |n, p| (n.0 + 1, n.1 + usize::from(!lit(p.1))));
+        assert!(all > 500, "words to look at: {all}");
+        gone * 100 / all
+    }
+    /// An open dark Home that measures nothing.
+    fn open_home(ui: &Ui) -> std::result::Result<App<'_>, Box<dyn std::error::Error>> {
+        let mut app = closing_home(ui);
+        app.stats_at = Instant::now() + Duration::from_secs(600);
+        app.model = crate::ui::tests::model(true);
+        app.model.max_h = 870;
+        app.tone = Tone::Dark;
+        let f = app.page(None)?;
+        let host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+        f.install(&host)?;
+        let p = app.panel.as_mut().ok_or("panel")?;
+        (p.host, p.keys, p.frame, p.closing) = (host, f.keys(), f, None);
+        p.bind_scroll()?;
+        Ok(app)
+    }
+
+    /// The words of a closing panel go before its glass does: they are there again when it is
+    /// opened halfway, and in the parked window of the next open.
+    #[test]
+    fn the_words_come_back_with_the_panel() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // (Without glass there is nothing to see through, and it leaves in one piece.)
+        look::plain_glass();
+        let ui = Ui::new_proof()?;
+        let mut app = open_home(&ui)?;
+        let motion = app.motion;
+        let whole = seen(&app.panel.as_ref().ok_or("panel")?.host, 300)?;
+        assert!(app.theme().material.is_some());
+        app.close_panel();
+        let p = app.panel.as_mut().ok_or("panel")?;
+        assert!(p.closing.take().is_some());
+        let half = lost(&whole, &seen(&p.host, 130)?);
+        assert!(half > 5, "the words are on their way out: {half} %");
+        // (`open_panel` asks for the focus first, which a hidden window refuses.)
+        p.host.transition(look::ROOT, PANEL_IN, false, motion)?;
+        assert_eq!(lost(&whole, &seen(&p.host, 600)?), 0);
+        app.close_panel();
+        seen(&app.panel.as_ref().ok_or("panel")?.host, 400)?;
+        app.parked = None;
+        app.timers()?;
+        let (host, _) = app.parked.as_ref().ok_or("parked")?;
+        host.seed(look::ROOT, 1., 1.)?;
+        host.transition(look::ROOT, PANEL_IN, false, motion)?;
+        assert_eq!(lost(&whole, &seen(host, 600)?), 0, "parked");
+        Ok(())
+    }
+
+    /// The card took a lower page's height at once and cut the old rows, still there, at its new
+    /// top; with full motion too.
+    #[test]
+    fn a_lower_page_waits_until_the_old_rows_are_gone()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for fade in [true, false] {
+            lower_page_waits(fade)?;
+        }
+        Ok(())
+    }
+    fn lower_page_waits(fade: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = Ui::new_proof()?;
+        let mut app = open_home(&ui)?;
+        app.motion.fade = fade;
+        let host = |app: &App, ms| seen(&app.panel.as_ref().ok_or("panel")?.host, ms);
+        let card = |app: &App| app.panel.as_ref().map_or(0, |p| p.frame.card[3]);
+        let tall = card(&app);
+        let whole = host(&app, 300)?;
+        let low = View::Limit;
+        // (A click presses its row, and that must not bring it back once it has gone.)
+        let p = app.panel.as_mut().ok_or("panel")?;
+        for h in &p.frame.hits {
+            p.host.press(h.id, true, 0.96, app.motion)?;
+            p.host.press(h.id, false, 1., app.motion)?;
+        }
+        app.show_view(low)?;
+        assert!(app.turning.is_some() && card(&app) == tall);
+        assert!(
+            app.redraw_panel().is_ok() && card(&app) == tall,
+            "new data waits"
+        );
+        // (What the frames showed is judged last: the steps count on a locked screen too.)
+        let empty = host(&app, 300)?;
+        let gone = lost(&whole, &empty);
+        app.timers()?;
+        assert!(app.turning.is_none() && card(&app) < tall);
+        let new = app.panel.as_ref().ok_or("panel")?;
+        // B143: a quick way back took them for rows still leaving, and showed them at once.
+        assert!(
+            new.turned.as_ref().is_some_and(|t| t.1.is_empty()),
+            "nothing is still leaving"
+        );
+        let mut rows = new.frame.marks.rows.iter();
+        assert!(
+            !fade || rows.all(|r| new.host.held(r.0) == 0.),
+            "nothing waits for rows already gone"
+        );
+        // While the card comes down, only its own words are there: none over it (the room the
+        // old page had), and its first ones soon.
+        let s = new.host.scale();
+        let edge = (new.frame.card[1] as f32 * s) as usize;
+        let width = (new.frame.tree.size().0 as f32 * s).round() as usize;
+        let words = |px: &[u8]| {
+            let lit = |p: &[u8; 4]| p[..3].iter().all(|v| *v > 150);
+            let (over, on) = px.as_chunks::<4>().0.split_at(edge * width);
+            [over, on].map(|px| px.iter().filter(|p| lit(p)).count())
+        };
+        let mut shows = Vec::new();
+        {
+            let mut obs = glass_ui::diagnostics::Observer::proof(&new.host)?;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(400) {
+                Input::pump(&mut [])?;
+                Input::wait(&new.host, Duration::from_millis(4))?;
+                let ms = start.elapsed().as_millis();
+                obs.inspect_fixture(None, |_, _, px| shows.push((ms, words(px))))?;
+            }
+        }
+        println!("reduce motion {fade}: ms, words over the card and on it: {shows:?}");
+        let over = shows.iter().map(|s| s.1[0]).max();
+        let first = shows.iter().find(|s| s.1[1] > 500).map(|s| s.0);
+        // A higher page needs no wait.
+        app.show_view(View::Home)?;
+        assert!(app.turning.is_none() && card(&app) == tall);
+        let higher = lost(&whole, &host(&app, 900)?);
+        // Back before it has landed: every row stands again.
+        app.show_view(low)?;
+        host(&app, 60)?;
+        app.show_view(View::Home)?;
+        assert!(app.turning.is_some());
+        host(&app, 300)?;
+        app.timers()?;
+        assert!(app.turning.is_none() && card(&app) == tall);
+        let back = lost(&whole, &host(&app, 900)?);
+        // Back in the moment it has landed: the same.
+        app.show_view(low)?;
+        old_rows_go(&mut app)?;
+        app.show_view(View::Home)?;
+        host(&app, 900)?;
+        app.timers()?;
+        let at_once = lost(&whole, &host(&app, 200)?);
+        // Closed in the middle of it: the next open finds every row.
+        app.show_view(low)?;
+        app.close_panel();
+        host(&app, 400)?;
+        app.parked = None;
+        app.timers()?;
+        assert!(app.turning.is_none());
+        let (parked, _) = app.parked.as_ref().ok_or("parked")?;
+        parked.seed(look::ROOT, 1., 1.)?;
+        parked.transition(look::ROOT, PANEL_IN, false, app.motion)?;
+        let again = lost(&whole, &seen(parked, 600)?);
+        assert!(gone > 95, "{gone} % went");
+        assert_eq!(over, Some(0), "an old word came back over the lower card");
+        assert!(first.is_some(), "the new words never came");
+        assert_eq!(
+            [higher, back, at_once, again],
+            [0; 4],
+            "every row stands again"
+        );
+        Ok(())
+    }
+
+    /// The tester's ways to a lower page. Tabs keep their own wave.
+    #[test]
+    fn every_way_to_a_lower_page_waits() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ui = Ui::new_proof()?;
+        let mut app = open_home(&ui)?;
+        app.model.more.lid.host = Some(crate::lid::Host {
+            present: true,
+            base: Some(crate::lid::Look::new(12)),
+            ..Default::default()
+        });
+        let card = |app: &App| app.panel.as_ref().map_or(0, |p| p.frame.card[3]);
+        let charging = Act::LidOpen(crate::lid::Moment::Charging as usize);
+        for (from, act) in [
+            (View::Home, Act::Open(View::History)),
+            (View::Lid, charging),
+        ] {
+            app.show_view(from)?;
+            old_rows_go(&mut app)?;
+            let tall = card(&app);
+            app.act(act)?;
+            assert!(app.turning.is_some() && card(&app) == tall, "{from:?}");
+            old_rows_go(&mut app)?;
+            assert!(card(&app) < tall, "{from:?}");
+        }
+        let tabs = [
+            View::Alerts,
+            View::System,
+            View::Animations,
+            View::Hardware,
+            View::Alerts,
+        ];
+        app.show_view(tabs[0])?;
+        old_rows_go(&mut app)?;
+        for v in tabs {
+            app.show_view(v)?;
+            assert!(app.turning.is_none(), "{v:?}: its pill goes at once");
+        }
         Ok(())
     }
 
@@ -4187,7 +4989,6 @@ pub(super) mod tests {
             switching: None,
             secs: 15,
             aside: false,
-            moving: None,
         });
         // The line's length after `ms`, as a share of its track, and what is really left.
         let shown = |app: &App, ms: u64| {
@@ -4280,6 +5081,7 @@ pub(super) mod tests {
         app.panel.as_mut().unwrap().closing = None;
         app.model = crate::ui::tests::model(true);
         app.show_view(View::Gpu).unwrap();
+        old_rows_go(&mut app).unwrap();
         assert_eq!(app.model.more.board, None, "nothing remembered yet");
         app.settle.clear();
         app.redraw_panel().unwrap();
@@ -4287,6 +5089,7 @@ pub(super) mod tests {
         app.show_view(View::Home).unwrap();
         app.model.status.reading.as_mut().unwrap().gpu = core::ECO;
         app.show_view(View::Gpu).unwrap();
+        old_rows_go(&mut app).unwrap();
         assert!(!app.settle.is_empty(), "the page is on its way");
         app.redraw_panel().unwrap();
         assert_eq!(
@@ -4309,6 +5112,7 @@ pub(super) mod tests {
         app.panel.as_mut().ok_or("panel")?.closing = None;
         app.model = crate::ui::tests::model(true);
         app.show_view(View::Gpu)?;
+        old_rows_go(&mut app)?;
         app.settle.clear();
         app.redraw_panel()?;
         assert_eq!(app.model.more.board, Some(core::STANDARD));
@@ -4342,6 +5146,8 @@ pub(super) mod tests {
         let tall = app.panel.as_ref().unwrap().frame.card[3];
         for v in [View::Sound, View::Home, View::Cpu, View::Home] {
             app.show_view(v).unwrap();
+            assert_eq!(place(&app), still, "{v:?} on its way");
+            old_rows_go(&mut app).unwrap();
             assert_eq!(place(&app), still, "{v:?} arriving");
             app.settle.clear();
             app.trim_panel().unwrap();
@@ -4431,6 +5237,7 @@ pub(super) mod tests {
             scrolled: 0.,
             lands: 0.,
             top: 0,
+            bare: false,
         };
         let gone = |r: &&(usize, u32)| short.marks.rows.iter().all(|n| n.0 != r.0);
         let gone = full.marks.rows.iter().filter(gone).count();
@@ -4481,6 +5288,7 @@ pub(super) mod tests {
         assert_eq!(taken(&app), Some([x, y, x + w, y + h]), "clicks above pass");
         // The next page change lifts it again until it has landed.
         app.show_view(View::Sound).unwrap();
+        old_rows_go(&mut app).unwrap();
         assert_eq!(taken(&app), None);
     }
 
@@ -4641,6 +5449,24 @@ pub(super) mod tests {
             app.panel.as_ref().is_some_and(|p| p.closing.is_none()),
             "the panel stayed closed"
         );
+    }
+
+    /// B141: a closed panel drew Home first, then turned to the page that was asked for.
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn the_menus_settings_opens_on_alerts_and_never_draws_home() {
+        let ui = Ui::new_proof().unwrap();
+        // The hidden host refuses focus: that ends the path once the first page is laid.
+        let mut app = closing_home(&ui);
+        app.panel = None;
+        let _ = app.menu_pick(Some(super::super::tray_menu::Pick::Settings));
+        assert!(app.panel.is_none() && app.model.view == View::Alerts);
+        assert!(app.model.more.count.is_none(), "Home's numbers counted up");
+
+        let mut app = closing_home(&ui);
+        app.panel = None;
+        let _ = app.act_from(Act::Open(View::History), Which::Popup);
+        assert!(app.panel.is_none() && app.model.view == View::History);
     }
 
     /// Where the space went: whatever ends the page ends the look at C:, and preview starts none.

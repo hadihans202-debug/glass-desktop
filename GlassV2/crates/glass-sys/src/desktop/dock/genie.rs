@@ -912,6 +912,10 @@ impl Flight {
             })
         }
     }
+    /// Bringing the window back (its landing takes a still of the screen).
+    pub fn restores(&self) -> bool {
+        self.restore
+    }
     fn position(&self) -> f32 {
         if self.held.is_some() {
             return self.from;
@@ -919,6 +923,11 @@ impl Flight {
         let seconds = flight_seconds(self.dive.is_some(), self.restore);
         let step = self.started.elapsed().as_secs_f32() / seconds;
         (self.from + if self.restore { -step } else { step }).clamp(0., 1.)
+    }
+    /// Starts the clock again: whatever the caller did since `start` (Mission Control hides its
+    /// overview under the flight) is not cut from the flight.
+    pub fn begin(&mut self) {
+        self.started = Instant::now();
     }
     pub fn reverse(&mut self, app: &AppWindow, restore: bool) -> bool {
         if !self.matches(app) || self.posted.is_some() {

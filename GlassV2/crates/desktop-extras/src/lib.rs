@@ -5,20 +5,27 @@ pub mod appearance;
 mod cli;
 mod cover;
 mod velvet;
+mod weather;
 pub use cli::{
     about_here, about_window, front_settled, run, shell_corners, shell_menu, shell_stacks,
 };
-pub use cover::cover_window;
-pub use velvet::engine;
+pub use cover::{cover_window, wall_subject_window};
+pub use velvet::{engine, still as wall_still};
+pub use weather::try_weather;
 pub mod corners;
 pub mod files;
+mod flash;
 pub mod fx;
 pub mod hook;
+pub use g14_model::lid;
 mod laptop;
 pub mod menu;
 pub mod pictures;
+pub mod prompter;
+pub mod sharpen;
 pub mod sheets;
 pub mod stacks;
+pub mod tall;
 use glass_ui::{Material, Node, Paint, Ui};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -72,6 +79,10 @@ pub enum Act {
     Icons,
     /// The laptop in About: turned by dragging, straightened by a click. Never leaves the sheet.
     Turn,
+    /// Take the laptop in About apart, or put it back together. Stays in the sheet too.
+    Inside,
+    /// Turn the laptop in About to its lid and play the lid light, or turn it back.
+    LidLight,
 }
 
 /// A rendered screen and its hit targets (key, logical rect, action).

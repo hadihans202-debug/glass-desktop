@@ -17,10 +17,16 @@ mod battery_graph;
 mod blocks;
 mod health_card;
 mod lid;
+pub(super) mod live_graph;
 mod mode_preview;
+mod run_use;
 pub(super) mod space;
+mod timed;
 use battery_graph::session_graph;
+pub use battery_graph::{BEAD, BEAD_W, SAYS, STEM, mode_at, touched};
 pub use mode_preview::{Preview, line_label, time_label};
+pub use run_use::{RunUse, moves as use_moves, sample as sample_use, started, stop as use_stop};
+pub use timed::can_end;
 
 pub const W: u32 = 420;
 const PAD: u32 = 14;
@@ -42,6 +48,9 @@ const SETS: usize = 12;
 /// The header and tab strip of pages that are tabs of one another: the same keys on each, so
 /// they stand still while what is under them turns, and the selected pill slides.
 const CHROME: usize = 90_000;
+/// The plan's name in the header and on its card, and the card's status: a key per word, so an
+/// old word leaves before the new one shows (`Canvas::word`). 40 keys each.
+const WORDS: usize = 98_000;
 const BLOB: usize = 11;
 
 /// The whole panel for `m.view`, at the bottom of a window `room` DIP high (0: its own height).
@@ -103,6 +112,10 @@ fn home(c: &mut Canvas, m: &Model) -> Result<u32> {
         ROW_TITLE,
         t.text,
     )?;
+    let named = pending(m, &plans)
+        .or(cur)
+        .map_or(0, |i| plans[i].0 as usize + 1);
+    c.word(WORDS + named);
     header_button(c, 0, '\u{e711}', Act::Close, "Close (Esc)")?;
     header_button(c, 1, '\u{e713}', Act::Open(View::Alerts), "Settings")?;
     header_button(c, 2, '\u{e8a7}', Act::GHelper, "Open G-Helper")?;
@@ -316,14 +329,18 @@ fn hero(
     let tx = x0 + 20;
     let copy = 184;
     let failed = m.switching.as_ref().is_some_and(|s| s.done && !s.ok);
-    let (rest, dot) = if pending.is_some() {
-        ("Switching…", t.ink(AMBER))
+    let timed_on = timed::on(m).filter(|_| pending.is_none());
+    let ends = timed_on.map(|t| timed::words(&t, m.now_ms, s.game));
+    let (says, rest, dot) = if pending.is_some() {
+        (0, "Switching…", t.ink(AMBER))
     } else if failed {
-        ("Not confirmed", t.ink(AMBER))
+        (1, "Not confirmed", t.ink(AMBER))
+    } else if let Some(ends) = &ends {
+        (2, ends.as_str(), t.ink(GREEN))
     } else if cur.is_some() {
-        ("Active plan", t.ink(GREEN))
+        (3, "Active plan", t.ink(GREEN))
     } else {
-        ("Current mode", t.muted)
+        (4, "Current mode", t.muted)
     };
     c.rect(tx, y0 + 19, 6, 6, dot, 3.)?;
     let detail = if m.ac() {
@@ -345,8 +362,12 @@ fn hero(
         TITLE
     };
     c.text_mid(tx, y0 + 32, copy, 36, &title, font, t.text)?;
-    c.marks.names.push(c.last_key());
-    let facts = destination.map_or_else(
+    let name = WORDS + 40 + destination.map_or(0, |p| p as usize + 1);
+    c.word(name);
+    c.marks.names.push(name);
+    // Its row of end times is open: that plan's icon leads the widened track.
+    let picking = timed::picking(m, plans);
+    let mut facts = destination.map_or_else(
         || {
             if plans.is_empty() {
                 "G-Helper unavailable"
@@ -357,6 +378,12 @@ fn hero(
         },
         |p| plan_facts(p).join(DOT),
     );
+    if let Some(i) = picking {
+        facts = format!("{} for how long?", plan_title(plans[i].0));
+        if c.measure(&facts, FOOTER)?.0 > copy {
+            facts = "For how long?".into();
+        }
+    }
     let line_key = c.key();
     c.marks.names.push(line_key);
     let rest_texts = [facts, String::new(), detail.unwrap_or_default()];
@@ -373,12 +400,21 @@ fn hero(
     // Divide the whole span at shared boundaries so even a three-plan
     // strip has no gaps or overlapping hit areas after integer rounding.
     let edge = |i: usize| kx + 4 + (width - 8) * i as u32 / n.max(1);
+    let (cell_w, wide) = (
+        edge(1) - edge(0),
+        if picking.is_some() { w - 32 } else { width },
+    );
     if n > 0 {
         let track = c.key();
         let well = if t.light { 0x50ffffff } else { 0xaa0d0d17 };
-        c.rect_keyed(
+        if let Some(i) = picking {
+            let next = c.keys_from(timed::KEYS);
+            timed::choices(c, m, plans[i].0, [kx, ky, wide], wide - width)?;
+            c.keys_from(next);
+        }
+        c.card(
             track,
-            [kx, ky, width, 40],
+            [kx, ky, wide, 40],
             if t.material.is_some() {
                 thin(well)
             } else {
@@ -390,7 +426,10 @@ fn hero(
     }
     if let Some(i) = blob {
         let tail = m.motion.blob_tail.filter(|j| *j < plans.len()).unwrap_or(i);
-        let (left, right) = (edge(i.min(tail)), edge(i.max(tail) + 1));
+        let (left, right) = match picking {
+            Some(_) => (kx + 4, kx + 4 + cell_w),
+            None => (edge(i.min(tail)), edge(i.max(tail) + 1)),
+        };
         let selected = mix(
             if t.light { 0xffffffff } else { 0xff161621 },
             tint,
@@ -406,21 +445,34 @@ fn hero(
         c.marks.tints.push((BLOB, selected));
     }
     let mut hovered = None;
-    for (i, (p, _)) in plans.iter().enumerate() {
+    for (i, (p, mode)) in plans.iter().enumerate() {
         let id = c.key();
-        let cell = [edge(i), ky + 4, edge(i + 1) - edge(i), 32];
+        let mut cell = [edge(i), ky + 4, edge(i + 1) - edge(i), 32];
+        let lit = picking.or(blob) == Some(i);
+        if let Some(of) = picking {
+            if of != i {
+                // The others keep their keys for when the row closes.
+                let _ = [c.key(), c.key(), c.key()];
+                continue;
+            }
+            cell = [kx + 4, ky + 4, cell_w, 32];
+            c.marks.leads = Some((id, edge(i) - edge(0)));
+        }
         if c.hover == Some(id) {
             hovered = Some(*p);
         }
         c.marks.plan_icons.push(id);
-        let on = if blob == Some(i) { 0 } else { t.card_hover };
+        let on = if lit { 0 } else { t.card_hover };
         c.hover_rect(id, cell, 0, on, 10.)?;
         c.glyph(
             cell,
             plan_look(*p).1,
             16.,
-            if blob == Some(i) { t.text } else { t.muted },
+            if lit { t.text } else { t.muted },
         )?;
+        let of = timed_on.as_ref().filter(|t| t.mode == *mode);
+        let hue = t.hue(plan_look(*p).0);
+        timed::ring(c, cell, of.map(|t| (t, hue)), m.now_ms)?;
         c.hit(
             id,
             cell,
@@ -453,6 +505,7 @@ fn hero(
     // The dot's words are always the plan in force's: a hover never touches them.
     let lw = copy - 12 - taken - 6;
     c.text_mid(tx + 12, y0 + 12, lw, 20, rest, FOOTER, t.muted)?;
+    c.word(WORDS + 80 + says);
     Ok(())
 }
 
@@ -1015,6 +1068,8 @@ fn battery(c: &mut Canvas, m: &Model, y: u32) -> Result<u32> {
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     pub glyph: Option<char>,
+    /// An app's own icon, in place of the glyph.
+    pub icon: Option<glass_sys::pilot_data::Image>,
     pub title: String,
     pub desc: String,
     pub current: bool,
@@ -1026,8 +1081,16 @@ pub struct Row {
     pub tag: Option<&'static str>,
     /// A delete button at the end of the row.
     pub remove: Option<Act>,
-    /// A "Try" button there instead.
-    pub tries: Option<Act>,
+    /// A small button there instead: its word ("Try", "Calm"), what it does.
+    pub tries: Option<(&'static str, Act)>,
+    /// The green leaf on the row's icon: a calmed app.
+    pub leaf: bool,
+    /// Rows that change places keep their own keys, so each one slides to its new place.
+    pub key: Option<usize>,
+    /// The lid light's strip after the words: where its keys start, how full it is.
+    pub strip: Option<(usize, u8)>,
+    /// A thin bar along the row's foot: its share of the whole, 0 to 1.
+    pub share: Option<f32>,
 }
 pub fn row(g: char, title: impl Into<String>, desc: impl Into<String>) -> Row {
     Row {
@@ -1212,26 +1275,7 @@ pub fn page(m: &Model, v: View) -> Page {
             let rows = match apps {
                 None => vec![looking("Measuring for a second")],
                 Some(a) => {
-                    let list = if cpu { &a.cpu } else { &a.memory };
-                    let mut rows: Vec<Row> = list
-                        .iter()
-                        .filter(|h| h.endable())
-                        .take(8)
-                        .map(|h| {
-                            let use_ = if cpu {
-                                format!("{}% of the CPU", h.cpu.round().max(1.))
-                            } else {
-                                format!("{} of memory", size(h.bytes))
-                            };
-                            // V1: a click ends it (after asking).
-                            row(
-                                '\u{e7c4}',
-                                h.label.clone(),
-                                format!("{use_}{DOT}click to end it"),
-                            )
-                            .act(Act::EndAsk(h.name.clone()))
-                        })
-                        .collect();
+                    let mut rows = live_graph::app_rows(m, &a, v);
                     if rows.is_empty() {
                         rows.push(row(
                             '\u{e930}',
@@ -1275,6 +1319,12 @@ pub fn page(m: &Model, v: View) -> Page {
                 .act(Act::Gpu(core::ULTIMATE)),
             ];
             rows.extend(keeps_awake(g, apps.as_deref()));
+            if let Some(a) = apps {
+                let mut a = (*a).clone();
+                // (A reading from before Eco still names the apps it had.)
+                a.gpu = a.gpu.filter(|_| g != core::ECO);
+                rows.extend(live_graph::app_rows(m, &a, v));
+            }
             simple(
                 "GPU MODE",
                 "Graphics",
@@ -1462,14 +1512,14 @@ pub fn page(m: &Model, v: View) -> Page {
     }
 }
 
-/// What keeps the RTX awake, or one line that says why there is nothing to list.
-fn keeps_awake(gpu: i32, apps: Option<&crate::stats::Apps>) -> Vec<Row> {
-    let line = |title: &str, desc: &str| vec![row('\u{e7c4}', title, desc)];
+/// One line that says why no app keeps the RTX awake; None: some do, and their rows say so.
+fn keeps_awake(gpu: i32, apps: Option<&crate::stats::Apps>) -> Option<Row> {
+    let line = |title: &str, desc: &str| Some(row('\u{e7c4}', title, desc));
     if gpu == core::ECO {
         return line("Nothing keeps the RTX awake", "Eco has turned it off");
     }
     let Some(apps) = apps else {
-        return vec![looking("Checking what keeps the RTX awake")];
+        return Some(looking("Checking what keeps the RTX awake"));
     };
     match apps.gpu.as_deref() {
         None => line(
@@ -1484,23 +1534,17 @@ fn keeps_awake(gpu: i32, apps: Option<&crate::stats::Apps>) -> Vec<Row> {
             "Nothing keeps the RTX awake",
             "It sleeps until an app needs it",
         ),
-        Some(list) => list
-            .iter()
-            .take(4)
-            .map(|h| {
-                let desc = format!(
-                    "Keeps the RTX awake{DOT}uses {} of its memory",
-                    size(h.bytes)
-                );
-                row('\u{e7c4}', h.label.clone(), desc)
-            })
-            .collect(),
+        Some(_) => None,
     }
 }
 
 /// The power that flows right now, as measured: the battery's own rate, or the processor's
 /// while the charger runs everything (Windows has no number for the whole laptop then).
 fn power_row(m: &Model) -> Row {
+    if m.status.heat_pause {
+        let back = format!("Goes back to {} when it cools", Status::pct(m.status.limit));
+        return row('\u{e945}', "Charging paused: the laptop is hot", back);
+    }
     let b = m.stats.battery.map(|b| b.value);
     let title = super::source_line(b);
     let desc = match b.map(|b| (b.ac, super::battery_flow(b))) {
@@ -1935,6 +1979,8 @@ fn finding_page(m: &Model) -> Page {
 
 /// A page: header, optional graph, rows, footer. Returns the height (a long page scrolls).
 fn draw_page(c: &mut Canvas, m: &Model, p: &Page) -> Result<u32> {
+    let live = super::is_live(m.view);
+    c.band = live || matches!(m.view, View::Session | View::Apps);
     let head = |c: &mut Canvas| page_head(c, &p.overline, &p.heading);
     let mut y = match m.view {
         View::Services | View::Devices | View::Dns => {
@@ -1948,7 +1994,11 @@ fn draw_page(c: &mut Canvas, m: &Model, p: &Page) -> Result<u32> {
     if p.graph {
         y = session_graph(c, m, y)? + GAP;
     }
+    if live {
+        y = live_graph::live_graph(c, m, y)? + GAP;
+    }
     if m.view == View::Session {
+        y = run_use::run_use(c, m, y)?;
         y = health_card::health_card(c, m, y)?;
     } else if m.view == View::Cleanup {
         y = blocks::clean_blocks(c, m, y)?;
@@ -1961,10 +2011,92 @@ fn draw_page(c: &mut Canvas, m: &Model, p: &Page) -> Result<u32> {
     if m.view == View::Gpu && pictures::on(m, "anim_chip") {
         y = pictures::chip_board(c, m, PAD, y)? + GAP;
     }
+    // A live page keeps one height, however many apps it has now: more of them scroll.
+    // (GPU: with more than 4 the turn back to Home showed an empty lower half.)
+    let rows = if m.view == View::Gpu { 4 } else { 8 };
+    let end = y + rows * (ROW_H + ROW_GAP);
     for r in &p.rows {
+        let keep = r.key.map(|k| c.keys_from(k));
         y += option_row(c, PAD, y, INNER, ROW_H, r, false)? + ROW_GAP;
+        if let Some(keep) = keep {
+            c.keys_from(keep);
+        }
     }
-    page_foot(c, y.saturating_sub(ROW_GAP), &p.footer)
+    if live {
+        y = y.max(end);
+    }
+    let full = page_foot(c, y.saturating_sub(ROW_GAP), &p.footer)?;
+    if live {
+        c.limit = c.limit.min(end + full - y);
+    }
+    Ok(full)
+}
+
+/// A leaf's place among its row's keys, past the ones the row counts.
+pub(super) const LEAF: usize = 60;
+
+/// Stands for an app without an icon.
+pub const APP: char = '\u{e71d}';
+/// A sign that is lost on this look's rows: all but white in light, all but black in dark.
+fn unseen(bgra: &[u8], light: bool) -> bool {
+    let (mut all, mut lost) = (0usize, 0usize);
+    for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+        if a <= 40 {
+            continue;
+        }
+        // (the picture is premultiplied)
+        let full = |v: u8| u32::from(v) * 255 / u32::from(a);
+        let (lo, hi) = (full(b.min(g).min(r)), full(b.max(g).max(r)));
+        all += 1;
+        lost += usize::from(if light { lo > 215 } else { hi < 56 });
+    }
+    all > 0 && lost * 20 >= all * 19
+}
+#[test]
+fn a_sign_as_light_or_dark_as_the_look_is_unseen() {
+    // Two rows of the ground, one of the sign, one of its half see-through edge (premultiplied).
+    let icon = |ground: [u8; 4], sign: [u8; 4]| {
+        let edge = sign.map(|v| v / 2);
+        [ground, ground, sign, edge].map(|c| [c; 8]).concat()
+    };
+    let (nothing, white, black) = ([0; 4], [255; 4], [0, 0, 0, 255]);
+    for (name, px, [light, dark]) in [
+        ("white on nothing", icon(nothing, white), [true, false]),
+        ("black on nothing", icon(nothing, black), [false, true]),
+        ("orange", icon([0, 140, 255, 255], white), [false; 2]),
+        (
+            "white in a dark square",
+            icon([40, 30, 30, 255], white),
+            [false; 2],
+        ),
+        ("empty", icon(nothing, nothing), [false; 2]),
+    ] {
+        let px = px.concat();
+        assert_eq!(
+            [unseen(&px, true), unseen(&px, false)],
+            [light, dark],
+            "{name}"
+        );
+    }
+}
+/// An app's own icon; one that can't be seen in this look gets a small plate behind it.
+fn app_picture(i: &glass_sys::pilot_data::Image, size: u32, light: bool) -> Result<glass_ui::Node> {
+    let image = glass_ui::Paint::Image {
+        width: i.width,
+        height: i.height,
+        bgra: i.pixels.clone(),
+    };
+    if !unseen(&i.pixels, light) {
+        return Ok(glass_ui::Node::leaf(size, size, image)?);
+    }
+    let plate = glass_ui::Paint::Rect {
+        argb: if light { 0xff2b_303b } else { 0xfff2_f4f8 },
+        radius: size as f32 / 4.,
+        border: None,
+    };
+    let (inner, edge) = (size * 3 / 4, size / 8);
+    let sign = glass_ui::Node::leaf(inner, inner, image)?;
+    Ok(glass_ui::Node::leaf(size, size, plate)?.with_children(vec![(edge, edge, sign)])?)
 }
 
 /// V1 OptionRow: card, circle with glyph, title (+ Active), description, estimate or chevron.
@@ -2028,17 +2160,25 @@ pub fn option_row(
     let (circle, lit) = if r.current {
         (t.on, t.on)
     } else if live {
-        (t.card_on, if t.light { 0xffffffff } else { 0x4cffffff })
+        // Stronger on the hovered card, which is all but white in light.
+        (t.card_on, if t.light { 0x300e1a32 } else { 0x4cffffff })
     } else {
         (t.card_on, t.card_on)
     };
     let disc = [x + 16, y + (h - 36) / 2, 36, 36];
     c.hover_rect(id, disc, circle, lit, 18.)?;
     match r.glyph {
+        _ if let Some(i) = &r.icon => {
+            let k = c.key();
+            c.put(k, disc[0] + 6, disc[1] + 6, app_picture(i, 24, t.light)?);
+        }
         Some(g) => c.glyph(disc, g, 15., if r.current { t.on_ink } else { t.text })?,
         None => {
             c.key();
         }
+    }
+    if r.leaf {
+        c.leaf([disc[0] + 22, disc[1] + 20], id + LEAF)?;
     }
     let mut right = x + w - 16 - cut;
     let gk = c.key();
@@ -2081,9 +2221,20 @@ pub fn option_row(
         label,
     )?;
     ty += 4;
+    let mut end = 0;
     for line in &descs {
-        c.text(x + 64, ty, room, line, ROW_DESC, t.muted)?;
+        end = c.text(x + 64, ty, room, line, ROW_DESC, t.muted)?.0;
         ty += 15;
+    }
+    if let Some((keys, level)) = r.strip {
+        let keep = c.keys_from(keys);
+        c.strip(x + 64 + end + 8, ty - 9, level)?;
+        c.keys_from(keep);
+    }
+    if let Some(share) = r.share {
+        let share = share.clamp(0., 1.);
+        let fill = c.bar([x + 64, y + h - 7, w - 80, 3], t.card_on, t.muted, share)?;
+        c.marks.glides.push((fill, share));
     }
     if let Some(a) = &r.act {
         if check {
@@ -2099,6 +2250,9 @@ pub fn option_row(
         } else {
             c.hit(id, [x, y, w - cut, h], a.clone(), &r.title, Role::Button)?;
         }
+    } else if r.key.is_some() {
+        // One layer, as with a click: an app that goes quiet keeps its row and its words' place.
+        c.group(id, [x, y, w - cut, h])?;
     }
     if let Some(a) = &r.remove {
         let k = c.key();
@@ -2106,12 +2260,18 @@ pub fn option_row(
         c.hover_rect(k, b, 0, t.card_on, 14.)?;
         c.glyph(b, '\u{e74d}', 12., t.text)?;
         c.hit(k, b, a.clone(), "Delete note", Role::Button)?;
-    } else if let Some(a) = &r.tries {
+    } else if let Some((word, a)) = &r.tries {
         let k = c.key();
         let b = [x + w - 62, y + (h - 28) / 2, 48, 28];
         c.hover_rect(k, b, t.card_on, t.card_hover, 14.)?;
-        c.text_center(b, "Try", TILE_SUB, t.text)?;
-        c.hit(k, b, a.clone(), &format!("Try: {}", r.title), Role::Button)?;
+        c.text_center(b, word, TILE_SUB, t.text)?;
+        c.hit(
+            k,
+            b,
+            a.clone(),
+            &format!("{word}: {}", r.title),
+            Role::Button,
+        )?;
     }
     Ok(h)
 }
@@ -2199,7 +2359,7 @@ fn tab_strip<T>(
     c.rect(sx, sy, INNER, 34, t.card, 17.)?;
     // One pill, always this key: another tab slides it across.
     let sel = tabs.iter().position(|x| x.0 == m.view).unwrap_or(0) as u32;
-    c.rect(sx + 3 + sel * tw, sy + 3, tw, 28, t.segment, 14.)?;
+    let pill = c.drop_pill([sx + 3 + sel * tw, sy + 3, tw, 28], 14.)?;
     for (i, (v, label, _)) in tabs.iter().enumerate() {
         let id = c.key();
         let x = sx + 3 + i as u32 * tw;
@@ -2208,6 +2368,9 @@ fn tab_strip<T>(
         c.hover_rect(id, [x, sy + 3, tw, 28], 0, over, 14.)?;
         let ink = if on { t.text } else { t.muted };
         c.text_center([x, sy + 3, tw, 28], label, MENU_BOLD, ink)?;
+        if on {
+            c.marks.drops.push((pill, "tabs", c.last_key()));
+        }
         c.hit(id, [x, sy + 3, tw, 28], Act::Open(*v), label, Role::Button)?;
     }
     Ok(())
@@ -2295,7 +2458,7 @@ fn setting_mark(w: &Switch) -> (char, u32) {
     let g = match w.key {
         "plug" => '\u{e945}',
         "battery" | "health" | "anim_battery_simple" => '\u{e83f}',
-        "heat" => '\u{e9ca}',
+        "heat" | "heatpause" => '\u{e9ca}',
         "memory" | "gpu" | "fans" => '\u{e950}',
         "btlow" => '\u{e702}',
         "sleep" | "hibernate" | "dark" => '\u{e708}',
@@ -2464,14 +2627,13 @@ fn toggle_row(
         };
         c.rect(sx, sy, total, SEG_H, t.card_on, 9.)?;
         // One pill, always this key: a new pick FLIPs it across on the spring.
-        c.rect(
+        let picked = [
             sx + sel as u32 * fit.seg_w + 2,
             sy + 2,
             fit.seg_w - 4,
             SEG_H - 4,
-            t.segment,
-            7.,
-        )?;
+        ];
+        let pill = c.drop_pill(picked, 7.)?;
         for (seg, (label, _)) in opts.iter().enumerate() {
             let k = c.key();
             let cx = sx + seg as u32 * fit.seg_w;
@@ -2485,6 +2647,9 @@ fn toggle_row(
                 *label
             };
             c.text_center(r, visible, TILE_SUB, ink)?;
+            if seg == sel {
+                c.marks.drops.push((pill, w.key, c.last_key()));
+            }
             let a = Act::Setting(m.view, idx, seg);
             c.hit(k, r, a, &format!("{} {label}", w.title), Role::Button)?;
         }

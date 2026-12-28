@@ -53,6 +53,8 @@ pub(crate) struct Picture {
     /// The front window when it was read, and since when another one has been.
     front: isize,
     turned: Option<Instant>,
+    /// The front window last seen, and until when a strip change is only its title bar.
+    fronted: (isize, Instant),
     /// It fades in: the live bands stay under it until then.
     arriving: Option<Done>,
     /// What it is drawn on, and the scale it was cut at: a retake draws over it.
@@ -65,6 +67,8 @@ pub(crate) struct Picture {
     scale: f32,
     /// Reads in a row that were soon out of date again.
     tries: u32,
+    /// The strips round its plate (`print`) and the rectangle they were read for.
+    print: Option<([i32; 4], Vec<u8>)>,
     /// Keeps the privacy watch awake while a screen picture is up.
     _held: Option<Held>,
     _attached: Option<Attached>,
@@ -75,9 +79,13 @@ impl Picture {
     }
 }
 impl Tune {
-    /// Only at the end of a picture nobody may see (a hidden window, a privacy refusal).
+    /// Gone in one frame: only for a picture nobody sees (a hidden window) or whose kind of
+    /// glass was switched off. One on screen leaves by `fade_sample`.
     pub(super) fn clear_sample(&self) {
         self.want.take();
+        empty(&self.looked);
+        // (The window is hidden, or about to take a new picture.)
+        self.leaving.set(false);
         for s in (self.sample.take().map(|p| p.sprite))
             .into_iter()
             .chain(self.fading.take().map(|(s, _)| s))
@@ -174,9 +182,12 @@ impl Tune {
         let children = self.group.as_ref().ok_or(E_FAIL)?.Children()?;
         // Over the blurred body and its live bands, under the lit rim and the plate's tint, so
         // the dim is even across the plate and no strip shows.
-        match &self.light {
-            Some(light) => children.InsertBelow(sprite, light),
-            None => children.InsertAtTop(sprite),
+        // (Without highlights a late picture must still go under the press lights.)
+        let press = self.press.borrow().0[0].as_ref().map(|l| l.sprite.clone());
+        match (&self.light, press) {
+            (Some(light), _) => children.InsertBelow(sprite, light),
+            (None, Some(press)) => children.InsertBelow(sprite, &press),
+            (None, None) => children.InsertAtTop(sprite),
         }
     }
 }
@@ -244,7 +255,7 @@ impl Lighting {
     /// The same plate mounted again (the theme, the power source or its size changed): it keeps
     /// the picture it had and the one it is owed. `drop_moved` follows and judges the size.
     pub(crate) fn adopt(&self, (picture, want, maker): Kept) -> Result<()> {
-        let Some(t) = self.tune.as_ref().filter(|t| t.body.is_some()) else {
+        let Some(t) = self.tune.as_ref().filter(|t| t.glass()) else {
             return Ok(());
         };
         let sprites = picture.iter().map(|p| &p.sprite);
@@ -265,6 +276,20 @@ impl Lighting {
 pub(crate) fn light_behind(lights: &HashMap<usize, Lighting>) -> Option<f32> {
     let mut all = lights.values().filter_map(|l| l.tune.as_ref());
     all.find_map(|t| t.sample.borrow().as_ref().map(|p| p.light))
+}
+/// Brightness of `rect` in the newest read this host's pictures were cut from, once per read:
+/// `None` when that read is the one of `seen`. (A plate that only grew is cut from the same read.)
+pub(crate) fn light_over(
+    lights: &HashMap<usize, Lighting>,
+    rect: [i32; 4],
+    seen: Option<Instant>,
+) -> Option<(f32, Instant)> {
+    let born = |t: &&Rc<Tune>| t.sample.borrow().as_ref().map(|p| p.born);
+    let newest = (lights.values().filter_map(|l| l.tune.as_ref())).max_by_key(born)?;
+    let sample = newest.sample.borrow();
+    let p = sample.as_ref().filter(|p| Some(p.born) != seen)?;
+    let whole = p.kept.as_ref().and_then(|k| k.shot.cut(rect));
+    Some((whole.map_or(p.light, |(px, _)| brightness(&px)), p.born))
 }
 /// After a move or a new layout: a picture whose plate is not where it was cut for fades.
 pub(crate) fn drop_moved(
@@ -360,6 +385,224 @@ pub(crate) struct Want {
     tries: u32,
     /// The picture was watched (not a proof host's).
     watched: bool,
+    /// Owed because something plays behind: the screen rectangle, the windows of the old read
+    /// and the latest strips. Read again once they hold still.
+    print: Option<([i32; 4], Vec<isize>, Vec<u8>)>,
+}
+/// Whether a strip lies under a window of our own (one of `over`: every window of the old read
+/// and every one shown round the strips now, `print`), whose own changes say nothing about what
+/// is behind. The menu bar's hover light on a strip of Control Center is no video.
+fn under_ours(over: &[isize], [x, y, w, h]: [i32; 4]) -> bool {
+    over.iter().any(|&hwnd| {
+        let hwnd = HWND(hwnd as *mut _);
+        let (mut r, mut process) = (RECT::default(), 0);
+        // SAFETY: read-only queries of a window handle that may be gone.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut process));
+            process == std::process::id()
+                && GetWindowRect(hwnd, &mut r).is_ok()
+                && r.left < x + w
+                && x < r.right
+                && r.top < y + h
+                && y < r.bottom
+        }
+    })
+}
+/// A cheap sign of what plays behind a pop-up: four thin strips just outside its plate, a few
+/// samples of each (only while a pop-up with a screen picture is up).
+/// One read of the whole rectangle at half size: each read waits for a compositor frame
+/// (measured: ~13 ms for one, ~56 ms for one per strip).
+/// A change only behind the plate's middle is not seen here: `LIFE` catches it.
+fn print(own: HWND, over: &[isize], [x, y, w, h]: [i32; 4]) -> Option<Vec<u8>> {
+    const D: i32 = 4;
+    let [bw, bh] = [(w + 2 * D) / 2, (h + 2 * D) / 2];
+    let all = capture(x - D, y - D, w + 2 * D, h + 2 * D, bw, bh)?;
+    // The old read may not hold all of ours: the bar is left out of a pop-up's while a name
+    // tip is up.
+    let mut ours = over.to_vec();
+    ours.extend(windows_in(RECT {
+        left: x - D,
+        top: y - D,
+        right: x + w + D,
+        bottom: y + h + D,
+    }));
+    ours.retain(|&h| h != own.0 as isize);
+    let mut out = Vec::with_capacity(256);
+    for (at, [sw, sh]) in [
+        ([x, y - D, w, D], [8, 2]),
+        ([x, y + h, w, D], [8, 2]),
+        ([x - D, y, D, h], [2, 8]),
+        ([x + w, y, D, h], [2, 8]),
+    ] {
+        if !popups_over(at, own).is_empty() || under_ours(&ours, at) {
+            out.extend([0; 64]);
+            continue;
+        }
+        // The strip in the half-size picture; each sample is the mean of its cell.
+        let [left, top] = [(at[0] - x + D) / 2, (at[1] - y + D) / 2];
+        let [rw, rh] = [at[2] / 2, at[3] / 2];
+        for j in 0..sh {
+            for i in 0..sw {
+                let (x0, y0) = (left + i * rw / sw, top + j * rh / sh);
+                let x1 = (left + (i + 1) * rw / sw).max(x0 + 1);
+                let y1 = (top + (j + 1) * rh / sh).max(y0 + 1);
+                let mut sum = [0u32; 4];
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        let start = ((py * bw + px) * 4) as usize;
+                        for (sum, &v) in sum.iter_mut().zip(all.get(start..start + 4)?) {
+                            *sum += u32::from(v);
+                        }
+                    }
+                }
+                let n = ((x1 - x0) * (y1 - y0)) as u32;
+                out.extend(sum.map(|v| (v / n) as u8));
+            }
+        }
+    }
+    Some(out)
+}
+/// The window's rectangle [x, y, w, h], where the strips lie: inside it our own shadow and
+/// opening would read as a video. `at` when unknown, or too big for one read (`read_dc`).
+fn rim(hwnd: HWND, at: [i32; 4]) -> [i32; 4] {
+    let mut r = RECT::default();
+    // SAFETY: a read-only query of the owning host's HWND.
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return at;
+    }
+    let [w, h] = [r.right - r.left, r.bottom - r.top];
+    if i64::from((w + 8) / 2) * i64::from((h + 8) / 2) > 1_048_576 {
+        return at;
+    }
+    [r.left, r.top, w, h]
+}
+/// More than the noise of a still screen. A strip left out (all zeros, under a window of ours)
+/// in either look says nothing.
+// shortcut: an all-black strip reads like a left-out one, so a cut from black on all four sides
+// is only seen at the next change; give `print` a flag per strip if a video ever shows it.
+fn moved(was: &[u8], new: &[u8]) -> bool {
+    let read = |s: &[u8]| s.iter().any(|&v| v != 0);
+    was.len() != new.len()
+        || (was.chunks(64).zip(new.chunks(64)))
+            .any(|(a, b)| read(a) && read(b) && a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 12))
+}
+impl Want {
+    /// Whether it still plays behind (or the next look is not in yet); a move takes the new
+    /// strips into the tint's brightness range.
+    fn playing(&mut self, slot: &Slot) -> bool {
+        let Some((at, over, was)) = &mut self.print else {
+            return false;
+        };
+        let Some(new) = ask(slot, self.hwnd, over, *at) else {
+            return true;
+        };
+        let Some(new) = new.filter(|new| moved(was, new)) else {
+            return false;
+        };
+        let v = brightness(&new);
+        self.light = self.light.map(|[low, high]| [low.min(v), high.max(v)]);
+        *was = new;
+        true
+    }
+}
+impl Tune {
+    /// A picture while what is behind it changes by itself (a video, a page): a pop-up's hands
+    /// over to the live glass, a big panel's stays up, and both are read again when the strips
+    /// round them hold still.
+    fn stir(&self, now: Instant) {
+        // A still plate has no live glass under its picture: it keeps the one it has. One that
+        // is already owed a read is watched by `look`.
+        if self.leaving.get() || self.still || self.want.borrow().is_some() {
+            return;
+        }
+        let new = {
+            let mut sample = self.sample.borrow_mut();
+            let Some(p) = sample.as_mut().filter(|p| p.kind == Still::Screen) else {
+                return;
+            };
+            // Another front window: its title bar changes colour a moment later, and the answer
+            // comes a look after the question.
+            let f = front();
+            if p.fronted.0 != f {
+                p.fronted = (f, now + INTERVAL * 3);
+            }
+            let rim = rim(p.hwnd, p.at);
+            let Some(Some(new)) = ask(&self.looked, p.hwnd, &p.over, rim) else {
+                return;
+            };
+            match p.print.replace((rim, new.clone())) {
+                // (A title bar's colour is waited out only by a pop-up: a big panel would take
+                // the change as its new baseline, and a false alarm costs it one crossfade.)
+                Some((at, was))
+                    if at == rim && moved(&was, &new) && (now >= p.fronted.1 || !p.small) =>
+                {
+                    (p.at, (rim, p.over.clone(), new))
+                }
+                _ => return,
+            }
+        };
+        self.outdate(new.0, now, crate::input::feel(), false);
+        if let Some(want) = self.want.borrow_mut().as_mut() {
+            want.print = Some(new.1);
+            want.next = now + INTERVAL;
+        }
+    }
+}
+/// The read behind one pop-up plate, done by the privacy thread so the UI thread does not wait
+/// ~13 ms for it: the job posted and the strips it found. Memory only.
+#[derive(Default)]
+pub(super) struct Look {
+    /// The window and the plate's rectangle the job and the strips are for.
+    key: (isize, [i32; 4]),
+    /// The windows of the old read, while a read is wanted (`print` adds those shown now).
+    job: Option<Vec<isize>>,
+    /// The answer: `Some(None)`, the read failed.
+    strips: Option<Option<Vec<u8>>>,
+}
+pub(super) type Slot = Arc<Mutex<Look>>;
+#[cfg(test)]
+thread_local! {
+    /// The thread has not answered yet (a test serves the job itself).
+    static HELD_BACK: Cell<bool> = const { Cell::new(false) };
+}
+/// The strips read for this window and rectangle since the last call, with the next read
+/// posted. `None`: not in yet. (Posting wakes nobody: the thread takes it on its own turn.)
+fn ask(slot: &Slot, hwnd: HWND, over: &[isize], at: [i32; 4]) -> Option<Option<Vec<u8>>> {
+    GATE.list(slot);
+    let key = (hwnd.0 as isize, at);
+    let got = {
+        let mut look = slot.lock().ok()?;
+        let got = look.strips.take().filter(|_| look.key == key);
+        look.key = key;
+        look.job = Some(over.to_vec());
+        got
+    };
+    // The tests' made-up screen belongs to their own thread: the job runs in line.
+    #[cfg(test)]
+    if !HELD_BACK.get() {
+        serve(slot);
+        return slot.lock().ok()?.strips.take();
+    }
+    got
+}
+/// The thread's side of one job (`capture` asks `allowed` itself).
+fn serve(slot: &Slot) {
+    let Some((key, over)) = (slot.lock().ok()).and_then(|mut l| Some((l.key, l.job.take()?)))
+    else {
+        return;
+    };
+    let strips = print(HWND(key.0 as *mut _), &over, key.1);
+    // (Not wanted any more, or for another plate by now: dropped.)
+    if let Ok(mut look) = slot.lock()
+        && look.key == key
+    {
+        look.strips = Some(strips);
+    }
+}
+fn empty(slot: &Slot) {
+    if let Ok(mut look) = slot.lock() {
+        *look = Look::default();
+    }
 }
 /// Where our window stands and what lies behind the plate.
 type Behind = ([i32; 2], Vec<Placed>);
@@ -401,12 +644,39 @@ impl Drop for Excluded {
         let _ = unsafe { SetWindowDisplayAffinity(self.0, WINDOW_DISPLAY_AFFINITY(self.1)) };
     }
 }
+/// A picture that changes many times a second (the camera mirror): one surface, drawn over in
+/// place, so a frame makes no surface, sprite or tree. From [`Host::live_image`].
+///
+/// [`Host::live_image`]: crate::Host::live_image
+pub struct LiveImage {
+    surface: CompositionDrawingSurface,
+    size: [i32; 2],
+}
+impl LiveImage {
+    pub(crate) fn new(surface: CompositionDrawingSurface, size: [i32; 2]) -> Self {
+        Self { surface, size }
+    }
+    /// The next frame: premultiplied BGRA of the size asked for.
+    pub fn draw(&self, pixels: &[u8]) -> Result<()> {
+        let [w, h] = self.size;
+        if pixels.len() != (w * h * 4) as usize {
+            return Err(E_INVALIDARG.into());
+        }
+        blit(&self.surface, pixels, self.size)?;
+        let _ = self.surface.Compositor()?.RequestCommitAsync();
+        Ok(())
+    }
+}
 /// Draw `pixels` (premultiplied BGRA) over a picture's surface.
 fn redraw(surface: &CompositionDrawingSurface, pixels: &[u8], [w, h]: [i32; 2]) -> Result<()> {
     surface.Resize(SizeInt32 {
         Width: w,
         Height: h,
     })?;
+    blit(surface, pixels, [w, h])
+}
+/// `pixels` (`w` x `h`, premultiplied BGRA) over the whole of a surface that size.
+fn blit(surface: &CompositionDrawingSurface, pixels: &[u8], [w, h]: [i32; 2]) -> Result<()> {
     let interop = surface.cast::<ICompositionDrawingSurfaceInterop2>()?;
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -445,16 +715,36 @@ fn redraw(surface: &CompositionDrawingSurface, pixels: &[u8], [w, h]: [i32; 2]) 
 }
 impl Tune {
     /// The picture up now is no longer what lies behind the plate, which now lies at `at` on
-    /// screen. A pop-up's is owed again; a big panel's only when `ours`: its own new layout
-    /// moved or resized the plate (a page change), and it would stay frosted until closed.
-    /// That panel's old picture stays up meanwhile, while the windows behind it are the same:
-    /// the new one crosses over it, never up from nothing.
+    /// screen: it is owed again. A big panel's old picture stays up meanwhile, and the new one
+    /// crosses over it, never up from nothing: when its own new layout (`ours`, a page change)
+    /// moved or resized the plate over the same windows, and when the windows behind changed
+    /// with the plate where it was. A pop-up's leaves at once.
     pub(super) fn outdate(&self, at: [i32; 4], now: Instant, motion: crate::Motion, ours: bool) {
+        // A window on its way out keeps the picture it has: without it the sharp window behind
+        // showed at once, under words still fading. (Closing gives the focus back, which restacks.)
+        // Its own move still counts: a card steps aside and drops in at another place, and the
+        // read owed here waits until the mark is off (`look`).
+        if self.leaving.get() && !ours {
+            return;
+        }
         let keeps = (self.sample.borrow().as_ref())
-            .filter(|p| ours && !p.small && p.kind == Still::Screen)
-            .and_then(|p| same_behind(p, at));
+            .filter(|p| !p.small && p.kind == Still::Screen)
+            .and_then(|p| {
+                if ours {
+                    same_behind(p, at)
+                } else {
+                    let [x, y, w, h] = at;
+                    let rect = RECT {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    };
+                    (at == p.at).then(|| stacked(rect, Some(p.hwnd)).1)
+                }
+            });
         let want = self.sample.borrow().as_ref().and_then(|p| {
-            if p.kind != Still::Screen || !(p.small || ours) {
+            if p.kind != Still::Screen {
                 return None;
             }
             let soon = now.saturating_duration_since(p.born) < SOON;
@@ -463,6 +753,8 @@ impl Tune {
             // SAFETY: only the owning host's HWND.
             unsafe { GetWindowRect(p.hwnd, &mut r) }.ok()?;
             let plate = [at[0] - r.left, at[1] - r.top, at[2], at[3]];
+            // A window behind has left: Windows still fades it, so not read before that is over.
+            let left = p.small && p.behind.iter().any(|w| gone(w.0));
             Some(Want {
                 sprite: p.sprite.clone(),
                 look: p.look.clone(),
@@ -476,16 +768,17 @@ impl Tune {
                 since: now,
                 // A big panel resizes as its results change: read once that stops.
                 next: now
-                    + (LOOK * (1 << tries.min(5))).max(if p.small {
-                        Duration::ZERO
-                    } else {
-                        BIG_REST
+                    + (LOOK * (1 << tries.min(5))).max(match (p.small, left) {
+                        (true, true) => SETTLE,
+                        (true, false) => Duration::ZERO,
+                        (false, _) => BIG_REST,
                     }),
                 seen: behind(p.hwnd, plate)?,
                 again: keeps.is_some(),
                 stale: keeps.is_some(),
                 tries,
                 watched: CHECK.get().is_some(),
+                print: None,
             })
         });
         if want.is_some() {
@@ -506,6 +799,7 @@ impl Tune {
     }
     /// An old picture that was kept goes: no new one is coming.
     fn give_up(&self, stale: bool) {
+        empty(&self.looked);
         if stale {
             self.fade_sample(crate::input::feel());
         }
@@ -533,7 +827,7 @@ impl Tune {
             || y < b
             || x + w > a + c
             || y + h > b + d
-            || (small && now.saturating_duration_since(born) >= LIFE)
+            || (small && !still_mode() && now.saturating_duration_since(born) >= LIFE)
             || !tint::lens_sample()
             || game_active()
             || screen_off()
@@ -666,13 +960,29 @@ impl Tune {
         shown: impl Fn(HWND) -> bool,
         allowed: impl Fn() -> Option<bool>,
     ) -> Option<Duration> {
+        // (A read now would leave the window out of a recording while it fades.)
+        if self.leaving.get() {
+            return None;
+        }
         let mut want = self.want.take()?;
         if now >= want.next {
             if !tint::lens_sample() || game_active() || screen_off() || !shown(want.hwnd) {
                 self.give_up(want.stale);
                 return None;
             }
-            match allowed() {
+            let answer = allowed();
+            if answer == Some(true) {
+                UNSURE.set(None);
+            }
+            match answer {
+                // Something still plays behind: nothing new is read yet. A big panel does not
+                // wait for ever.
+                Some(true)
+                    if (want.small || now.saturating_duration_since(want.since) < SOON)
+                        && want.playing(&self.looked) =>
+                {
+                    want.next = now + INTERVAL;
+                }
                 Some(true) => {
                     let Some(seen) = behind(want.hwnd, want.plate) else {
                         self.give_up(want.stale);
@@ -700,7 +1010,14 @@ impl Tune {
                 }
                 // No current answer yet (a busy PC): nothing is read and the debt stays a
                 // moment, or the plate would stay a flat box for as long as it is open.
-                None if now.saturating_duration_since(want.since) < EXPECT => {
+                // A picture still up counts from the first "cannot say" (it may have waited
+                // for a video to stop for longer than that), one never read from its debt.
+                None if if want.stale {
+                    unsure_keeps(now)
+                } else {
+                    now.saturating_duration_since(want.since) < EXPECT
+                } =>
+                {
                     want.next = now + LOOK;
                 }
                 _ => {
@@ -709,7 +1026,10 @@ impl Tune {
                 }
             }
         }
-        let stale = want.light.is_some() && now.saturating_duration_since(want.since) >= KEEP;
+        // (Not while a video plays: that would make the pop-up solid for as long as it does.)
+        let stale = want.print.is_none()
+            && want.light.is_some()
+            && now.saturating_duration_since(want.since) >= KEEP;
         if stale {
             want.light = None;
         }
@@ -756,10 +1076,11 @@ impl Tune {
                     size: [sw, sh],
                     pixels,
                 };
-                if !(popups_over(rect, want.hwnd).into_iter()).all(|p| shot.patch(p)) {
+                let over = popups_over(rect, want.hwnd);
+                if !shot.patch_all(over.iter().map(|o| o.1)) {
                     return None;
                 }
-                Rc::new(Taken::new(shot))
+                Rc::new(Taken::new(shot, patched(&over, !want.small)))
             }
         };
         // With what lies round it, as at the reveal: a plate that slides shows that.
@@ -829,6 +1150,8 @@ impl Tune {
             range,
             front,
             turned: None,
+            // (`self::front`: the local of that name is the read's.)
+            fronted: (self::front(), now),
             arriving,
             surface: want.surface.clone(),
             source: want.source.clone(),
@@ -836,6 +1159,7 @@ impl Tune {
             pinned: false,
             scale: want.scale,
             tries: want.tries + 1,
+            print: None,
             _held: Some(GATE.hold()),
             _attached: attached(want.hwnd),
         }));
@@ -871,6 +1195,11 @@ impl Tune {
     /// shows through this pop-up: once that has settled, read once more and cross over.
     fn refocus(&self, now: Instant) {
         let front = front();
+        // A Glass pop-up took the focus, mostly the one just opened. Reading again for that left
+        // it out of the capture for a frame: a menu that blinked half a second after it opened.
+        if self.leaving.get() || is_popup(HWND(front as *mut _)) {
+            return;
+        }
         let due = {
             let mut sample = self.sample.borrow_mut();
             let Some(p) = sample
@@ -952,6 +1281,7 @@ impl Tune {
             stale: false,
             tries,
             watched: CHECK.get().is_some(),
+            print: None,
         };
         self.retake(&want, now, true)
     }
@@ -998,9 +1328,12 @@ fn gone(hwnd: isize) -> bool {
 }
 impl Tune {
     /// A Glass window that was in the read has gone: the picture still shows it, so it is read
-    /// again at once. (Another app's window is in `behind`: `outdated` sees to it, once its
-    /// closing animation is over.)
+    /// again at once. (Another app's window is in `behind`: `outdated` sees to it, and
+    /// `outdate` waits `SETTLE` when a window of `behind` has left.)
     fn reread_left(&self, now: Instant) {
+        if self.leaving.get() {
+            return;
+        }
         let left = {
             let mut sample = self.sample.borrow_mut();
             let Some(p) = sample.as_mut().filter(|p| p.kind == Still::Screen) else {
@@ -1139,7 +1472,8 @@ fn outdated(p: &Picture) -> bool {
         right: x + w,
         bottom: y + h,
     };
-    if p.small && p.born.elapsed() >= LIFE {
+    // (In Energy Saver a picture is not read again only because time passed.)
+    if p.small && !still_mode() && p.born.elapsed() >= LIFE {
         return true;
     }
     let mut now = RECT::default();
@@ -1158,7 +1492,7 @@ pub(crate) fn guard_wait(timeout: Duration) -> Duration {
         let fresh = || {
             demand();
             GATE.wait_current(Duration::from_millis(16));
-            GATE.answered().then(allowed)
+            verdict()
         };
         if let Some(next) = t.look(Instant::now(), on_screen, fresh) {
             timeout = timeout.min(next);
@@ -1188,6 +1522,7 @@ fn guard_stills(timeout: Duration) -> Duration {
     // A wallpaper picture needs no guard: nothing below runs, nothing ticks.
     if screen.is_empty() {
         CHECK.set(None);
+        UNSURE.set(None);
         WATCH.take();
         LEAVING.take();
         return timeout;
@@ -1203,16 +1538,40 @@ fn guard_stills(timeout: Duration) -> Duration {
                 .is_some_and(|(events, seen)| std::mem::replace(seen, events.stacking()) != *seen)
         });
     if !tint::lens_sample() || due {
-        if !allowed() {
-            CHECK.set(None);
-            WATCH.take();
-            LEAVING.take();
-            for t in screen {
-                t.clear_sample();
+        let now = Instant::now();
+        match verdict() {
+            Some(true) => {
+                UNSURE.set(None);
+                CHECK.set(Some(now + INTERVAL));
             }
-            return timeout;
+            // Windows cannot say right now: that is no refusal. The pictures stay, nothing
+            // is read, and it is asked again in a moment.
+            None if unsure_keeps(now) => {
+                CHECK.set(Some(now + LOOK));
+                return timeout.min(LOOK);
+            }
+            _ => {
+                UNSURE.set(None);
+                CHECK.set(None);
+                WATCH.take();
+                LEAVING.take();
+                // Panels stay up under a picker (B148): one that is seen lets its picture
+                // go softly. Nothing is read again while `allowed` refuses.
+                for t in screen {
+                    let shown = t
+                        .sample
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| on_screen(p.hwnd));
+                    if shown {
+                        t.fade_sample(crate::input::feel());
+                    } else {
+                        t.clear_sample();
+                    }
+                }
+                return timeout;
+            }
         }
-        CHECK.set(Some(Instant::now() + INTERVAL));
     }
     if due || stirred {
         for t in screen {
@@ -1229,7 +1588,12 @@ fn guard_stills(timeout: Duration) -> Duration {
                     let at = [x + r.left - origin[0], y + r.top - origin[1], w, h];
                     t.outdate(at, Instant::now(), crate::input::feel(), false);
                 }
-                Some((true, false, ..)) => t.refocus(Instant::now()),
+                Some((true, false, ..)) => {
+                    t.refocus(Instant::now());
+                    if due {
+                        t.stir(Instant::now());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1242,7 +1606,8 @@ fn guard_stills(timeout: Duration) -> Duration {
 // Poll slow Windows capture flags off the animation thread. A missing,
 // stale or failed check never grants a read. The worker sleeps with no timeout
 // while no sample is up and none is expected.
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+type Slots = Vec<std::sync::Weak<Mutex<Look>>>;
 struct Clearance {
     checked: (Instant, bool),
     games: Vec<String>,
@@ -1255,6 +1620,8 @@ struct Privacy {
     held: usize,
     /// A panel said it is about to take one.
     expected: Option<Instant>,
+    /// The job slots of the plates that have asked for a read.
+    looks: Slots,
 }
 impl Privacy {
     fn needed(&self, now: Instant) -> bool {
@@ -1274,6 +1641,7 @@ impl Gate {
                 games: Vec::new(),
                 held: 0,
                 expected: None,
+                looks: Vec::new(),
             }),
             wake: Condvar::new(),
         }
@@ -1310,11 +1678,22 @@ impl Gate {
             });
         }
     }
-    /// There is a check young enough to count, whatever it says.
-    fn answered(&self) -> bool {
-        self.state.try_lock().is_ok_and(|s| {
-            s.checked
-                .is_some_and(|(time, _)| time.elapsed() < INTERVAL * 2)
+    fn list(&self, slot: &Slot) {
+        if let Some(mut state) = self.lock() {
+            let new = Arc::downgrade(slot);
+            state.looks.retain(|l| l.strong_count() > 0);
+            if !state.looks.iter().any(|l| l.ptr_eq(&new)) {
+                state.looks.push(new);
+            }
+        }
+    }
+    /// The slots of the plates still there (the gate is not held while they are used).
+    fn slots(&self) -> Vec<Slot> {
+        self.lock().map_or_else(Vec::new, |s| {
+            s.looks
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
         })
     }
     fn publish(&self, value: Option<Clearance>) {
@@ -1332,8 +1711,13 @@ static GATE: Gate = Gate::new();
 pub(super) struct Held(&'static Gate);
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Some(mut state) = self.0.lock() {
+        let last = self.0.lock().is_some_and(|mut state| {
             state.held = state.held.saturating_sub(1);
+            state.held == 0
+        });
+        // No picture left up: no strips stay behind.
+        if last {
+            self.0.slots().iter().for_each(empty);
         }
     }
 }
@@ -1351,6 +1735,17 @@ fn lens_watch_backoff_is_bounded() {
     assert!(retry_due(None, now));
     assert!(!retry_due(Some(now), now + INTERVAL));
     assert!(retry_due(Some(now), now + Duration::from_secs(30)));
+}
+#[test]
+fn an_expected_panel_is_expected_by_the_gate() {
+    tint::force_lens(Some((50, true)));
+    if let Some(mut state) = GATE.lock() {
+        state.expected = None;
+    }
+    crate::expect_panel();
+    assert!(GATE.lock().is_some_and(|s| s.expected.is_some()));
+    tint::force_lens(None);
+    tint::draw_as(None);
 }
 /// A big panel is opening: start checking.
 pub(crate) fn demand() {
@@ -1370,6 +1765,13 @@ pub(crate) fn warm() {
             .spawn(|| {
                 let Ok(_com) = glass_sys::status::Worker::new() else {
                     return;
+                };
+                // Its reads are in screen pixels.
+                // SAFETY: this thread's own setting.
+                unsafe {
+                    windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                        windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                    )
                 };
                 // Subscribed before the first demand: the camera's first report has to have
                 // arrived by then.
@@ -1408,7 +1810,16 @@ pub(crate) fn warm() {
                     if let Some(value) = &value {
                         games.clone_from(&value.games);
                     }
+                    let clear = value.as_ref().is_some_and(|v| v.checked.1);
                     GATE.publish(value);
+                    // The reads the UI threads asked for, only while a read is allowed.
+                    for slot in GATE.slots() {
+                        if clear {
+                            serve(&slot);
+                        } else {
+                            empty(&slot);
+                        }
+                    }
                     let Some(state) = GATE.lock() else {
                         return;
                     };
@@ -1607,6 +2018,37 @@ fn a_stale_check_is_waited_for_briefly_then_fails_closed() {
     G.wait_current(Duration::from_secs(5));
     assert!(start.elapsed() < Duration::from_secs(1) && !fresh(checked()));
 }
+thread_local! {
+    /// Since when the answer has been "cannot say" (`verdict`), with pictures up.
+    static UNSURE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+/// Whether pictures already up stay through a "cannot say": for `EXPECT`, no longer.
+fn unsure_keeps(now: Instant) -> bool {
+    let since = UNSURE.get().unwrap_or(now);
+    UNSURE.set(Some(since));
+    now.saturating_duration_since(since) < EXPECT
+}
+/// `allowed` with "cannot say now" (no foreground window, the gate busy, no check young enough)
+/// told apart from "no". Every real refusal comes first: it never becomes `None`.
+fn verdict() -> Option<bool> {
+    if !tint::lens_sample()
+        || glass_sys::desktop::capture_overlay()
+        || glass_sys::notifications::sharing()
+        // SAFETY: read-only remote session indicator.
+        || unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0
+    {
+        return Some(false);
+    }
+    // SAFETY: read-only check.
+    if unsafe { GetForegroundWindow() }.is_invalid() {
+        return None;
+    }
+    let state = GATE.state.try_lock().ok()?;
+    let checked = state
+        .checked
+        .filter(|(time, _)| time.elapsed() < INTERVAL * 2)?;
+    Some(checked.1 && !game_up(&state.games))
+}
 fn allowed() -> bool {
     tint::lens_sample()
         // SAFETY: read-only check. Refuse if Windows cannot identify a foreground window.
@@ -1629,6 +2071,8 @@ thread_local! {
     static STRIPE: Cell<Option<[i32; 2]>> = const { Cell::new(None) };
     /// The pop-ups on screen while the pixels are made up.
     static OVER: RefCell<Vec<[i32; 4]>> = const { RefCell::new(Vec::new()) };
+    /// The window those pop-ups are (0: another process's, which cannot be left out).
+    static OWNER: Cell<isize> = const { Cell::new(0) };
     /// The windows in a made-up read, and those of them that have gone since.
     static UNDER: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static GONE: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
@@ -1776,7 +2220,7 @@ pub(super) fn placed<'b>(
     plates(tree, lights)
         .into_iter()
         .filter(|(_, t, _)| {
-            t.body.is_some()
+            t.glass()
                 && (t.root.as_ref().and_then(|v| v.Size().ok())).is_some_and(|v| plate_fits(v, s))
         })
         .map(|(node, t, at)| {
@@ -1847,16 +2291,37 @@ impl Shot {
     /// lies beside it is mirrored in, so it is not baked into the rim. False: too much is hidden.
     // shortcut: a stand-in for the real picture there, exact once the old pop-up can be left
     // out of a read.
-    fn patch(&mut self, [l, t, r, b]: [i32; 4]) -> bool {
+    #[cfg(test)]
+    fn patch(&mut self, rect: [i32; 4]) -> bool {
+        self.patch_all([rect])
+    }
+    /// `patch` for all the pop-ups of a read at once, so none is mirrored into another: holes
+    /// that overlap or touch are one, and each is mirrored from what lies before the next.
+    fn patch_all(&mut self, rects: impl IntoIterator<Item = [i32; 4]>) -> bool {
         let [w, h] = self.size;
-        let [x, y, _, _] = self.rect;
-        let step = self.step;
-        let (l, t) = (((l - x) / step).max(0), ((t - y) / step).max(0));
-        let (r, b) = (((r - x) / step + 1).min(w), ((b - y) / step + 1).min(h));
-        if l >= r || t >= b {
-            return true;
+        let mut holes: Vec<[i32; 4]> = (rects.into_iter())
+            .map(|r| self.samples(r))
+            .filter(|[l, t, r, b]| l < r && t < b)
+            .collect();
+        'merge: loop {
+            for i in 0..holes.len() {
+                for j in i + 1..holes.len() {
+                    let (a, c) = (holes[i], holes[j]);
+                    if a[0] <= c[2] && c[0] <= a[2] && a[1] <= c[3] && c[1] <= a[3] {
+                        holes[i] = [
+                            a[0].min(c[0]),
+                            a[1].min(c[1]),
+                            a[2].max(c[2]),
+                            a[3].max(c[3]),
+                        ];
+                        holes.swap_remove(j);
+                        continue 'merge;
+                    }
+                }
+            }
+            break;
         }
-        if (r - l) * (b - t) * 2 > w * h {
+        if (holes.iter()).any(|&[l, t, r, b]| (r - l) * (b - t) * 2 > w * h) {
             return false;
         }
         // Away from the hole there and back, however deep it is.
@@ -1864,22 +2329,61 @@ impl Shot {
             let m = deep % (2 * free);
             m.min(2 * free - 1 - m)
         };
-        let free = [l, w - r, t, h - b];
-        let side = (0..4).max_by_key(|&i| free[i]).unwrap_or(0);
-        for j in t..b {
-            for i in l..r {
-                let (i0, j0) = match side {
-                    0 => (l - 1 - mirror(i - l, free[0]), j),
-                    1 => (r + mirror(r - 1 - i, free[1]), j),
-                    2 => (i, t - 1 - mirror(j - t, free[2])),
-                    _ => (i, b + mirror(b - 1 - j, free[3])),
-                };
-                let from = (j0 * w + i0) as usize * 4;
-                let to = (j * w + i) as usize * 4;
-                self.pixels.copy_within(from..from + 4, to);
+        for &[l, t, r, b] in &holes {
+            let rows = || holes.iter().filter(move |o| o[1] < b && t < o[3]);
+            let columns = || holes.iter().filter(move |o| o[0] < r && l < o[2]);
+            let free = [
+                l - rows().map(|o| o[2]).filter(|&e| e <= l).max().unwrap_or(0),
+                rows().map(|o| o[0]).filter(|&e| e >= r).min().unwrap_or(w) - r,
+                t - columns()
+                    .map(|o| o[3])
+                    .filter(|&e| e <= t)
+                    .max()
+                    .unwrap_or(0),
+                columns()
+                    .map(|o| o[1])
+                    .filter(|&e| e >= b)
+                    .min()
+                    .unwrap_or(h)
+                    - b,
+            ];
+            let side = (0..4).max_by_key(|&i| free[i]).unwrap_or(0);
+            if free[side] == 0 {
+                return false;
+            }
+            for j in t..b {
+                for i in l..r {
+                    let (i0, j0) = match side {
+                        0 => (l - 1 - mirror(i - l, free[0]), j),
+                        1 => (r + mirror(r - 1 - i, free[1]), j),
+                        2 => (i, t - 1 - mirror(j - t, free[2])),
+                        _ => (i, b + mirror(b - 1 - j, free[3])),
+                    };
+                    let from = (j0 * w + i0) as usize * 4;
+                    let to = (j * w + i) as usize * 4;
+                    self.pixels.copy_within(from..from + 4, to);
+                }
             }
         }
         true
+    }
+    /// The samples a window at [left, top, right, bottom] covers.
+    fn samples(&self, [l, t, r, b]: [i32; 4]) -> [i32; 4] {
+        let [w, h] = self.size;
+        let [x, y, _, _] = self.rect;
+        let step = self.step;
+        [
+            ((l - x) / step).max(0),
+            ((t - y) / step).max(0),
+            ((r - x) / step + 1).min(w),
+            ((b - y) / step + 1).min(h),
+        ]
+    }
+    /// Those samples when they are more than half of all: nothing to patch them from.
+    fn hole(&self, rect: [i32; 4]) -> Option<[i32; 4]> {
+        let [w, h] = self.size;
+        let [l, t, r, b] = self.samples(rect);
+        (l < r && t < b && (r - l) * (b - t) * 2 > w * h).then_some([l, t, r, b])
     }
 }
 #[test]
@@ -1954,11 +2458,15 @@ fn widen([x, y, w, h]: [i32; 4], [l, t, r, b]: [i32; 4], spare: i32, step: i32) 
         top + whole(h) + bottom,
     ]
 }
-/// The mean brightness of the darkest and of the brightest block of an 8 x 8 grid over packed
-/// BGRA: over a background half dark, half light the mean says nothing about either half.
-pub(super) fn spread(pixels: &[u8], w: usize, h: usize) -> [f32; 2] {
+/// The mean brightness of the darkest and of the brightest block of a grid over packed BGRA,
+/// `dip` of its pixels to a DIP: over a background half dark, half light the mean says nothing
+/// about either half. 16 columns; 16 rows, more on a tall plate so none is over 32 DIP high (a
+/// dark patch behind one heading still fills a whole block).
+pub(super) fn spread(pixels: &[u8], w: usize, h: usize, dip: f32) -> [f32; 2] {
     let mut range = [1f32, 0.];
-    let (columns, rows) = (w.min(8), h.min(8));
+    // (16: on a card, 8 blocks are so wide that a dark stripe counts as half bright.)
+    let tall = (h as f32 / (32. * dip)).ceil() as usize;
+    let (columns, rows) = (w.min(16), tall.max(16).min(h));
     let mut block = Vec::new();
     for j in 0..rows {
         for i in 0..columns {
@@ -2024,9 +2532,28 @@ fn read(plate: [i32; 4], s: f32, big: bool) -> Option<(Taken, bool)> {
         size: [sw, sh],
         pixels: capture(x, y, w, h, sw, sh)?,
     };
-    let over = popups_over(rect, HWND::default());
-    let clean = over.into_iter().all(|p| shot.patch(p));
-    Some((Taken::new(shot), clean))
+    let mut over = popups_over(rect, HWND::default());
+    // Ours lying over most of it (often a menu that has faded and is not yet hidden) cannot be
+    // patched: it is left out of this read, before the new window shows. Else that one is read
+    // while it is on screen, and is missing from a recording for a frame. (Another process's
+    // window refuses, and is patched or owed as before.)
+    let mut out = Vec::new();
+    over.retain(|&(hwnd, r)| {
+        shot.hole(r).is_none() || !Excluded::new(hwnd).map(|e| out.push(e)).is_some()
+    });
+    if !out.is_empty() {
+        shot.pixels = capture(x, y, w, h, sw, sh)?;
+    }
+    drop(out);
+    let clean = shot.patch_all(over.iter().map(|o| o.1));
+    Some((Taken::new(shot, patched(&over, big)), clean))
+}
+/// The pop-ups a big panel's read was patched under: once one has gone, it is read again (a
+/// stand-in would stay until the panel closes). A small pop-up leaves them out on purpose, so
+/// a menu does not read again when a name label hides.
+fn patched(over: &[Over], big: bool) -> Vec<isize> {
+    let windows = over.iter().map(|o| o.0.0 as isize);
+    if big { windows.collect() } else { Vec::new() }
 }
 /// One read of the screen and the windows that showed in it.
 pub(super) struct Taken {
@@ -2036,7 +2563,7 @@ pub(super) struct Taken {
     front: isize,
 }
 impl Taken {
-    fn new(shot: Shot) -> Self {
+    fn new(shot: Shot, patched: Vec<isize>) -> Self {
         let [x, y, w, h] = shot.rect;
         let rect = RECT {
             left: x,
@@ -2046,7 +2573,8 @@ impl Taken {
         };
         let behind = stacked(rect, None).1;
         let front = front();
-        let over = windows_in(rect);
+        let mut over = windows_in(rect);
+        over.extend(patched);
         Self {
             shot,
             behind,
@@ -2258,7 +2786,7 @@ pub(crate) fn proof_lens(
             || h < 2
             || i64::from(x) + i64::from(w) > i64::from(ww)
             || i64::from(y) + i64::from(h) > i64::from(wh)
-            || t.body.is_none()
+            || !t.glass()
             || !plate_fits(size, s)
         {
             return Err(E_INVALIDARG.into());
@@ -2325,20 +2853,27 @@ pub(crate) fn mark_popup(hwnd: HWND, on: bool) {
         }
     }
 }
-/// Where our own pop-ups other than `own` are on screen over `rect`: [left, top, right, bottom].
-fn popups_over(rect: [i32; 4], own: HWND) -> Vec<[i32; 4]> {
+fn is_popup(hwnd: HWND) -> bool {
+    // SAFETY: a read of a property of a borrowed handle.
+    !unsafe { GetPropW(hwnd, POPUP) }.is_invalid()
+}
+/// One of our pop-ups on screen: its window and [left, top, right, bottom].
+type Over = (HWND, [i32; 4]);
+/// Our own pop-ups other than `own` that are on screen over `rect`.
+fn popups_over(rect: [i32; 4], own: HWND) -> Vec<Over> {
     #[cfg(test)]
     if FAKE.get() {
-        return OVER.with_borrow(Clone::clone);
+        let owner = HWND(OWNER.get() as *mut _);
+        return OVER.with_borrow(|o| o.iter().map(|&r| (owner, r)).collect());
     }
-    struct Find([i32; 4], Vec<[i32; 4]>, HWND);
+    struct Find([i32; 4], Vec<Over>, HWND);
     unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
         // SAFETY: `Find` outlives the synchronous enumeration; the rest are queries.
         unsafe {
             let f = &mut *(data.0 as *mut Find);
             let (mut r, [x, y, w, h]) = (RECT::default(), f.0);
             if hwnd != f.2
-                && !GetPropW(hwnd, POPUP).is_invalid()
+                && is_popup(hwnd)
                 && on_screen(hwnd)
                 && GetWindowRect(hwnd, &mut r).is_ok()
                 && r.left < x + w
@@ -2346,7 +2881,7 @@ fn popups_over(rect: [i32; 4], own: HWND) -> Vec<[i32; 4]> {
                 && r.top < y + h
                 && y < r.bottom
             {
-                f.1.push([r.left, r.top, r.right, r.bottom]);
+                f.1.push((hwnd, [r.left, r.top, r.right, r.bottom]));
             }
             true.into()
         }
@@ -2363,12 +2898,18 @@ pub(crate) fn prepare(
     lights: &HashMap<usize, Lighting>,
     s: f32,
     margin: i32,
+    over: bool,
 ) -> Result<()> {
     // Never sample a visible copy of itself.
     if on_screen(hwnd) {
         return Ok(());
     }
     for (_, t, _) in plates(tree, lights) {
+        // The hidden Dock already holds the wallpaper it slides back onto (`wall::back`), and
+        // nothing would put it back.
+        if !over && t.surface == Some(tint::Surface::Dock) && t.wall().is_some() {
+            continue;
+        }
         t.clear_sample();
     }
     if !tint::lens_sample() {
@@ -2376,7 +2917,13 @@ pub(crate) fn prepare(
     }
     let (g, game) = (tint::liquid(), game_active());
     let mut plates = placed(hwnd, tree, lights, s, margin);
-    plates.retain(|(t, _)| !t.covered.get() && still(t.surface, g, game) == Still::Screen);
+    // The Dock over an app window (`over`) reads it like a pop-up; over the bare desktop it
+    // keeps the wallpaper (`wall::back`), as the menu bar always does.
+    plates.retain(|(t, _)| {
+        let dock = over && t.surface == Some(tint::Surface::Dock);
+        let still = still(t.surface, g, game);
+        !t.covered.get() && (still == Still::Screen || dock && still == Still::Wall)
+    });
     let mut origin = RECT::default();
     // SAFETY: only the owning host's HWND.
     unsafe { GetWindowRect(hwnd, &mut origin)? };
@@ -2557,7 +3104,14 @@ impl Tune {
     /// No picture could be read before the reveal (the privacy check had not answered, an older
     /// pop-up lay over too much, a window was still flying): the plate would stay solid until
     /// closed, so one is owed, read once what is behind rests (`look`, with its own guards).
-    fn owe(&self, ui: &Ui, at: [i32; 4], hwnd: HWND, origin: [i32; 2], scale: f32) -> Result<()> {
+    pub(super) fn owe(
+        &self,
+        ui: &Ui,
+        at: [i32; 4],
+        hwnd: HWND,
+        origin: [i32; 2],
+        scale: f32,
+    ) -> Result<()> {
         if self.group.is_none() || self.mask.is_none() {
             return Ok(());
         }
@@ -2597,6 +3151,7 @@ impl Tune {
             stale: false,
             tries: 0,
             watched: !ui.proof_materials(),
+            print: None,
         }));
         Ok(())
     }
@@ -2632,7 +3187,7 @@ fn bend_plate(
     };
     let mut plate: Vec<u8> = (0..ph).flat_map(|j| &pixels[row(j)]).copied().collect();
     let light = brightness(&plate);
-    let range = spread(&plate, pw as usize, ph as usize);
+    let range = spread(&plate, pw as usize, ph as usize, dip);
     // (The corner is in device pixels, `root` of them across the plate.)
     bend::bend(
         &mut plate,
@@ -2750,6 +3305,7 @@ pub(super) fn upload(
         range,
         front: read_front,
         turned: None,
+        fronted: (front(), Instant::now()),
         sprite,
         look,
         kind: cut.kind,
@@ -2770,6 +3326,7 @@ pub(super) fn upload(
         surface,
         scale: cut.scale,
         tries: 0,
+        print: None,
         _held: guarded.then(|| GATE.hold()),
         _attached: None,
     }));
@@ -2995,6 +3552,26 @@ fn a_wait_without_a_host_drops_a_denied_sample() -> Result<()> {
     Ok(())
 }
 
+/// B148: a panel stays up under a picker, so a refused picture on screen is not cut in one frame.
+#[test]
+fn a_refused_screen_picture_fades() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let _host = plate_host(&ui, Some(tint::Surface::PANEL))?;
+    tint::force_lens(Some((75, true)));
+    let t = newest();
+    attach(&ui, &t)?;
+    SHOWN.set(true);
+    tint::force_lens(Some((75, false)));
+    CHECK.set(Some(Instant::now()));
+    guard_wait(Duration::ZERO);
+    SHOWN.set(false);
+    assert!(t.sample.borrow().is_none() && t.want.borrow().is_none());
+    assert_eq!(t.fading.borrow().is_some(), !crate::input::feel().instant);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+
 #[test]
 fn apply_keeps_an_apps_sample() -> Result<()> {
     let ui = Ui::new_proof()?;
@@ -3019,8 +3596,8 @@ fn prepare_attaches_from_fake_pixels() -> Result<()> {
     use tint::Surface::*;
     let ui = Ui::new_proof()?;
     FAKE.set(true);
-    // Big panels at every value and pop-ups above 0 read the screen once; the menu bar and
-    // the Dock never do (theirs is the wallpaper).
+    // Big panels at every value and pop-ups above 0 read the screen once; the menu bar never
+    // does, nor the Dock until it lies over a window (theirs is the wallpaper).
     for (surface, frost, mains, wanted) in [
         (Some(Apps), 0, true, true),
         (Some(Games), 0, true, true),
@@ -3052,6 +3629,42 @@ fn prepare_attaches_from_fake_pixels() -> Result<()> {
     }
     SUPPLY.set(None);
     FAKE.set(false);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+#[test]
+fn the_dock_over_a_window_reads_it_like_a_pop_up() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Dock))?;
+    let t = newest();
+    GRABS.set(0);
+    host.sample_now()?;
+    assert!(!sampled() && GRABS.get() == 0, "the bare desktop");
+    host.backing(false)?;
+    host.sample_now()?;
+    assert!(sampled() && GRABS.get() > 0, "a window behind it");
+    host.backing(false)?;
+    assert!(sampled(), "the same answer again keeps it");
+    host.backing(true)?;
+    assert!(!sampled() && t.want.borrow().is_none());
+    // Already up over the bare desktop, and a window opens under it.
+    SHOWN.set(true);
+    host.backing(false)?;
+    assert!(t.want.borrow().is_some(), "a read is owed");
+    host.backing(true)?;
+    assert!(t.want.borrow().is_none());
+    SHOWN.set(false);
+    // The menu bar never reads.
+    let bar = plate_host(&ui, Some(tint::Surface::Bar))?;
+    bar.backing(false)?;
+    bar.sample_now()?;
+    assert!(newest().sample.borrow().is_none());
+    FAKE.set(false);
+    tint::force_liquid(None);
     tint::force_lens(None);
     tint::draw_as(None);
     Ok(())
@@ -3261,6 +3874,338 @@ fn a_remounted_plate_keeps_its_picture() -> Result<()> {
     tint::draw_as(None);
     Ok(())
 }
+/// A video behind a pop-up: the strips round its plate change, so it shows the live glass,
+/// is not read again while they move, and once more when they hold still.
+#[test]
+fn a_video_behind_a_pop_up_shows_live_until_it_holds_still() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let t = newest();
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    let at = [r.left, r.top, 672, 408];
+    let open = |small| -> Result<()> {
+        let cut = Cut {
+            hwnd: host.hwnd(),
+            origin: [r.left, r.top],
+            small,
+            scale: 2.,
+            ..Cut::proof(at)
+        };
+        upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)
+    };
+    let video = |x: i32| STRIPE.set(Some([at[0] + x, at[0] + x + 100]));
+    let t0 = Instant::now();
+    let yes = |_: HWND| true;
+    let go = || Some(true);
+
+    // A big panel is looked at too (`a_big_panel_follows_a_page_that_changes_behind_it`).
+    open(false)?;
+    GRABS.set(0);
+    t.stir(t0);
+    assert_eq!(GRABS.get(), 1);
+    t.clear_sample();
+
+    open(true)?;
+    let solid = Some(readable(0x172648, None));
+    GRABS.set(0);
+    t.stir(t0);
+    t.stir(t0 + INTERVAL);
+    assert!(sampled(), "a still screen keeps the picture");
+    assert_eq!(GRABS.get(), 2, "one read a look");
+    video(0);
+    t.stir(t0 + INTERVAL * 2);
+    assert!(!sampled(), "the picture leaves");
+    for i in 1..10u32 {
+        // Over another of the top strip's samples each time (they lie 84 px apart).
+        video(if i % 2 == 0 {
+            0
+        } else {
+            84 * i as i32 % 672 + 84
+        });
+        assert!(t.look(t0 + INTERVAL * (2 + i), yes, go).is_some());
+        assert!(!sampled() && t.filled.get() != solid, "live, not solid");
+    }
+    // The strips are not in yet: that is not "it holds", nothing is read again.
+    HELD_BACK.set(true);
+    GRABS.set(0);
+    assert!(t.look(t0 + INTERVAL * 12, yes, go).is_some());
+    assert!(!sampled() && GRABS.get() == 0);
+    HELD_BACK.set(false);
+    SHOT.take();
+    assert_eq!(t.look(t0 + INTERVAL * 13, yes, go), None, "it holds");
+    assert!(sampled());
+
+    t.clear_sample();
+    STRIPE.set(None);
+    GAME_CHECK.set(None);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// The front window changes (a pinned card takes the keys) and its title bar with it: that is
+/// no video. One that goes on moving still is.
+#[test]
+fn a_title_bar_changing_colour_is_not_a_video() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let t = newest();
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    let cut = Cut {
+        hwnd: host.hwnd(),
+        origin: [r.left, r.top],
+        small: true,
+        scale: 2.,
+        ..Cut::proof([r.left, r.top, 672, 408])
+    };
+    upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)?;
+    let video = |x: i32| STRIPE.set(Some([r.left + x, r.left + x + 100]));
+    let t0 = Instant::now();
+    t.stir(t0);
+    t.stir(t0 + INTERVAL);
+    FRONT.set(host.hwnd().0 as isize);
+    video(0);
+    t.stir(t0 + INTERVAL * 2);
+    t.stir(t0 + INTERVAL * 3);
+    assert!(sampled() && t.want.borrow().is_none(), "the picture stays");
+    video(200);
+    t.stir(t0 + INTERVAL * 6);
+    assert!(!sampled(), "a real video");
+    t.clear_sample();
+    FRONT.set(0);
+    STRIPE.set(None);
+    GAME_CHECK.set(None);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// The strips lie outside the window (inside it they would see our own shadow and opening),
+/// one left out says nothing, and a cleared plate keeps no strips.
+#[test]
+fn the_video_strips_lie_round_the_window() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let mut host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    host.place([200, 200], 28., 10)?;
+    let t = newest();
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    let at = [200, 200, 672, 408];
+    let cut = Cut {
+        hwnd: host.hwnd(),
+        origin: [r.left, r.top],
+        small: true,
+        scale: 2.,
+        ..Cut::proof(at)
+    };
+    upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)?;
+    t.stir(Instant::now());
+    let asked = t
+        .sample
+        .borrow()
+        .as_ref()
+        .and_then(|p| p.print.as_ref().map(|p| p.0));
+    let window = [r.left, r.top, r.right - r.left, r.bottom - r.top];
+    assert!(window != at);
+    assert_eq!(asked, Some(window));
+    let (mut a, b) = (vec![90; 256], vec![90; 256]);
+    a[64..128].fill(0);
+    assert!(!moved(&a, &b) && !moved(&b, &a));
+    assert!(moved(&b, &[200; 256]) && moved(&b, &b[..64]));
+    t.clear_sample();
+    let looked = t.looked.lock().expect("slot");
+    assert!(looked.strips.is_none() && looked.job.is_none());
+    drop(looked);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// A window behind a pop-up closes: Windows fades it for a moment, so the new read waits.
+#[test]
+fn a_closing_window_is_gone_before_the_next_read() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let t = newest();
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    let at = [r.left, r.top, 672, 408];
+    let cut = Cut {
+        hwnd: host.hwnd(),
+        origin: [r.left, r.top],
+        small: true,
+        scale: 2.,
+        behind: vec![(77, [0, 0, 9, 9])],
+        ..Cut::proof(at)
+    };
+    upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)?;
+    GONE.set(vec![77]);
+    BEHIND.take();
+    SHOT.take();
+    GRABS.set(0);
+    let t0 = Instant::now();
+    t.outdate(at, t0, calm(), false);
+    let yes = |_: HWND| true;
+    let go = || Some(true);
+    assert!(t.look(t0 + LOOK * 2, yes, go).is_some());
+    assert_eq!(GRABS.get(), 0, "it still fades");
+    assert_eq!(t.look(t0 + SETTLE, yes, go), None);
+    assert!(GRABS.get() == 1 && sampled());
+    GONE.take();
+    GAME_CHECK.set(None);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+#[test]
+fn two_pop_ups_are_never_copied_into_each_other() {
+    let shot = || Shot {
+        rect: [0, 0, 12, 6],
+        step: 1,
+        size: [12, 6],
+        pixels: (0..6)
+            .flat_map(|j| (0..12).map(move |i| (i, j)))
+            .flat_map(|(i, j)| {
+                let a = (4..6).contains(&i) && (2..4).contains(&j);
+                [if i >= 8 {
+                    7
+                } else if a {
+                    9
+                } else {
+                    1
+                }; 4]
+            })
+            .collect(),
+    };
+    let mut both = shot();
+    assert!(both.patch_all([[8, 0, 11, 5], [4, 2, 5, 3]]));
+    assert!(both.pixels.iter().all(|&v| v == 1));
+    assert!(!shot().patch_all([[0, 0, 5, 5], [6, 0, 11, 5]]), "no room");
+}
+/// A big panel was patched under a pop-up of ours: once that has gone, it is read again.
+#[test]
+fn a_panel_reads_again_once_a_patched_pop_up_left() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Apps))?;
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    OVER.set(vec![[r.left, r.top, r.left + 200, r.top + 60]]);
+    OWNER.set(77);
+    host.sample_now()?;
+    let t = newest();
+    GRABS.set(0);
+    OVER.take();
+    GONE.set(vec![77]);
+    t.reread_left(Instant::now());
+    assert_eq!(GRABS.get(), 1);
+    assert!(t.fading.borrow().is_some(), "crossed over");
+    GONE.take();
+    OWNER.set(0);
+    GAME_CHECK.set(None);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// Energy Saver: a still plate is solid until its picture lands, then it is the picture.
+#[test]
+fn energy_saver_glass_is_one_picture() -> Result<()> {
+    use crate::liquid::{FORCE_SHOWN, Shown};
+    let ui = Ui::new_proof()?;
+    FORCE_SHOWN.set(Some(Shown::Still));
+    tint::force_lens(Some((75, true)));
+    // Also at the slider's frosted end: in Energy Saver the picture is the whole glass.
+    assert_eq!(
+        super::still(Some(tint::Surface::Bar), 0, false),
+        Still::Wall
+    );
+    let rect = |w, h| {
+        let paint = Paint::Rect {
+            argb: 0x40172648,
+            radius: 12.,
+            border: None,
+        };
+        Node::leaf(w, h, paint)
+    };
+    let tile = rect(80, 40)?.keyed(3).material(Style::default());
+    let panel = rect(336, 204)?
+        .keyed(2)
+        .material(Style::default())
+        .with_children(vec![(20, 20, tile)])?;
+    tint::draw_as(Some(tint::Surface::Menus));
+    let _nested = ui.host(crate::Kind::Bar, &panel, 200, false)?;
+    assert!(newest().nested, "a tile on a panel gets no solid layer");
+    drop(_nested);
+    let _host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let t = newest();
+    assert!(!t.nested);
+    assert!(t.still && t.body.is_none() && t.lens.is_empty() && t.glass());
+    let fill = || t.fill.as_ref().expect("fill").Opacity();
+    assert_eq!(fill()?, 1., "nothing to see through yet");
+    attach(&ui, &t)?;
+    assert!(sampled());
+    assert!(fill()? < 1., "the picture shows through");
+    t.clear_sample();
+    // A video behind a pop-up: the still plate is never looked at and keeps its picture.
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(_host.hwnd(), &mut r)? };
+    let cut = Cut {
+        hwnd: _host.hwnd(),
+        origin: [r.left, r.top],
+        small: true,
+        scale: 2.,
+        ..Cut::proof([r.left, r.top, 672, 408])
+    };
+    upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)?;
+    FAKE.set(true);
+    GRABS.set(0);
+    for x in [0, 100] {
+        STRIPE.set(Some([r.left + x, r.left + x + 100]));
+        t.stir(Instant::now());
+    }
+    assert!(sampled(), "the picture stays");
+    assert_eq!(GRABS.get(), 0, "no screen read");
+    STRIPE.set(None);
+    FAKE.set(false);
+    t.clear_sample();
+    FORCE_SHOWN.set(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
 /// What is behind a pop-up changes: its picture goes, the plate stays clear, and one new read
 /// is asked for as soon as it rests. No read while a guard holds. The clock is made up.
 #[test]
@@ -3412,6 +4357,14 @@ fn a_panels_old_picture_stays_until_the_new_one_is_in() -> Result<()> {
     let yes = |_: HWND| true;
     SHOT.take();
     GRABS.set(0);
+    // On its way out (a card stepping aside): a restack changes nothing, its own move is owed.
+    t.leaving.set(true);
+    t.outdate(at, t0, calm(), false);
+    assert!(t.want.borrow().is_none());
+    t.outdate(at, t0, calm(), true);
+    assert!(t.want.borrow().is_some(), "its own move");
+    t.want.take();
+    t.leaving.set(false);
     t.outdate(at, t0, calm(), true);
     assert!(sampled(), "the old picture stays");
     assert!(t.look(t0 + LOOK, yes, || Some(true)).is_some());
@@ -3880,6 +4833,119 @@ fn a_focus_change_behind_is_read_again_once_it_settled() -> Result<()> {
     tint::draw_as(None);
     Ok(())
 }
+#[test]
+fn our_own_popup_taking_the_focus_reads_nothing_again() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    FRONT.set(1);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    host.sample_now()?;
+    let t = newest();
+    if let Some(p) = t.sample.borrow_mut().as_mut() {
+        (p.behind, p.front) = (vec![(1, [0, 0, 9000, 9000])], 1);
+    }
+    SHOT.take();
+    GRABS.set(0);
+    let t0 = Instant::now();
+    FRONT.set(host.hwnd().0 as isize);
+    t.refocus(t0);
+    t.refocus(t0 + SETTLE);
+    assert_eq!(
+        GRABS.get(),
+        0,
+        "a menu on screen is not read again for its own focus"
+    );
+    FRONT.set(0);
+    FAKE.set(false);
+    GAME_CHECK.set(None);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+#[test]
+fn a_window_on_its_way_out_keeps_its_picture() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    host.sample_now()?;
+    let t = newest();
+    let at = t.sample.borrow().as_ref().map(|p| p.at).expect("read");
+    host.transition(2, crate::Appear::EXIT, true, calm())?;
+    // A window behind goes away with it (End task).
+    if let Some(p) = t.sample.borrow_mut().as_mut() {
+        p.behind = vec![(77, [0, 0, 9, 9])];
+    }
+    GONE.set(vec![77]);
+    GRABS.set(0);
+    // What giving the focus back does at a close.
+    t.outdate(at, Instant::now(), calm(), false);
+    assert!(
+        t.pictured(),
+        "the blur leaves with the words, not before them"
+    );
+    assert_eq!(GRABS.get(), 0);
+    GONE.take();
+    host.transition(2, crate::Appear::ENTER, false, calm())?;
+    t.outdate(at, Instant::now(), calm(), false);
+    assert!(!sampled(), "back again, it follows what is behind");
+    host.sample_now()?;
+    host.ease(2, "Opacity", 0., 120., crate::Curve::Leave, calm())?;
+    let t = newest();
+    t.outdate(at, Instant::now(), calm(), false);
+    assert!(t.pictured(), "a close that eases its opacity out");
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// A menu faded out and not yet hidden lies over the next one: left out, not read later.
+#[test]
+fn our_popup_over_most_of_a_new_one_is_left_out_of_its_read() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let first = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let second = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(second.hwnd(), &mut r)? };
+    OVER.set(vec![[r.left, r.top, r.right, r.bottom]]);
+    OWNER.set(first.hwnd().0 as isize);
+    GRABS.set(0);
+    second.sample_now()?;
+    assert!(newest().pictured(), "its picture is there at the reveal");
+    assert_eq!(GRABS.get(), 2);
+    assert!(
+        !first.capture_excluded()?,
+        "and the older one is back in captures"
+    );
+    OVER.take();
+    OWNER.set(0);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+#[test]
+fn a_tooltip_is_never_part_of_another_read() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    tint::draw_as(Some(tint::Surface::Dock));
+    let node = Node::leaf(40, 20, Paint::Empty)?;
+    let tip = ui.host(crate::Kind::Overlay, &node, 0, false)?;
+    let bar = ui.host(crate::Kind::Bar, &node, 200, false)?;
+    assert!(is_popup(tip.hwnd()) && !is_popup(bar.hwnd()));
+    tint::draw_as(None);
+    Ok(())
+}
 /// The second read after windows flew crosses over the first, never up from nothing again.
 #[test]
 fn the_second_read_crosses_over_the_first() -> Result<()> {
@@ -3953,6 +5019,313 @@ fn an_owed_picture_waits_for_a_late_privacy_check() -> Result<()> {
     assert_eq!((GRABS.get(), t.want.borrow().is_some()), (0, false));
     FAKE.set(false);
     GAME_CHECK.set(None);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// B80: a kept picture that waited long for a video to stop still gets the whole grace.
+#[test]
+fn a_kept_picture_outlives_one_late_privacy_check() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    host.sample_now()?;
+    let t = newest();
+    newest().want.take();
+    let at = t.sample.borrow().as_ref().map(|p| p.at).expect("read");
+    let t0 = Instant::now();
+    t.outdate(at, t0, calm(), false);
+    t.want.borrow_mut().as_mut().expect("owed").stale = true;
+    UNSURE.set(None);
+    assert_eq!(t.look(t0 + EXPECT, |_| true, || None), Some(LOOK));
+    assert_eq!(t.look(t0 + EXPECT * 2, |_| true, || None), None);
+    UNSURE.set(None);
+    FAKE.set(false);
+    GAME_CHECK.set(None);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// B88: what changes under a window of our own (the bar above Control Center) is no video,
+/// also when that window was not in the old read.
+#[test]
+fn a_strip_on_our_own_bar_says_nothing() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let above = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let below = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let t = newest();
+    let rect = |hwnd| -> Result<RECT> {
+        let mut r = RECT::default();
+        // SAFETY: this test's own hidden windows.
+        unsafe { GetWindowRect(hwnd, &mut r)? };
+        Ok(r)
+    };
+    let put = |hwnd, x, y| {
+        // SAFETY: this test's own hidden window; only its place changes.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        }
+    };
+    put(host.hwnd(), 400, 600)?;
+    let r = rect(host.hwnd())?;
+    let window = [r.left, r.top, r.right - r.left, r.bottom - r.top];
+    let b = rect(above.hwnd())?;
+    put(above.hwnd(), r.left, r.top - (b.bottom - b.top))?;
+    UNDER.set(vec![above.hwnd().0 as isize]);
+    let print = print(host.hwnd(), &[], window).expect("made-up pixels");
+    assert!(print[..64].iter().all(|&v| v == 0), "under our window");
+    assert!(print[64..128].iter().any(|&v| v != 0), "nothing below");
+
+    put(below.hwnd(), r.left, r.bottom)?;
+    UNDER.set(vec![above.hwnd().0 as isize, below.hwnd().0 as isize]);
+    let cut = Cut {
+        hwnd: host.hwnd(),
+        origin: [r.left, r.top],
+        small: true,
+        scale: 2.,
+        ..Cut::proof([r.left, r.top, 672, 408])
+    };
+    upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)?;
+    let t0 = Instant::now();
+    // (Dark everywhere first; a `None` stripe would be grey, so the next look would differ.)
+    STRIPE.set(Some([0, 0]));
+    t.stir(t0);
+    // A column that crosses only the top and bottom strips: both lie on our windows.
+    STRIPE.set(Some([r.left + 100, r.left + 200]));
+    t.stir(t0 + INTERVAL * 4);
+    assert!(sampled() && t.want.borrow().is_none());
+
+    t.clear_sample();
+    UNDER.take();
+    STRIPE.set(None);
+    GAME_CHECK.set(None);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// B80: a window behind a big panel closes, moves or is raised: the panel keeps its picture
+/// and is read again, instead of staying a flat panel until it is closed.
+#[test]
+fn a_big_panel_reads_again_when_a_window_behind_leaves() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::PANEL))?;
+    let t = newest();
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    let at = [r.left, r.top, 672, 408];
+    let window = (77, [r.left, r.top, r.left + 9, r.top + 9]);
+    BEHIND.set(vec![window]);
+    let cut = Cut {
+        hwnd: host.hwnd(),
+        origin: [r.left, r.top],
+        scale: 2.,
+        behind: vec![window],
+        ..Cut::proof(at)
+    };
+    upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)?;
+    BEHIND.take();
+    SHOT.take();
+    GRABS.set(0);
+    let t0 = Instant::now();
+    t.outdate(at, t0, calm(), false);
+    assert!(sampled() && t.want.borrow().is_some(), "kept, and owed");
+    assert!(
+        t.sample
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.behind.is_empty()),
+        "or it is out of date again at every tick"
+    );
+    assert_eq!(t.look(t0 + BIG_REST, |_| true, || Some(true)), None);
+    assert!(sampled() && GRABS.get() == 1);
+
+    GAME_CHECK.set(None);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// B80: "Windows cannot say right now" keeps the pictures for a moment; a refusal never does.
+#[test]
+fn a_late_answer_keeps_the_pictures_a_moment_only() {
+    let t0 = Instant::now();
+    UNSURE.set(None);
+    assert!(unsure_keeps(t0));
+    assert!(unsure_keeps(t0 + EXPECT - Duration::from_millis(1)));
+    assert!(!unsure_keeps(t0 + EXPECT));
+    UNSURE.set(None);
+    tint::force_lens(Some((75, false)));
+    assert_eq!(verdict(), Some(false), "a refusal is never unknown");
+    tint::force_lens(None);
+}
+/// B81: a page that changes behind an open big panel is read again. The old picture stays up
+/// until the new one is in.
+#[test]
+fn a_big_panel_follows_a_page_that_changes_behind_it() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::PANEL))?;
+    let t = newest();
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    let open = || -> Result<()> {
+        let cut = Cut {
+            hwnd: host.hwnd(),
+            origin: [r.left, r.top],
+            scale: 2.,
+            ..Cut::proof([r.left, r.top, 672, 408])
+        };
+        STRIPE.set(None);
+        FRONT.set(0);
+        upload(&ui, &t, vec![128; 672 * 408 * 4], [672, 408], 2., cut)
+    };
+    let video = |x: i32| STRIPE.set(Some([r.left + x, r.left + x + 100]));
+    let yes = |_: HWND| true;
+    let go = || Some(true);
+    let owed = || t.want.borrow().as_ref().is_some_and(|w| w.print.is_some());
+    let light = || t.sample.borrow().as_ref().map(|p| p.light);
+
+    // A change, then quiet; then one that comes with a focus change (not taken as baseline).
+    for front in [false, true] {
+        open()?;
+        let t0 = Instant::now();
+        t.stir(t0);
+        t.stir(t0 + INTERVAL);
+        let before = light();
+        if front {
+            FRONT.set(host.hwnd().0 as isize);
+        }
+        video(0);
+        t.stir(t0 + INTERVAL * 2);
+        assert!(sampled() && owed(), "front changed: {front}");
+        SHOT.take();
+        GRABS.set(0);
+        assert_eq!(t.look(t0 + INTERVAL * 3, yes, go), None);
+        assert_eq!(GRABS.get(), 2, "the strips, then one read");
+        assert!(sampled() && light() != before, "the new one is in");
+        t.clear_sample();
+    }
+
+    // One that never stops: read once it has gone on for `SOON`.
+    open()?;
+    let t0 = Instant::now();
+    t.stir(t0);
+    video(0);
+    t.stir(t0 + INTERVAL);
+    assert!(owed());
+    SHOT.take();
+    GRABS.set(0);
+    let mut reads = 0;
+    for i in 2..20u32 {
+        video(if i % 2 == 0 { 84 } else { 0 });
+        let before = GRABS.get();
+        if t.look(t0 + INTERVAL * i, yes, go).is_none() {
+            reads += 1;
+            assert!(INTERVAL * (i - 1) >= SOON, "waited while it moved");
+            assert_eq!(GRABS.get() - before, 1, "no strips any more, one read");
+            break;
+        }
+        assert!(sampled(), "never flat");
+    }
+    assert_eq!(reads, 1);
+
+    t.clear_sample();
+    FRONT.set(0);
+    STRIPE.set(None);
+    GAME_CHECK.set(None);
+    FAKE.set(false);
+    tint::force_liquid(None);
+    tint::force_lens(None);
+    tint::draw_as(None);
+    Ok(())
+}
+/// A caller hears of the tone once per read, and only when the new picture is in.
+#[test]
+fn the_tone_is_asked_again_after_a_new_read_only() -> Result<()> {
+    use crate::Tone;
+    let ui = Ui::new_proof()?;
+    FAKE.set(true);
+    GAME_CHECK.set(Some((Instant::now() + Duration::from_secs(60), false)));
+    tint::force_liquid(Some(100));
+    tint::force_lens(Some((75, true)));
+    let host = plate_host(&ui, Some(tint::Surface::PANEL))?;
+    let t = newest();
+    let mut r = RECT::default();
+    // SAFETY: this test's own hidden window.
+    unsafe { GetWindowRect(host.hwnd(), &mut r)? };
+    let rect = [r.left, r.top, 672, 408];
+    let cut = Cut {
+        hwnd: host.hwnd(),
+        origin: [r.left, r.top],
+        scale: 2.,
+        ..Cut::proof(rect)
+    };
+    STRIPE.set(None);
+    FRONT.set(0);
+    upload(&ui, &t, vec![255; 672 * 408 * 4], [672, 408], 2., cut)?;
+    let mut read = None;
+    assert_eq!(host.tone_behind(rect, &mut read), Some(Tone::Light));
+    assert_eq!(host.tone_behind(rect, &mut read), None);
+
+    // The whole fake screen turns dark: the old picture stays until the new one is in.
+    let t0 = Instant::now();
+    t.stir(t0);
+    t.stir(t0 + INTERVAL);
+    STRIPE.set(Some([-100_001, -100_000]));
+    assert_eq!(host.tone_behind(rect, &mut read), None);
+    // More than one turn only when the privacy thread took a strip job of the fake screen
+    // or a window of the desktop shuffled.
+    let mut tone = None;
+    for i in 2..20 {
+        t.stir(t0 + INTERVAL * i);
+        assert!(sampled(), "never flat");
+        t.look(t0 + INTERVAL * i, |_| true, || Some(true));
+        tone = host.tone_behind(rect, &mut read);
+        if tone.is_some() {
+            break;
+        }
+    }
+    assert_eq!(tone, Some(Tone::Dark));
+    assert_eq!(host.tone_behind(rect, &mut read), None);
+
+    t.clear_sample();
+    FRONT.set(0);
+    STRIPE.set(None);
+    GAME_CHECK.set(None);
+    FAKE.set(false);
     tint::force_liquid(None);
     tint::force_lens(None);
     tint::draw_as(None);
@@ -4226,5 +5599,48 @@ fn fifty_opens_and_closes_end_where_they_started() -> Result<()> {
     tint::force_liquid(None);
     tint::force_lens(None);
     tint::draw_as(None);
+    Ok(())
+}
+
+/// The strips are read off the UI thread: no answer yet is not "it holds", an answer for
+/// another rectangle is dropped, and no strips stay once no picture is up.
+#[test]
+fn a_look_that_is_not_in_yet_reads_nothing_again() -> Result<()> {
+    FAKE.set(true);
+    let ui = Ui::new_proof()?;
+    let host = plate_host(&ui, Some(tint::Surface::Menus))?;
+    let hwnd = host.hwnd();
+    let slot = Slot::default();
+    let (a, b) = ([0, 0, 200, 100], [0, 0, 220, 100]);
+    HELD_BACK.set(true);
+    GRABS.set(0);
+    assert_eq!(ask(&slot, hwnd, &[], a), None, "posted, not read here");
+    assert_eq!(GRABS.get(), 0);
+    serve(&slot);
+    serve(&slot);
+    assert_eq!(GRABS.get(), 1, "one read a job");
+    assert!(ask(&slot, hwnd, &[], a).flatten().is_some());
+    serve(&slot);
+    assert_eq!(ask(&slot, hwnd, &[], b), None, "for another rectangle");
+    let t = newest();
+    serve(&slot);
+    empty(&slot);
+    assert_eq!(ask(&slot, hwnd, &[], b), None, "emptied");
+    // The gate empties every listed slot with its last picture.
+    static G: Gate = Gate::new();
+    G.list(&slot);
+    G.list(&slot);
+    G.list(&t.looked);
+    assert_eq!(G.slots().len(), 2);
+    let (one, two) = (G.hold(), G.hold());
+    serve(&slot);
+    drop(one);
+    assert!(slot.lock().is_ok_and(|l| l.strips.is_some()));
+    drop(two);
+    assert!(
+        slot.lock()
+            .is_ok_and(|l| l.strips.is_none() && l.job.is_none())
+    );
+    HELD_BACK.set(false);
     Ok(())
 }

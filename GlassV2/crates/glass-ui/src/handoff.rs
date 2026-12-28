@@ -80,11 +80,13 @@ fn places<'a>(
 const GONE: f32 = 0.75;
 /// `travel` is how long a sliding layer takes to get out of the way (ms); 0 when
 /// nothing may move. `scrolled` is how far a viewport's content is scrolled (DIP).
+/// `unseen`: the layer already rests at opacity 0, so nothing waits for it.
 pub(crate) fn plan(
     old: &Node,
     new: &Node,
     travel: f32,
     scrolled: &dyn Fn(usize) -> f32,
+    unseen: &dyn Fn(usize) -> bool,
 ) -> Handoff {
     let (mut was, mut is) = (HashMap::new(), HashMap::new());
     places(old, None, [0, 0], None, scrolled, &mut 0, &mut was);
@@ -108,8 +110,12 @@ pub(crate) fn plan(
         .collect();
     for (&id, a) in was.iter().filter(|(id, _)| **id < POSITION) {
         let Some(b) = is.get(&id) else {
-            let ms = a.node.exit.map_or(Appear::EXIT.ms, |e| e.ms);
-            if a.parent.is_some_and(|p| is.contains_key(&p)) && ms > 0. {
+            let mut ms = a.node.exit.map_or(Appear::EXIT.ms, |e| e.ms);
+            // Reduce motion (nothing travels): every exit is the 150 ms crossfade.
+            if travel <= 0. && ms > 0. {
+                ms = 150.;
+            }
+            if a.parent.is_some_and(|p| is.contains_key(&p)) && ms > 0. && !unseen(id) {
                 going.push((id, true, a.area, ms * GONE));
             }
             continue;
@@ -161,7 +167,7 @@ mod tests {
     use super::*;
     use windows::core::Result;
     fn plan(old: &Node, new: &Node, travel: f32) -> Handoff {
-        super::plan(old, new, travel, &|_| 0.)
+        super::plan(old, new, travel, &|_| 0., &|_| false)
     }
     fn row(key: usize, h: u32) -> Result<Node> {
         Ok(Node::leaf(100, h, Paint::Empty)?.keyed(key))
@@ -183,6 +189,11 @@ mod tests {
         assert_eq!(p.hold.get(&3), Some(&75.));
         assert_eq!(p.hold.get(&4), None, "clear of the old row");
         assert!(p.crowded.contains(&2));
+        // Reduce motion: the old row's crossfade is 150 ms, whatever its own exit.
+        assert_eq!(plan(&old, &new, 0.).hold.get(&3), Some(&112.5));
+        // Already faded where it stands: nothing to wait for either.
+        let faded = super::plan(&old, &new, 0., &|_| 0., &|id| id == 2);
+        assert!(faded.hold.is_empty());
         // Gone at once, so nothing to wait for.
         let old = page(vec![(0, row(2, 40)?.leaving(Appear::NONE))])?;
         assert!(plan(&old, &new, 160.).hold.is_empty());
@@ -226,11 +237,19 @@ mod tests {
         let still = plan(&far, &near, 0.);
         assert!(still.enter.is_empty() && still.leave.is_empty());
         // Scrolled down by 350 it is the other way round: 500 shows, 100 does not.
-        let down = |old, new| super::plan(old, new, 160., &|id| if id == 8 { 350. } else { 0. });
+        let down = |old, new| {
+            super::plan(
+                old,
+                new,
+                160.,
+                &|id| if id == 8 { 350. } else { 0. },
+                &|_| false,
+            )
+        };
         assert!(down(&far, &near).leave.contains(&2));
         assert!(down(&near, &far).enter.contains(&2));
         // A page scrolled further than its new end shows that end (400), not nothing.
-        let past = super::plan(&near, &far, 160., &|_| 9000.);
+        let past = super::plan(&near, &far, 160., &|_| 9000., &|_| false);
         assert!(past.enter.contains(&2));
         Ok(())
     }

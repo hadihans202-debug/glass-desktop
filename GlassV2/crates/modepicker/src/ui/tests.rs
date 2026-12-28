@@ -56,6 +56,20 @@ fn battery_log_shows_seven_completed_plus_current_and_elapsed_time() {
     assert!(m.run().is_none());
 }
 
+/// Four minutes of samples 2 s apart that end on `last`.
+fn load(last: [Option<u8>; 2]) -> Arc<Vec<crate::stats::Load>> {
+    let now = Instant::now();
+    let sample = |i: u64| crate::stats::Load {
+        at: now - Duration::from_secs(i * 2),
+        percent: last.map(|v| {
+            v.map(|v| {
+                let wave = 18. * ((i as f32 / 7.).sin() + (i as f32 / 2.3).sin() * 0.4);
+                (f32::from(v) + wave * (i.min(8) as f32 / 8.)).clamp(0., 100.) as u8
+            })
+        }),
+    };
+    Arc::new((0..120).rev().map(sample).collect())
+}
 fn sample_stats(ac: bool) -> Stats {
     fn at<T>(value: T) -> Option<Timed<T>> {
         Some(Timed {
@@ -160,8 +174,11 @@ fn sample_stats(ac: bool) -> Stats {
                 hog("spotify", "Spotify", 1.1, 310),
             ],
             gpu: Some(vec![hog("chrome", "Google Chrome", 0., 240)]),
+            ..Apps::default()
         })),
         temps: Arc::new(vec![44, 46, 51, 49, 47, 55, 61, 52, 48, 47, 50, 48]),
+        load: load([Some(23), Some(62)]),
+        gpu_load: load([Some(31), Some(8)]),
         runs: Arc::new(runs),
         summary: None,
         watts: [(2, 9.5), (0, 24.)].into_iter().collect(),
@@ -410,8 +427,8 @@ fn worker_serves_until_exit() -> R {
 fn worker_runs_only_the_newest_waiting_pick() -> R {
     let (tx, rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
-    tx.send(Cmd::Mode(TURBO))?;
-    tx.send(Cmd::Mode(SILENT))?;
+    tx.send(Cmd::Mode(TURBO, None))?;
+    tx.send(Cmd::Mode(SILENT, None))?;
     let p = fake_picker(BALANCED);
     let t = std::thread::spawn(move || {
         serve(p, rx, move |r, s| drop(out_tx.send((r, s))), || 1_000);
@@ -446,7 +463,7 @@ fn preview_never_writes() {
     let (tx, rx) = mpsc::channel();
     handle(&mut p, Cmd::Act(Action::Charge(80), tx), 3);
     assert_eq!(rx.recv().ok(), Some(false));
-    handle(&mut p, Cmd::Mode(TURBO), 4);
+    handle(&mut p, Cmd::Mode(TURBO, None), 4);
     if let Some(d) = p.work(Duration::ZERO, 5) {
         assert!(
             matches!(d.outcome, Outcome::Failed(_) | Outcome::Already),
@@ -971,6 +988,7 @@ fn extras_shown() -> Extras {
                 closed_off: true,
             }),
             now: Some(0),
+            level: None,
             pick: 3,
             failed: false,
         },
@@ -1017,6 +1035,8 @@ fn v2_shown() -> crate::extras::v2::Shown {
         ],
         bt_hist: [("WH-1000XM5".to_owned(), vec![64, 40, 18])].into(),
         paused: vec!["Discord".into()],
+        calm: vec!["teams".into()],
+        calm_offer: vec!["chrome".into(), "code".into(), "teams".into()],
         net: Some([Some(true), Some(true), Some(true), Some(false), None]),
         signal: vec![80, 80, 60, 60, 40, 60, 80, 80, 100, 80],
         hotkeys: v2::HOTKEYS
@@ -2118,7 +2138,13 @@ fn every_page_fits_and_nothing_is_cut() -> R {
 
 /// A picture of the panel as the screen shows it: a scrolling page cut at the card's bottom
 /// (the offscreen render does not clip the band, the window does).
-fn shoot_screen(ui: &glass_ui::Ui, dir: &std::path::Path, name: &str, f: &Frame, light: bool) -> R {
+pub fn shoot_screen(
+    ui: &glass_ui::Ui,
+    dir: &std::path::Path,
+    name: &str,
+    f: &Frame,
+    light: bool,
+) -> R {
     let (w, h) = f.tree.size();
     let back = wallpaper(w, h, light)?;
     let root = glass_ui::Node::leaf(w, h, glass_ui::Paint::Empty)?
@@ -3068,6 +3094,7 @@ fn plate_keeps_its_bottom(squircle: bool) -> R {
 fn soft_edges_show_only_past_rows_and_inside_the_corners() -> R {
     use glass_ui::diagnostics::Observer;
     use glass_ui::{Input, Kind};
+    use windows_core::Interface;
     let ui = glass_ui::Ui::new_proof()?;
     let mut m = tuned(model(true));
     m.more = extras_shown();
@@ -3077,8 +3104,19 @@ fn soft_edges_show_only_past_rows_and_inside_the_corners() -> R {
     let host = ui.host(Kind::Popup, &f.tree, 100, false)?;
     let (top, vp, rows) = f.scroll.ok_or("no scrolling band")?;
     let mut input = Input::default();
+    input.soft_edges(look::SOFT);
     input.viewport(&host, top, Some((vp, rows)))?;
-    look::scroll_edges(&host, f.scroll)?;
+    let inset = || -> Out<[f32; 2]> {
+        let clip: windows::UI::Composition::InsetClip = host.layer(vp)?.Clip()?.cast()?;
+        Ok([clip.TopInset()?, clip.BottomInset()?])
+    };
+    // The band is clipped where its strips draw, also while a shorter card settles.
+    let soft = (look::SOFT * host.scale()).round();
+    assert_eq!(inset()?, [soft, soft]);
+    look::open_band(&host, vp, 10)?;
+    assert_eq!(inset()?, [soft, soft - 10. * host.scale()]);
+    look::open_band(&host, vp, 0)?;
+    assert_eq!(inset()?, [soft, soft]);
     let [x, y, w, h] = f.card;
     // Beside the header, just under it, and the plate's square bottom corner.
     let spots = [
@@ -3108,7 +3146,11 @@ fn soft_edges_show_only_past_rows_and_inside_the_corners() -> R {
     let sc = input.scroller().ok_or("no scroller")?;
     sc.drag_to(24. * s)?;
     let [_, scrolled, _] = look_at(s)?;
-    assert!(scrolled > under + 10, "no edge: {scrolled} {under}");
+    // Rows going under the header have melted by its edge: no painted band, no hard line.
+    assert!(
+        scrolled.abs_diff(over) <= 6,
+        "a hard edge: {scrolled} {over}"
+    );
     Ok(())
 }
 
@@ -3150,6 +3192,16 @@ fn gpu_page_says_when_nothing_is_on_the_rtx() {
     eco.status = Status::of(&mut p);
     set(&mut eco, Some(Vec::new()));
     assert_eq!(titles(&eco), [none]);
+    // Eco: the busy apps run on the built-in chip; a reading from before it names nothing.
+    let hog = m.stats.apps.as_ref().expect("sample apps").value.cpu[0].clone();
+    let mut apps = (*eco.stats.apps.as_ref().expect("sample apps").value).clone();
+    apps.gpu = Some(vec![Hog {
+        name: "old".into(),
+        ..hog.clone()
+    }]);
+    apps.gpu_busy = vec![hog.clone()];
+    eco.stats.apps.as_mut().expect("sample apps").value = Arc::new(apps);
+    assert_eq!(titles(&eco), [none, hog.label.as_str()]);
 }
 
 /// Every cleanup shows its card first, and the card says what happens to the files.
@@ -3192,6 +3244,7 @@ const TURN: super::app::Wave = super::app::Wave {
     scrolled: 0.,
     lands: 0.,
     top: 0,
+    bare: false,
 };
 
 /// Alerts, another page, Alerts again at once: its rows were still on their way out, and all
@@ -3222,6 +3275,7 @@ fn a_page_turned_back_to_at_once_still_comes_in() -> R {
         scrolled: 0.,
         lands: 0.,
         top: 0,
+        bare: false,
     };
     let (shown, _) = super::app::animate_page(&mut host, &from, to, motion, false, wave)?;
     let had = |k| from.marks.rows.iter().any(|r| r.0 == k);
@@ -3629,6 +3683,7 @@ fn the_size_bar_waits_for_its_room() -> R {
             scrolled: 0.,
             lands: 0.,
             top: 0,
+            bare: false,
         };
         super::app::animate_page(&mut host, &bare, page, motion, false, wave)?;
         run(&host, 800, &mut seen)?;
@@ -3670,9 +3725,10 @@ fn late_rows_slide_with_the_rows_above_them() -> R {
     let t = Theme::new(false);
     let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
     let mut m = tuned(model(true));
-    m.view = View::Cpu;
+    m.more = extras_shown();
+    m.view = View::AlertLog;
     let full = panel::render(&ui, t, &m, None, ROOM)?;
-    m.stats.apps = None;
+    m.more.v2.alert_log.clear();
     let short = panel::render(&ui, t, &m, None, ROOM)?;
     let up = short.card[1] as f32 - full.card[1] as f32;
     assert!(up > 40., "the card grows: {up}");
@@ -3684,6 +3740,7 @@ fn late_rows_slide_with_the_rows_above_them() -> R {
         scrolled: 0.,
         lands: 0.,
         top: 0,
+        bare: false,
     };
     let (shown, _) = super::app::animate_page(&mut host, &short, full, motion, false, wave)?;
     // (A layer's own offset is where its slide starts from.)
@@ -3700,6 +3757,29 @@ fn late_rows_slide_with_the_rows_above_them() -> R {
         }
     }
     assert!(late > 3, "{late} rows ride along");
+    // The live pages' rows lie in a band, which moves as one: the late ones are in place in it.
+    m.view = View::Cpu;
+    let full = panel::render(&ui, t, &m, None, ROOM)?;
+    m.stats.apps = None;
+    let short = panel::render(&ui, t, &m, None, ROOM)?;
+    let had: Vec<_> = short.marks.rows.iter().map(|r| r.0).collect();
+    let mut host = ui.host(Kind::Popup, &short.tree, 100, false)?;
+    let wave = super::app::Wave {
+        since: 400.,
+        going: &[],
+        scrolled: 0.,
+        lands: 0.,
+        top: 0,
+        bare: false,
+    };
+    let (shown, _) = super::app::animate_page(&mut host, &short, full, motion, false, wave)?;
+    let in_band = |r: &&(usize, u32)| r.1 >= shown.head && !had.contains(&r.0);
+    let mut late = 0;
+    for &(k, y) in shown.marks.rows.iter().filter(in_band) {
+        assert_eq!(host.layer(k)?.Offset()?.Y, (y - shown.head) as f32, "{k}");
+        late += 1;
+    }
+    assert!(late > 3, "{late} rows in the band");
     Ok(())
 }
 
@@ -3787,6 +3867,113 @@ fn cleanup_tabs_never_lie_over_the_size_bar() -> R {
     Ok(())
 }
 
+/// Live, every card stood 372 DIP left of its corner (room kept for a banner that was not there),
+/// and past the middle of the screen beside the panel. Each kind, on each screen: whole, off the
+/// menu bar and the Dock, and at its own anchor.
+#[test]
+fn every_card_stands_at_its_anchor_on_every_screen() -> R {
+    use crate::advisor::{Feature, Item, Waiting, view};
+    use look::OUTER;
+    use windows::Win32::Foundation::RECT;
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = tuned(model(true));
+    m.more = extras_shown();
+    let advice = view::suggestion(&Waiting {
+        id: 1,
+        feature: Feature::Background,
+        item: Item {
+            title: "Close the apps that keep the graphics chip awake".into(),
+            why: "They cost battery all day long. ".repeat(12),
+            action: None,
+        },
+        by: Some("Groq"),
+    });
+    let slow = view::note(Feature::Heat, &"It runs hot for a while. ".repeat(12), None);
+    let plugged = Notice::Plugged {
+        limit_back: false,
+        session: None,
+    };
+    let mut cards = vec![
+        ("plugged", card::notice(&plugged, &m)),
+        ("unplugged", card::notice(&Notice::Unplugged, &m)),
+        ("low", card::notice(&Notice::BatteryLow(14), &m)),
+        ("critical", card::notice(&Notice::BatteryCritical(5), &m)),
+        ("weak", card::notice(&Notice::WeakCharger(41), &m)),
+        ("calibration", card::notice(&Notice::Calibration(2), &m)),
+        ("limit", card::limit(&Ok(85))),
+        ("gpu", card::restart(None)),
+        ("advice", advice),
+        ("why", slow),
+        ("result", view::result(true, "Closed it", false)),
+    ];
+    cards.extend(extra_cards());
+    cards.extend(v2_cards(&m));
+    let mut sizes = Vec::new();
+    for (name, c) in cards {
+        let f = card::render(&ui, Theme::new(false), &c, &m, None, None, 1., 9)?;
+        sizes.push((name, f.tree.size()));
+    }
+    for (sw, sh, s) in [(2880, 1800, 2.), (1920, 1080, 1.), (1920, 1080, 1.5)] {
+        let px = |v: u32| (v as f32 * s).round() as i32;
+        let near = |a: i32, b: i32| (a - b).abs() <= 1;
+        for bar in [0, 30] {
+            let wa = RECT {
+                left: 0,
+                top: px(bar),
+                right: sw,
+                bottom: sh,
+            };
+            // None, the owner's (602 DIP), one that fills the screen's width.
+            for wide in [0, px(602), sw - px(40)] {
+                let dock = (wide > 0).then(|| {
+                    let left = (sw - wide) / 2;
+                    [left, sh - px(80), left + wide, sh - px(4)]
+                });
+                // The card itself, without the shadow around it.
+                let stands = |name: &str, [x, y]: [i32; 2], (w, h): (u32, u32)| {
+                    let r = [x, y, x + px(w), y + px(h)];
+                    let e = px(OUTER);
+                    let r = [r[0] + e, r[1] + e, r[2] - e, r[3] - e];
+                    let at = format!("{name} {r:?} on {sw}x{sh} at {s}, bar {bar}, dock {dock:?}");
+                    assert!(r[0] >= 0 && r[2] <= sw && r[3] <= sh, "off screen: {at}");
+                    assert!(r[1] >= wa.top, "under the menu bar: {at}");
+                    let clear =
+                        |d: [i32; 4]| r[2] <= d[0] || r[0] >= d[2] || r[3] <= d[1] || r[1] >= d[3];
+                    assert!(dock.is_none_or(clear), "on the Dock: {at}");
+                    (r, at)
+                };
+                for &(name, size) in &sizes {
+                    for aside in [false, true] {
+                        let at = super::app::card_origin(wa, size.0, s, aside);
+                        let (r, at) = stands(name, at, size);
+                        let edge = sw - if aside { px(12 + panel::W) } else { 0 };
+                        assert!(near(edge - r[2], px(16)), "not at its corner: {at}");
+                        assert!(near(r[1], wa.top + px(12)), "not under the bar: {at}");
+                    }
+                }
+                let size = (420 + 2 * OUTER, 128 + 2 * OUTER);
+                let (r, at) = stands("note", super::note::origin(wa, dock, size, s), size);
+                let floor = dock.filter(|d| d[2] > r[0]).map_or(sh, |d| d[1]);
+                assert!(
+                    near(sw - r[2], px(16)) && near(floor - r[3], px(16)),
+                    "{at}"
+                );
+                let size = (460 + 2 * OUTER, 446 + 2 * OUTER);
+                let (r, at) = stands("snippets", super::palette::origin(wa, size.0, s), size);
+                assert!(near(r[0], sw - r[2]), "not in the middle: {at}");
+                assert!(near(r[1], wa.top + (sh - wa.top) / 5), "{at}");
+                // The tray's menu, asked for in the corner of a menu bar.
+                let size = (240 + 2 * OUTER, 236 + 2 * OUTER);
+                let menu = [px(size.0), px(size.1)];
+                let at = super::tray_menu::place([sw - 9, 9], menu, px(OUTER), wa);
+                let (r, at) = stands("tray menu", at, size);
+                assert!(near(r[2], sw) && near(r[1], wa.top), "{at}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn only_a_card_in_the_same_place_hands_its_picture_over() {
     let a = ((300, 200), false);
@@ -3809,12 +3996,37 @@ fn only_a_card_in_the_same_place_hands_its_picture_over() {
 #[test]
 fn a_replaced_card_stays_until_the_new_one_shows() {
     let app = include_str!("app.rs");
-    let body = &app[app.find("fn show_card(").expect("show_card")..];
-    let body = &body[..body.find("fn redraw_popup(").expect("its end")];
-    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
-    assert!(at("self.popup.take()") < at("look::tone_behind("));
-    assert!(at("show_inactive()") < at("drop(replaced)"));
-    assert!(!body.contains("self.popup = None"));
+    let part = |from: &str, to: &str| {
+        let body = &app[app.find(from).unwrap_or_else(|| panic!("{from}"))..];
+        &body[..body.find(to).unwrap_or_else(|| panic!("{to}"))]
+    };
+    let order = |body: &str, all: &[&str]| {
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
+        assert!(all.windows(2).all(|w| at(w[0]) < at(w[1])), "{all:?}");
+    };
+    let show = part("fn show_card(", "fn raise_card(");
+    order(
+        show,
+        &["self.popup.take()", "self.raise_card(", "drop(replaced)"],
+    );
+    assert!(!show.contains("self.popup = None"));
+    // The window stands in its place before the screen behind it is read, and shows after that:
+    // moved while shown it was a flat grey box until its picture came.
+    let raise = part("fn raise_card(", "fn retone_card(");
+    order(raise, &[".place(", "tone_behind(", "show_inactive()"]);
+    // The panel on its way out is as tall as the screen: it must not be in a card's glass.
+    let close = part("fn close_panel(", "fn back_view(");
+    order(close, &["out_of_reads(true)", ".leave("]);
+    let timers = part("fn timers(", "// ---- Tray ----");
+    order(timers, &["p.host.park()", "out_of_reads(false)"]);
+    let open = part("fn open_panel(", "fn close_panel(");
+    order(open, &["p.closing.take()", "out_of_reads(false)"]);
+    // The panel's first frame does not wait for the card's window.
+    assert!(!open.contains("step_card("));
+    order(
+        part("fn step(", "fn trim_when"),
+        &["self.step_card(true)", "self.pump()"],
+    );
 }
 
 /// Live, the picked pill vanished or came flying from over the title: with "No change" picked
@@ -3912,6 +4124,7 @@ fn the_lid_pages_pill_is_on_the_tiles_in_every_frame() -> R {
             scrolled: 0.,
             lands: 0.,
             top: 0,
+            bare: false,
         };
         let mut obs = Observer::proof(&host)?;
         let (shown, _) = super::app::animate_page(&mut host, &f, next, motion, false, wave)?;
@@ -4074,5 +4287,408 @@ fn a_card_that_grows_is_never_empty_at_the_top() -> R {
         }
     }
     assert!(bad.is_empty(), "{bad:?}");
+    Ok(())
+}
+
+/// The Apps page: who gets a Calm button, and where a calmed app stands with its leaf.
+fn apps_model(calm: &[&str]) -> Model {
+    let mut m = model(true);
+    m.view = View::Apps;
+    m.more.v2.calm_offer = vec!["code".into(), "teams".into()];
+    m.more.v2.calm = calm.iter().map(|c| (*c).to_owned()).collect();
+    m
+}
+#[test]
+fn a_calmed_app_moves_up_with_its_leaf_and_an_undo() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let see = |calm: &[&str]| panel::render(&ui, t, &apps_model(calm), None, 870);
+    let ask = |f: &Frame, app: &str| f.find(&Act::AppTreeAsk(app.into())).map(|h| (h.id, h.r[1]));
+    let calm = |f: &Frame, app: &str, on| f.find(&Act::AppCalm(app.into(), on)).map(|h| h.id);
+    let before = see(&[])?;
+    assert!(calm(&before, "teams", true).is_some() && calm(&before, "code", true).is_some());
+    assert!(
+        calm(&before, "chrome", true).is_none(),
+        "in front: not offered"
+    );
+    let after = see(&["teams"])?;
+    assert!(calm(&after, "teams", false).is_some() && calm(&after, "teams", true).is_none());
+    // Every app keeps its row: it slides, it does not turn into another one.
+    for app in ["chrome", "teams", "code"] {
+        let (a, b) = (ask(&before, app), ask(&after, app));
+        assert_eq!(a.map(|a| a.0), b.map(|b| b.0), "{app}");
+        assert!(a.is_some());
+    }
+    let (teams, chrome) = (ask(&after, "teams"), ask(&after, "chrome"));
+    assert!(teams.map(|r| r.1) < chrome.map(|r| r.1), "calmed first");
+    let leaf = |f: &Frame, app| ask(f, app).and_then(|r| f.tree.rect_of(r.0 + panel::LEAF));
+    assert!(leaf(&before, "teams").is_none() && leaf(&after, "chrome").is_none());
+    assert!(leaf(&after, "teams").is_some());
+    // Gone quiet and out of the measured list: it can still be put back.
+    let quiet = see(&["quietapp"])?;
+    assert!(calm(&quiet, "quietapp", false).is_some());
+    Ok(())
+}
+/// Live, the row flew to the top at the press and another app's Calm button lay under the pointer.
+#[test]
+fn a_calmed_app_keeps_its_place_while_the_pointer_is_on_the_list() -> R {
+    use super::pages2::listed_apps;
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = apps_model(&[]);
+    let see = |m: &Model| panel::render(&ui, Theme::new(false), m, None, 870);
+    let apps = m.stats.apps.as_ref().ok_or("apps")?.value.clone();
+    m.more.v2.held = Some(listed_apps(&m.more.v2, &apps));
+    let before = see(&m)?;
+    let press = |f: &Frame, on| f.find(&Act::AppCalm("teams".into(), on)).map(|h| h.r);
+    let rows = |f: &Frame| -> Vec<_> {
+        let asks = f
+            .hits
+            .iter()
+            .filter(|h| matches!(h.act, Act::AppTreeAsk(_)));
+        asks.map(|h| (h.act.clone(), h.id, h.r)).collect()
+    };
+    // Calmed, the numbers the other way round, one app gone (and then one new).
+    let mut now = (*apps).clone();
+    let cpu: Vec<f64> = now.cpu.iter().rev().map(|h| h.cpu).collect();
+    now.cpu.iter_mut().zip(cpu).for_each(|(h, c)| h.cpu = c);
+    let gone = now.cpu.pop().ok_or("an app")?.name;
+    now.memory.retain(|h| h.name != gone);
+    now.gpu
+        .iter_mut()
+        .for_each(|g| g.retain(|h| h.name != gone));
+    m.stats.apps.as_mut().ok_or("apps")?.value = now.clone().into();
+    m.more.v2.calm = vec!["teams".into()];
+    let after = see(&m)?;
+    let a = rows(&before);
+    assert!(a.len() >= 3);
+    assert_eq!(a, rows(&after), "every row where it was");
+    now.open.push(hog("late", "Late", 90., 9000));
+    m.stats.apps.as_mut().ok_or("apps")?.value = now.into();
+    m.more.v2.apps_more = true;
+    let b = rows(&see(&m)?);
+    m.more.v2.apps_more = false;
+    assert_eq!(
+        b.last().map(|r| &r.0),
+        Some(&Act::AppTreeAsk("late".into()))
+    );
+    assert!(press(&before, true).is_some() && press(&before, true) == press(&after, false));
+    let leaf = rows(&after)
+        .iter()
+        .find(|r| r.0 == Act::AppTreeAsk("teams".into()))
+        .and_then(|r| after.tree.rect_of(r.1 + panel::LEAF));
+    assert!(leaf.is_some());
+    // The pointer left: the calmed one goes to the top.
+    m.more.v2.held = None;
+    let free = rows(&see(&m)?);
+    assert_eq!(free[0].0, Act::AppTreeAsk("teams".into()));
+    // A row that passed another is a new one; the others keep theirs.
+    m.more.v2.passed.insert("teams".into());
+    let passed = rows(&see(&m)?);
+    let same = |i: usize| free[i].1 == passed[i].1;
+    assert!(!same(0) && (1..free.len()).all(same));
+    Ok(())
+}
+/// The leaf comes down onto the icon and blows off again; then nothing moves.
+#[test]
+fn the_leaf_drifts_onto_the_icon() -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    let dir = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from);
+    let ui = glass_ui::Ui::new_proof()?;
+    let t = Theme::new(false);
+    let motion = Motion::resolve(Preset::Snappy, "menus", |_| None, true, false, false);
+    // The busiest app: its row is the first either way, so only the leaf moves.
+    let see = |calm: &[&str]| panel::render(&ui, t, &apps_model(calm), None, 870);
+    let mut f = see(&[])?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+    for (step, calm) in [&["chrome"][..], &[]].into_iter().enumerate() {
+        let next = see(calm)?;
+        let wave = super::app::Wave {
+            since: 9e9,
+            going: &[],
+            scrolled: 0.,
+            lands: 0.,
+            top: 0,
+            bare: false,
+        };
+        let mut obs = Observer::proof(&host)?;
+        let (shown, _) = super::app::animate_page(&mut host, &f, next, motion, false, wave)?;
+        let (start, mut seen) = (Instant::now(), Vec::new());
+        while start.elapsed() < Duration::from_millis(900) {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(4))?;
+            let ms = start.elapsed().as_millis();
+            let path = (dir.as_ref()).map(|d| d.join(format!("leaf-{step}-{ms:03}.png")));
+            obs.inspect_fixture(path.as_deref(), |w, _, px| {
+                // BGRA: strong green is the leaf's disc and nothing else on this page.
+                let green = px.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| {
+                    p[1] > 120
+                        && p[1] > p[2].saturating_mul(2)
+                        && u32::from(p[1]) * 2 > u32::from(p[0]) * 3
+                });
+                let (mut n, mut y) = (0usize, 0usize);
+                for (i, _) in green {
+                    n += 1;
+                    y += i / w as usize;
+                }
+                seen.push((ms, n, y.checked_div(n)));
+            })?;
+        }
+        assert!(seen.len() > 4, "{step}: {} frames", seen.len());
+        let last = *seen.last().ok_or("a frame")?;
+        if step == 0 {
+            let first = seen.iter().find(|s| s.1 > 50).ok_or("a leaf")?;
+            assert!(last.1 > 400, "it lies on the icon: {seen:?}");
+            assert!(
+                first.2 < last.2 && first.1 < last.1,
+                "from above, growing: {seen:?}"
+            );
+        } else {
+            assert_eq!(last.1, 0, "it is gone: {seen:?}");
+            assert!(seen.iter().any(|s| s.1 > 50), "not at once: {seen:?}");
+        }
+        f = shown;
+    }
+    Ok(())
+}
+
+/// Every key of the page and the key it lies in.
+fn parents(n: &glass_ui::Node, up: usize, out: &mut HashMap<usize, usize>) {
+    let up = n.key().inspect(|&k| _ = out.insert(k, up)).unwrap_or(up);
+    n.children().iter().for_each(|c| parents(c, up, out));
+}
+/// Live, another run in the battery log slid every row from a wrong place (the page had stopped to
+/// scroll, so all changed their parent) and its words over the old run's.
+#[test]
+fn another_run_moves_no_row_out_of_its_parent() -> R {
+    use panel::{RunUse, sample_use, started};
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = model(false);
+    m.view = View::Session;
+    m.max_h = 640;
+    let runs = m.stats.runs.clone();
+    let last = runs.len() - 1;
+    let at = |i: usize| started(&runs[i]).ok_or("a start");
+    m.run_use = vec![(at(last)?, RunUse::Found(sample_use()))];
+    let mut see = |pick, max| {
+        m.run_pick = Some(pick);
+        m.max_h = max;
+        panel::render(&ui, Theme::new(false), &m, None, 0)
+    };
+    let (long, short) = (see(last, 500)?, see(last - 1, 2000)?);
+    let mut maps = [HashMap::new(), HashMap::new()];
+    parents(&long.tree, 0, &mut maps[0]);
+    parents(&short.tree, 0, &mut maps[1]);
+    let both = maps[0].iter().filter(|(k, _)| maps[1].contains_key(k));
+    assert!(both.clone().count() > 20);
+    for (k, up) in both {
+        assert_eq!(maps[1][k], *up, "{k} changed its parent");
+    }
+    // The run's words are one piece, and none of its keys is the other run's.
+    let own = |m: &HashMap<usize, usize>| -> Vec<usize> {
+        let mut own: Vec<_> = m
+            .keys()
+            .filter(|k| (96_000..97_000).contains(*k))
+            .copied()
+            .collect();
+        own.sort_unstable();
+        own
+    };
+    let (a, b) = (own(&maps[0]), own(&maps[1]));
+    assert!(a.len() > 5 && b.len() > 5 && a.iter().all(|k| !b.contains(k)));
+    assert!(a[1..].iter().all(|k| maps[0][k] == a[0]), "one group");
+    Ok(())
+}
+/// Hidden frames: tapping another run. Between the old words and the new ones there is a moment
+/// with neither; the pictures are for the eye.
+#[test]
+fn another_run_comes_when_the_old_one_is_gone() -> R {
+    use glass_ui::diagnostics::Observer;
+    use glass_ui::{Input, Kind, Motion, Preset};
+    use panel::{RunUse, sample_use, started};
+    let dir = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from);
+    let ui = glass_ui::Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "menus", |_| None, true, false, false);
+    let mut m = model(false);
+    m.view = View::Session;
+    m.max_h = 870;
+    let runs = m.stats.runs.clone();
+    let last = runs.len() - 1;
+    let at = |i: usize| started(&runs[i]).ok_or("a start");
+    m.run_use = vec![(at(last)?, RunUse::Found(sample_use()))];
+    m.run_pick = Some(last);
+    let room = 900;
+    let f = panel::render(&ui, Theme::new(false), &m, None, room)?;
+    let mut host = ui.host(Kind::Popup, &f.tree, 200, false)?;
+    f.install(&host)?;
+    let words = 96_000 + 64 * (last % 8);
+    let r = f.tree.rect_of(words).ok_or("words")?;
+    m.run_pick = Some(last - 1);
+    m.run_use = vec![(at(last - 1)?, RunUse::Reading)];
+    let next = panel::render(&ui, Theme::new(false), &m, None, room)?;
+    assert_eq!(
+        f.card[3], next.card[3],
+        "the page keeps its height while it reads"
+    );
+    let wave = super::app::Wave {
+        since: 9e9,
+        going: &[],
+        scrolled: 0.,
+        lands: 0.,
+        top: 0,
+        bare: false,
+    };
+    let s = host.scale();
+    // The title's line on the graph's card: bright pixels are its words.
+    let [x, y, w, h] = [r[0] + 14, r[1] + 8, 200, 20].map(|v| (v as f32 * s) as usize);
+    let (shown, _) = super::app::animate_page(&mut host, &f, next, motion, false, wave)?;
+    panel::use_moves(&host, &f, &shown, motion)?;
+    let mut obs = Observer::proof(&host)?;
+    let (start, mut seen) = (Instant::now(), Vec::new());
+    while start.elapsed() < Duration::from_millis(700) {
+        Input::pump(&mut [])?;
+        Input::wait(&host, Duration::from_millis(4))?;
+        let ms = start.elapsed().as_millis();
+        let path = (dir.as_ref()).map(|d| d.join(format!("run-{ms:03}.png")));
+        obs.inspect_fixture(path.as_deref(), |full, _, px| {
+            let px = px.as_chunks::<4>().0;
+            let lit = (y..y + h).flat_map(|r| &px[r * full as usize + x..][..w]);
+            seen.push((ms, lit.filter(|p| p[..3].iter().all(|v| *v > 150)).count()));
+        })?;
+    }
+    let end = seen.last().ok_or("a frame")?.1;
+    let least = seen.iter().map(|s| s.1).min().unwrap_or(end);
+    assert!(
+        end > 100 && least < end / 8,
+        "one after the other: {seen:?}"
+    );
+    Ok(())
+}
+/// The plan's words change: another plan's are other pieces, so they never fade over each other.
+#[test]
+fn another_plan_has_words_of_its_own() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = model(true);
+    let mut see = |to: Option<crate::core::Plan>| {
+        m.switching = to.map(|plan| crate::ui::Switching {
+            plan,
+            id: None,
+            line: String::new(),
+            done: false,
+            ok: false,
+        });
+        let f = panel::render(&ui, Theme::new(false), &m, None, 0)?;
+        let mut map = HashMap::new();
+        parents(&f.tree, 0, &mut map);
+        let mut own: Vec<_> = map
+            .into_keys()
+            .filter(|k| (98_000..98_200).contains(k))
+            .collect();
+        own.sort_unstable();
+        Ok::<_, Box<dyn std::error::Error>>(own)
+    };
+    let (rest, turbo) = (see(None)?, see(Some(crate::core::Plan::Turbo))?);
+    assert_eq!((rest.len(), turbo.len()), (3, 3), "header, card and status");
+    assert!(rest.iter().all(|k| !turbo.contains(k)));
+    Ok(())
+}
+/// The quieter apps stand behind "More apps", and each app shows its own icon.
+#[test]
+fn quiet_apps_are_one_tap_away_and_icons_are_the_apps_own() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let mut m = apps_model(&[]);
+    let see = |m: &Model| panel::render(&ui, Theme::new(false), m, None, 0);
+    assert!(
+        see(&m)?.find(&Act::AppsMore).is_none(),
+        "nothing more to show"
+    );
+    let apps = m.stats.apps.as_mut().ok_or("apps")?;
+    std::sync::Arc::make_mut(&mut apps.value).open = (0..12)
+        .map(|i| hog(&format!("quiet{i}"), &format!("Quiet {i}"), 0., 1))
+        .collect();
+    m.more.v2.calm_offer.push("quiet9".into());
+    let calm = Act::AppCalm("quiet9".into(), true);
+    let few = see(&m)?;
+    assert!(few.find(&Act::AppsMore).is_some() && few.find(&calm).is_none());
+    m.more.v2.apps_more = true;
+    m.max_h = 870;
+    let all = see(&m)?;
+    assert!(all.find(&calm).is_some() && all.scroll.is_some());
+    let at = |f: &Frame| f.find(&Act::AppsMore).map(|h| h.id);
+    assert_eq!(at(&few), at(&all), "the row stays where it is");
+    // Its own icon, on the disc of its row and nowhere else.
+    m.more.v2.app_icons.insert(
+        "chrome".into(),
+        glass_sys::pilot_data::Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 255, 255].into(),
+        },
+    );
+    let own = see(&m)?;
+    let icons = |f: &Frame| {
+        let mut all = Vec::new();
+        sizes(&f.tree, &mut all);
+        all.iter().filter(|s| **s == (24, 24)).count()
+    };
+    assert_eq!(icons(&own), icons(&all) + 1);
+    // A white sign in the light look stands on a dark plate; in the dark one it needs none.
+    let mut white = m.clone();
+    white.more.v2.app_icons.insert(
+        "chrome".into(),
+        glass_sys::pilot_data::Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4].into(),
+        },
+    );
+    fn plated(n: &glass_ui::Node) -> bool {
+        let plate = matches!(
+            n.paint(),
+            glass_ui::Paint::Rect {
+                argb: 0xff2b_303b,
+                ..
+            }
+        );
+        let sign = n.children().first().map(glass_ui::Node::size);
+        (plate && n.size() == (24, 24) && sign == Some((18, 18))) || n.children().iter().any(plated)
+    }
+    for light in [true, false] {
+        let f = panel::render(&ui, Theme::new(light), &white, None, 0)?;
+        assert_eq!((plated(&f.tree), icons(&f)), (light, icons(&own)));
+    }
+    if let Some(dir) = std::env::var_os("MP_LIVE_PICTURES").map(std::path::PathBuf::from) {
+        for light in [false, true] {
+            let hot = own.find(&Act::AppTreeAsk("teams".into())).map(|h| h.id);
+            let f = panel::render(&ui, Theme::new(light), &m, hot, 0)?;
+            shoot_screen(&ui, &dir, &format!("apps-{light}"), &f, light)?;
+        }
+    }
+    Ok(())
+}
+/// The disc behind a row's icon is still there under the pointer, in both looks.
+#[test]
+fn a_hovered_rows_disc_still_shows() -> R {
+    let ui = glass_ui::Ui::new_proof()?;
+    let m = apps_model(&[]);
+    for light in [false, true] {
+        let t = Theme::new(light);
+        let f = panel::render(&ui, t, &m, None, 0)?;
+        let hot = f.find(&Act::AppTreeAsk("teams".into())).map(|h| h.id);
+        let f = panel::render(&ui, t, &m, hot, 0)?;
+        let on = |hue: u32| {
+            fn find(n: &glass_ui::Node, hue: u32) -> bool {
+                let own = match n.paint() {
+                    glass_ui::Paint::Rect { argb, .. } => *argb == hue,
+                    _ => false,
+                };
+                own || n.children().iter().any(|c| find(c, hue))
+            }
+            find(&f.tree, hue)
+        };
+        // White on the all but white hovered card was no disc at all.
+        assert!(!(light && on(0xffff_ffff)), "a white disc on a white card");
+        assert!(on(if light { 0x300e_1a32 } else { 0x4cff_ffff }));
+    }
     Ok(())
 }

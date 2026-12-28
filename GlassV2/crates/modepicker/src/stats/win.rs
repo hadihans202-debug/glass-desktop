@@ -1,5 +1,5 @@
 //! The real reads behind `stats::Os`. Read-only: no hardware, registry or settings writes.
-use super::{Battery, Memory, Os, Proc, Report};
+use super::{Battery, EngineUse, Memory, Os, Proc, Report};
 use std::{
     collections::{HashMap, HashSet},
     os::windows::process::CommandExt,
@@ -16,12 +16,12 @@ use windows::{
                 TH32CS_SNAPPROCESS,
             },
             Performance::{
-                PDH_CSTATUS_NEW_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER,
-                PDH_HQUERY, PDH_RAW_COUNTER_ITEM_W, PdhAddEnglishCounterW, PdhCloseQuery,
-                PdhCollectQueryData, PdhGetFormattedCounterValue, PdhGetRawCounterArrayW,
+                PDH_CSTATUS_NEW_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
+                PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_RAW_COUNTER_ITEM_W,
+                PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+                PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhGetRawCounterArrayW,
                 PdhOpenQueryW,
             },
-            Power::{CallNtPowerInformation, SYSTEM_BATTERY_STATE, SystemBatteryState},
             ProcessStatus::{
                 GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
             },
@@ -51,13 +51,29 @@ pub struct Windows {
     /// Windows' energy meter for the processor package.
     meter: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
     no_meter: bool,
-    adapters: Option<(Instant, Option<String>, HashSet<String>)>,
+    /// How busy each GPU engine is: open only while the GPU page is.
+    engines: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
+    adapters: Option<Adapters>,
+}
+/// When they were read, the NVIDIA one, the others.
+type Adapters = (Instant, Option<String>, HashSet<String>);
+impl Windows {
+    /// V1: re-read every 5 minutes, or at once when they look stale (`self.adapters = None`).
+    fn adapters(&mut self) -> &Adapters {
+        let old = |a: &Adapters| a.0.elapsed() > Duration::from_secs(300);
+        self.adapters = self.adapters.take().filter(|a| !old(a));
+        self.adapters.get_or_insert_with(|| {
+            let (n, o) = read_adapters();
+            (Instant::now(), n, o)
+        })
+    }
 }
 // SAFETY: PDH handles are not tied to the creating thread; one sampler thread owns this at a time.
 unsafe impl Send for Windows {}
 impl Drop for Windows {
     fn drop(&mut self) {
-        for (q, _) in self.pdh.take().into_iter().chain(self.meter.take()) {
+        let open = [self.pdh.take(), self.meter.take(), self.engines.take()];
+        for (q, _) in open.into_iter().flatten() {
             // SAFETY: a query this struct opened, closed once.
             unsafe { PdhCloseQuery(q) };
         }
@@ -211,6 +227,12 @@ fn counter_instance(name: &str) -> Option<(u32, String)> {
     Some((pid.parse().ok()?, luid))
 }
 
+/// "pid_1_luid_0x0_0x1_phys_0_eng_3_engtype_3D" -> "phys_0_eng_3"
+fn engine_of(name: &str) -> Option<&str> {
+    let at = name.find("phys_")?;
+    name[at..].split_once("_engtype").map(|e| e.0)
+}
+
 /// Pick the NVIDIA adapter's pids (V1 GpuWatch.ReadPids). None when the registry's adapter list
 /// looks out of date (none of its adapters appear in the counters): never guess.
 fn nvidia_pids(
@@ -271,29 +293,20 @@ impl Os for Windows {
         if p.present == Some(false) {
             return None;
         }
-        let mut s = SYSTEM_BATTERY_STATE::default();
-        // SAFETY: output is a local SYSTEM_BATTERY_STATE of the size given.
-        let ok = unsafe {
-            CallNtPowerInformation(
-                SystemBatteryState,
-                None,
-                0,
-                Some((&raw mut s).cast()),
-                size_of::<SYSTEM_BATTERY_STATE>() as u32,
-            )
-        }
-        .is_ok()
-            && s.BatteryPresent;
-        let rate = s.Rate as i32;
+        let cell = glass_sys::status::cell();
         Some(Battery {
             percent: p.percent,
             ac: p.ac,
             charging: p.charging,
-            rate_mw: (ok && rate != i32::MIN).then_some(rate),
-            remaining_mwh: ok.then_some(s.RemainingCapacity),
-            full_mwh: (ok && s.MaxCapacity > 0).then_some(s.MaxCapacity),
+            rate_mw: cell.and_then(|c| c.rate_mw),
+            remaining_mwh: cell.map(|c| c.now_mwh),
+            full_mwh: cell.map(|c| c.full_mwh),
             chip_mw: None,
         })
+    }
+
+    fn cpu_ticks(&mut self) -> Option<(u64, u64)> {
+        glass_sys::widget_data::cpu_ticks()
     }
 
     fn cpu_temp(&mut self) -> Option<u8> {
@@ -418,21 +431,76 @@ impl Os for Windows {
                 }
             }
         }
-        // V1: adapters re-read every 5 minutes, or at once when they look stale.
-        if self
-            .adapters
-            .as_ref()
-            .is_none_or(|a| a.0.elapsed() > Duration::from_secs(300))
-        {
-            let (n, o) = read_adapters();
-            self.adapters = Some((Instant::now(), n, o));
-        }
-        let (_, nvidia, others) = self.adapters.as_ref()?;
+        let (_, nvidia, others) = self.adapters();
         let found = nvidia_pids(&items, nvidia.as_deref(), others);
         if found.is_none() {
             self.adapters = None;
         }
         found
+    }
+
+    fn gpu_engines(&mut self, on: bool) -> Option<Vec<EngineUse>> {
+        if !on {
+            if let Some((q, _)) = self.engines.take() {
+                // SAFETY: a query this struct opened, closed once.
+                unsafe { PdhCloseQuery(q) };
+            }
+            return None;
+        }
+        // Windows works the load out from two reads: the first one only starts it.
+        let first = self.engines.is_none();
+        if first {
+            self.engines = open_counter(w!(r"\GPU Engine(*)\Utilization Percentage"));
+        }
+        let (q, c) = self.engines?;
+        let mut items = Vec::new();
+        // SAFETY: as in `gpu_bytes`: PDH sizes the aligned buffer, which outlives every name
+        // pointer in it; only `count` items are read, each in the format asked for.
+        unsafe {
+            if PdhCollectQueryData(q) != 0 || first {
+                return None;
+            }
+            let format = PDH_FMT_DOUBLE;
+            let (mut size, mut count) = (0u32, 0u32);
+            let _ = PdhGetFormattedCounterArrayW(c, format, &mut size, &mut count, None);
+            if size == 0 {
+                return Some(Vec::new());
+            }
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+            let at = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            if PdhGetFormattedCounterArrayW(c, format, &mut size, &mut count, Some(at)) != 0 {
+                return None;
+            }
+            for i in std::slice::from_raw_parts(at, count as usize) {
+                let percent = i.FmtValue.Anonymous.doubleValue;
+                if i.FmtValue.CStatus <= PDH_CSTATUS_NEW_DATA
+                    && percent >= 0.
+                    && let Ok(name) = i.szName.to_string()
+                    && let Some((pid, luid)) = counter_instance(&name)
+                    && let Some(engine) = engine_of(&name)
+                {
+                    items.push((pid, luid, engine.to_owned(), percent));
+                }
+            }
+        }
+        let (_, nvidia, others) = self.adapters();
+        let known =
+            |i: &(u32, String, String, f64)| Some(&i.1) == nvidia.as_ref() || others.contains(&i.1);
+        let stale = !items.is_empty() && !items.iter().any(known);
+        let out = (items.iter())
+            .filter(|i| known(i))
+            .map(|(pid, luid, engine, percent)| EngineUse {
+                pid: *pid,
+                rtx: Some(luid) == nvidia.as_ref(),
+                engine: engine.clone(),
+                percent: *percent,
+            })
+            .collect();
+        if stale {
+            self.adapters = None;
+            return None;
+        }
+        Some(out)
     }
 
     fn describe(&mut self, pid: u32) -> (Option<PathBuf>, Option<String>) {
@@ -502,6 +570,10 @@ fn report_and_counter_parsing() {
         Some((1234, "0x00000000_0x0000d1a4".into()))
     );
     assert_eq!(counter_instance("_Total"), None);
+    let engine = "pid_7_luid_0x00000000_0x0000D1A4_phys_0_eng_3_engtype_VideoDecode";
+    assert_eq!(engine_of(engine), Some("phys_0_eng_3"));
+    assert_eq!(counter_instance(engine).map(|c| c.0), Some(7));
+    assert_eq!(engine_of("pid_7_luid_0x0_0x1_phys_0"), None);
     let items = vec![
         (1, "0x0_0xa".to_owned(), 10),
         (2, "0x0_0xb".to_owned(), 20),

@@ -2,6 +2,7 @@
 //! hotkeys, the 60 Hz step, Bluetooth batteries, count-up numbers): the decisions, free of Windows so
 //! tests reach them. `os` does the Windows side; every change there passes `os::Gate`, which refuses
 //! in preview and in test builds.
+pub mod calm;
 pub mod live;
 pub mod os;
 pub mod v2;
@@ -250,6 +251,14 @@ pub const SYSTEM: &[Switch] = &[
         "Battery and cleanup",
         "Weekly cleanup",
         "Old temp files · game clips auto-delete after 5 days",
+        Kind::Feature(false),
+    ),
+    // Off until it was tried on this laptop (limit 40 % for two minutes).
+    sw(
+        "heatpause",
+        "Battery and cleanup",
+        "Pause charging when very hot",
+        "The battery rests above 92 °C, then your limit comes back",
         Kind::Feature(false),
     ),
     sw(
@@ -598,6 +607,136 @@ pub fn hot_at(limit: u8) -> u8 {
     limit.saturating_sub(3).max(80)
 }
 
+/// What "Pause charging when hot" sees at one 30 s look.
+#[derive(Clone, Copy, Debug)]
+pub struct Heat {
+    pub now: u64,
+    pub temp: Option<u8>,
+    pub pct: Option<i32>,
+    pub ac: bool,
+    /// The limit he set, and whether a trip charge or a calibration holds it at 100.
+    pub limit: i32,
+    pub held: bool,
+    pub paused: bool,
+    pub on: bool,
+}
+/// When charging rests for heat: two minutes at "very hot" start it; two minutes eight degrees
+/// under (five minutes of pause at least), an hour, the charger, a battery under 45 % or two
+/// minutes without a temperature end it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeatRest {
+    hot: u32,
+    cool: u32,
+    blind: u32,
+    /// When the pause seen began.
+    since: Option<u64>,
+    quiet: u64,
+}
+impl HeatRest {
+    /// Some(true): pause now; Some(false): end the pause.
+    pub fn look(&mut self, s: &Heat) -> Option<bool> {
+        if !s.paused {
+            // Ended by something else (the charger, sleep): ten quiet minutes.
+            if self.since.take().is_some() {
+                self.quiet = self.quiet.max(s.now + 10 * MIN);
+            }
+            let hot = s.temp.is_some_and(|t| t >= hot_at(CPU_LIMIT));
+            self.hot = if hot { self.hot + 1 } else { 0 };
+            let room = s.pct.is_some_and(|p| p >= 50 && p < s.limit);
+            let go = s.on && s.ac && !s.held && room && self.hot >= 4 && s.now >= self.quiet;
+            if go {
+                (self.hot, self.cool, self.blind) = (0, 0, 0);
+            }
+            return go.then_some(true);
+        }
+        let since = *self.since.get_or_insert(s.now);
+        let cool = s.temp.is_some_and(|t| t < hot_at(CPU_LIMIT) - 8);
+        self.cool = if cool { self.cool + 1 } else { 0 };
+        self.blind = if s.temp.is_none() { self.blind + 1 } else { 0 };
+        let over = !s.on
+            || !s.ac
+            || s.pct.is_some_and(|p| p < 45)
+            || self.blind >= 4
+            || (self.cool >= 4 && s.now >= since + 5 * MIN)
+            || s.now >= since + 60 * MIN;
+        if over {
+            self.since = None;
+            self.quiet = s.now + 10 * MIN;
+        }
+        over.then_some(false)
+    }
+    /// He picked a limit or a full charge: half an hour without a new pause.
+    pub fn by_hand(&mut self, now: u64) {
+        (self.since, self.hot) = (None, 0);
+        self.quiet = now + 30 * MIN;
+    }
+}
+#[test]
+fn charging_rests_after_two_hot_minutes_and_returns_when_it_cools() {
+    let base = Heat {
+        now: 0,
+        temp: Some(92),
+        pct: Some(70),
+        ac: true,
+        limit: 80,
+        held: false,
+        paused: false,
+        on: true,
+    };
+    // `n` looks 30 s apart; the first answer and the look it came at.
+    let looks = |r: &mut HeatRest, s: &mut Heat, n: u32| {
+        (1..=n).find_map(|i| {
+            s.now += 30_000;
+            let said = r.look(s)?;
+            s.paused = said;
+            Some((i, said))
+        })
+    };
+    let (mut r, mut s) = (HeatRest::default(), base);
+    assert_eq!(looks(&mut r, &mut s, 9), Some((4, true)));
+    // 85° keeps it; 83° ends it, but not before five minutes of pause.
+    s.temp = Some(85);
+    assert_eq!(looks(&mut r, &mut s, 9), None);
+    s.temp = Some(83);
+    assert_eq!(looks(&mut r, &mut s, 9), Some((4, false)));
+    // Ten quiet minutes after it.
+    s.temp = Some(95);
+    assert_eq!(looks(&mut r, &mut s, 40), Some((20, true)));
+    s.temp = Some(83);
+    assert_eq!(looks(&mut r, &mut s, 40), Some((11, false)));
+    let paused = |temp: Option<u8>, change: fn(&mut Heat)| {
+        let (mut r, mut s) = (HeatRest::default(), base);
+        looks(&mut r, &mut s, 4);
+        s.temp = temp;
+        change(&mut s);
+        looks(&mut r, &mut s, 200)
+    };
+    assert_eq!(paused(Some(95), |_| ()), Some((121, false)), "an hour");
+    assert_eq!(paused(None, |_| ()), Some((4, false)));
+    assert_eq!(paused(Some(95), |s| s.ac = false), Some((1, false)));
+    assert_eq!(paused(Some(95), |s| s.on = false), Some((1, false)));
+    assert_eq!(paused(Some(95), |s| s.pct = Some(44)), Some((1, false)));
+    // Never: too cool, too empty, at the limit already, held, on battery, switched off.
+    let never: [fn(&mut Heat); 6] = [
+        |s| s.temp = Some(91),
+        |s| s.pct = Some(49),
+        |s| s.pct = Some(80),
+        |s| s.held = true,
+        |s| s.ac = false,
+        |s| s.on = false,
+    ];
+    for change in never {
+        let (mut r, mut s) = (HeatRest::default(), base);
+        change(&mut s);
+        assert_eq!(looks(&mut r, &mut s, 20), None);
+    }
+    let (mut r, mut s) = (HeatRest::default(), base);
+    looks(&mut r, &mut s, 4);
+    r.by_hand(s.now);
+    s.paused = false;
+    assert_eq!(looks(&mut r, &mut s, 80), Some((60, true)), "half an hour");
+}
+
 #[derive(Clone, Debug)]
 pub struct Watch {
     pulses: u64,
@@ -783,7 +922,7 @@ pub const GPU_SKIP: &[&str] = &[
     "ModePicker",
     "ModePickerV2",
 ];
-const GAME_FOLDERS: &[&str] = &[
+pub(crate) const GAME_FOLDERS: &[&str] = &[
     r"\epic games\",
     r"\steamapps\",
     r"\xboxgames\",

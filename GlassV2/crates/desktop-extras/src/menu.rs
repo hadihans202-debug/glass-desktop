@@ -1,5 +1,6 @@
 //! Desktop right-click menu and the logo menu: one glass menu renderer.
 use crate::{Act, BLUE, Frame, Look, MARGIN, Result, badge, center, rect, text};
+use g14_model::lid::{self, Lid};
 use glass_ui::{Node, Paint, Role, Ui};
 
 pub const PAD: u32 = 6;
@@ -9,6 +10,8 @@ pub const RADIUS: f32 = 14.;
 const INNER_RADIUS: f32 = RADIUS - PAD as f32;
 /// The padlock's shackle layer (drops on hover, the owner's pick).
 pub const SHACKLE: usize = 90;
+/// The little laptop that shuts its lid while Shut Down is held.
+pub const LID: usize = 95;
 pub const DESKTOP_WIDTH: u32 = 222;
 pub const LOGO_WIDTH: u32 = 276;
 
@@ -61,6 +64,49 @@ impl Hold {
     pub fn key(&self) -> Option<usize> {
         self.held.map(|h| h.0)
     }
+    /// The held button is Shut Down: the one with the little laptop.
+    pub fn shutting(&self) -> bool {
+        self.held.is_some_and(|h| shuts_down(h.1))
+    }
+}
+fn shuts_down(a: Act) -> bool {
+    matches!(a, Act::ShutDown | Act::UpdateShutDown)
+}
+/// Where the little laptop stands: right above Shut Down, on the empty end of the rows, clear of
+/// the pointer, the words and the "Also running" line. None: this menu has no such row.
+pub fn lid_at(f: &Frame) -> Option<[u32; 2]> {
+    let of = |want: fn(Act) -> bool| f.hits.iter().find(|h| want(h.2)).map(|h| h.1);
+    let ([x, _, w, _], row) = (of(shuts_down)?, of(|a| a == Act::LogOut)?);
+    let [wide, high] = lid::SIZE;
+    let right = row[0] + row[2] - wide;
+    Some([
+        (x + w / 2).saturating_sub(wide / 2).min(right),
+        (row[1] + row[3] + 4).saturating_sub(high),
+    ])
+}
+/// The little laptop as it stands now.
+pub fn lid_picture(l: &Lid, now: u64, scale: f32) -> Result<Node> {
+    let ([width, height], bgra) = l.picture(now, scale);
+    let [w, h] = lid::SIZE;
+    let paint = Paint::Image {
+        width,
+        height,
+        bgra: bgra.into(),
+    };
+    Ok(Node::leaf(w, h, paint)?.keyed(LID))
+}
+/// The menu with the little laptop on its glass.
+pub fn with_lid(mut f: Frame, picture: Node) -> Result<Frame> {
+    let Some([x, y]) = lid_at(&f) else {
+        return Ok(f);
+    };
+    let place = |n: &Node| (n.origin().0, n.origin().1, n.clone());
+    let body = &f.tree.children()[0];
+    let mut parts: crate::Parts = body.children().iter().map(place).collect();
+    parts.push((x, y, picture));
+    let body = body.clone().with_children(parts)?;
+    f.tree = f.tree.with_children(vec![(0, 0, body)])?;
+    Ok(f)
 }
 /// Keyboard order: the same cycle, turned so neither end is a hold item. With nothing
 /// focused, Down takes the first target and Up the last: never a power button.
@@ -723,4 +769,54 @@ fn pile_menu_names_what_it_will_do() {
             "Show Desktop Icons"
         ]
     );
+}
+/// Over a picture of nothing it covers: no words, no "Also running" line, no button, inside the plate.
+#[test]
+fn the_little_laptop_stands_clear_above_shut_down() -> Result<()> {
+    fn words(n: &Node, [x, y]: [u32; 2], out: &mut Vec<[u32; 4]>) {
+        if matches!(n.paint(), Paint::Text { .. }) {
+            out.push([x, y, n.size().0, n.size().1]);
+        }
+        for c in n.children() {
+            words(c, [x + c.origin().0, y + c.origin().1], out);
+        }
+    }
+    let ui = Ui::new_proof()?;
+    let look = Look::new(|_| None, 0x101014);
+    let plain = crate::about::Specs::fixture();
+    let staged = crate::about::Specs {
+        update_pending: true,
+        ..plain.clone()
+    };
+    let long = "12 downloads · call · 12 file copies · recording";
+    for (specs, running) in [(&plain, ""), (&plain, long), (&staged, long)] {
+        let f = render(&ui, look, &logo(specs, running), LOGO_WIDTH, None)?;
+        let ([x, y], [w, h]) = (lid_at(&f).expect("place"), lid::SIZE);
+        let mut text = vec![];
+        words(&f.tree, [0, 0], &mut text);
+        assert!(text.len() > 10);
+        for [l, t, a, b] in text {
+            let apart = x + w <= l || l + a <= x || y + h <= t || t + b <= y;
+            assert!(apart, "[{x}, {y}] covers words at [{l}, {t}, {a}, {b}]");
+        }
+        let shut = f.hits.iter().find(|a| shuts_down(a.2)).expect("tile").1;
+        assert!(y + h <= shut[1] && x < shut[0] + shut[2] && shut[0] < x + w);
+        assert!(x + w <= f.tree.size().0 - MARGIN);
+        let (keys, size) = (f.keys(), f.tree.size());
+        let with = with_lid(f, lid_picture(&Lid::default(), 0, 2.)?)?;
+        assert_eq!(with.tree.rect_of(LID), Some([x, y, w, h]));
+        assert_eq!((with.keys(), with.tree.size()), (keys, size));
+    }
+    let desk = render(&ui, look, &desktop(true, true), DESKTOP_WIDTH, None)?;
+    assert_eq!(lid_at(&desk), None, "no Shut Down there");
+    Ok(())
+}
+#[test]
+fn the_lid_and_the_hold_end_together() {
+    assert_eq!(lid::HOLD_MS, HOLD_MS);
+    let mut h = Hold::default();
+    h.press(1, Act::Restart, 0);
+    assert!(!h.shutting(), "Restart keeps its ring");
+    h.press(1, Act::UpdateShutDown, 0);
+    assert!(h.shutting() && h.tick(HOLD_MS).is_some() && !h.shutting());
 }

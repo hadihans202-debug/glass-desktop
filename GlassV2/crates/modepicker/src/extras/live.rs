@@ -4,7 +4,7 @@ use super::DAY;
 use super::os::{self, Gate};
 use super::v2::{self, Clean, OLD_DAYS};
 use crate::planner::sys::{self, Key};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use windows::Win32::{
     Foundation::*,
@@ -72,20 +72,6 @@ pub fn hold_awake(gate: Gate, on: bool, screen: bool) -> bool {
     }
     // SAFETY: flags only; this thread's request.
     unsafe { SetThreadExecutionState(f) }.0 != 0
-}
-/// An app has the microphone or camera open now (a call or a screen share), from Windows'
-/// privacy records. No app names leave here.
-pub fn call_now() -> bool {
-    const STORE: &str =
-        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
-    let open = |k: &Key| {
-        let start = k.qword("LastUsedTimeStart").unwrap_or(0);
-        (start != 0 && k.qword("LastUsedTimeStop") == Some(0)).then_some(())
-    };
-    ["microphone", "webcam"].iter().any(|c| {
-        !Key::each_sub(true, &format!(r"{STORE}\{c}"), open).is_empty()
-            || !Key::each_sub(true, &format!(r"{STORE}\{c}\NonPackaged"), open).is_empty()
-    })
 }
 
 // ---- Cleanup ----
@@ -436,10 +422,16 @@ fn started(pid: u32) -> Option<u64> {
     }
 }
 fn exe_of(pid: u32) -> String {
+    path_of(pid)
+        .file_stem()
+        .map_or(String::new(), |s| s.to_string_lossy().into_owned())
+}
+/// The program a process runs; empty when it can't be read.
+pub fn path_of(pid: u32) -> PathBuf {
     // SAFETY: a limited query handle, closed before returning; the buffer is sized for the call.
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
+            return PathBuf::new();
         };
         let mut buf = [0u16; 520];
         let mut n = buf.len() as u32;
@@ -452,11 +444,9 @@ fn exe_of(pid: u32) -> String {
         .is_ok();
         let _ = CloseHandle(h);
         if !ok {
-            return String::new();
+            return PathBuf::new();
         }
-        Path::new(&String::from_utf16_lossy(&buf[..n as usize]))
-            .file_stem()
-            .map_or(String::new(), |s| s.to_string_lossy().into_owned())
+        String::from_utf16_lossy(&buf[..n as usize]).into()
     }
 }
 fn pid_alive(pid: u32) -> bool {

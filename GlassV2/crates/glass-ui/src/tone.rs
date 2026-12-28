@@ -22,7 +22,8 @@ pub enum Behind {
 /// Between these the picture suits either tone and the plate goes with Windows' own look.
 const DARK: f32 = 0.45;
 const LIGHT: f32 = 0.55;
-/// The one tone decision. A plate keeps its answer while it is open.
+/// The one tone decision. A plate keeps its answer while it is open, unless its caller asks
+/// again after a new read of what lies behind ([`crate::Host::tone_behind`]).
 pub fn tone(behind: Behind, windows: Tone) -> Tone {
     match behind {
         Behind::Black => Tone::Dark,
@@ -118,6 +119,11 @@ pub fn tone_at(rect: [i32; 4], scale: f32) -> Tone {
         Tone::windows(),
     )
 }
+/// A panel is about to open (its opener is pressed): wake the privacy check now, so
+/// [`tone_at`] does not wait for it. Reads nothing from the screen.
+pub fn expect_panel() {
+    crate::liquid::sample::demand()
+}
 /// The tone for the menu bar, Dock or a widget over `rect` while no window covers it, from the
 /// wallpaper there. Before that was read: from the wallpaper's top strip.
 pub fn wall_tone(rect: [i32; 4]) -> Tone {
@@ -139,6 +145,17 @@ impl crate::Host<'_> {
     pub fn tone(&self) -> Option<Tone> {
         crate::liquid::sample::light_behind(&self.lighting)
             .map(|v| tone(Behind::Picture(v), Tone::windows()))
+    }
+    /// The tone of `rect` after a new read of what lies behind; `None` while there is none.
+    /// `read` remembers the read already judged: start each opening with `None`.
+    pub fn tone_behind(
+        &self,
+        rect: [i32; 4],
+        read: &mut Option<std::time::Instant>,
+    ) -> Option<Tone> {
+        let (light, born) = crate::liquid::sample::light_over(&self.lighting, rect, *read)?;
+        *read = Some(born);
+        Some(tone(Behind::Picture(light), Tone::windows()))
     }
     /// The same tree in the other tone while it is on screen: its plate and keyed words
     /// crossfade in 150 ms.
@@ -162,6 +179,16 @@ impl crate::Host<'_> {
 mod tests {
     use super::*;
     use crate::{Kind, Node, Paint};
+
+    /// The gate is private to the sampler, so this reads the source: it only asks, never looks.
+    #[test]
+    fn an_expected_panel_wakes_the_privacy_check_and_nothing_more() {
+        let code = include_str!("tone.rs").replace('\r', "");
+        assert!(code.contains(concat!(
+            "pub fn expect_panel() {\n",
+            "    crate::liquid::sample::demand()\n}"
+        )));
+    }
 
     #[test]
     fn a_white_icon_on_light_glass_gets_a_shadow_of_its_shape() {

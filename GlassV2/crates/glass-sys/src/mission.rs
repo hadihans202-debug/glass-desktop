@@ -328,16 +328,56 @@ impl Worker {
     pub fn take(&self) -> Option<(Vec<Source>, Option<desktops::Strip>)> {
         self.results.try_iter().last()
     }
+    /// Waits `max` at most for the next list: a window that must not open empty.
+    pub fn next(&self, max: std::time::Duration) -> Option<Vec<Source>> {
+        self.results.recv_timeout(max).ok().map(|r| r.0)
+    }
+}
+#[test]
+fn the_next_list_is_waited_for_only_so_long() {
+    let (request, _commands) = mpsc::sync_channel(1);
+    let (tx, results) = mpsc::sync_channel(1);
+    let worker = Worker { request, results };
+    let short = std::time::Duration::from_millis(5);
+    assert!(worker.next(short).is_none());
+    tx.send((Vec::new(), None)).expect("room");
+    assert!(worker.next(short).is_some());
 }
 
-pub struct Live(isize);
+pub struct Live {
+    id: isize,
+    owner: isize,
+    source: isize,
+}
 impl Live {
     pub fn register(owner: HWND, source: &AppWindow) -> Result<Self> {
-        if source.tucked || source.minimized || source.hidden()? {
+        // A minimised window shows the last picture Windows has of it.
+        if source.tucked || source.hidden()? {
             return Err(E_INVALIDARG.into());
         }
+        Self::thumbnail(owner, HWND(source.id as _))
+    }
+    fn thumbnail(owner: HWND, source: HWND) -> Result<Self> {
         // SAFETY: DWM requires the destination to belong to the caller. No capture or redirection.
-        unsafe { Ok(Self(DwmRegisterThumbnail(owner, HWND(source.id as _))?)) }
+        let id = unsafe { DwmRegisterThumbnail(owner, source)? };
+        Ok(Self {
+            id,
+            owner: owner.0 as isize,
+            source: source.0 as isize,
+        })
+    }
+    /// Draws this picture over every other one of its window: DWM stacks thumbnails in the order
+    /// they were registered. The old registration goes only when the new one is in place.
+    pub fn raise(&mut self, rect: [i32; 4], opacity: u8) -> Result<()> {
+        let new = Self::thumbnail(HWND(self.owner as _), HWND(self.source as _))?;
+        new.place(rect, opacity)?;
+        *self = new;
+        Ok(())
+    }
+    /// The registration, which `raise` renews (for tests).
+    #[doc(hidden)]
+    pub fn id(&self) -> isize {
+        self.id
     }
     pub fn place(&self, [x, y, w, h]: [i32; 4], opacity: u8) -> Result<()> {
         let props = DWM_THUMBNAIL_PROPERTIES {
@@ -353,14 +393,25 @@ impl Live {
             ..Default::default()
         };
         // SAFETY: retained registration and valid by-value geometry.
-        unsafe { DwmUpdateThumbnailProperties(self.0, &props) }
+        unsafe { DwmUpdateThumbnailProperties(self.id, &props) }
     }
+}
+/// The width and height window `hwnd` has, or gets back when it is restored: the true shape of a
+/// minimised one, whose window itself is a stub off screen.
+pub fn restore_shape(hwnd: isize) -> Option<[i32; 2]> {
+    let r = crate::desktop::dock::source_bounds(HWND(hwnd as _)).ok()?;
+    let shape = [r.right - r.left, r.bottom - r.top];
+    shape.iter().all(|v| *v > 0).then_some(shape)
+}
+#[test]
+fn a_shape_is_read_only_from_a_window() {
+    assert_eq!(restore_shape(0), None);
 }
 impl Drop for Live {
     fn drop(&mut self) {
         // SAFETY: the unique registration is released once.
         unsafe {
-            let _ = DwmUnregisterThumbnail(self.0);
+            let _ = DwmUnregisterThumbnail(self.id);
         }
     }
 }
@@ -439,9 +490,46 @@ impl Live {
                     return Err(E_INVALIDARG.into());
                 }
             }
-            Ok(Self(DwmRegisterThumbnail(owner, source)?))
+            Self::thumbnail(owner, source)
         }
     }
+}
+#[test]
+fn a_raised_picture_is_registered_anew_and_a_refused_one_keeps_the_old() {
+    // Two windows of this test's own, never shown.
+    let window = || {
+        // SAFETY: a plain system class, destroyed below on this thread.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("window")
+    };
+    let (owner, source) = (window(), window());
+    let mut live = Live::synthetic(owner, source).expect("thumbnail");
+    let first = live.id();
+    live.raise([0, 0, 50, 40], 255).expect("raised");
+    let second = live.id();
+    assert_ne!(first, second);
+    // SAFETY: this test's own window.
+    unsafe { DestroyWindow(source) }.expect("gone");
+    assert!(live.raise([0, 0, 50, 40], 255).is_err());
+    assert_eq!(live.id(), second, "the old picture stays");
+    drop(live);
+    // SAFETY: this test's own window.
+    unsafe { DestroyWindow(owner) }.expect("gone");
 }
 #[test]
 fn the_first_list_waits_for_no_name() {

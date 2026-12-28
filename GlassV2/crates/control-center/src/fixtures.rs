@@ -6,6 +6,7 @@ use crate::{
 };
 use glass_sys::{
     app_menus::Menu,
+    controls::studio_levels::Level as Choice,
     panel_data::{App, Item, Plan, Snapshot},
 };
 /// A 32 px tinted square standing in for an app icon.
@@ -69,6 +70,18 @@ fn system_sample() -> glass_sys::controls::system::Status {
         })
         .collect(),
         unsaved: vec!["Notes.txt \u{2013} Notepad".into()],
+        display: Some(glass_sys::display::Display {
+            hz: 120,
+            rates: vec![60, 120],
+            hdr: Some(Default::default()),
+            scale: Some(glass_sys::display::Scale {
+                now: 200,
+                best: 200,
+                choices: vec![150, 175, 200, 225],
+            }),
+            warmth: Some(48),
+            auto: Default::default(),
+        }),
     }
 }
 pub fn sample() -> State {
@@ -103,6 +116,11 @@ pub fn sample() -> State {
         },
     )
     .ok();
+    s.app_glass = crate::state::AppGlass {
+        key: "photos.exe".into(),
+        name: "Photos".into(),
+        look: glass_sys::tint::AppLook::Same,
+    };
     s.song = "Midnight Bloom".into();
     s.artist = "Nova Field".into();
     let rows = |names: [&str; 3]| {
@@ -149,6 +167,19 @@ pub fn sample() -> State {
             })
             .collect(),
     };
+    // (What the camera of the sample can do: a blur, a gaze, the rest on and off.)
+    let choice = |label, flags, now| Choice { label, flags, now };
+    s.studio_levels[0] = vec![
+        choice("Off", 0, false),
+        choice("Standard blur", 1, true),
+        choice("Portrait blur", 2, false),
+    ];
+    s.studio_levels[1] = vec![
+        choice("Off", 0, true),
+        choice("Standard", 1, false),
+        choice("Teleprompter", 2, false),
+    ];
+    s.studio_levels[2] = vec![choice("Off", 0, false), choice("On", 1, true)];
     for (n, security) in s
         .data
         .networks
@@ -480,7 +511,7 @@ fn only_live_selection_requests_a_mode_switch() {
     });
     assert!(commands == [glass_sys::controls::Command::PowerPlan(1)]);
 }
-pub const PAGES: [Page; 15] = [
+pub const PAGES: [Page; 16] = [
     Page::Center,
     Page::Wifi,
     Page::Bluetooth,
@@ -496,6 +527,7 @@ pub const PAGES: [Page; 15] = [
     Page::Recent,
     Page::Confirm,
     Page::Tray,
+    Page::AppGlass,
 ];
 
 #[test]
@@ -706,6 +738,7 @@ fn page_pictures() -> crate::ui::Result<()> {
         (Page::Recent, "recent"),
         (Page::Confirm, "confirm"),
         (Page::Tray, "tray"),
+        (Page::AppGlass, "app-glass"),
     ] {
         let mut s = sample();
         s.grid = Grid::parse(&DEFAULT.replace("buttons:w", "saver:s,nearby:s,buttons:w"));
@@ -720,6 +753,43 @@ fn page_pictures() -> crate::ui::Result<()> {
             picture(&ui, &dir.join("cc-allowed.png"), &s, false)?;
         }
     }
+    // The Display page, Edit, and a tile on the pointer.
+    use crate::{render::render, ui::Action};
+    let shot = |name: &str, s: &State, light| picture(&ui, &dir.join(name), s, light);
+    let mut s = sample();
+    s.open(Page::Display);
+    let night = glass_sys::controls::Toggle::NightLight;
+    for _ in 0..2 {
+        s.dispatch(Action::Toggle(night), 0, |_| false);
+        let on = s.system.get(night) == Some(true);
+        shot(&format!("cc-display-night-{on}.png"), &s, on)?;
+    }
+    s.open(Page::Center);
+    s.dispatch(Action::Open(Page::Display), 0, |_| false);
+    if let Some(d) = &mut s.system.display {
+        d.auto = glass_sys::display::Auto::ModePicker;
+        d.rates = vec![60, 75, 120, 144, 165];
+        d.warmth = None;
+        d.hdr = Some(glass_sys::display::Hdr {
+            wanted: true,
+            active: false,
+        });
+    }
+    shot("cc-inline-display.png", &s, false)?;
+    s.open(Page::Center);
+    s.grid = Grid::parse(&format!("{DEFAULT},mirror:s,teleprompter:s"));
+    shot("cc-new-tiles.png", &s, false)?;
+    s.grid = Grid::parse(DEFAULT);
+    s.editing = true;
+    for light in [false, true] {
+        shot(&format!("cc-edit-{light}.png"), &s, light)?;
+    }
+    let theme = crate::ui::Theme::new(false, Default::default());
+    let f = render(&ui, &s, theme, 850)?;
+    let id = crate::render::tile_id(crate::grid::Tile::Sound) + 93;
+    s.pick_up(&f, id, [100., 400.], 0.);
+    s.drag_to(&f, [0., -90.], [100., 310.], 0.);
+    shot("cc-edit-held.png", &s, false)?;
     Ok(())
 }
 /// Off-screen pictures of the Wi-Fi page and the join page (fixture names only) into `M2_PICTURES`.
@@ -974,14 +1044,21 @@ fn cc_battery_pictures() -> crate::ui::Result<()> {
             &s,
             light,
         )?;
+        // Windows' own programs stand in for the apps; the last one has no icon.
+        let _com = glass_sys::status::Worker::new();
+        let icon = |exe: &str| glass_sys::pilot_data::icon(&format!(r"C:\Windows\{exe}")).ok();
         *s.energy.lock().expect("lock") = Energy::Ready(
             [
-                ("chrome", "34 %"),
-                ("Claude", "21 %"),
-                ("Code", "12 %"),
-                ("explorer", "6 %"),
+                ("Explorer", "34 %", icon("explorer.exe")),
+                ("Registry", "21 %", icon("regedit.exe")),
+                ("Tasks", "12 %", icon(r"System32\Taskmgr.exe")),
+                ("No icon", "6 %", None),
             ]
-            .map(|(a, b)| (a.into(), b.into()))
+            .map(|(name, share, icon)| crate::state::EnergyRow {
+                name: name.into(),
+                share: share.into(),
+                icon,
+            })
             .into(),
         );
         picture(&ui, &dir.join(format!("battery-{look}.png")), &s, light)?;

@@ -7,7 +7,9 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-/// One running download. `source`: "Browser", "Firefox", "Steam" or "Epic" (`Download::source`).
+/// One running download. `source`: the browser's program name ("chrome", "msedge", "firefox", ...)
+/// when Windows told which one holds it, else "Browser", "Firefox", "Steam" or "Epic"
+/// (`Download::source`). [`super::browsers`] gives the programs a browser source stands for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DownloadMark {
     pub source: &'static str,
@@ -29,12 +31,18 @@ enum News {
 }
 impl DownloadMarks {
     /// From the list shown before to the one shown now; what a reader has to do, if anything.
-    fn step(&mut self, before: &[Download], now: &[Download]) -> Option<News> {
+    fn step(
+        &mut self,
+        before: &[Download],
+        now: &[Download],
+        program: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Option<News> {
+        let source = |d: &Download| program(&d.key).unwrap_or(d.source);
         let running = now
             .iter()
             .filter(|d| !d.finished)
             .map(|d| DownloadMark {
-                source: d.source,
+                source: source(d),
                 fraction: d.fraction().map(|f| (f * 200.).round() / 200.),
             })
             .collect();
@@ -47,9 +55,10 @@ impl DownloadMarks {
                 continue;
             }
             ended = true;
-            match self.finished.iter_mut().find(|(s, _)| *s == d.source) {
+            let by = source(d);
+            match self.finished.iter_mut().find(|(s, _)| *s == by) {
                 Some((_, n)) => *n = n.wrapping_add(1),
-                None => self.finished.push((d.source, 1)),
+                None => self.finished.push((by, 1)),
             }
         }
         let shape = |marks: &[DownloadMark]| {
@@ -100,15 +109,21 @@ impl Publisher {
         };
         let new = Self(owner);
         // What a worker before it left running is not known to run any more.
-        new.publish(&[], &[]);
+        new.publish(&[], &[], &|_| None);
         new
     }
-    pub(super) fn publish(&self, before: &[Download], now: &[Download]) {
+    /// `program` tells which browser holds the download with this key.
+    pub(super) fn publish(
+        &self,
+        before: &[Download],
+        now: &[Download],
+        program: &dyn Fn(&str) -> Option<&'static str>,
+    ) {
         let mut b = board();
         if b.owner != self.0 {
             return;
         }
-        if let Some(news) = b.marks.step(before, now) {
+        if let Some(news) = b.marks.step(before, now, program) {
             GENERATION.fetch_add(1, Ordering::Release);
             if let Some(wake) = &b.wake {
                 wake(news == News::Shape);
@@ -118,7 +133,7 @@ impl Publisher {
 }
 impl Drop for Publisher {
     fn drop(&mut self) {
-        self.publish(&[], &[]);
+        self.publish(&[], &[], &|_| None);
     }
 }
 pub fn download_marks() -> DownloadMarks {
@@ -138,6 +153,7 @@ pub fn watch_downloads(wake: impl Fn(bool) + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const NONE: fn(&str) -> Option<&'static str> = |_| None;
     fn item(key: &str, source: &'static str, done: u64, total: u64, finished: bool) -> Download {
         Download {
             key: key.into(),
@@ -154,23 +170,26 @@ mod tests {
         let mut m = DownloadMarks::default();
         let chrome = |done| item(r"c:\d\private.zip.crdownload", "Browser", done, 0, false);
         let steam = |done, total| item("steam:7", "Steam", done, total, false);
-        assert_eq!(m.step(&[], &[]), None);
-        assert_eq!(m.step(&[], &[chrome(0)]), Some(News::Shape));
+        assert_eq!(m.step(&[], &[], &NONE), None);
+        assert_eq!(m.step(&[], &[chrome(0)], &NONE), Some(News::Shape));
         // A browser's bytes alone are no news: no size, nothing to move.
-        assert_eq!(m.step(&[chrome(0)], &[chrome(900)]), None);
+        assert_eq!(m.step(&[chrome(0)], &[chrome(900)], &NONE), None);
         // The same picture twice over: another file from the same browser.
         let two = [chrome(900), item("b.crdownload", "Browser", 1, 0, false)];
-        assert_eq!(m.step(&[chrome(900)], &two), Some(News::Progress));
-        assert_eq!(m.step(&two, &[steam(0, 0)]), Some(News::Shape));
+        assert_eq!(m.step(&[chrome(900)], &two, &NONE), Some(News::Progress));
+        assert_eq!(m.step(&two, &[steam(0, 0)], &NONE), Some(News::Shape));
         // The size becomes known: the bar fills from now on.
         assert_eq!(
-            m.step(&[steam(0, 0)], &[steam(100, 1000)]),
+            m.step(&[steam(0, 0)], &[steam(100, 1000)], &NONE),
             Some(News::Shape)
         );
         assert_eq!(m.running[0].fraction, Some(0.1));
-        assert_eq!(m.step(&[steam(100, 1000)], &[steam(101, 1000)]), None);
         assert_eq!(
-            m.step(&[steam(101, 1000)], &[steam(500, 1000)]),
+            m.step(&[steam(100, 1000)], &[steam(101, 1000)], &NONE),
+            None
+        );
+        assert_eq!(
+            m.step(&[steam(101, 1000)], &[steam(500, 1000)], &NONE),
             Some(News::Progress)
         );
         assert!(!format!("{m:?}").contains("private"));
@@ -181,32 +200,57 @@ mod tests {
         let part = item("a.zip.crdownload", "Browser", 9, 0, false);
         let done = item("a.zip", "Browser", 9, 9, true);
         for n in 1..=2 {
-            m.step(&[], std::slice::from_ref(&part));
-            m.step(std::slice::from_ref(&part), std::slice::from_ref(&done));
+            m.step(&[], std::slice::from_ref(&part), &NONE);
+            m.step(
+                std::slice::from_ref(&part),
+                std::slice::from_ref(&done),
+                &NONE,
+            );
             assert_eq!(m.finished, [("Browser", n)]);
             // Kept on the list for 8 s, then gone: no news either way.
             assert_eq!(
-                m.step(std::slice::from_ref(&done), std::slice::from_ref(&done)),
+                m.step(
+                    std::slice::from_ref(&done),
+                    std::slice::from_ref(&done),
+                    &NONE
+                ),
                 None
             );
-            assert_eq!(m.step(std::slice::from_ref(&done), &[]), None);
+            assert_eq!(m.step(std::slice::from_ref(&done), &[], &NONE), None);
             assert_eq!(m.finished, [("Browser", n)]);
         }
         // Cancelled: it leaves, nothing finished.
-        m.step(&[], std::slice::from_ref(&part));
-        assert_eq!(m.step(&[part], &[]), Some(News::Shape));
+        m.step(&[], std::slice::from_ref(&part), &NONE);
+        assert_eq!(m.step(&[part], &[], &NONE), Some(News::Shape));
         assert_eq!(m.finished, [("Browser", 2)]);
         // A Steam game counts only after it was seen running; its second update counts again.
         let (run, end) = (
             item("steam:7", "Steam", 5, 10, false),
             item("steam:7", "Steam", 10, 10, true),
         );
-        assert_eq!(m.step(&[], std::slice::from_ref(&end)), None);
+        assert_eq!(m.step(&[], std::slice::from_ref(&end), &NONE), None);
         for n in 1..=2 {
-            m.step(&[], std::slice::from_ref(&run));
-            m.step(std::slice::from_ref(&run), std::slice::from_ref(&end));
+            m.step(&[], std::slice::from_ref(&run), &NONE);
+            m.step(
+                std::slice::from_ref(&run),
+                std::slice::from_ref(&end),
+                &NONE,
+            );
             assert_eq!(m.finished[1], ("Steam", n));
         }
+    }
+    #[test]
+    fn a_known_browser_is_named_and_its_end_counted_for_it_alone() {
+        let mut m = DownloadMarks::default();
+        let part = [item("a.zip.crdownload", "Browser", 9, 0, false)];
+        let done = [item("a.zip", "Browser", 9, 9, true)];
+        let edge: fn(&str) -> Option<&'static str> = |_| Some("msedge");
+        assert_eq!(m.step(&[], &part, &NONE), Some(News::Shape));
+        // Found on a later read: another picture, now under one browser.
+        assert_eq!(m.step(&part, &part, &edge), Some(News::Shape));
+        assert_eq!(m.running[0].source, "msedge");
+        m.step(&part, &done, &edge);
+        assert_eq!(m.finished, [("msedge", 1)]);
     }
     #[test]
     fn only_the_newest_worker_publishes() {
@@ -216,10 +260,10 @@ mod tests {
         watch_downloads(move |shape| log.lock().expect("log").push(shape));
         let run = [item("steam:7", "Steam", 1, 4, false)];
         let old = Publisher::new();
-        old.publish(&[], &run);
+        old.publish(&[], &run, &NONE);
         assert_eq!(download_marks().running.len(), 1);
         let new = Publisher::new();
-        new.publish(&[], &run);
+        new.publish(&[], &run, &NONE);
         let at = download_generation();
         // The old one ends after the new one's first word: it takes nothing away.
         drop(old);

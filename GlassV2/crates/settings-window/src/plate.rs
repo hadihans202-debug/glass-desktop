@@ -49,11 +49,21 @@ impl Plate {
     /// for: the window stands at full strength, so taking over sooner cut the opening short.
     pub fn take(&self) -> Option<HWND> {
         let plate = self.shown(" opens")?;
+        let mut heard = Instant::now();
         loop {
-            match ask(plate, true) {
-                DONE => return Some(plate),
-                OPENING => glass_ui::flush_frame().ok()?,
-                _ => return None,
+            let answer = ask(plate, true);
+            if answer == OPENING {
+                heard = Instant::now();
+            }
+            let still_shown = self.shown(" opens") == Some(plate);
+            match next(answer, still_shown, heard.elapsed()) {
+                Next::Take => return Some(plate),
+                Next::Wait if glass_ui::flush_frame().is_ok() => {}
+                _ => {
+                    // It is on top: left alone it would cover the window until its own `WAIT`.
+                    close(plate);
+                    return None;
+                }
             }
         }
     }
@@ -146,9 +156,12 @@ pub fn end(plate: HWND) -> Result<()> {
     Input::pump(&mut [])?;
     glass_ui::flush_frame()?;
     glass_ui::flush_frame()?;
+    close(plate);
+    Ok(())
+}
+fn close(plate: HWND) {
     // SAFETY: the plate closes itself; a stale handle fails harmlessly.
     let _ = unsafe { PostMessageW(Some(plate), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-    Ok(())
 }
 /// Asks the plate to stay out of screen reads (0), or back in them (1): the window's glass
 /// is cut from what is behind both.
@@ -165,6 +178,24 @@ pub fn hear(hwnd: HWND, stands: bool) {
 /// The plate's answers; 0 is no plate.
 const DONE: usize = 1;
 const OPENING: usize = 2;
+/// How long a shown plate may stay silent before the window opens without it.
+const SILENT: Duration = Duration::from_secs(1);
+#[derive(Debug, PartialEq)]
+enum Next {
+    Take,
+    Wait,
+    GiveUp,
+}
+/// What the window does with the plate's answer. A plate too busy to answer in time looks like no
+/// plate, but it still stands on top: it is asked again. `waited`: since it last answered.
+fn next(answer: usize, still_shown: bool, waited: Duration) -> Next {
+    match answer {
+        DONE => Next::Take,
+        OPENING => Next::Wait,
+        _ if still_shown && waited < SILENT => Next::Wait,
+        _ => Next::GiveUp,
+    }
+}
 /// What the window sends the plate; true: it did it.
 pub fn ask_aside(plate: HWND, aside: bool) -> bool {
     ask(plate, aside) == DONE
@@ -209,6 +240,31 @@ unsafe extern "system" fn on_plate(
         }
         DefSubclassProc(hwnd, msg, w, l)
     }
+}
+/// The window opened under a plate that was only slow to answer, and stayed covered for 3 s.
+#[test]
+fn a_busy_plate_is_asked_again_and_never_left_on_top() {
+    let ms = Duration::from_millis;
+    for (answer, shown, waited, then) in [
+        (0, true, ms(100), Next::Wait),
+        (0, true, ms(1100), Next::GiveUp),
+        (0, false, ms(0), Next::GiveUp),
+        (0, false, ms(1100), Next::GiveUp),
+        (DONE, true, ms(1100), Next::Take),
+        (DONE, false, ms(0), Next::Take),
+        (OPENING, true, ms(100), Next::Wait),
+        (OPENING, true, ms(1100), Next::Wait),
+    ] {
+        assert_eq!(
+            next(answer, shown, waited),
+            then,
+            "{answer} {shown} {waited:?}"
+        );
+    }
+    let source = include_str!("plate.rs");
+    let take = source.split_once("pub fn take(&self)").map_or("", |s| s.1);
+    let take = take.split_once("pub fn open(").map_or("", |s| s.0);
+    assert!(take.contains("match next(") && take.contains("close(plate);"));
 }
 /// Hidden: every frame from the one that shows the plate on is at least as strong as the last.
 #[test]

@@ -91,6 +91,30 @@ fn next(now: &Said, last: &mut u64, say: Say) -> Said {
     Some((*last, say))
 }
 
+/// The other side, for a program of Glass's own that has something to show: connects, writes
+/// one state (no words), and hands back the connection. The island shows it until that is
+/// dropped. None, at once, when no door is free (no bar, the island off, another assistant).
+pub fn say(state: State) -> Option<std::fs::File> {
+    // A test never talks to the running Glass.
+    if cfg!(test) {
+        return None;
+    }
+    say_at(&name().ok()?, state)
+}
+fn say_at(door: &str, state: State) -> Option<std::fs::File> {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    let word = NAMES.iter().find(|n| n.1 == state)?.0;
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        // The other end may learn who we are, never act as us (ModePicker can run as admin).
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(door)
+        .ok()?;
+    pipe.write_all(format!("{word} 0\n").as_bytes()).ok()?;
+    Some(pipe)
+}
+
 /// This user's door.
 pub fn name() -> Result<String> {
     // (The FRIDAY pipe's name ends in this user's SID.)
@@ -414,6 +438,18 @@ mod tests {
         ] {
             assert_eq!(step(state), number, "{state:?}");
         }
+    }
+    #[test]
+    fn our_own_side_says_a_state_and_drops_it() -> Result<()> {
+        let name = name()?.replace("Assistant", &format!("SayTest{}", std::process::id()));
+        assert!(say_at(&name, State::Thinking).is_none(), "no door: at once");
+        let door = Door::open(name.clone(), || {})?;
+        let pipe = soon(|| say_at(&name, State::Thinking)).expect("the door is open");
+        let said = soon(|| door.take()).flatten().map(|s| s.1);
+        assert_eq!(said, Some(say(State::Thinking, 0., "")));
+        drop(pipe);
+        assert_eq!(soon(|| door.take()), Some(None));
+        Ok(())
     }
     /// Until something is there or two seconds are gone.
     fn soon<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {

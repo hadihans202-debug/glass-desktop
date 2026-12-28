@@ -3,10 +3,26 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::ScreenToClient,
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Input::{GetCurrentInputMessageSource, IMO_HARDWARE, KeyboardAndMouse::*},
+            WindowsAndMessaging::*,
+        },
     },
     core::Result,
 };
+/// The mouse message this thread is handling came from a device: not `SendInput` (an AI that
+/// drives the mouse), not a posted message.
+fn hardware() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = HARDWARE.get() {
+        return forced;
+    }
+    let mut source = Default::default();
+    // SAFETY: a live out-pointer; reads the current message's origin only.
+    unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok() && source.originId == IMO_HARDWARE
+}
+#[cfg(test)]
+thread_local! { static HARDWARE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 // Windows reserves the final wait slot for the message queue.
 fn wait_handles<'a>(
     storage: &'a mut [HANDLE; 63],
@@ -24,6 +40,16 @@ fn wait_handles<'a>(
     Ok(out)
 }
 
+/// A held Space repeats as characters; where Space is its own key (Quick Look) it counts once.
+fn repeated_space(wparam: usize, lparam: isize) -> bool {
+    wparam == 32 && lparam & (1 << 30) != 0
+}
+#[test]
+fn a_held_space_is_one_space() {
+    assert!(!repeated_space(32, 1));
+    assert!(repeated_space(32, 1 | 1 << 30));
+    assert!(!repeated_space(usize::from(b'a'), 1 << 30));
+}
 #[test]
 fn wait_slots_preserve_order_and_reserve_the_message_queue() -> Result<()> {
     let mut storage = [HANDLE::default(); 63];
@@ -59,6 +85,8 @@ impl Node {
         walk(self, x, y, targets, &mut 0)
     }
 }
+/// The target of a move over the bare plate (`Input::report_bare_moves`).
+pub const PLATE: usize = usize::MAX;
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Event {
     Hover(Option<usize>),
@@ -127,6 +155,13 @@ pub struct Input {
     #[cfg(test)]
     fixture: bool,
     moves: bool,
+    bare_moves: bool,
+    // The fade's height (DIP, 0 off) and the one up now.
+    soft: f32,
+    fade: Option<crate::fade::Fade>,
+    // The held button went down by hand; the `Activate` just returned came from a hand.
+    down_hand: bool,
+    by_hand: bool,
 }
 impl Input {
     pub fn scroller(&mut self) -> Option<&mut crate::Scroll> {
@@ -134,6 +169,7 @@ impl Input {
     }
     pub fn viewport(&mut self, host: &Host, top: u32, ids: Option<(usize, usize)>) -> Result<()> {
         let Some((frame, rows)) = ids else {
+            self.fade = None;
             self.viewport = None;
             return Ok(());
         };
@@ -151,7 +187,29 @@ impl Input {
         } else {
             self.viewport = Some((top, height, crate::Scroll::attach(host, frame, rows)?));
         }
+        if self.soft > 0. && !matches!(&self.fade, Some(f) if f.fits(host, frame, rows)) {
+            // The old one goes first: dropping it restores the clip.
+            self.fade = None;
+            self.fade = Some(crate::fade::Fade::attach(host, frame, rows, self.soft)?);
+        }
         Ok(())
+    }
+    /// Opt in: [`Self::viewport`] keeps a soft edge `len` DIP high on the list
+    /// ([`crate::fade::Fade`]). Popups and other lists stay as they are.
+    pub fn soft_edges(&mut self, len: f32) {
+        self.soft = len;
+        if len <= 0. {
+            self.fade = None;
+        }
+    }
+    /// True once, for the `Activate` just returned, when a real device pressed AND let go of
+    /// the button: not `SendInput`, posted messages, the keyboard or accessibility.
+    pub fn take_by_hand(&mut self) -> bool {
+        std::mem::take(&mut self.by_hand)
+    }
+    /// Also send `Event::Move(PLATE)` for pointer moves over no target (fog that is wiped).
+    pub fn report_bare_moves(&mut self, on: bool) {
+        self.bare_moves = on;
     }
 
     /// Last pointer position in content DIP, including captured motion outside the host.
@@ -283,7 +341,7 @@ impl Input {
         let handles = wait_handles(&mut storage, signals, host.map(|h| h.ui.removed_event()))?;
         // Before the host: a sampled plate is re-checked even by a loop that has none
         // (Notification Center with no banner, a blocked-screen wait).
-        let timeout = crate::liquid::sample::guard_wait(timeout);
+        let timeout = glass_sys::calm::settle(crate::liquid::sample::guard_wait(timeout));
         let timeout = host.map_or(timeout, |h| h.wait_limit(timeout));
         // SAFETY: the UI owns the removal event on this STA through the blocking wait.
         let woke = unsafe {
@@ -317,6 +375,7 @@ impl Input {
     }
     /// Apply the default feedback the surface left alone while it handled the last event.
     fn settle(&mut self, host: &mut Host) {
+        host.follow_rows();
         let now = crate::motion::touched();
         if let Some(d) = self.due.take().filter(|_| host.visible()) {
             if d.press && now[0] == d.seen[0] {
@@ -386,6 +445,9 @@ impl Input {
         }
     }
     fn next(hosts: &mut [(&mut Input, &mut Host, &[usize])]) -> Result<Option<(usize, Event)>> {
+        for (input, ..) in hosts.iter_mut() {
+            input.by_hand = false;
+        }
         let mut msg = MSG::default();
         // SAFETY: dispatch only messages removed from this STA's queue.
         unsafe {
@@ -439,6 +501,7 @@ impl Input {
     }
     fn handle(&mut self, host: &mut Host, targets: &[usize], msg: &MSG) -> Result<Option<Event>> {
         let hwnd = host.hwnd();
+        self.by_hand = false;
         // An Escape nobody took must not answer a later `Cancel`.
         if matches!(self.command, Some((27, ..))) {
             self.command = None;
@@ -523,6 +586,9 @@ impl Input {
                         if let Some(id) = now.filter(|_| self.moves) {
                             return Ok(Some(Event::Move(id)));
                         }
+                        if now.is_none() && self.bare_moves {
+                            return Ok(Some(Event::Move(PLATE)));
+                        }
                     }
                 }
                 // WM_MOUSELEAVE (one already answered by `rearm` is dropped)
@@ -532,11 +598,14 @@ impl Input {
                     return Ok(Some(Event::Hover(None)));
                 }
                 WM_LBUTTONDOWN => {
+                    // Before the hit test, so bare glass answers too; a light never blocks a click.
+                    let _ = host.press_light(self.pointer);
                     if let Some(id) = hit() {
                         if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 {
                             let _ = SetFocus(Some(hwnd));
                         }
                         SetCapture(hwnd);
+                        self.down_hand = hardware();
                         self.pressed = Some((id, p.x, p.y, false));
                         self.focus = Some(id);
                         return Ok(Some(Event::Press(id)));
@@ -553,6 +622,8 @@ impl Input {
                         }
                         let now = hit();
                         let on = now == Some(id);
+                        self.by_hand =
+                            on && (!drag || self.release_clicks) && self.down_hand && hardware();
                         if !on && now != self.hover {
                             // Windows says nothing more until the pointer moves again, and the
                             // owner may wait before it pumps: wake that wait.
@@ -603,7 +674,9 @@ impl Input {
                     self.command = Some((u16::from(commit), msg.lParam.0 & 8 != 0, false));
                     return Ok(Some(Event::Cancel));
                 }
-                WM_CHAR => return Ok(Some(Event::Character(msg.wParam.0 as u16))),
+                WM_CHAR if !(self.separate_space && repeated_space(msg.wParam.0, msg.lParam.0)) => {
+                    return Ok(Some(Event::Character(msg.wParam.0 as u16)));
+                }
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                     let over = hit().or_else(|| self.viewport.as_ref().map(|_| 0));
                     if let Some(id) = wheel_target(&mut self.wheel, over, self.pointer, msg.time) {
@@ -736,6 +809,8 @@ fn search_key(key: VIRTUAL_KEY, ctrl: bool) -> bool {
             | VK_DELETE
             | VK_HOME
             | VK_END
+            | VK_PRIOR
+            | VK_NEXT
     ) || (ctrl && matches!(key, VK_A | VK_C | VK_P | VK_V | VK_X))
 }
 thread_local! {
@@ -1101,6 +1176,13 @@ fn search_fields_get_copy_cut_and_pin() {
     assert!(search_key(VK_RETURN, false));
 }
 
+#[test]
+fn a_search_field_hands_on_the_page_keys() {
+    for key in [VK_PRIOR, VK_NEXT] {
+        assert!(search_key(key, false), "{key:?}");
+    }
+}
+
 // Score against the monitor, even if most captured frames are late.
 #[cfg(test)]
 fn missed_tick(gap: f64, frame: f64) -> bool {
@@ -1402,5 +1484,84 @@ fn a_timed_out_wait_is_told_from_a_signal() -> Result<()> {
     // SAFETY: the event made above.
     unsafe { CloseHandle(event)? };
     assert!(quiet && !signalled, "{quiet} {signalled}");
+    Ok(())
+}
+
+/// Only a press and a release that a device made count; `SendInput`, posted messages and the
+/// keyboard do not.
+#[test]
+fn only_a_real_click_is_by_hand() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(crate::Kind::Bar, &target_tree()?, 0, false)?;
+    host.place([-32000, -32000], 0., 0)?;
+    host.show_inactive()?;
+    let mut input = Input {
+        fixture: true,
+        ..Default::default()
+    };
+    let mut click = |input: &mut Input, down: bool, up: bool| -> Result<bool> {
+        HARDWARE.set(Some(down));
+        let m = mouse(&host, WM_LBUTTONDOWN, 20, 20);
+        input.handle(&mut host, &[2], &m)?;
+        HARDWARE.set(Some(up));
+        let m = mouse(&host, WM_LBUTTONUP, 20, 20);
+        assert_eq!(input.handle(&mut host, &[2], &m)?, Some(Event::Activate(2)));
+        HARDWARE.set(None);
+        Ok(input.take_by_hand())
+    };
+    assert!(click(&mut input, true, true)?);
+    assert!(!input.take_by_hand(), "once");
+    for (down, up) in [(false, false), (true, false), (false, true)] {
+        assert!(!click(&mut input, down, up)?, "{down} {up}");
+    }
+    // A posted click has no device behind it.
+    for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        let m = mouse(&host, message, 20, 20);
+        // SAFETY: a plain mouse message to this test's own window.
+        unsafe { PostMessageW(Some(host.hwnd()), message, m.wParam, m.lParam)? };
+    }
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        if let Some((_, e)) = Input::pump(&mut [(&mut input, &mut host, &[2])])? {
+            seen.push((e, input.take_by_hand()));
+        }
+    }
+    assert!(seen.contains(&(Event::Activate(2), false)), "{seen:?}");
+    assert!(seen.iter().all(|(_, hand)| !hand), "{seen:?}");
+    // A real click, then an `Activate` from the keyboard: the earlier hand is not carried on.
+    input.by_hand = true;
+    input.focus = Some(2);
+    let enter = MSG {
+        hwnd: host.hwnd(),
+        message: WM_KEYUP,
+        wParam: WPARAM(usize::from(VK_RETURN.0)),
+        ..Default::default()
+    };
+    input.handle(&mut host, &[2], &enter)?;
+    assert!(!input.take_by_hand());
+    Ok(())
+}
+/// Moves over no target reach a surface only after it asked.
+#[test]
+fn bare_moves_are_opt_in() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let mut host = ui.host(crate::Kind::Bar, &target_tree()?, 0, false)?;
+    let mut input = Input {
+        fixture: true,
+        ..Default::default()
+    };
+    let bare = mouse(&host, WM_MOUSEMOVE, 200, 40);
+    assert_eq!(input.handle(&mut host, &[2], &bare)?, None);
+    input.report_bare_moves(true);
+    assert_eq!(
+        input.handle(&mut host, &[2], &bare)?,
+        Some(Event::Move(PLATE))
+    );
+    assert_eq!(input.position(), [200., 40.]);
+    let on = mouse(&host, WM_MOUSEMOVE, 20, 20);
+    assert_eq!(
+        input.handle(&mut host, &[2], &on)?,
+        Some(Event::Hover(Some(2)))
+    );
     Ok(())
 }

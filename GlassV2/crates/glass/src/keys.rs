@@ -8,7 +8,7 @@ use glass_sys::{
 };
 
 /// Route, setting, modifiers (1 Alt, 2 Ctrl), virtual key.
-pub const KEYS: [(&str, &str, u32, u32); 7] = [
+pub const KEYS: [(&str, &str, u32, u32); 10] = [
     ("spotlight", "key_spotlight", 1, 0x20),  // Alt+Space
     ("apps", "key_apps", 1, 0x70),            // Alt+F1
     ("mission", "key_mission", 2, 0x26),      // Ctrl+Up
@@ -16,6 +16,9 @@ pub const KEYS: [(&str, &str, u32, u32); 7] = [
     ("control", "key_control", 3, 0x43),      // Ctrl+Alt+C, off until chosen
     ("center", "key_center", 3, 0x4D),        // Ctrl+Alt+M, off until chosen
     ("grab", "key_grab", 3, 0x51),            // Ctrl+Alt+Q, only with Grab beside Glass
+    ("pin", "key_pin", 3, 0x4B),              // Ctrl+Alt+K, off until chosen
+    ("prompter", "key_prompter", 3, 0x4A),    // Ctrl+Alt+J, only with a script written
+    ("pill", "key_pill", 3, 0x58),            // Ctrl+Alt+X
 ];
 
 /// Which shortcuts are registered, and which were refused (already logged).
@@ -77,16 +80,35 @@ fn panel(route: &str) -> bool {
     matches!(route, "control" | "center")
 }
 
-/// The shortcuts to hold now.
-fn wanted(text: &str, game: bool, grab: bool) -> [bool; KEYS.len()] {
+/// The shortcuts to hold now. `script`: the teleprompter has one to show.
+fn wanted(text: &str, game: bool, grab: bool, script: bool) -> [bool; KEYS.len()] {
     KEYS.map(|k| {
-        let set = if panel(k.0) {
+        let set = if panel(k.0) || k.0 == "pin" {
             opted(text, k.1)
         } else {
             on(text, k.1)
         };
-        (!game || k.0 == "force-quit") && (grab || k.0 != "grab") && set
+        let there = match k.0 {
+            "grab" => grab,
+            "prompter" => script,
+            _ => true,
+        };
+        (!game || k.0 == "force-quit") && there && set
     })
+}
+
+/// The teleprompter's script has been written (`desktop_extras::prompter` owns the file).
+fn has_script() -> bool {
+    std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
+        std::path::Path::new(&d)
+            .join(r"GlassV2\teleprompter.txt")
+            .is_file()
+    })
+}
+
+/// Settings' row for these says when another app holds the key.
+fn told(route: &str) -> bool {
+    panel(route) || matches!(route, "pin" | "prompter" | "pill")
 }
 
 /// A game holds the screen, also while the bar peeks over it: its menu has the front then, and
@@ -116,7 +138,8 @@ pub fn run(shell: Shell) -> crate::Result<()> {
             let game = in_game();
             // Put beside Glass or taken away while it runs: noticed here, never in a game.
             let grab = !game && companion::installed().is_some();
-            let want = wanted(settings.text(), game, grab);
+            let script = !game && has_script();
+            let want = wanted(settings.text(), game, grab, script);
             let id = |i: usize| i as i32 + 1;
             for i in held.sync(
                 want,
@@ -125,7 +148,7 @@ pub fn run(shell: Shell) -> crate::Result<()> {
             ) {
                 crate::log_error(&[format!("--key-{}", KEYS[i].0)], &Taken);
             }
-            for (i, k) in KEYS.iter().enumerate().filter(|(_, k)| panel(k.0)) {
+            for (i, k) in KEYS.iter().enumerate().filter(|(_, k)| told(k.0)) {
                 if !held.lost[i] {
                     taken[i] = None;
                 } else if taken[i].is_none() {
@@ -152,6 +175,13 @@ pub fn run(shell: Shell) -> crate::Result<()> {
         } else if name == "grab" {
             companion::open();
             Ok(())
+        } else if name == "pin" {
+            crate::pin::start();
+            Ok(())
+        } else if name == "prompter" {
+            preview::launch_surface("prompter")
+        } else if name == "pill" {
+            preview::ask("window-pill").map(drop)
         } else if panel(name) {
             preview::ask(name).map(drop)
         } else {
@@ -176,7 +206,7 @@ fn conflicts_are_logged_once_and_the_rest_keep_working() {
     // Another app holds Alt+F1 (1): the others are taken, Alt+F1 is reported once.
     let refused = h.sync([true; KEYS.len()], |i| i != 1, |_| {});
     assert_eq!(refused, vec![1]);
-    assert_eq!(h.held, [true, false, true, true, true, true, true]);
+    assert_eq!(h.held, std::array::from_fn(|i| i != 1));
     assert!(
         h.sync([true; KEYS.len()], |i| i != 1, |_| {}).is_empty(),
         "logged once"
@@ -189,36 +219,33 @@ fn conflicts_are_logged_once_and_the_rest_keep_working() {
     h.sync([false; KEYS.len()], |_| true, |i| released.push(i));
     assert_eq!(
         (released, h.held),
-        (vec![0, 1, 2, 3, 4, 5, 6], [false; KEYS.len()])
+        ((0..KEYS.len()).collect(), [false; KEYS.len()])
     );
     // The game leaves, Mission is switched off in Settings: the other three come back.
-    h.sync(
-        [true, true, false, true, false, false, false],
-        |i| !std::mem::replace(&mut owned[i], true),
-        |_| {},
-    );
-    assert_eq!(h.held, [true, true, false, true, false, false, false]);
+    let back: [bool; KEYS.len()] = std::array::from_fn(|i| [0, 1, 3].contains(&i));
+    h.sync(back, |i| !std::mem::replace(&mut owned[i], true), |_| {});
+    assert_eq!(h.held, back);
     // A key refused, then switched off, then on again and still refused: reported again.
     let mut h = Held::default();
     assert_eq!(h.sync([true; KEYS.len()], |i| i != 0, |_| {}), vec![0]);
-    h.sync(
-        [false, true, true, true, true, true, true],
-        |_| true,
-        |_| {},
-    );
+    h.sync(std::array::from_fn(|i| i != 0), |_| true, |_| {});
     assert_eq!(h.sync([true; KEYS.len()], |i| i != 0, |_| {}), vec![0]);
 }
 #[test]
 fn force_quit_stays_registered_in_a_game() {
+    let names = |w: [bool; KEYS.len()]| {
+        let held = KEYS.iter().zip(w).filter(|k| k.1);
+        held.map(|k| k.0.0).collect::<Vec<_>>()
+    };
+    assert_eq!(names(wanted("", true, true, true)), ["force-quit"]);
     assert_eq!(
-        wanted("", true, true),
-        [false, false, false, true, false, false, false]
+        names(wanted("", false, false, false)),
+        ["spotlight", "apps", "mission", "force-quit", "pill"]
     );
     assert_eq!(
-        wanted("", false, false),
-        [true, true, true, true, false, false, false]
+        wanted("key_forcequit=0", true, true, true),
+        [false; KEYS.len()]
     );
-    assert_eq!(wanted("key_forcequit=0", true, true), [false; KEYS.len()]);
 }
 #[test]
 fn a_bar_peek_over_a_game_is_still_a_game() {
@@ -242,28 +269,44 @@ fn control_and_notification_keys_are_off_until_chosen_and_released_in_a_game() {
     let route = |w: [bool; KEYS.len()], name| w[KEYS.iter().position(|k| k.0 == name).expect(name)];
     for name in ["control", "center"] {
         assert!(
-            !route(wanted("", false, false), name),
+            !route(wanted("", false, false, false), name),
             "{name} off by default"
         );
         let text = "key_control=1\nkey_center=1\n";
-        assert!(route(wanted(text, false, false), name), "{name} on");
+        assert!(route(wanted(text, false, false, false), name), "{name} on");
         assert!(
-            !route(wanted(text, true, false), name),
+            !route(wanted(text, true, false, false), name),
             "{name} released in a game"
         );
         assert!(!route(
-            wanted("key_control=0\nkey_center=0", false, false),
+            wanted("key_control=0\nkey_center=0", false, false, false),
             name
         ));
     }
 }
 #[test]
 fn grabs_key_is_taken_only_with_grab_and_never_in_a_game() {
-    let grab = |text, game, installed| wanted(text, game, installed)[KEYS.len() - 1];
+    let at = KEYS.iter().position(|k| k.0 == "grab").expect("grab");
+    let grab = |text, game, installed| wanted(text, game, installed, false)[at];
     assert!(!grab("", false, false) && !grab("key_grab=1", false, false));
     assert!(grab("", false, true), "on by default");
     assert!(!grab("key_grab=0", false, true) && !grab("", true, true));
     // Without it every other key is as it is with it.
-    let others = |installed| wanted("", false, installed)[..KEYS.len() - 1].to_vec();
+    let others = |installed| {
+        let mut w = wanted("", false, installed, false);
+        w[at] = false;
+        w
+    };
     assert_eq!(others(false), others(true));
+}
+#[test]
+fn the_new_keys_need_their_switch_or_their_script() {
+    let held = |text, script, name| {
+        let at = KEYS.iter().position(|k| k.0 == name).expect(name);
+        wanted(text, false, false, script)[at]
+    };
+    assert!(!held("", true, "pin") && held("key_pin=1", false, "pin"));
+    assert!(!held("", false, "prompter") && held("", true, "prompter"));
+    assert!(!held("key_prompter=0", true, "prompter"));
+    assert!(held("", false, "pill") && !held("key_pill=0", false, "pill"));
 }

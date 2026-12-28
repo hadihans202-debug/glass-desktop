@@ -6,6 +6,7 @@ use crate::core::{Backend, Battery, Fault, Picker, Reading, Requests, State, ULT
 use crate::core::{ECO, STANDARD, parse_config};
 use crate::lid::{Host, Look};
 use crate::stats::{self, Os};
+use glass_core::lid_look;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     Storage::FileSystem::*,
-    System::{Diagnostics::ToolHelp::*, IO::DeviceIoControl, Power::*},
+    System::{Diagnostics::ToolHelp::*, IO::DeviceIoControl},
     UI::Input::KeyboardAndMouse::*,
 };
 use windows::core::{PCWSTR, w};
@@ -45,6 +46,11 @@ pub fn game_screen() -> bool {
 /// it to close that way). Only looks, never signals.
 pub fn grab_open() -> bool {
     listened("grab")
+}
+/// Grab is open, or a Glass window (Spotlight) has the keyboard: a card would lie on what the
+/// owner does there.
+pub fn screen_taken() -> bool {
+    grab_open() || glass_sys::desktop::glass_has_keys()
 }
 fn listened(name: &str) -> bool {
     use windows::Win32::{Foundation::CloseHandle, System::Threading::*};
@@ -658,10 +664,25 @@ fn slash_options(d: &impl Strip, brightness: u8, interval: u8) -> bool {
         0xD3, 0x03, 0x01, 0x08, 0xAB, 0xFF, 0x01, 0x01, 0x06, b, 0xFF, interval,
     ])
 }
+/// The strip as a bar: on, the pattern that takes our own light, then seven segments. `setup`:
+/// it does not show our bar yet; after that only the segments go.
+fn slash_bar(d: &impl Strip, level: u8, brightness: u8, setup: bool) -> bool {
+    let mut frame = [0xD3, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
+    frame[4..].copy_from_slice(&crate::lid::segments(level, brightness));
+    // (G-Helper also sends D4 00 00 01 AC here. What that saves is not known, so it stays out.)
+    (!setup
+        || d.send(&[0xD8, 0x02, 0x00, 0x01, 0x00])
+            && d.send(&[0xD2, 0x02, 0x01, 0x08, 0xAC])
+            && d.send(&[
+                0xD3, 0x03, 0x01, 0x08, 0xAC, 0xFF, 0xFF, 0x01, 0x05, 0xFF, 0xFF,
+            ]))
+        && d.send(&frame)
+}
 /// One look on the strip, in G-Helper's order: off, or on, pattern, options. Never saved in the
 /// strip (its 0xD4), so a restart is G-Helper's look again.
-fn slash_show(d: &impl Strip, look: Look) -> bool {
+fn slash_show(d: &impl Strip, look: Look, setup: bool) -> bool {
     match look {
+        Look::Bar { level, brightness } => slash_bar(d, level, brightness, setup),
         Look::Off => d.send(&[0xD8, 0x02, 0x00, 0x01, 0x80]),
         Look::Show {
             pattern,
@@ -713,19 +734,45 @@ pub fn slash_read(present: Option<bool>) -> Host {
         },
     }
 }
-/// The one way to the strip: `look`, or G-Helper's own (None). Call it on a thread.
-pub fn slash_write(gate: crate::extras::os::Gate, look: Option<Look>) -> Result<(), Fault> {
+/// One look at a time: the reports of two would mix.
+static STRIP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The one way to the strip: `look`, or G-Helper's own (None). `setup` as in [`slash_bar`].
+/// Call it on a thread.
+pub fn slash_write(
+    gate: crate::extras::os::Gate,
+    look: Option<Look>,
+    setup: bool,
+) -> Result<(), Fault> {
     if !gate.allow() {
         return Err(Fault::Preview);
     }
-    // One look at a time: the reports of two would mix.
-    static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = STRIP.lock().unwrap_or_else(|e| e.into_inner());
     let base = slash_read(Some(true)).base.ok_or(Fault::Unsupported)?;
     let d = slash().ok_or(Fault::Unavailable)?;
-    slash_show(&d, look.unwrap_or(base))
+    let file = lid_look::now_path();
+    slash_put(&d, look.unwrap_or(base), setup, file.as_deref())
         .then_some(())
         .ok_or(Fault::Rejected)
+}
+/// Shows a look and, when the strip took it, says so in `file` (the About laptop reads it).
+fn slash_put(d: &impl Strip, look: Look, setup: bool, file: Option<&std::path::Path>) -> bool {
+    let ok = slash_show(d, look, setup);
+    if let Some(file) = file.filter(|_| ok) {
+        let _ = lid_look::save_now(file, look);
+    }
+    ok
+}
+/// What the strip shows while nothing of ours is on it (None: not known, so the file goes).
+/// Call it on a thread.
+pub fn slash_rests(gate: crate::extras::os::Gate, look: Option<Look>) {
+    let Some(file) = lid_look::now_path().filter(|_| gate.allow()) else {
+        return;
+    };
+    let _one = STRIP.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = match look {
+        Some(look) => lid_look::save_now(&file, look),
+        None => std::fs::remove_file(&file),
+    };
 }
 
 /// The RTX's clock now and its cap, from nvidia-smi (no admin needed to read).
@@ -772,26 +819,14 @@ impl Backend for Hw {
 
     fn battery(&mut self) -> Battery {
         let p = glass_sys::status::power().ok();
-        let mut s = SYSTEM_BATTERY_STATE::default();
-        // SAFETY: the output buffer is the documented structure for SystemBatteryState.
-        let ok = unsafe {
-            CallNtPowerInformation(
-                SystemBatteryState,
-                None,
-                0,
-                Some((&raw mut s).cast()),
-                size_of::<SYSTEM_BATTERY_STATE>() as u32,
-            )
-        }
-        .is_ok();
-        let present = ok && s.BatteryPresent && s.MaxCapacity > 0;
+        let cell = glass_sys::status::cell();
         Battery {
             percent: p.as_ref().and_then(|p| p.percent).map(i32::from),
             ac: p.and_then(|p| p.ac),
-            charging: ok && s.Charging,
-            remaining_mwh: present.then_some(s.RemainingCapacity),
-            full_mwh: present.then_some(s.MaxCapacity),
-            rate_mw: (present && s.Rate != 0x8000_0000).then_some(s.Rate as i32),
+            charging: cell.is_some_and(|c| c.charging),
+            remaining_mwh: cell.map(|c| c.now_mwh),
+            full_mwh: cell.map(|c| c.full_mwh),
+            rate_mw: cell.and_then(|c| c.rate_mw),
         }
     }
 
@@ -951,7 +986,10 @@ mod tests {
             Err(Fault::Preview)
         );
         assert_eq!(set_keyboard_light(g, 2), Err(Fault::Preview));
-        assert_eq!(slash_write(g, Some(Look::new(9))), Err(Fault::Preview));
+        assert_eq!(
+            slash_write(g, Some(Look::new(9)), true),
+            Err(Fault::Preview)
+        );
     }
 
     #[test]
@@ -1002,7 +1040,7 @@ mod tests {
     fn every_look_sends_ghelpers_reports() {
         assert_eq!(crate::lid::NAMES.len(), SLASH_MODES.len());
         let f = Fake::default();
-        assert!(slash_show(&f, Look::Off));
+        assert!(slash_show(&f, Look::Off, true));
         assert_eq!(*f.sent.borrow(), [[0xD8, 2, 0, 1, 0x80]]);
         for (i, code) in SLASH_MODES.into_iter().enumerate() {
             let look = Look::Show {
@@ -1016,7 +1054,7 @@ mod tests {
                     answer,
                     ..Fake::default()
                 };
-                assert!(slash_show(&f, look));
+                assert!(slash_show(&f, look, true));
                 let sent = f.sent.borrow();
                 assert_eq!(sent.len(), 6);
                 assert_eq!(sent[0], [0xD8, 2, 0, 1, 0]);
@@ -1029,7 +1067,41 @@ mod tests {
             broken: true,
             ..Fake::default()
         };
-        assert!(!slash_show(&f, Look::Off) && !slash_show(&f, Look::new(3)));
+        assert!(!slash_show(&f, Look::Off, true) && !slash_show(&f, Look::new(3), true));
+    }
+    #[test]
+    fn a_bar_is_set_up_once_and_then_only_its_segments_go() {
+        let bar = |level, brightness| Look::Bar { level, brightness };
+        let f = Fake::default();
+        assert!(slash_show(&f, bar(5, 3), true) && slash_show(&f, bar(6, 3), false));
+        let sent = f.sent.borrow();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[0], [0xD8, 2, 0, 1, 0]);
+        assert_eq!(sent[1], [0xD2, 2, 1, 8, 0xAC]);
+        assert_eq!(sent[2], [0xD3, 3, 1, 8, 0xAC, 0xFF, 0xFF, 1, 5, 0xFF, 0xFF]);
+        assert_eq!(sent[3], [0xD3, 0, 0, 7, 0, 0, 0, 0, 0, 63, 255]);
+        assert_eq!(sent[4], [0xD3, 0, 0, 7, 0, 0, 0, 0, 0, 127, 255]);
+        assert!(sent.iter().all(|r| r[0] != 0xD4), "never saved");
+    }
+    #[test]
+    fn what_the_strip_took_is_what_the_file_says() {
+        let file = std::env::temp_dir().join(format!("picker-lid-{}.txt", std::process::id()));
+        let bar = Look::Bar {
+            level: 9,
+            brightness: 2,
+        };
+        let mut f = Fake::default();
+        for look in [Look::new(4), bar, Look::Off] {
+            assert!(slash_put(&f, look, true, Some(&file)));
+            assert_eq!(lid_look::read_now(&file), Some(look));
+        }
+        // A strip that did not answer: the last thing it took stays.
+        f.broken = true;
+        assert!(!slash_put(&f, bar, true, Some(&file)));
+        assert_eq!(lid_look::read_now(&file), Some(Look::Off));
+        let _ = std::fs::remove_file(file);
+        // Tests and previews never touch the real one.
+        slash_rests(crate::extras::os::Gate::new(true), None);
     }
 
     /// The real strip, by hand only: another pattern for 3 s, then the saved one back.
@@ -1052,7 +1124,7 @@ mod tests {
         while start.elapsed() < Duration::from_secs(5) {
             let now = start.elapsed().as_millis() as u64;
             if let Some(look) = lid.next(now, &picks, true, false) {
-                let ok = slash().is_some_and(|d| slash_show(&d, look.unwrap_or(base)));
+                let ok = slash().is_some_and(|d| slash_show(&d, look.unwrap_or(base), true));
                 println!("{now} ms: {:?} -> {ok}", look.unwrap_or(base));
                 lid.wrote(ok, start.elapsed().as_millis() as u64);
             }

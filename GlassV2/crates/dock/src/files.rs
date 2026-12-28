@@ -1,5 +1,6 @@
 //! Files dragged over the Dock: the Trash takes them, and an app that says it opens every one of
-//! them lights up, takes them and hops once. The rest shows the "no drop" cursor.
+//! them lights up, takes them and hops once. Folders are kept in the Dock, wherever else on it they
+//! are dropped. The rest shows the "no drop" cursor.
 use super::*;
 use glass_sys::desktop::dock::{Carries, Carry, Drops, Tile, open_in, openers_of, recycle};
 use std::{
@@ -27,9 +28,33 @@ pub(super) struct Files {
     pub binned: Cell<bool>,
     /// The app tiles on screen.
     tiles: RefCell<Vec<(usize, [i32; 4], Tile)>>,
+    /// The box round all tiles.
+    dock: Cell<Option<[i32; 4]>>,
     /// Where a drag of files is over the Dock.
     over: Cell<Option<[i32; 2]>>,
+    /// What the running drag holds, if it is all folders.
+    folders: RefCell<Vec<Key>>,
+    /// Folders dropped, for the Dock's loop to keep.
+    kept: RefCell<Vec<Key>>,
     answers: Arc<Mutex<Answers>>,
+}
+/// More than this in one drag is no wish for tiles.
+const FOLDERS: usize = 8;
+/// The pins for a drag that holds only folders; empty for any other.
+fn folders_of(files: &[PathBuf]) -> Vec<Key> {
+    if files.len() > FOLDERS {
+        return vec![];
+    }
+    (files.iter())
+        .map(|f| {
+            // (the pin is the path in small letters: it must still be that folder)
+            f.is_dir()
+                .then(|| folder_key(f))
+                .flatten()
+                .filter(|k| matches!(k, Key::Folder(p) if std::path::Path::new(p).is_dir()))
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default()
 }
 fn held(answers: &Mutex<Answers>) -> std::sync::MutexGuard<'_, Answers> {
     answers.lock().unwrap_or_else(PoisonError::into_inner)
@@ -43,6 +68,8 @@ impl Files {
                 .find(|s| s.item.key == Key::Fixed(glass_core::dock::Fixed::Trash))
                 .and_then(|s| targets.get(&s.id).copied()),
         );
+        let rects = slots.iter().filter_map(|s| targets.get(&s.id).copied());
+        self.dock.set(away::spot(rects, 0));
         *self.tiles.borrow_mut() = slots
             .iter()
             .filter_map(|s| {
@@ -76,9 +103,18 @@ impl Files {
     pub fn took(&self) -> Vec<usize> {
         std::mem::take(&mut held(&self.answers).took)
     }
+    /// The folders dropped on the Dock since the last look.
+    pub fn kept(&self) -> Vec<Key> {
+        self.kept.take()
+    }
+    /// The drag holds folders and is over the Dock. An app under it does not count: none opens one.
+    fn takes(&self, at: [i32; 2]) -> bool {
+        !self.folders.borrow().is_empty() && self.dock.get().is_some_and(|r| inside(at, r))
+    }
     /// Another drag, or none: a late answer to the last one counts no more.
     fn next(&self, over: Option<[i32; 2]>) -> u64 {
         self.over.set(over);
+        self.folders.take();
         let mut a = held(&self.answers);
         a.openers.clear();
         a.drag += 1;
@@ -90,6 +126,7 @@ impl Files {
         match carry {
             Carry::Enter(files) => {
                 let drag = self.next(Some(at));
+                self.folders.replace(folders_of(&files));
                 if self.on.get() {
                     let tiles = self.tiles.borrow();
                     let tiles = tiles.iter().map(|(id, _, t)| (*id, t.clone())).collect();
@@ -103,11 +140,11 @@ impl Files {
                         }
                     });
                 }
-                bin
+                bin || self.takes(at)
             }
             Carry::Over => {
                 self.over.set(Some(at));
-                bin || self.lit().is_some()
+                bin || self.lit().is_some() || self.takes(at)
             }
             Carry::Leave => {
                 self.next(None);
@@ -116,6 +153,8 @@ impl Files {
             Carry::Drop(files) => {
                 self.over.set(Some(at));
                 let lit = self.lit().filter(|_| self.on.get());
+                let keep = !bin && lit.is_none() && self.takes(at);
+                let folders = self.folders.take();
                 self.next(None);
                 if bin {
                     self.binned.set(true);
@@ -128,8 +167,11 @@ impl Files {
                         held(&answers).took.push(id);
                         wake();
                     });
+                } else if keep {
+                    self.kept.borrow_mut().extend(folders);
+                    preview::wake()();
                 }
-                bin || lit.is_some()
+                bin || lit.is_some() || keep
             }
         }
     }
@@ -201,6 +243,55 @@ fn only_an_app_that_opens_the_files_takes_them() {
     f.pretend(Some([10, 10]), &[16]);
     assert!(!f.carry([10, 10], Carry::Drop(vec![])));
     assert!(f.carry([110, 10], Carry::Drop(vec![])) && f.binned.take());
+}
+#[test]
+fn a_folder_dropped_on_the_dock_is_kept() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("Dock-Folder-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("one.txt");
+    std::fs::write(&file, "")?;
+    // (`on` stays off: no worker asks the PC's apps)
+    let f = Files::default();
+    let one = Tile {
+        identity: Identity::App("one".into()),
+        exe: None,
+        aumid: None,
+        pids: vec![],
+    };
+    *f.tiles.borrow_mut() = vec![(16, [0, 0, 40, 40], one)];
+    f.trash.set(Some([100, 0, 40, 40]));
+    f.dock.set(Some([0, 0, 140, 40]));
+    let (app, gap, trash, out) = ([10, 10], [60, 10], [110, 10], [60, 50]);
+    let over = |files: &[PathBuf]| {
+        let first = f.carry(gap, Carry::Enter(files.to_vec()));
+        (
+            first,
+            [gap, app, trash, out].map(|at| f.carry(at, Carry::Over)),
+        )
+    };
+    let folder = [dir.clone()];
+    assert_eq!(over(&folder), (true, [true, true, true, false]));
+    let trash_only = (false, [false, false, true, false]);
+    assert_eq!(over(&[dir.clone(), file]), trash_only);
+    assert_eq!(over(&vec![dir.clone(); FOLDERS + 1]), trash_only);
+    assert_eq!(over(&[]), trash_only);
+    // Windows does not know a capital dotted I by its small letters: its tile would be dead.
+    let dotted = dir.join("\u{130}ki");
+    std::fs::create_dir_all(&dotted)?;
+    assert_eq!(over(&[dotted]), trash_only);
+    // Never a drop at the Trash here: it would really go to the Recycle Bin.
+    over(&folder);
+    assert!(!f.carry(out, Carry::Drop(folder.to_vec())) && f.kept().is_empty());
+    over(&folder);
+    assert!(f.carry(gap, Carry::Drop(folder.to_vec())) && !f.busy());
+    let want = dir.to_string_lossy().to_lowercase();
+    let kept = f.kept();
+    assert!(matches!(&kept[..], [Key::Folder(p)] if *p == want));
+    assert!(f.kept().is_empty() && !f.binned.get());
+    over(&folder);
+    f.carry([0; 2], Carry::Leave);
+    assert!(f.folders.borrow().is_empty() && !f.carry(gap, Carry::Over));
+    std::fs::remove_dir_all(&dir)
 }
 #[test]
 fn the_app_under_a_drag_glows_and_grows_and_goes_dark() -> Result<()> {

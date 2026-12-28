@@ -525,6 +525,35 @@ mod tests {
         assert!(a.s.flying.is_none() && a.w.flight.is_none() && a.w.host.layer(ui::FLY).is_err());
         Ok(())
     }
+    /// "When you play > Change" and back, on a hidden window: one page takes the other's place on
+    /// the same glass and nothing of the old one stays, also when he turns back half way.
+    #[test]
+    fn the_profile_page_takes_the_games_page_place_and_gives_it_back() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let mut a = Scene::new(&ui)?;
+        a.watch(500)?;
+        a.s.act(a.card, true);
+        a.show()?;
+        let there = *a.watch(1200)?.last().ok_or("no frame")?;
+        for ms in [900, 60] {
+            a.s.act(ui::CHANGE, false);
+            a.show()?;
+            assert!(a.w.host.layer(ui::SAME).is_ok() && a.w.host.layer(ui::PANEL).is_ok());
+            let seen = a.watch(ms)?;
+            if ms > 500 {
+                assert_eq!(seen.last().ok_or("no frame")?[2], 0., "its cover is gone");
+                assert!(a.w.host.layer(ui::CHANGE).is_err());
+            }
+            a.s.act(ui::ON + 1, false);
+            a.show()?;
+            a.s.step_out();
+            a.show()?;
+            let end = *a.watch(1200)?.last().ok_or("no frame")?;
+            assert!(Scene::close_to(end, there), "{end:?}, not {there:?}");
+            assert!(a.w.host.layer(ui::SAME).is_err() && a.w.host.layer(ui::CHANGE).is_ok());
+        }
+        Ok(())
+    }
     /// It used to stand there at full strength in its first frame, over a cover taking off.
     #[test]
     fn a_sheet_s_scrim_fades_in() -> Result<()> {

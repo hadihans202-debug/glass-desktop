@@ -7,6 +7,9 @@ use glass_sys::desktop::{
 };
 use glass_ui::{Appear, Curve, Done, Material, MenuFocus, Paint, Tone};
 use std::time::Instant;
+pub mod lift;
+mod look;
+pub mod text;
 const HOVER: Duration = Duration::from_millis(450);
 const HOLD: Duration = Duration::from_millis(400);
 const PAGE: usize = 12;
@@ -18,12 +21,26 @@ const ON: usize = 32;
 /// The lit page dot, and the first of the others.
 const LIT: usize = 50;
 const DOT: usize = 51;
+/// How the stack leaves for Quick Look and back: gone early, so nothing is left under the picture
+/// that crosses it.
+const QUICK: Appear = Appear {
+    curve: Curve::Out,
+    ..Appear::EXIT
+};
+/// The words over the grid, and the light under the chosen file.
+const TITLE: usize = 60;
+const LIGHT: usize = 800;
 /// The footer row's height under a stack, and the header's over a grid.
 const FOOT: u32 = 40;
 const HEAD: u32 = 36;
 /// The stack's window: the widest card (the grid) by its tallest (header, three rows, footer),
-/// so a download that lands while it is open never needs a bigger one.
+/// so a download that lands while it is open never needs a bigger one. It stands inside the room
+/// of a look (`look::BIG`), at the place it would have alone.
 const ROOM: [u32; 2] = [400, 370];
+/// How large a file's picture is in the grid (a fan's is a little smaller).
+const COVER: u32 = 50;
+/// So long after the last pop-up has gone, what is kept for the next one goes too.
+const REST: Duration = Duration::from_secs(30);
 const MENU_ROWS: [&str; 4] = ["Open", "Quick Look", "Show in Folder", "Copy"];
 /// A click on the tile whose stack is up (or still loading) only closes it.
 fn toggles_off(open: Option<usize>, loading: Option<usize>, id: usize) -> bool {
@@ -43,10 +60,15 @@ fn dismisses(pressed: bool, hover: Option<usize>, owner: Option<usize>) -> bool 
     pressed && (owner.is_none() || hover != owner)
 }
 /// What a stack card says about the whole folder; the files drawn are one page of it.
+#[derive(Default)]
 struct Head<'a> {
     title: &'a str,
     total: usize,
     page: usize,
+    /// The page's pictures are still being read.
+    reading: bool,
+    /// How many times a picture has grown (`Panel::grow`).
+    turn: usize,
 }
 fn count_text(n: usize) -> String {
     format!("{n} item{}", if n == 1 { "" } else { "s" })
@@ -74,16 +96,14 @@ fn tile_label(title: Option<String>, app: &str) -> String {
     title.unwrap_or_else(|| app.into())
 }
 /// The layers of a stack that take the pointer and the keyboard, as it is showing.
-fn panel_keys(files: usize, total: usize, look: bool, menu: bool) -> Vec<usize> {
+fn panel_keys(files: usize, total: usize, menu: bool) -> Vec<usize> {
     if menu {
         return (MENU..MENU + MENU_ROWS.len()).collect();
     }
     let mut keys: Vec<_> = (10..10 + files).collect();
-    if !look {
-        keys.push(FOOTER);
-        if total > PAGE {
-            keys.extend([BACK, ON]);
-        }
+    keys.push(FOOTER);
+    if total > PAGE {
+        keys.extend([BACK, ON]);
     }
     keys
 }
@@ -196,7 +216,7 @@ fn both_dock_menus_stand_on_the_menus_glass() -> Result<()> {
     let own = || switches(&ui, shown);
     let cards: [&dyn Fn() -> Result<Node>; 2] = [&icon, &own];
     for card in cards {
-        let host = menu_host(&ui, [800, 900, 96, 96], Edge::Bottom, || {
+        let (host, _) = menu_host(&ui, [800, 900, 96, 96], Edge::Bottom, || {
             assert_eq!(
                 drawing(),
                 Some(Surface::Menus),
@@ -209,25 +229,53 @@ fn both_dock_menus_stand_on_the_menus_glass() -> Result<()> {
     }
     draw_as(before);
     let source = include_str!("popups.rs");
-    let through = concat!("let host = menu_", "host(ui, target, edge");
+    let through = concat!("let (host, at) = menu_", "host(ui, target, edge");
     assert_eq!(source.matches(through).count(), 2);
     Ok(())
 }
-/// A menu's window at its place, drawn in the look for what lies behind it.
+/// While another card goes the menu is already committed, and `show_menu` shows that frame first:
+/// it must be clear, not the whole card.
+#[test]
+fn a_waiting_menu_is_clear_until_it_rises() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    motion.instant = true;
+    let icon = || menu::card(&ui, &menu::rows(None, &[], [true; 6]), None);
+    let own = || switches(&ui, [true; 6]);
+    let cards: [(usize, &dyn Fn() -> Result<Node>); 2] = [(2, &icon), (1, &own)];
+    for (key, card) in cards {
+        let (host, _) = menu_host(&ui, [800, 900, 96, 96], Edge::Bottom, card)?;
+        assert_eq!(root(&host), key, "the layer `rise` brings in");
+        assert_eq!(host.layer(key)?.Opacity()?, 0.);
+        host.transition(key, opening(Edge::Bottom, 0.92, 180., 0.), false, motion)?;
+        assert_eq!(host.layer(key)?.Opacity()?, 1.);
+    }
+    let source = include_str!("popups.rs");
+    let rise = source.split(concat!("fn ", "rise(")).nth(1).ok_or("rise")?;
+    let rise = rise.split("\n    }\n").next().ok_or("rise")?;
+    let steps: Vec<_> = (rise.match_indices(".transition(").map(|m| (m.0, 't')))
+        .chain(rise.match_indices(".show_menu(").map(|m| (m.0, 's')))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect();
+    assert_eq!(steps, ['t', 's', 't', 's']);
+    Ok(())
+}
+/// A menu's window at its place, still hidden: `Popups::rise` shows it, in the look for what lies
+/// behind it by then. The card is clear until its entrance (`transition`) runs, for a window shows
+/// the last committed frame first: run one before showing it.
 fn menu_host<'a>(
     ui: &'a Ui,
     target: [i32; 4],
     edge: Edge,
     card: impl Fn() -> Result<Node>,
-) -> Result<Host<'a>> {
+) -> Result<(Host<'a>, [i32; 4])> {
     let was = glass_sys::tint::draw_as(Some(glass_sys::tint::Surface::Menus));
     let host = (|| {
         let mut host = ui.host(Kind::Popup, &card()?, 0, false)?;
         let at = place(&mut host, target, edge)?;
-        if dress(at, host.scale()) {
-            host.set_tree(card()?)?;
-        }
-        Ok(host)
+        host.seed(root(&host), 1., 0.)?;
+        Ok((host, at))
     })();
     glass_sys::tint::draw_as(was);
     host
@@ -807,8 +855,6 @@ impl PreviewPage {
     }
 }
 struct Preview<'a> {
-    /// The close buttons' resting fill in its look.
-    rest: u32,
     page: PreviewPage,
     handles: mpsc::Receiver<Vec<Thumbnail>>,
     thumbs: Vec<Thumbnail>,
@@ -857,10 +903,28 @@ fn fade(thumbs: &[Thumbnail], visible: f32) {
 }
 const TILE: usize = 10;
 const CLOSE: usize = 20;
+/// Over each close button: the same one under the pointer, red with a white cross.
+const HOT: usize = 30;
+/// Around the preview's tiles, on every side.
+const PAD: u32 = 12;
+/// Where the window pictures begin, under the row of the label and the close button.
+const PICTURE: u32 = PAD + 34;
 fn cross_rest() -> u32 {
     pick(0x24ffffff, 0x2418203a)
 }
 const CROSS_HOT: u32 = 0xffce3045;
+/// The red ones of a fresh `preview_card` are out of sight until the pointer comes.
+fn rest_crosses(host: &Host, tiles: usize) -> Result<()> {
+    for i in 0..tiles {
+        host.seed(HOT + i, 1., 0.)?;
+    }
+    Ok(())
+}
+/// The red one of the close button `id` comes or goes.
+fn heat_cross(host: &Host, id: usize, hot: bool, motion: Motion) -> Result<()> {
+    let (to, ms) = if hot { (1., 100.) } else { (0., 180.) };
+    Ok(host.ease(id - CLOSE + HOT, "Opacity", to, ms, Curve::Out, motion)?)
+}
 const BRIDGE: Duration = Duration::from_millis(320);
 
 fn preview_action(key: usize, count: usize) -> Option<(usize, glass_sys::desktop::dock::Command)> {
@@ -922,34 +986,32 @@ fn preview_card(
 ) -> Result<(Node, Vec<usize>)> {
     let n = apps.len() as u32;
     // DWM pictures are a separate plane. Keep the buttons above their bounds.
-    let head = ui.label(name, 12., 600, 202 * n - 12, false, soft())?;
-    let mut parts = vec![(16, 8, head)];
+    let mut parts = vec![];
     let mut keys = vec![1];
     // shortcut: titles are read as the card is built; a tab change while it is open shows on
     // the next open.
     for (i, app) in apps.iter().enumerate() {
         let text = tile_label(app.title(), name);
-        let cross = ui.symbol('\u{e711}', 12., ink())?;
-        let (w, h) = cross.size();
-        let close = Node::leaf(
-            28,
-            28,
-            Paint::Rect {
-                argb: cross_rest(),
+        let disc = |argb, ink, over: Option<Node>| -> Result<Node> {
+            let cross = ui.symbol('\u{e711}', 12., ink)?;
+            let (w, h) = cross.size();
+            let paint = Paint::Rect {
+                argb,
                 radius: 14.,
                 border: None,
-            },
-        )?
-        .keyed(CLOSE + i)
-        .accessible(
-            &format!("Close {name} window {}", i + 1),
-            glass_ui::Role::Button,
-        )
-        .with_children(vec![(
-            (28u32.saturating_sub(w)) / 2,
-            (28u32.saturating_sub(h)) / 2,
-            cross,
-        )])?;
+            };
+            let at = |v: u32| 28u32.saturating_sub(v) / 2;
+            let mut parts = vec![(at(w), at(h), cross)];
+            parts.extend(over.map(|n| (0, 0, n)));
+            Ok(Node::leaf(28, 28, paint)?.with_children(parts)?)
+        };
+        let hot = disc(CROSS_HOT, 0xffffffff, None)?.keyed(HOT + i);
+        let close = disc(cross_rest(), ink(), Some(hot))?
+            .keyed(CLOSE + i)
+            .accessible(
+                &format!("Close {name} window {}", i + 1),
+                glass_ui::Role::Button,
+            );
         let color = if app.minimized { soft() } else { ink() };
         let label = ui.label(&text, 13., 600, 151, false, color)?;
         let y = 28u32.saturating_sub(label.size().1) / 2;
@@ -957,10 +1019,10 @@ fn preview_card(
             .keyed(TILE + i)
             .accessible(&text, glass_ui::Role::Button)
             .with_children(vec![(4, y, label), (164, 0, close)])?;
-        parts.push((12 + 202 * i as u32, 28, tile));
+        parts.push((PAD + 202 * i as u32, PAD, tile));
         keys.extend([TILE + i, CLOSE + i]);
     }
-    let width = 12 + 202 * n;
+    let width = 2 * PAD + 202 * n - 10;
     let height = if page.pages > 1 {
         let mid = width / 2;
         let caption = ui.label(
@@ -971,7 +1033,7 @@ fn preview_card(
             false,
             ink(),
         )?;
-        parts.push((mid - caption.size().0 / 2, 179, caption));
+        parts.push((mid - caption.size().0 / 2, 163, caption));
         for (key, x, icon, name) in [
             (PREVIOUS, mid - 96, '\u{e76b}', "Previous windows"),
             (NEXT, mid + 60, '\u{e76c}', "Next windows"),
@@ -1002,19 +1064,19 @@ fn preview_card(
                 (28 - arrow.size().1) / 2,
                 arrow,
             )])?;
-            parts.push((x, 173, button));
+            parts.push((x, 157, button));
             keys.push(key);
         }
-        208
+        192
     } else {
-        182
+        166
     };
     let tree = plate(width, height)?.with_children(parts)?;
     #[cfg(test)]
     for i in 0..apps.len() {
-        let x = 12 + 202 * i as i32;
-        assert_eq!(tree.hit(x + 178, 42, &keys), Some(CLOSE + i));
-        assert_eq!(tree.hit(x + 90, 101, &keys), Some(TILE + i));
+        let x = PAD as i32 + 202 * i as i32;
+        assert_eq!(tree.hit(x + 178, 26, &keys), Some(CLOSE + i));
+        assert_eq!(tree.hit(x + 90, 85, &keys), Some(TILE + i));
     }
     Ok((tree, keys))
 }
@@ -1036,6 +1098,7 @@ fn pictures<'a>(
     if dress(at, host.scale()) {
         host.set_tree(preview_card(ui, &apps, name, page)?.0)?;
     }
+    rest_crosses(&host, apps.len())?;
     host.clip_thumbnail_plate(PLATE_RADIUS)?;
     let owner = host.hwnd().0 as isize;
     let scale = host.scale();
@@ -1050,7 +1113,7 @@ fn pictures<'a>(
                 shell::live(
                     owner,
                     app,
-                    [12 + 202 * index as i32, 62, 192, 108]
+                    [(PAD + 202 * index as u32) as i32, PICTURE as i32, 192, 108]
                         .map(|p| (p as f32 * scale).round() as i32),
                 )
                 .ok()
@@ -1065,7 +1128,6 @@ fn pictures<'a>(
     let card = starts(&mut host, TILE, delay, motion)?;
     host.show_inactive()?;
     Ok(Preview {
-        rest: cross_rest(),
         page,
         handles: rx,
         thumbs: vec![],
@@ -1122,30 +1184,18 @@ fn read(folder: Option<PathBuf>, date: bool) -> Vec<Entry> {
 }
 
 pub fn quick_look(ui: &Ui, path: &Path, image: Option<Image>) -> Result<Node> {
-    card_at(
+    let path = path.into();
+    look::card(
         ui,
-        &[Entry {
-            path: path.into(),
-            image,
-        }],
+        (0, &Entry { path, image }),
         &Head {
-            title: "",
             total: 1,
-            page: 0,
+            ..Head::default()
         },
-        Some(0),
-        true,
+        look::Show::default(),
+        0.,
         8000,
     )
-}
-fn card(
-    ui: &Ui,
-    files: &[Entry],
-    head: &Head,
-    selected: Option<usize>,
-    look: bool,
-) -> Result<Node> {
-    card_at(ui, files, head, selected, look, 0)
 }
 fn pill(ui: &Ui, key: usize, text: &str, name: &str) -> Result<Node> {
     let label = ui.label(text, 12., 500, 160, false, ink())?;
@@ -1208,7 +1258,7 @@ fn footer(
     head: &Head,
     parts: &mut Vec<(u32, u32, Node)>,
 ) -> Result<()> {
-    let open = pill(ui, FOOTER, "Open folder", "Open folder")?;
+    let open = pill(ui, FOOTER, "Open folder", "Open folder")?.leaving(QUICK);
     parts.push((right - open.size().0, top + 4, open));
     let pages = head.total.div_ceil(PAGE);
     if pages > 1 {
@@ -1222,7 +1272,8 @@ fn footer(
                     border: None,
                 },
             )?
-            .keyed(key))
+            .keyed(key)
+            .leaving(QUICK))
         };
         let shown = dot_window(head.page, pages);
         let at = |n: usize| 58 + 22 * n as u32;
@@ -1241,12 +1292,12 @@ fn footer(
         parts.push((
             12,
             top + 4,
-            pill(ui, BACK, "\u{2039}", &format!("Previous files{place}"))?,
+            pill(ui, BACK, "\u{2039}", &format!("Previous files{place}"))?.leaving(QUICK),
         ));
         parts.push((
             end,
             top + 4,
-            pill(ui, ON, "\u{203a}", &format!("More files{place}"))?,
+            pill(ui, ON, "\u{203a}", &format!("More files{place}"))?.leaving(QUICK),
         ));
     }
     Ok(())
@@ -1284,14 +1335,19 @@ fn menu_card(ui: &Ui, name: &str, hot: Option<usize>) -> Result<Node> {
 }
 /// `files` is the page shown; the whole stack (`head.total`) picks fan or grid and the height,
 /// so a short last page stays on the grid's glass panel and its buttons stay put.
-fn card_at(
+fn card(
     ui: &Ui,
     files: &[Entry],
     head: &Head,
     selected: Option<usize>,
     look: bool,
-    base: usize,
 ) -> Result<Node> {
+    if let Some((i, file)) = selected
+        .and_then(|i| Some((i, files.get(i)?)))
+        .filter(|_| look)
+    {
+        return look::card(ui, (i, file), head, look::Show::default(), 0., 0);
+    }
     let mut parts = vec![];
     if files.is_empty() {
         let words = if head.title == "Downloads" {
@@ -1307,9 +1363,8 @@ fn card_at(
         return Ok(plate(280, 100 + FOOT)?.with_children(parts)?);
     }
     let fan = head.total <= 4;
-    let (w, h) = if look {
-        (340, 328)
-    } else if fan {
+    let mut over = None;
+    let (w, h) = if fan {
         (284, files.len() as u32 * 58)
     } else {
         (
@@ -1319,13 +1374,8 @@ fn card_at(
     };
     for (i, file) in files.iter().enumerate() {
         let on = selected == Some(i);
-        if look && !on {
-            continue;
-        }
         let j = i as u32;
-        let (x, y, cw, ch) = if look {
-            (20, 10, 300, 298)
-        } else if fan {
+        let (x, y, cw, ch) = if fan {
             (36 - 4 * j * j, h - 58 * (j + 1), 248, 58)
         } else {
             (10 + 95 * (j % 4), HEAD + 94 * (j / 4), 94, 90)
@@ -1335,62 +1385,30 @@ fn card_at(
             &name,
             12.,
             500,
-            if look {
-                294
-            } else if fan {
-                176
-            } else {
-                84
-            },
+            if fan { 176 } else { 84 },
             false,
             if fan && on { 0xffffffff } else { ink() },
         )?;
-        let max = if look {
-            252
-        } else if fan {
-            42
-        } else {
-            50
-        };
+        let max = if fan { 42 } else { COVER };
         let icon = if let Some(img) = &file.image {
             let m = img.width.max(img.height);
-            Node::leaf(
-                (max * img.width / m).max(1),
-                (max * img.height / m).max(1),
-                Paint::Image {
-                    width: img.width,
-                    height: img.height,
-                    bgra: img.pixels.clone(),
-                },
-            )?
+            let size = [img.width, img.height].map(|v| (max * v / m).max(1));
+            Some(look::art(Some(img), (i, 0, head.turn), size, None)?.leaving(QUICK))
+        } else if head.reading {
+            // Its picture is on the way: it fades in, with no page icon before it.
+            None
         } else {
-            ui.symbol(
-                '\u{e8a5}',
-                if look {
-                    108.
-                } else if fan {
-                    34.
-                } else {
-                    26.
-                },
-                pick(0xffafd4ff, 0xff0a5cc0),
-            )?
+            Some(look::paper(
+                ui,
+                (i, 0, head.turn),
+                if fan { 34. } else { 26. },
+            )?)
         };
-        let icon = icon.keyed(base + 100 + i);
-        let label = label.keyed(base + 200 + i);
-        let (iw, ih) = icon.size();
+        let label = label.keyed(200 + i).leaving(QUICK);
         let (lw, lh) = label.size();
-        let contents = if look {
-            vec![
-                // Extra top inset keeps the 4 DIP rise and edge inside the cell.
-                (
-                    (cw - iw - 12) / 2,
-                    (252 - ih) / 2,
-                    icon.preview_sheet(base + 400 + i)?,
-                ),
-                ((cw - lw) / 2, 278 + (20u32.saturating_sub(lh)) / 2, label),
-            ]
-        } else if fan {
+        // All of them lie side by side in the card: what stays in Quick Look moves on its own,
+        // and the rest fades where it stood.
+        let (lx, ly) = if fan {
             let pill = Node::leaf(
                 lw + 20,
                 32,
@@ -1404,71 +1422,110 @@ fn card_at(
                     border: Some(pick(0x54ffffff, 0x8cffffff)),
                 },
             )?
-            .keyed(base + 300 + i)
+            .keyed(300 + i)
+            .leaving(QUICK)
             .material(Material::default())
             .colour_fill();
-            vec![
-                (188 - lw - 10, 13, pill),
-                (188 - lw, (ch - lh) / 2, label),
-                (206 + (42 - iw) / 2, (ch - ih) / 2, icon),
-            ]
+            parts.push((x + 188 - lw - 10, y + 13, pill));
+            (188 - lw, (ch - lh) / 2)
         } else {
-            vec![
-                ((cw - iw) / 2, 8 + (max - ih) / 2, icon),
-                ((cw - lw) / 2, ch - lh - 8, label),
-            ]
+            let light = Node::leaf(
+                cw,
+                ch,
+                Paint::Rect {
+                    argb: if on { 0x994677da } else { 0 },
+                    radius: 12.,
+                    border: None,
+                },
+            )?;
+            parts.push((x, y, light.keyed(LIGHT + i).leaving(QUICK)));
+            ((cw - lw) / 2, ch - lh - 8)
         };
-        let cell = Node::leaf(
-            cw,
-            ch,
-            Paint::Rect {
-                argb: if on && !look && !fan { 0x994677da } else { 0 },
-                radius: 12.,
-                border: None,
-            },
-        )?
-        .keyed(base + 10 + i)
-        .with_children(contents)?;
-        parts.push((x, y, cell));
-    }
-    let top = h;
-    let h = if look { h } else { h + FOOT };
-    if !look {
-        // Over the grid: whose files these are and how many. The fan has no plate to write on;
-        // its button ends where its name pills do.
-        if !fan {
-            let count = ui.label(&count_text(head.total), 12., 500, 100, false, soft())?;
-            let y = |n: &Node| 10 + 20u32.saturating_sub(n.size().1) / 2;
-            let title = ui.label(head.title, 13., 600, 260, false, ink())?;
-            parts.push((16, y(&title), title));
-            parts.push((w - 16 - count.size().0, y(&count), count));
+        parts.push((x + lx, y + ly, label));
+        if let Some(icon) = icon {
+            let (iw, ih) = icon.size();
+            let (ix, iy) = if fan {
+                (206 + (42 - iw) / 2, (ch - ih) / 2)
+            } else {
+                ((cw - iw) / 2, 8 + (max - ih) / 2)
+            };
+            let icon = (x + ix, y + iy, icon);
+            // The chosen one goes over all the others on its way to Quick Look and back.
+            if on {
+                over = Some(icon)
+            } else {
+                parts.push(icon)
+            }
         }
-        footer(ui, [if fan { 234 } else { w - 12 }, top], head, &mut parts)?;
+        let cell = Node::leaf(cw, ch, Paint::Empty)?.transparent();
+        parts.push((x, y, cell.keyed(10 + i)));
     }
-    if !fan || look {
-        parts.insert(0, (0, 0, plate(w, h)?.keyed(base + 1)));
+    parts.extend(over);
+    let top = h;
+    let h = h + FOOT;
+    // Over the grid: whose files these are and how many. The fan has no plate to write on;
+    // its button ends where its name pills do.
+    if !fan {
+        let count = ui.label(&count_text(head.total), 12., 500, 100, false, soft())?;
+        let y = |n: &Node| 10 + 20u32.saturating_sub(n.size().1) / 2;
+        let title = ui.label(head.title, 13., 600, 260, false, ink())?;
+        let (ty, cy) = (y(&title), y(&count));
+        parts.push((16, ty, title.keyed(TITLE).leaving(QUICK)));
+        let x = w - 16 - count.size().0;
+        parts.push((x, cy, count.keyed(TITLE + 1).leaving(QUICK)));
+    }
+    footer(ui, [if fan { 234 } else { w - 12 }, top], head, &mut parts)?;
+    if !fan {
+        parts.insert(0, (0, 0, plate(w, h)?));
     }
     Ok(Node::leaf(w, h, Paint::Empty)?
         .transparent()
-        .keyed(base + 2)
+        .keyed(2)
         .with_children(parts)?)
 }
 /// The stack panel never moves or resizes while open, so nothing jumps under a running
 /// FLIP (Quick Look, page change): its window holds the largest card it can show and the
 /// card sits against the dock inside it. Also returns the card's rectangle in it.
-fn framed(card: Node, room: [u32; 2], edge: Edge) -> Result<(Node, [u32; 4])> {
+fn framed(card: Node, inset: [u32; 2], edge: Edge) -> Result<(Node, [u32; 4])> {
     let (w, h) = card.size();
-    let [rw, rh] = room;
+    let ([rw, rh], [bw, bh]) = (ROOM, look::BIG);
     let (x, y) = match edge {
-        Edge::Bottom => (rw.saturating_sub(w) / 2, rh.saturating_sub(h)),
-        Edge::Left => (0, rh.saturating_sub(h) / 2),
-        Edge::Right => (rw.saturating_sub(w), rh.saturating_sub(h) / 2),
+        Edge::Bottom => ((rw as i32 - w as i32) / 2, rh as i32 - h as i32),
+        Edge::Left => (0, (rh as i32 - h as i32) / 2),
+        Edge::Right => (rw as i32 - w as i32, (rh as i32 - h as i32) / 2),
     };
-    let frame = Node::leaf(rw.max(w), rh.max(h), Paint::Empty)?
+    // A card larger than the stack grows evenly round it, as far as the window goes.
+    let within = |at: i32, inset: u32, card: u32, room: u32| {
+        (at + inset as i32).clamp(0, room.saturating_sub(card) as i32) as u32
+    };
+    let (x, y) = (within(x, inset[0], w, bw), within(y, inset[1], h, bh));
+    let frame = Node::leaf(bw.max(w), bh.max(h), Paint::Empty)?
         .transparent()
         .keyed(7)
         .with_children(vec![(x, y, card)])?;
     Ok((frame, [x, y, w, h]))
+}
+/// Where the stack's room lies in a window with nothing in its way.
+fn resting(edge: Edge) -> [u32; 2] {
+    let [w, h] = [0, 1].map(|i| look::BIG[i] - ROOM[i]);
+    match edge {
+        Edge::Bottom => [w / 2, h],
+        Edge::Left => [0, h / 2],
+        Edge::Right => [w, h / 2],
+    }
+}
+/// The same with the screen's edges in the way: the stack stands where it would in a window of
+/// its own size, wherever the larger window had to go.
+fn inset(target: [i32; 4], edge: Edge, scale: f32) -> [u32; 2] {
+    let at = |room: [u32; 2]| {
+        let room = room.map(|v| (v as f32 * scale).round() as i32);
+        popup_origin(room, target, edge)
+    };
+    let (own, big) = (at(ROOM), at(look::BIG));
+    [0, 1].map(|i| {
+        let off = ((own[i] - big[i]) as f32 / scale).round() as i32;
+        off.clamp(0, (look::BIG[i] - ROOM[i]) as i32) as u32
+    })
 }
 struct Panel<'a> {
     tone: Tone,
@@ -1489,6 +1546,25 @@ struct Panel<'a> {
     button: Option<usize>,
     over: Option<usize>,
     look: bool,
+    /// The words of the file in the look, and where its keys asked to go in them.
+    reader: Option<text::Reader>,
+    go: Option<text::Go>,
+    /// What is lifted out of the picture in the look, and where that picture lies.
+    lift: lift::Lift,
+    spot: Option<[u32; 4]>,
+    /// The file whose picture was read large for the look, with its small one; and a large one
+    /// on its way.
+    large: Option<(PathBuf, Option<Image>)>,
+    larger: Option<(PathBuf, mpsc::Receiver<Image>)>,
+    /// Where the window stands (px).
+    at: [i32; 2],
+    /// The video or sound in the look, the way its card slid in, and its scrubber's place.
+    reel: Option<look::Reel>,
+    slide: f32,
+    bar: Option<[u32; 4]>,
+    start: look::Start,
+    /// Where the stack's room lies in the window.
+    inset: [u32; 2],
     /// The right-click menu: its file (on this page) and the row under the pointer.
     menu: Option<(usize, Option<usize>)>,
     held: bool,
@@ -1496,6 +1572,10 @@ struct Panel<'a> {
     clicked: Option<(usize, Instant)>,
     edge: Edge,
     images: mpsc::Receiver<(usize, Image)>,
+    reading: bool,
+    /// The picture on its way to Quick Look or back, and how many have gone.
+    growth: Option<look::Growth>,
+    turns: usize,
     /// The folder shown (the footer opens it) and, while it is watched, its newer listings.
     folder: Option<PathBuf>,
     title: String,
@@ -1508,7 +1588,7 @@ impl<'a> Panel<'a> {
         target: [i32; 4],
         edge: Edge,
         files: Vec<Entry>,
-        (motion, hold): (Motion, Duration),
+        motion: Motion,
         (title, folder): Folder,
         date: bool,
     ) -> Result<Self> {
@@ -1516,26 +1596,32 @@ impl<'a> Panel<'a> {
         let head = Head {
             title: &title,
             total: files.len(),
-            page: 0,
+            reading: true,
+            ..Head::default()
         };
         let node = card(ui, &files[..count], &head, None, false)?;
-        let (frame, rect) = framed(node, ROOM, edge)?;
-        let mut host = ui.host(Kind::Popup, &frame, 0, false)?;
-        host.hit_area(&[rect])?;
-        let [x, y, ..] = place(
-            &mut host,
-            fan_anchor(target, edge, (1..=4).contains(&count)),
-            edge,
+        let mut host = ui.host(
+            Kind::Popup,
+            &framed(node.clone(), resting(edge), edge)?.0,
+            0,
+            false,
         )?;
+        let target = fan_anchor(target, edge, (1..=4).contains(&count));
         let s = host.scale();
+        let inset = inset(target, edge, s);
+        let (frame, rect) = framed(node, inset, edge)?;
+        if inset != resting(edge) {
+            host.set_tree(frame)?;
+        }
+        host.hit_area(&[rect])?;
+        let [x, y, ..] = place(&mut host, target, edge)?;
         let [cx, cy, cw, ch] = rect.map(|v| (v as f32 * s).round() as i32);
         if dress([x + cx, y + cy, cw, ch], s) {
             let node = card(ui, &files[..count], &head, None, false)?;
-            host.set_tree(framed(node, ROOM, edge)?.0)?;
+            host.set_tree(framed(node, inset, edge)?.0)?;
         }
         // Menu class: scale 0.92 -> 1 from the dock with a fade, 180 ms (owner pick).
-        let delay = delay_ms(hold, motion);
-        host.transition(root(&host), opening(edge, 0.92, 180., delay), false, motion)?;
+        host.transition(root(&host), opening(edge, 0.92, 180., 0.), false, motion)?;
         let focus = Some(host.show_menu()?);
         let mut input = Input::default();
         input.separate_space();
@@ -1564,12 +1650,27 @@ impl<'a> Panel<'a> {
             button: None,
             over: None,
             look: false,
+            reader: None,
+            go: None,
+            lift: lift::Lift::default(),
+            spot: None,
+            large: None,
+            larger: None,
+            at: [x, y],
+            reel: None,
+            slide: 0.,
+            bar: None,
+            start: look::windows,
+            inset,
             menu: None,
             held: false,
             down: None,
             clicked: None,
             edge,
             images,
+            reading: true,
+            growth: None,
+            turns: 0,
             folder,
             title,
             fresh,
@@ -1580,7 +1681,7 @@ impl<'a> Panel<'a> {
     }
     fn load(&mut self) {
         let (tx, rx) = mpsc::channel();
-        self.images = rx;
+        (self.images, self.reading) = (rx, true);
         let paths: Vec<_> = self
             .files
             .iter()
@@ -1594,31 +1695,96 @@ impl<'a> Panel<'a> {
         self.button = self.button.filter(|b| self.keys.contains(b));
         self.input.set_navigation_focus(self.button);
         let wake = preview::wake();
+        // As large as a tile shows it: twelve of them at 256 grew the shell's graphics memory,
+        // which Windows never gave back.
+        let side = ((COVER as f32 * self.host.scale()).ceil() as u32).clamp(16, 256);
         std::thread::spawn(move || {
-            let Ok(_com) = status::Worker::new() else {
-                return;
-            };
-            for (index, path) in paths {
-                if let Ok(img) = pilot_data::file_preview(&path, 256) {
-                    if tx.send((index, img)).is_err() {
-                        break;
+            if let Ok(_com) = status::Worker::new() {
+                for (index, path) in paths {
+                    if let Ok(img) = pilot_data::file_preview(&path, side) {
+                        if tx.send((index, img)).is_err() {
+                            return;
+                        }
+                        wake()
                     }
-                    wake()
                 }
             }
+            // The end of the reading: a file with no picture gets its page icon now.
+            drop(tx);
+            wake()
         });
+    }
+    /// The file in the look gets a picture as large as it lies there; the one before it goes back
+    /// to its small one. True: the card changes with it.
+    fn enlarge(&mut self) -> bool {
+        let want = (self.look && self.menu.is_none())
+            .then(|| self.files.get(self.offset + self.choice?))
+            .flatten()
+            // (over a text it is only a sign beside the name)
+            .filter(|f| f.path.is_absolute() && !self.reads())
+            .map(|f| f.path.clone());
+        // (closing, it keeps the large one: it still shrinks into its tile)
+        let Some(want) = want else {
+            return false;
+        };
+        if self.large.as_ref().is_some_and(|l| l.0 == want) {
+            return false;
+        }
+        if let Some((path, small)) = self.large.take()
+            && let Some(f) = self.files.iter_mut().find(|f| f.path == path)
+        {
+            f.image = small;
+        }
+        if self.larger.as_ref().is_none_or(|l| l.0 != want) {
+            let (tell, news) = mpsc::channel();
+            let (path, wake) = (want.clone(), preview::wake());
+            std::thread::spawn(move || {
+                let Ok(_com) = status::Worker::new() else {
+                    return;
+                };
+                let big = if lift::lifts(&path) {
+                    lift::large(&path)
+                } else {
+                    pilot_data::file_preview(&path, 256).ok()
+                };
+                if let Some(big) = big {
+                    let _ = tell.send(big);
+                    wake()
+                }
+            });
+            self.larger = Some((want, news));
+            return false;
+        }
+        let big = self.larger.as_ref().and_then(|l| l.1.try_recv().ok());
+        let Some((big, f)) = big.zip(self.files.iter_mut().find(|f| f.path == want)) else {
+            return false;
+        };
+        self.large = Some((want, f.image.replace(big)));
+        self.larger = None;
+        true
+    }
+    /// The look shows words, or will in a moment.
+    fn reads(&self) -> bool {
+        self.reader.as_ref().is_some_and(text::Reader::expects)
+    }
+    /// With only the small pictures: a large one is for the look.
+    fn small(mut self) -> Self {
+        if let Some((path, small)) = self.large.take()
+            && let Some(f) = self.files.iter_mut().find(|f| f.path == path)
+        {
+            f.image = small;
+        }
+        self
     }
     /// Files on the page shown.
     fn count(&self) -> usize {
         self.files.len().saturating_sub(self.offset).min(PAGE)
     }
     fn rekey(&mut self) {
-        self.keys = panel_keys(
-            self.count(),
-            self.files.len(),
-            self.look,
-            self.menu.is_some(),
-        );
+        self.keys = match self.choice.filter(|_| self.look && self.menu.is_none()) {
+            Some(file) => look::keys(file),
+            None => panel_keys(self.count(), self.files.len(), self.menu.is_some()),
+        };
     }
     /// The next or previous page; the slide it enters with, if it moved.
     fn turn(&mut self, forward: bool) -> Option<f32> {
@@ -1631,8 +1797,11 @@ impl<'a> Panel<'a> {
         if old == self.offset {
             return None;
         }
-        for f in self.files.iter_mut().skip(old).take(PAGE) {
-            f.image = None
+        // (the first page keeps its pictures: about 0.5 MB, back at once, and for the next opening)
+        if old > 0 {
+            for f in self.files.iter_mut().skip(old).take(PAGE) {
+                f.image = None
+            }
         }
         self.choice = None;
         self.down = None;
@@ -1665,6 +1834,14 @@ impl<'a> Panel<'a> {
         self.offset = self
             .offset
             .min(self.files.len().saturating_sub(1) / PAGE * PAGE);
+        // A look follows its file to another page: a new download must not stop a film.
+        if self.look
+            && let Some(at) = chosen
+                .as_ref()
+                .and_then(|p| self.files.iter().position(|f| f.path == *p))
+        {
+            self.offset = at / PAGE * PAGE;
+        }
         self.choice = chosen.and_then(|path| {
             let page = self.files.iter().skip(self.offset).take(PAGE);
             page.map(|f| &f.path).position(|p| *p == path)
@@ -1675,8 +1852,45 @@ impl<'a> Panel<'a> {
         // An open menu belongs to its file, wherever that moved.
         self.menu = self.menu.and_then(|(_, hot)| self.choice.map(|i| (i, hot)));
         (self.down, self.clicked) = (None, None);
+        // A page icon that shows stays until its picture is there.
+        let reading = self.reading;
         self.load();
+        self.reading = reading;
         true
+    }
+    /// The window as it is now, and the card's place in it.
+    fn frame(&mut self, ui: &Ui) -> Result<(Node, [u32; 4])> {
+        let shown = &self.files[self.offset..self.offset + self.count()];
+        let head = Head {
+            title: &self.title,
+            total: self.files.len(),
+            page: self.offset / PAGE,
+            reading: self.reading,
+            turn: self.turns,
+        };
+        let chosen = self.choice.and_then(|i| Some((i, shown.get(i)?)));
+        let tree = match (self.menu, chosen) {
+            (Some((i, hot)), _) if i < shown.len() => {
+                let name = shown[i].path.file_name().unwrap_or_default();
+                menu_card(ui, &name.to_string_lossy(), hot)?
+            }
+            (_, Some(file)) if self.look => {
+                let show = look::Show {
+                    reel: self.reel.as_ref(),
+                    text: self.reader.as_ref(),
+                    lift: Some(&self.lift),
+                };
+                look::card(ui, file, &head, show, self.slide, 0)?
+            }
+            _ => card(ui, shown, &head, self.choice, false)?,
+        };
+        let framed = framed(tree, self.inset, self.edge)?;
+        self.bar = framed.0.rect_of(look::SEEK);
+        let pictured = self.look && self.menu.is_none() && self.reel.is_none();
+        self.spot = (self.choice.filter(|_| pictured))
+            .filter(|_| !self.reads())
+            .and_then(|i| framed.0.rect_of(look::PLACE + i));
+        Ok(framed)
     }
     /// The chosen file's menu row: true closes the stack.
     fn run_row(&mut self, row: usize, file: usize) -> bool {
@@ -1700,6 +1914,24 @@ impl<'a> Panel<'a> {
         }
         false
     }
+    /// A key for the text in the look, which scrolls; what it is for the stack else. Up and Left
+    /// say the same to `Input`, so they are told apart before it sees them.
+    fn typed(&mut self) -> Option<Event> {
+        let reader = self.reader.as_mut().filter(|r| r.ready())?;
+        let (vk, ..) = glass_sys::apps::key(self.host.hwnd())?;
+        let file = 10 + self.choice?;
+        match vk {
+            13 => Some(Event::Activate(file)),
+            27 => Some(Event::Close),
+            32 => reader.space(Instant::now()).then_some(Event::Character(32)),
+            37 => Some(Event::Focus(BACK)),
+            39 => Some(Event::Focus(ON)),
+            vk => {
+                self.go = text::key(vk);
+                None
+            }
+        }
+    }
     fn event(&mut self, ui: &Ui, event: Option<Event>, motion: Motion) -> Result<Option<Duration>> {
         let mut changed = false;
         let was_preview = self.look;
@@ -1707,17 +1939,47 @@ impl<'a> Panel<'a> {
         if self.focus.as_ref().is_some_and(MenuFocus::lost) {
             return Ok(None);
         }
-        while let Ok((i, img)) = self.images.try_recv() {
-            if let Some(f) = self.files.get_mut(i) {
-                f.image = Some(img);
-                changed = true
+        let seat = self.seat();
+        loop {
+            match self.images.try_recv() {
+                Ok((i, img)) => {
+                    // (the one kept from the last time is mostly the same)
+                    let same = |old: &Image| old.width == img.width && old.pixels == img.pixels;
+                    if let Some(f) = self.files.get_mut(i)
+                        && !f.image.as_ref().is_some_and(same)
+                    {
+                        f.image = Some(img);
+                        changed = true
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) if self.reading => {
+                    self.reading = false;
+                    let mut page = self.files.iter().skip(self.offset).take(PAGE);
+                    changed |= page.any(|f| f.image.is_none());
+                }
+                Err(_) => break,
             }
         }
         while let Ok(files) = self.fresh.try_recv() {
-            changed |= self.refresh(files);
+            if self.refresh(files) {
+                self.set_down(motion)?;
+                changed = true;
+            }
         }
         let count = self.count();
         let file = |id: usize| (10..10 + count).contains(&id);
+        if let Some(to) = self.go.take() {
+            self.read_on(to, motion)?;
+        }
+        if let Some(i) = self.choice {
+            changed |= (self.lift).poll(&mut self.host, look::lifted(i), 100 + i, motion)?;
+        }
+        let event = match event {
+            None if (self.reader.as_mut()).is_some_and(|r| r.spaced(Instant::now())) => {
+                Some(Event::Character(32))
+            }
+            event => event,
+        };
         let event = match (self.menu, event) {
             (None, Some(Event::Context(id))) if !self.look && file(id) => {
                 self.menu = Some((id - 10, None));
@@ -1744,6 +2006,11 @@ impl<'a> Panel<'a> {
                 }
                 None
             }
+        };
+        let event = if self.look && self.menu.is_none() {
+            self.looking(ui, event, &mut changed, motion)?
+        } else {
+            event
         };
         let on_page = |id: usize| [FOOTER, BACK, ON].contains(&id);
         match event {
@@ -1850,33 +2117,45 @@ impl<'a> Panel<'a> {
         }
         if was_preview && !self.look {
             self.clicked = None;
-            self.input
-                .set_navigation_focus(self.choice.and_then(|i| self.keys.get(i).copied()));
+            self.input.set_navigation_focus(self.choice.map(|i| 10 + i));
         }
+        if !self.look || self.menu.is_some() {
+            self.set_down(motion)?;
+        }
+        changed |= self.thread_text(ui)?;
+        changed |= self.enlarge();
+        changed |= self.thread_reel(!cfg!(test) && glass_sys::screen::off());
         if changed {
             wear(self.tone);
-            let shown = &self.files[self.offset..self.offset + self.count()];
-            let tree = match self.menu {
-                Some((i, hot)) if i < shown.len() => {
-                    let name = shown[i].path.file_name().unwrap_or_default();
-                    menu_card(ui, &name.to_string_lossy(), hot)?
-                }
-                _ => card(
-                    ui,
-                    shown,
-                    &Head {
-                        title: &self.title,
-                        total: self.files.len(),
-                        page: self.offset / PAGE,
-                    },
-                    self.choice,
-                    self.look,
-                )?,
-            };
             self.rekey();
-            let (frame, rect) = framed(tree, ROOM, self.edge)?;
+            let (mut frame, rect) = self.frame(ui)?;
+            // The same file in the look and in its tile: its picture grows from one to the other.
+            let s = self.host.scale();
+            let place = |frame: &Node, i| {
+                let [_, _, w, h] = frame.rect_of(i)?;
+                Some([w, h].map(|v| v as f32 * s))
+            };
+            let grown = seat
+                .filter(|(i, _)| self.choice == Some(*i % 100) && (was_preview || self.look))
+                .and_then(|(i, was)| Some((i, was, place(&frame, i)?)))
+                .filter(|(_, was, now)| was != now && !motion.fade && !motion.instant);
+            if grown.is_some() {
+                self.turns += 1;
+                (frame, _) = self.frame(ui)?;
+            }
+            let rest = if self.slide == 0. {
+                None
+            } else {
+                self.slide = 0.;
+                Some(self.frame(ui)?.0)
+            };
+            let text = self.choice.and_then(|i| frame.rect_of(look::text(i)));
             let done = self.host.batched(|h| {
                 h.animate_tree(frame, motion)?;
+                if let Some(rest) = rest {
+                    // Slid in with a step, it leaves in its place when the look closes.
+                    h.animate_tree(rest, motion)?;
+                }
                 if self.look && h.held(1) > 0. {
                     // Over a fan the glass is new, and the engine lets it wait for the files that
                     // leave. The picture grows at once, so its card comes at once too.
@@ -1897,10 +2176,41 @@ impl<'a> Panel<'a> {
                 }
                 Ok(())
             })?;
+            if let Some((i, was, now)) = grown {
+                self.grow((i, was), now, motion)?;
+            }
+            if let Some(i) = self.choice.filter(|_| self.look && self.menu.is_none()) {
+                if let (Some(r), Some([_, top, ..])) = (&self.reader, text) {
+                    r.attach(&self.host, &mut self.input, top, look::text(i))?;
+                }
+                (self.lift).drawn(&mut self.host, look::lifted(i), 100 + i, motion)?;
+            }
             if rect != self.card {
                 self.host.hit_area(&[self.card, rect])?;
                 self.card = rect;
                 self.reshaping = Some(done);
+            }
+        }
+        if self.look && self.menu.is_none() {
+            // The arrows step from the file, and Space is for it, whatever was clicked last.
+            self.button = None;
+            self.input.set_navigation_focus(self.choice.map(|i| 10 + i));
+            wait = wait.min(self.roll(ui, motion)?).min(self.lift.wait());
+            if let Some(r) = &self.reader {
+                wait = wait.min(r.wait());
+            }
+            if let Some((i, [x, y, ..])) = self.choice.zip(self.spot)
+                && self.lift.ready()
+            {
+                let s = self.host.scale();
+                let to = |v: u32| ((v as f32 - lift::MARGIN as f32) * s).round() as i32;
+                let corner = [self.at[0] + to(x), self.at[1] + to(y)];
+                let keys = (look::lifted(i), 100 + i);
+                (self.lift).carry(ui, &mut self.host, keys, corner, motion)?;
+                // The button came up in the drag, maybe elsewhere.
+                self.input = Input::default();
+                self.input.separate_space();
+                (self.down, self.held, wait) = (None, false, Duration::ZERO);
             }
         }
         if let Some(done) = &self.reshaping {
@@ -1917,7 +2227,9 @@ impl<'a> Panel<'a> {
 const SWITCHES: [usize; 6] = [20, 21, 22, 23, 24, 25];
 struct FixedPanel<'a> {
     tone: Tone,
-    focus: MenuFocus,
+    focus: Option<MenuFocus>,
+    /// As a `DockMenu`'s.
+    waits: Option<[i32; 4]>,
     host: Host<'a>,
     input: Input,
     shown: [bool; 6],
@@ -1979,6 +2291,8 @@ type Folder = (String, Option<PathBuf>);
 pub(super) struct Popups<'a> {
     menu: Option<DockMenu<'a>>,
     picked: Option<(actions::Ask, usize)>,
+    /// The tile and the look clicked in its picker since the loop last asked.
+    looked: Option<(usize, Worn)>,
     pub(super) fading: bool,
     timer: Option<(usize, Instant)>,
     preview: Option<Preview<'a>>,
@@ -1998,6 +2312,11 @@ pub(super) struct Popups<'a> {
     /// Popovers running their exit (with any live thumbnails fading alongside); each
     /// window is freed when the compositor reports its exit landed.
     closing: Vec<Closing<'a>>,
+    /// The files of the last stack with their pictures (one page, about 0.5 MB): it opens with
+    /// them again for a while, and what changed since fades in.
+    last: Vec<Entry>,
+    /// When the last pop-up had gone: `REST` later nothing of it is kept.
+    gone: Option<Instant>,
     /// When the last card or name that left is gone: the next card waits for it, so two
     /// never lie on each other.
     clear: Option<Instant>,
@@ -2005,13 +2324,92 @@ pub(super) struct Popups<'a> {
 /// The open right-click menu of a tile (menu.rs).
 struct DockMenu<'a> {
     tone: Tone,
-    focus: MenuFocus,
+    /// None until it is shown, and in a test, whose window never is.
+    focus: Option<MenuFocus>,
+    /// Its place on the screen while it is not shown yet (`Popups::rise`).
+    waits: Option<[i32; 4]>,
     host: Host<'a>,
     input: Input,
     rows: Vec<menu::Row>,
     keys: Vec<usize>,
     hot: Option<usize>,
+    /// The cell of the folder picker under the held button.
+    pressed: Option<usize>,
     ask: actions::Ask,
+}
+impl DockMenu<'_> {
+    /// A colour or symbol gives in under the finger. (The engine's own press is made for larger
+    /// buttons: on a sign this small it is a single pixel.)
+    fn press(&mut self, event: Event, motion: Motion) -> Result<()> {
+        let next = match event {
+            Event::Press(key) => Some(key),
+            Event::Activate(_) | Event::Release(_) | Event::Cancel | Event::Drag(..) => None,
+            _ => return Ok(()),
+        };
+        if let Some(key) = std::mem::replace(&mut self.pressed, next) {
+            self.host.press(key, false, 1., motion)?;
+        }
+        if let Some(key) = next {
+            self.host.press(key, true, 0.85, motion)?;
+        }
+        Ok(())
+    }
+    /// A cell of the folder picker was clicked: its tile and new look, None when it had that one.
+    fn pick(&mut self, ui: &Ui, key: usize, motion: Motion) -> Result<Option<(usize, Worn)>> {
+        let Some((look, _)) = &mut self.ask.look else {
+            return Ok(None);
+        };
+        let next = folder::choose(*look, key - menu::KEY);
+        if next == *look {
+            return Ok(None);
+        }
+        *look = next;
+        wear(self.tone);
+        self.host.animate_tree(self.card(ui)?, motion)?;
+        Ok(Some((self.ask.slot, next)))
+    }
+    /// The volume follows the pointer, or plus and minus while it is lit. True: `event` was the
+    /// slider's, and the menu stays.
+    fn turn(&mut self, ui: &Ui, event: Event, motion: Motion) -> Result<bool> {
+        let Some(i) = self.rows.iter().position(|r| r.level.is_some()) else {
+            return Ok(false);
+        };
+        let slider = menu::KEY + i;
+        let now = self.rows[i].level.unwrap_or_default();
+        let there = |input: &Input| menu::level_at(input.position()[0]);
+        let (to, glide) = match event {
+            Event::Press(key) if key == slider => (there(&self.input), true),
+            Event::Drag(key, ..) if key == slider => (there(&self.input), false),
+            // + and = (the same key), then -
+            Event::Character(43 | 61) if self.hot == Some(slider) => (now + 0.05, true),
+            Event::Character(45) if self.hot == Some(slider) => (now - 0.05, true),
+            Event::Activate(key) | Event::Release(key) => return Ok(key == slider),
+            _ => return Ok(false),
+        };
+        let to = (to.clamp(0., 1.) * 100.).round() / 100.;
+        if to == now {
+            return Ok(true);
+        }
+        self.rows[i].level = Some(to);
+        if let Some(own) = &self.ask.sound {
+            own.volume(to);
+        }
+        if glide {
+            self.host
+                .fill_track_to(menu::LEVEL, to, 120., Curve::Out, motion)?;
+        } else {
+            self.host.fill_track(menu::LEVEL, to)?;
+        }
+        wear(self.tone);
+        self.host.replace(menu::PERCENT, menu::percent(ui, to)?)?;
+        Ok(true)
+    }
+    fn card(&self, ui: &Ui) -> Result<Node> {
+        match self.ask.look {
+            Some((look, usual)) => menu::looks(ui, look, usual, self.hot),
+            None => menu::card(ui, &self.rows, self.hot),
+        }
+    }
 }
 struct Closing<'a> {
     _host: Host<'a>,
@@ -2155,8 +2553,13 @@ impl<'a> Popups<'a> {
         }
     }
     fn close_panel(&mut self, motion: Motion) {
-        if let Some(Panel { focus, host, .. }) = self.panel.take() {
+        if let Some(Panel {
+            focus, host, files, ..
+        }) = self.panel.take().map(Panel::small)
+        {
             drop(focus);
+            let seen = files.into_iter().filter(|f| f.image.is_some());
+            self.last = seen.take(PAGE).collect();
             let key = root(&host);
             self.retire(host, key, motion)
         }
@@ -2166,6 +2569,13 @@ impl<'a> Popups<'a> {
         self.timer = None;
         self.close_preview(motion);
         self.close_tip(motion);
+    }
+    /// Everything goes (the Dock hid): only the stack's pictures are kept.
+    pub(super) fn reset(&mut self) {
+        let last = std::mem::take(&mut self.last);
+        *self = Self::default();
+        self.last = last;
+        self.gone = Some(Instant::now());
     }
     fn close_tip(&mut self, motion: Motion) {
         let Some((_, mut host)) = self.tip.take() else {
@@ -2206,7 +2616,7 @@ impl<'a> Popups<'a> {
     }
 
     /// Step the live thumbnails' opacity with their plate's fade; true while any is fading.
-    fn fade_thumbnails(&mut self, motion: Motion, position: f32) -> bool {
+    pub(super) fn fade_thumbnails(&mut self, motion: Motion, position: f32) -> bool {
         let mut moving = false;
         if let Some(p) = &mut self.preview {
             // A slow registration can finish after the plate has landed; a quick one waits
@@ -2383,15 +2793,26 @@ impl<'a> Popups<'a> {
             || self.menu.is_some()
     }
     fn close_fixed(&mut self, motion: Motion) {
-        if let Some(FixedPanel { focus, host, .. }) = self.fixed.take() {
+        if let Some(FixedPanel {
+            focus, host, waits, ..
+        }) = self.fixed.take()
+        {
             drop(focus);
-            self.retire(host, 1, motion);
+            // (one that never came up has nothing to fade)
+            if waits.is_none() {
+                self.retire(host, 1, motion);
+            }
         }
     }
     fn close_menu(&mut self, motion: Motion) {
-        if let Some(DockMenu { focus, host, .. }) = self.menu.take() {
+        if let Some(DockMenu {
+            focus, host, waits, ..
+        }) = self.menu.take()
+        {
             drop(focus);
-            self.retire(host, 2, motion);
+            if waits.is_none() {
+                self.retire(host, 2, motion);
+            }
         }
     }
     /// The right-click menu: a glass card clear of the Dock and its magnified icons.
@@ -2417,30 +2838,78 @@ impl<'a> Popups<'a> {
         let scale = s.host.scale();
         let screen = (preview::screen_height() as f32 / scale) as u32;
         menu::fit(&mut rows, screen.saturating_sub(s.size as u32 + 72));
-        let host = menu_host(ui, target, edge, || menu::card(ui, &rows, None))?;
-        // Menu class, as the stack: 0.92 -> 1 from the dock with a fade, 180 ms.
-        let delay = delay_ms(self.hold(), motion);
-        host.transition(2, opening(edge, 0.92, 180., delay), false, motion)?;
-        let focus = host.show_menu()?;
-        let keys = (0..rows.len())
-            .filter(|&i| rows[i].id != 0)
+        let (host, at) = menu_host(ui, target, edge, || match ask.look {
+            Some((look, usual)) => menu::looks(ui, look, usual, None),
+            None => menu::card(ui, &rows, None),
+        })?;
+        let cells = if ask.look.is_some() {
+            0..folder::CELLS
+        } else {
+            0..rows.len()
+        };
+        let keys = cells
+            .filter(|&i| rows.get(i).is_none_or(|r| r.id != 0))
             .map(|i| menu::KEY + i)
             .collect();
         self.menu = Some(DockMenu {
             tone: WORN.get(),
-            focus,
+            focus: None,
+            waits: Some(at),
             host,
             input: Input::default(),
             rows,
             keys,
             hot: None,
+            pressed: None,
             ask,
         });
+        Ok(())
+    }
+    /// A card or a name of ours is still on its way out.
+    fn going(&self) -> bool {
+        // (the poof lies on the Dock, clear of every card)
+        self.closing.iter().any(|c| c.ms > 0.)
+            || self.spare_tip.as_ref().is_some_and(|(_, d)| d.is_some())
+    }
+    /// Shows the menu that was asked for once nothing of ours is left in its place: no two texts
+    /// lie on each other, and the glass sees what is really behind it, from its first frame on.
+    fn rise(&mut self, ui: &Ui, edge: Edge, motion: Motion) -> Result<()> {
+        if self.going() {
+            return Ok(());
+        }
+        // Menu class, as the stack: 0.92 (0.94) -> 1 from the dock with a fade, 180 ms.
+        if let Some(m) = &mut self.menu
+            && let Some(at) = m.waits.take()
+        {
+            wear(m.tone);
+            if dress(at, m.host.scale()) {
+                m.tone = WORN.get();
+                let card = m.card(ui)?;
+                m.host.set_tree(card)?;
+            }
+            (m.host).transition(2, opening(edge, 0.92, 180., 0.), false, motion)?;
+            m.focus = Some(m.host.show_menu()?);
+        }
+        if let Some(p) = &mut self.fixed
+            && let Some(at) = p.waits.take()
+        {
+            wear(p.tone);
+            if dress(at, p.host.scale()) {
+                p.tone = WORN.get();
+                p.host.set_tree(switches(ui, p.shown)?)?;
+            }
+            (p.host).transition(1, opening(edge, 0.94, 180., 0.), false, motion)?;
+            p.focus = Some(p.host.show_menu()?);
+        }
         Ok(())
     }
     /// The row picked in the menu since the last call.
     pub fn picked(&mut self) -> Option<(actions::Ask, usize)> {
         self.picked.take()
+    }
+    /// The look picked for a folder since the last call; its picker stays open for the next.
+    pub fn looked(&mut self) -> Option<(usize, Worn)> {
+        self.looked.take()
     }
     /// The Dock's own menu, over the divider `id` (`draw::SPLIT`).
     pub fn divider(
@@ -2465,13 +2934,11 @@ impl<'a> Popups<'a> {
             away.watch(None);
         }
         let shown = visibility(s);
-        let host = menu_host(ui, target, edge, || switches(ui, shown))?;
-        let delay = delay_ms(self.hold(), motion);
-        host.transition(1, opening(edge, 0.94, 180., delay), false, motion)?;
-        let focus = host.show_menu()?;
+        let (host, at) = menu_host(ui, target, edge, || switches(ui, shown))?;
         self.fixed = Some(FixedPanel {
             tone: WORN.get(),
-            focus,
+            focus: None,
+            waits: Some(at),
             host,
             input: Input::default(),
             shown,
@@ -2487,7 +2954,10 @@ impl<'a> Popups<'a> {
             Input::pump(&mut [dock, (&mut p.input, &mut p.host, &SWITCHES)])?
                 .map(|(i, e)| (if i == 1 { 2 } else { i }, e))
         } else if let Some(p) = &mut self.panel {
-            Input::pump(&mut [dock, (&mut p.input, &mut p.host, &p.keys)])?
+            match p.typed() {
+                Some(event) => Some((1, event)),
+                None => Input::pump(&mut [dock, (&mut p.input, &mut p.host, &p.keys)])?,
+            }
         } else if let Some(p) = &mut self.preview {
             Input::pump(&mut [dock, (&mut p.input, &mut p.host, &p.keys)])?
                 .map(|(i, e)| (if i == 1 { 3 } else { i }, e))
@@ -2526,22 +2996,38 @@ impl<'a> Popups<'a> {
         }
         let mut picked = None;
         if let Some(m) = &mut self.menu {
-            let mut close = m.focus.lost()
+            let mut close = m.focus.as_ref().is_some_and(MenuFocus::lost)
                 || matches!(event, Some((4, Event::Close)) | Some((0, Event::Press(_))));
             if let Some(hot) = menu::lit(event, m.hot) {
                 m.hot = hot;
                 // Enter runs the lit row, wherever the pointer or the arrows left it.
                 m.input.set_navigation_focus(hot);
                 wear(m.tone);
-                let tree = menu::card(ui, &m.rows, m.hot)?;
-                m.host.animate_tree(tree, motion)?;
+                m.host.animate_tree(m.card(ui)?, motion)?;
             }
-            if let Some((4, Event::Activate(key))) = event {
+            let turned = match event {
+                Some((4, e)) => m.turn(ui, e, motion)?,
+                _ => false,
+            };
+            if m.ask.look.is_some() {
+                if let Some((4, e)) = event {
+                    m.press(e, motion)?;
+                }
+                if let Some((4, Event::Activate(key))) = event {
+                    self.looked = m.pick(ui, key, motion)?.or(self.looked.take());
+                }
+            } else if let Some((4, Event::Activate(key))) = event
+                && !turned
+            {
                 picked = m.rows.get(key.wrapping_sub(menu::KEY)).map(|r| r.id);
                 close = picked.is_some();
             }
             if close {
-                if let (Some(row), Some(m)) = (picked, self.menu.take()) {
+                // (one `if let` over both took the menu away also when no row was picked, so
+                // Escape and a click elsewhere had nothing left to fade)
+                if let Some(row) = picked
+                    && let Some(m) = self.menu.take()
+                {
                     drop(m.focus);
                     self.retire(m.host, 2, motion);
                     self.picked = Some((m.ask, row));
@@ -2559,7 +3045,7 @@ impl<'a> Popups<'a> {
             let _ = self.warm_tip(ui, edge, s);
         }
         if let Some(p) = &mut self.fixed {
-            if p.focus.lost()
+            if p.focus.as_ref().is_some_and(MenuFocus::lost)
                 || matches!(event, Some((2, Event::Close)) | Some((0, Event::Press(_))))
             {
                 self.close_fixed(motion);
@@ -2574,13 +3060,28 @@ impl<'a> Popups<'a> {
                 }
             }
         }
+        let leaving = !self.closing.is_empty();
         self.closing.retain(|c| !c.done.finished());
+        if self.open() || !self.closing.is_empty() {
+            self.gone = None;
+        } else if leaving {
+            self.gone = Some(Instant::now());
+        }
+        let due = self.gone.map_or(IDLE, |t| REST.saturating_sub(t.elapsed()));
+        if due.is_zero() && self.loading.is_none() {
+            // Nobody opens another: its pictures go, and what Direct2D and the display driver
+            // still hold of the closed windows.
+            (self.gone, self.last) = (None, vec![]);
+            ui.trim_closed_panel();
+        }
+        self.rise(ui, edge, motion).map_err(super::at("rise"))?;
         let mut wait = self
             .closing
             .iter()
             .map(|c| c.done.left())
             .min()
-            .unwrap_or(IDLE);
+            .unwrap_or(IDLE)
+            .min(if due.is_zero() { IDLE } else { due });
         // The pointer crosses a physical gap between Dock and preview. Keep
         // the original dwell timer alive so sibling changes still refresh.
         let crossing = matches!(event, Some((0, Event::Hover(None)))) && self.preview.is_some();
@@ -2601,9 +3102,9 @@ impl<'a> Popups<'a> {
                 }
                 Some((3, Event::Hover(key))) => {
                     p.leave = key.is_none().then(Instant::now);
-                    for (id, color, ms) in [(p.hot, p.rest, 180.), (key, CROSS_HOT, 100.)] {
+                    for (id, hot) in [(p.hot, false), (key, true)] {
                         if let Some(id) = id.filter(|id| *id >= CLOSE) {
-                            let _ = p.host.tint_to(id, color, ms, Curve::Out, motion);
+                            let _ = heat_cross(&p.host, id, hot, motion);
                         }
                     }
                     p.hot = key;
@@ -2613,7 +3114,11 @@ impl<'a> Popups<'a> {
                         // Target the displayed snapshot, never a newly reordered slot.
                         // perform validates HWND, PID and executable before posting.
                         let app = &p.sources[index];
-                        let _ = app.perform(command);
+                        if command == glass_sys::desktop::dock::Command::Close {
+                            glass_sys::mission::force::close_off_thread(vec![app.clone()]);
+                        } else {
+                            let _ = app.perform(command);
+                        }
                         if key < CLOSE || p.sources.len() == 1 {
                             self.close_preview(motion);
                             self.timer = None;
@@ -2688,14 +3193,23 @@ impl<'a> Popups<'a> {
                 }
             }
         }
-        if let Some((id, dir, rx)) = &self.loading
-            && let Ok(files) = rx.try_recv()
+        // A name shown while the files are read would lie on the stack: it goes first.
+        if self.loading.is_some() {
+            self.close_tip(motion)
+        }
+        // (as `rise`: not before what it replaces has gone)
+        if !self.going()
+            && let Some((id, dir, rx)) = &self.loading
+            && let Ok(mut files) = rx.try_recv()
         {
+            for old in std::mem::take(&mut self.last) {
+                if let Some(f) = files.iter_mut().find(|f| f.path == old.path) {
+                    f.image = old.image;
+                }
+            }
             let (id, dir) = (*id, dir.clone());
             if let Some(target) = stand(s, id, edge, CARD_GAP) {
-                self.close_tip(motion);
-                let hold = self.hold();
-                let panel = Panel::new(ui, target, edge, files, (motion, hold), dir, date);
+                let panel = Panel::new(ui, target, edge, files, motion, dir, date);
                 self.panel = Some(panel.map_err(super::at("stack"))?);
                 self.owner = Some(id);
             }
@@ -2743,7 +3257,7 @@ impl<'a> Popups<'a> {
                 return Ok(wait.min(HOVER - elapsed));
             }
             if let Some(slot) = s.slots.iter().find(|v| v.id == id) {
-                let max = (preview::display().width.saturating_sub(12) / 202).clamp(1, 5) as usize;
+                let max = (preview::display().width.saturating_sub(14) / 202).clamp(1, 5) as usize;
                 // Compare borrowed identities. Only copy paths when a window
                 // actually joins, leaves or changes order, not every frame.
                 let visible = slot.item.windows.iter().filter(|w| !w.tucked);
@@ -2908,6 +3422,7 @@ fn downloads(total: usize, page: usize) -> Head<'static> {
         title: "Downloads",
         total,
         page,
+        ..Head::default()
     }
 }
 pub fn proof(ui: &Ui) -> Result<()> {
@@ -2934,7 +3449,7 @@ pub fn proof(ui: &Ui) -> Result<()> {
     }
     let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
     let tree = card(ui, &files, &downloads(files.len(), 0), None, false)?;
-    let (frame, rect) = framed(tree, ROOM, Edge::Bottom)?;
+    let (frame, rect) = framed(tree, resting(Edge::Bottom), Edge::Bottom)?;
     let mut panel = Panel {
         tone: Tone::Dark,
         focus: None,
@@ -2949,12 +3464,27 @@ pub fn proof(ui: &Ui) -> Result<()> {
         button: None,
         over: None,
         look: false,
+        reader: None,
+        go: None,
+        lift: lift::Lift::default(),
+        spot: None,
+        large: None,
+        larger: None,
+        at: [0; 2],
+        reel: None,
+        slide: 0.,
+        bar: None,
+        start: look::windows,
+        inset: resting(Edge::Bottom),
         menu: None,
         held: false,
         down: None,
         clicked: None,
         edge: Edge::Bottom,
         images: mpsc::channel().1,
+        reading: false,
+        growth: None,
+        turns: 0,
         folder: None,
         title: "Downloads".into(),
         fresh: mpsc::channel().1,
@@ -2978,7 +3508,7 @@ pub fn proof(ui: &Ui) -> Result<()> {
         }
         // Only the card (or Quick Look) takes clicks; it sits against the dock.
         let [x, y, w, h] = panel.card;
-        if x + w > ROOM[0] || y + h != ROOM[1] || (panel.look && w < 300) {
+        if x + w > look::BIG[0] || y + h != look::BIG[1] || (panel.look && w < 300) {
             return Err(format!("stack hit area {:?}", panel.card).into());
         }
     }
@@ -3152,7 +3682,7 @@ fn test_panel(ui: &Ui, count: usize) -> Result<Panel<'_>> {
         None,
         false,
     )?;
-    let (frame, rect) = framed(tree, ROOM, Edge::Bottom)?;
+    let (frame, rect) = framed(tree, resting(Edge::Bottom), Edge::Bottom)?;
     Ok(Panel {
         tone: Tone::Dark,
         focus: None,
@@ -3167,12 +3697,27 @@ fn test_panel(ui: &Ui, count: usize) -> Result<Panel<'_>> {
         button: None,
         over: None,
         look: false,
+        reader: None,
+        go: None,
+        lift: lift::Lift::default(),
+        spot: None,
+        large: None,
+        larger: None,
+        at: [0; 2],
+        reel: None,
+        slide: 0.,
+        bar: None,
+        start: look::tests::fake,
+        inset: resting(Edge::Bottom),
         menu: None,
         held: false,
         down: None,
         clicked: None,
         edge: Edge::Bottom,
         images: mpsc::channel().1,
+        reading: false,
+        growth: None,
+        turns: 0,
         folder: None,
         title: "Downloads".into(),
         fresh: mpsc::channel().1,
@@ -3355,7 +3900,7 @@ fn a_stack_says_what_it_shows_and_its_buttons_stay_put() -> Result<()> {
 #[cfg(test)]
 fn hidden_preview<'a>(ui: &'a Ui, delay: f32, motion: Motion) -> Result<Preview<'a>> {
     let tile = Node::leaf(192, 142, Paint::Empty)?.keyed(TILE);
-    let tree = plate(214, 182)?.with_children(vec![(12, 28, tile)])?;
+    let tree = plate(216, 166)?.with_children(vec![(PAD, PAD, tile)])?;
     let mut host = ui.host(Kind::Popup, &tree, 200, false)?;
     let source = ui.host(Kind::Popup, &plate(120, 80)?, 100, false)?;
     let app = AppWindow {
@@ -3367,13 +3912,12 @@ fn hidden_preview<'a>(ui: &'a Ui, delay: f32, motion: Motion) -> Result<Preview<
         foreground: false,
         tucked: false,
     };
-    let thumb = shell::live(host.hwnd().0 as isize, &app, [24, 124, 384, 216])?;
+    let thumb = shell::live(host.hwnd().0 as isize, &app, [24, 92, 384, 216])?;
     let (tx, handles) = mpsc::sync_channel(1);
     tx.send(vec![thumb])?;
     host.transition(1, opening(Edge::Bottom, 0.94, 160., delay), false, motion)?;
     let card = starts(&mut host, TILE, delay, motion)?;
     Ok(Preview {
-        rest: 0,
         page: PreviewPage::default(),
         handles,
         thumbs: vec![],
@@ -3478,9 +4022,12 @@ fn quick_look_brings_its_card_with_the_picture() -> Result<()> {
     assert!(bare <= 4, "{fan}, then {look:?}");
     Ok(())
 }
-/// The app's name once, then each window's own title.
+/// Every window has one text, its own: no line with the app's name over them. The tiles, their
+/// pictures and their round close buttons stand the same way in from every side of the card.
 #[test]
-fn a_preview_names_the_app_once_and_every_window_below_it() -> Result<()> {
+fn a_preview_says_one_thing_per_window() -> Result<()> {
+    assert_eq!(tile_label(Some("Notes".into()), "Editor"), "Notes");
+    assert_eq!(tile_label(None, "Editor"), "Editor");
     let ui = Ui::new_proof()?;
     let window = |minimized| AppWindow {
         id: 0,
@@ -3491,13 +4038,115 @@ fn a_preview_names_the_app_once_and_every_window_below_it() -> Result<()> {
         foreground: false,
         tucked: false,
     };
-    for (pages, height) in [(1, 182), (2, 208)] {
+    let out = std::env::var_os("DOCK_CARD_PROOF").map(PathBuf::from);
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    for (n, pages) in [(1, 1), (2, 1), (2, 2)] {
         let page = PreviewPage { index: 0, pages };
-        let (tree, _) = preview_card(&ui, &[window(false), window(true)], "Editor", page)?;
-        assert_eq!(tree.size(), (416, height));
+        let apps = [window(false), window(true)];
+        let (tree, _) = preview_card(&ui, &apps[..n], "Editor", page)?;
+        let (w, h) = tree.size();
+        assert_eq!(h, if pages > 1 { 192 } else { 166 });
+        if pages == 1 {
+            assert_eq!(tree.children().len(), n, "only the tiles");
+        }
         let tile = tree.rect_of(TILE).ok_or("tile")?;
-        assert_eq!([tile[1], tile[3]], [28, 142], "below the name");
+        assert_eq!([tile[0], tile[1]], [PAD, PAD], "no band over the tiles");
+        let last = tree.rect_of(CLOSE + n - 1).ok_or("close")?;
+        assert_eq!([last[1], w - last[0] - last[2]], [PAD, PAD], "even");
+        assert!(last[1] + last[3] <= PICTURE, "over the picture");
+        let node = tree.children().iter().find(|c| c.key() == Some(TILE));
+        let node = node.ok_or("tile node")?;
+        assert_eq!(node.children().len(), 2, "one label and the button");
+        assert!(
+            node.accessibility()
+                .is_some_and(|(name, _)| name == "Editor")
+        );
+        // At rest, then with the pointer on the last close button.
+        let Some(out) = &out else { continue };
+        let host = ui.host(Kind::Popup, &tree, 200, false)?;
+        rest_crosses(&host, n)?;
+        let mut eye = glass_ui::diagnostics::Observer::proof(&host)?;
+        for state in ["rest", "hover"] {
+            if state == "hover" {
+                heat_cross(&host, CLOSE + n - 1, true, motion)?;
+            }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                Input::pump(&mut [])?;
+                eye.save_fixture(&out.join(format!("card-{n}-{pages}-{state}.png")))?;
+                glass_ui::flush_frame()?;
+            }
+        }
     }
+    Ok(())
+}
+/// Under the pointer the close button is red with a white cross in both looks: no dark cross with
+/// a pale halo is left on it. (`DOCK_CARD_PROOF` saves the pictures.)
+#[test]
+fn the_close_cross_is_white_on_red() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let app = AppWindow {
+        id: 0,
+        pid: 0,
+        path: String::new(),
+        aumid: None,
+        minimized: false,
+        foreground: false,
+        tucked: false,
+    };
+    let out = std::env::var_os("DOCK_CARD_PROOF").map(PathBuf::from);
+    let was = WORN.get();
+    for tone in [Tone::Light, Tone::Dark] {
+        wear(tone);
+        let one = PreviewPage { index: 0, pages: 1 };
+        let (tree, keys) = preview_card(&ui, std::slice::from_ref(&app), "Editor", one)?;
+        let button = tree.rect_of(CLOSE).ok_or("close")?;
+        assert!(tree.rect_of(HOT) == Some(button) && button[2..] == [28, 28]);
+        assert!(!keys.contains(&HOT), "hits stay on the button");
+        let host = ui.host(Kind::Popup, &tree, 200, false)?;
+        rest_crosses(&host, 1)?;
+        let mut eye = glass_ui::diagnostics::Observer::proof(&host)?;
+        let [x, y, side, _] = button.map(|v| (v as f32 * host.scale()) as u32);
+        // How many of the button's pixels are near white, dark, and red.
+        let mut look = |name: &str| -> Result<[usize; 3]> {
+            let (start, mut seen) = (Instant::now(), None);
+            while start.elapsed() < Duration::from_millis(400) {
+                Input::pump(&mut [])?;
+                let path = (out.as_ref()).map(|d| d.join(format!("cross-{tone:?}-{name}.png")));
+                eye.inspect_fixture(path.as_deref(), |w, _, px| {
+                    let mut n = [0; 3];
+                    for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+                        let at = [i as u32 % w, i as u32 / w];
+                        // (its corners lie outside the circle)
+                        let off = [at[0] as f32 - x as f32, at[1] as f32 - y as f32]
+                            .map(|v| v + 0.5 - side as f32 / 2.);
+                        if off[0].hypot(off[1]) > side as f32 / 2. - 2. {
+                            continue;
+                        }
+                        n[0] += usize::from(p[..3].iter().all(|v| *v > 230));
+                        n[1] += usize::from(p[..3].iter().all(|v| *v < 90));
+                        n[2] += usize::from(p[2] > 180 && p[1] < 80 && p[0] < 100);
+                    }
+                    seen = Some(n);
+                })?;
+                glass_ui::flush_frame()?;
+            }
+            Ok(seen.ok_or("no frame")?)
+        };
+        let rest = look("rest")?;
+        assert_eq!(rest[2], 0, "{tone:?} at rest: {rest:?}");
+        heat_cross(&host, CLOSE, true, motion)?;
+        let hot = look("hover")?;
+        let most = (side * side / 2) as usize;
+        assert!(
+            hot[0] > 10 && hot[1] == 0 && hot[2] > most,
+            "{tone:?}: {hot:?}"
+        );
+        heat_cross(&host, CLOSE, false, motion)?;
+        assert_eq!(look("after")?, rest, "{tone:?}");
+    }
+    wear(was);
     Ok(())
 }
 /// A closed menu is seen going: it fades over several frames, and its window stays until then.
@@ -3553,5 +4202,317 @@ fn fades_out(ui: &Ui, key: usize) -> Result<()> {
         left.iter().filter(between).count() >= 3 && pop.closing.is_empty(),
         "{whole}, then {left:?}"
     );
+    Ok(())
+}
+
+/// A Dock of one folder and the picker of its look, both in hidden windows.
+#[cfg(test)]
+fn picker_proof(ui: &'static Ui, motion: Motion) -> Result<(Scene<'static>, DockMenu<'static>)> {
+    let item = glass_core::dock::Item {
+        key: Key::Folder(r"c:\test\one".into()),
+        pinned: true,
+        windows: vec![],
+    };
+    let slots = Cache::default().slots(vec![item], &HashMap::new());
+    let style = (48, Material::default(), 0x182233);
+    let s = Scene::present(ui, None, slots, style, Edge::Bottom, motion, true)?;
+    let (mut ask, _) = (actions::Actions::default().menu(&s, s.keys[0])).ok_or("menu")?;
+    ask.look = Some((Worn::default(), '\u{e8b7}'));
+    let first = menu::looks(ui, Worn::default(), '\u{e8b7}', None)?;
+    let m = DockMenu {
+        tone: Tone::Dark,
+        focus: None,
+        waits: None,
+        pressed: None,
+        host: ui.host(Kind::Popup, &first, 200, false)?,
+        input: Input::default(),
+        rows: vec![],
+        keys: vec![],
+        hot: None,
+        ask,
+    };
+    Ok((s, m))
+}
+/// Escape in a Dock menu or in the picker: it is seen going, like after a click. And what comes
+/// next waits, hidden, until it has gone.
+#[test]
+fn escape_fades_a_dock_menu_and_the_next_one_waits() -> Result<()> {
+    let ui: &'static Ui = Box::leak(Box::new(Ui::new_proof()?));
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let (mut s, m) = picker_proof(ui, motion)?;
+    let mut eye = glass_ui::diagnostics::Observer::proof(&m.host)?;
+    let mut pop = Popups {
+        menu: Some(m),
+        ..Default::default()
+    };
+    // How much of the picker is drawn, pass by pass of the Dock's own loop.
+    let mut watch =
+        |pop: &mut Popups<'static>, s: &mut Scene<'static>, first: Option<(usize, Event)>| {
+            let (start, mut seen, mut first) = (Instant::now(), vec![], first);
+            while start.elapsed() < Duration::from_millis(400) {
+                let event = pop.pump(s)?.or(first.take());
+                pop.event(ui, s, event, Edge::Bottom, true, motion)?;
+                eye.inspect_fading(None, |_, _, px| {
+                    seen.push(px.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum());
+                })?;
+                glass_ui::flush_frame()?;
+            }
+            Ok::<Vec<u64>, Box<dyn std::error::Error>>(seen)
+        };
+    let whole = *watch(&mut pop, &mut s, None)?.last().ok_or("a picker")?;
+    let left = watch(&mut pop, &mut s, Some((4, Event::Close)))?;
+    let between = |n: &&u64| **n > whole / 20 && **n < whole * 19 / 20;
+    assert!(pop.menu.is_none() && pop.closing.is_empty());
+    assert!(
+        left.iter().filter(between).count() >= 3,
+        "{whole}: {left:?}"
+    );
+    // A menu that replaces another.
+    let (_, old) = picker_proof(ui, motion)?;
+    pop.retire(old.host, 2, motion);
+    let (_, mut next) = picker_proof(ui, motion)?;
+    next.waits = Some([0, 0, 200, 200]);
+    pop.menu = Some(next);
+    pop.event(ui, &mut s, None, Edge::Bottom, true, motion)?;
+    assert!(pop.going() && pop.menu.as_ref().is_some_and(|m| m.waits.is_some()));
+    // Its turn comes with the end of the old one. (A hidden test window is then refused.)
+    let start = Instant::now();
+    let came = loop {
+        let event = pop.pump(&mut s)?;
+        if let Err(e) = pop.event(ui, &mut s, event, Edge::Bottom, true, motion) {
+            break e;
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "it never came");
+        glass_ui::flush_frame()?;
+    };
+    drop(came);
+    assert!(!pop.going() && pop.menu.is_some_and(|m| m.waits.is_none()));
+    Ok(())
+}
+/// The colour under the held button visibly gives in, and comes back.
+#[test]
+fn a_colour_gives_in_under_the_finger() -> Result<()> {
+    let ui: &'static Ui = Box::leak(Box::new(Ui::new_proof()?));
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let (_s, mut m) = picker_proof(ui, motion)?;
+    let mut eye = glass_ui::diagnostics::Observer::proof(&m.host)?;
+    let key = menu::KEY + 2;
+    let area = menu::looks(ui, Worn::default(), '\u{e8b7}', None)?.rect_of(key);
+    let area = area
+        .ok_or("a colour")?
+        .map(|v| (v as f32 * m.host.scale()) as u32);
+    let mut blue = |ms| -> Result<usize> {
+        let (start, mut seen) = (Instant::now(), 0);
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            eye.inspect_fading(None, |w, _, px| {
+                let [x, y, tw, th] = area;
+                let on = |(n, v): (usize, &[u8; 4])| {
+                    let (px, py) = (n as u32 % w, n as u32 / w);
+                    let inside = px >= x && px < x + tw && py >= y && py < y + th;
+                    inside && v[0] > v[2].saturating_add(60)
+                };
+                seen = (px.as_chunks::<4>().0.iter().enumerate())
+                    .filter(|p| on(*p))
+                    .count();
+            })?;
+            glass_ui::flush_frame()?;
+        }
+        Ok(seen)
+    };
+    let rest = blue(300)?;
+    m.press(Event::Press(key), motion)?;
+    let down = blue(300)?;
+    m.press(Event::Release(key), motion)?;
+    let up = blue(300)?;
+    assert!(rest > 100 && down * 100 < rest * 80, "{rest} {down}");
+    assert!(up.abs_diff(rest) * 20 < rest, "{rest} {up}");
+    Ok(())
+}
+/// An opening stack shows no page icon for a file whose picture is on its way: it starts with
+/// the pictures of the last time, and only a file that has none gets the icon in the end.
+#[test]
+fn a_stack_never_starts_with_blank_page_icons() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let mut p = test_panel(&ui, 5)?;
+    let (tx, images) = mpsc::channel();
+    (p.images, p.reading) = (images, true);
+    p.event(&ui, Some(Event::Focus(10)), motion)?;
+    assert!(p.host.layer(700).is_err() && p.host.layer(look::PLACE).is_err());
+    let img = Image {
+        width: 4,
+        height: 4,
+        pixels: vec![255; 64].into(),
+    };
+    tx.send((0, img))?;
+    p.event(&ui, None, motion)?;
+    assert!(p.host.layer(look::PLACE).is_ok() && p.host.layer(701).is_err());
+    drop(tx);
+    p.event(&ui, None, motion)?;
+    assert!(p.host.layer(700).is_err() && p.host.layer(701).is_ok());
+    // A new download reads the page again: the icons that show stay meanwhile.
+    let kept = |f: &Entry| Entry {
+        path: f.path.clone(),
+        image: None,
+    };
+    let mut newer: Vec<_> = p.files.iter().map(kept).collect();
+    newer.push(Entry {
+        path: "new.txt".into(),
+        image: None,
+    });
+    assert!(p.refresh(newer) && !p.reading);
+    // What was read is there for the next opening.
+    let mut pop = Popups {
+        panel: Some(p),
+        ..Default::default()
+    };
+    pop.close_panel(motion);
+    assert_eq!(pop.last.len(), 1);
+    assert!(pop.last[0].image.is_some());
+    Ok(())
+}
+
+/// Clicks in "Colour and symbol": each goes to the tile, the ring moves, the picker stays.
+#[test]
+fn a_pick_in_the_folder_picker_goes_to_its_tile() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let key = Key::Folder(r"c:\test\one".into());
+    let item = glass_core::dock::Item {
+        key,
+        pinned: true,
+        windows: vec![],
+    };
+    let slots = Cache::default().slots(vec![item], &HashMap::new());
+    let style = (48, Material::default(), 0x182233);
+    let s = Scene::present(&ui, None, slots, style, Edge::Bottom, motion, true)?;
+    let id = s.keys[0];
+    let (mut ask, _) = actions::Actions::default().menu(&s, id).ok_or("menu")?;
+    ask.look = Some((Worn::default(), '\u{e8b7}'));
+    let first = menu::looks(&ui, Worn::default(), '\u{e8b7}', None)?;
+    let mut m = DockMenu {
+        tone: Tone::Dark,
+        focus: None,
+        waits: None,
+        pressed: None,
+        host: ui.host(Kind::Popup, &first, 100, false)?,
+        input: Input::default(),
+        rows: vec![],
+        keys: vec![],
+        hot: None,
+        ask,
+    };
+    let ocean = Worn { tint: 2, symbol: 0 };
+    assert_eq!(m.pick(&ui, menu::KEY + 2, motion)?, Some((id, ocean)));
+    assert_eq!(m.pick(&ui, menu::KEY + 2, motion)?, None, "it has that one");
+    let star = Worn { tint: 2, symbol: 1 };
+    assert_eq!(m.pick(&ui, menu::KEY + 10, motion)?, Some((id, star)));
+    assert_eq!(m.pick(&ui, menu::KEY, motion)?.map(|p| p.1.tint), Some(0));
+    assert!(!m.host.visible());
+    Ok(())
+}
+/// The volume of an open menu, turned by a press, a drag and the keyboard: to 55% at the end.
+#[cfg(test)]
+pub(super) fn slider_proof(
+    ui: &Ui,
+    ask: actions::Ask,
+    rows: Vec<menu::Row>,
+    motion: Motion,
+) -> Result<()> {
+    let first = menu::card(ui, &rows, None)?;
+    let slider = menu::KEY + 1;
+    let [x, y, w, h] = first.rect_of(slider).ok_or("a slider")?;
+    let mut m = DockMenu {
+        tone: Tone::Dark,
+        focus: None,
+        waits: None,
+        pressed: None,
+        host: ui.host(Kind::Popup, &first, 100, false)?,
+        input: Input::default(),
+        keys: vec![menu::KEY, slider],
+        rows,
+        hot: None,
+        ask,
+    };
+    // Both ends of the track lie inside what answers the pointer.
+    assert_eq!(menu::level_at(x as f32), 0.);
+    assert_eq!(menu::level_at((x + w) as f32), 1.);
+    assert_eq!(menu::level_at((x + w / 2) as f32), 0.5);
+    let level = |m: &DockMenu| m.rows[1].level;
+    let px = |v: u32| (v as f32 * m.host.scale()) as u32;
+    let (mx, my) = (px(x + w / 2), px(y + h / 2));
+    // (posted to this hidden window only)
+    use glass_ui::diagnostics::{Gesture, post_fixture};
+    post_fixture(&m.host, Gesture::Hover, mx, my)?;
+    let over = m.input.poll(&mut m.host, &m.keys)?;
+    assert!(over == Some(Event::Hover(Some(slider))), "the track");
+    assert!(m.turn(ui, Event::Press(slider), motion)?);
+    assert_eq!(level(&m), Some(0.5));
+    // Letting go is no pick: the menu stays. A click on "Mute" is one.
+    assert!(m.turn(ui, Event::Activate(slider), motion)?);
+    assert!(!m.turn(ui, Event::Activate(menu::KEY), motion)?);
+    // Plus and minus, only while the slider is lit.
+    assert!(!m.turn(ui, Event::Character(43), motion)?);
+    m.hot = Some(slider);
+    m.turn(ui, Event::Character(45), motion)?;
+    assert_eq!(level(&m), Some(0.45));
+    m.turn(ui, Event::Character(43), motion)?;
+    m.turn(ui, Event::Character(61), motion)?;
+    assert_eq!(level(&m), Some(0.55));
+    // Lit again by the pointer, it is drawn where it stands.
+    let again = m.card(ui)?;
+    m.host.animate_tree(again, motion)?;
+    assert!(!m.host.visible());
+    Ok(())
+}
+
+/// A closed stack gives its pictures back once nobody opens another, with one wake for it.
+#[test]
+fn nothing_of_a_closed_stack_is_kept() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, false, false, false);
+    let mut s = rest_scene(&ui, None)?;
+    let pixels: std::sync::Arc<[u8]> = vec![200; 64 * 64 * 4].into();
+    let holders = || std::sync::Arc::strong_count(&pixels) - 1;
+    let mut pop = Popups::default();
+    for _ in 0..3 {
+        let mut p = test_panel(&ui, 5)?;
+        for f in &mut p.files {
+            f.image = Some(Image {
+                width: 64,
+                height: 64,
+                pixels: pixels.clone(),
+            });
+        }
+        p.choice = Some(0);
+        for e in [Event::Character(32), Event::Close] {
+            p.event(&ui, Some(e), motion)?;
+        }
+        assert!(holders() > 5);
+        pop.panel = Some(p);
+        pop.close_panel(motion);
+        let start = Instant::now();
+        let mut wait = Duration::ZERO;
+        while start.elapsed() < Duration::from_millis(500) {
+            Input::pump(&mut [])?;
+            wait = pop.event(&ui, &mut s, None, Edge::Bottom, true, motion)?;
+            Input::wait(&s.host, Duration::from_millis(10))?;
+        }
+        // Its window has gone; the next opening within half a minute has its pictures.
+        assert!(pop.closing.is_empty() && pop.last.len() == 5);
+        assert_eq!(holders(), 5);
+        assert!(wait <= REST && wait > REST / 2, "{wait:?}");
+    }
+    pop.gone = pop.gone.and_then(|t| t.checked_sub(REST));
+    let wait = pop.event(&ui, &mut s, None, Edge::Bottom, true, motion)?;
+    assert_eq!((holders(), pop.last.len(), wait), (0, 0, IDLE));
+    // The Dock hid with a stack up: the same.
+    pop.last = vec![Entry {
+        path: "a".into(),
+        image: None,
+    }];
+    pop.reset();
+    assert!(pop.gone.is_some() && pop.last.len() == 1);
     Ok(())
 }

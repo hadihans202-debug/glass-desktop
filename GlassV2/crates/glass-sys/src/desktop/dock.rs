@@ -3,6 +3,7 @@ use super::*;
 mod drop;
 mod genie;
 pub mod jump;
+pub mod player;
 pub mod shell;
 mod trash;
 pub use drop::{Carries, Carry, Tile, open_in, openers_of};
@@ -504,7 +505,7 @@ fn restore_bounds(normal: RECT, screen: RECT, work: RECT, maximized: bool) -> RE
         bottom: normal.bottom + y,
     }
 }
-fn source_bounds(h: HWND) -> Result<RECT> {
+pub(crate) fn source_bounds(h: HWND) -> Result<RECT> {
     use windows::Win32::Graphics::Gdi::*;
     // SAFETY: borrowed window and monitor, sized output structures.
     unsafe {
@@ -597,7 +598,8 @@ impl AppWindow {
 /// Only explicit pins are eligible for a new launch. No command-line arguments.
 static FLASHED: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 type Notify = Box<dyn Fn() + Send + Sync>;
-static NOTIFY: std::sync::OnceLock<Notify> = std::sync::OnceLock::new();
+/// The newest caller's wake: a Dock restarted on a new thread takes over from the dead one.
+static NOTIFY: std::sync::Mutex<Option<Notify>> = std::sync::Mutex::new(None);
 static SHELLHOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Window handles that flashed for attention since the last call (the Dock bounces them).
 pub fn take_flashed() -> Vec<isize> {
@@ -619,9 +621,14 @@ fn shell_news(code: usize) -> Option<News> {
 }
 const HSHELL_WINDOWDESTROYED: usize = 2;
 /// Listen for taskbar flashes (FlashWindowEx) and windows that go away with their app (one
-/// that is ended sends no window event) once per process; `wake` runs after each.
+/// that is ended sends no window event); `wake` of the latest call runs after each. One
+/// listening thread per process.
 pub fn watch_attention(wake: impl Fn() + Send + Sync + 'static) {
-    if NOTIFY.set(Box::new(wake)).is_err() {
+    let old = NOTIFY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(Box::new(wake));
+    if old.is_some() {
         return;
     }
     unsafe extern "system" fn hook(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -646,7 +653,7 @@ pub fn watch_attention(wake: impl Fn() + Send + Sync + 'static) {
                     }
                 }
             }
-            if let Some(wake) = NOTIFY.get() {
+            if let Some(wake) = NOTIFY.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 wake()
             }
             return LRESULT(0);
@@ -1508,4 +1515,21 @@ fn the_shell_reports_windows_that_flash_or_go() {
     for other in [1, 4, 5, 6, 0x8004] {
         assert_eq!(shell_news(other), None);
     }
+}
+/// A restarted Dock runs on a new thread: its wake must replace the dead one's.
+#[test]
+fn every_call_stores_its_wake_before_the_first_time_check() {
+    let source = include_str!("dock.rs");
+    let body = &source[source
+        .find(concat!("pub fn watch_", "attention("))
+        .expect("fn")..];
+    let body = &body[..body
+        .find(concat!("unsafe extern ", "\"system\""))
+        .expect("hook")];
+    let stored = body
+        .find(concat!(".replace(Box::", "new(wake))"))
+        .expect("stored");
+    let first = body.find("old.is_some()").expect("first time");
+    assert!(stored < first);
+    assert!(!source.contains(concat!("Once", "Lock<Notify>")));
 }

@@ -55,7 +55,7 @@ const COME: glass_ui::Appear = glass_ui::Appear {
     scale: 1.,
     curve: glass_ui::Curve::Linear,
 };
-const GO: glass_ui::Appear = glass_ui::Appear {
+pub const GO: glass_ui::Appear = glass_ui::Appear {
     ms: 80.,
     delay: 120.,
     ..COME
@@ -122,6 +122,21 @@ fn rounded(mut b: Bitmap, r: f32) -> Bitmap {
     }
     b
 }
+/// A wallpaper scene's picture for its tile: round corners for a tile drawn at `scale`. A scene
+/// that could not be drawn (None) is an empty picture.
+pub fn still(bgra: Option<Vec<u8>>, [w, h]: [u32; 2], scale: f32) -> crate::view::Still {
+    let Some(px) = bgra else {
+        return crate::view::Still {
+            bgra: [].into(),
+            size: [0, 0],
+        };
+    };
+    let b = Bitmap { w, h, px };
+    crate::view::Still {
+        bgra: rounded(b, crate::view::TILE_RADIUS * scale).px.into(),
+        size: [w, h],
+    }
+}
 fn image(b: Bitmap, w: u32, h: u32) -> Result<Node> {
     Ok(Node::leaf(
         w.max(1),
@@ -187,10 +202,49 @@ fn bar_strip(
     let mut h = Interaction::default();
     h.activities = deck;
     let (p, node) = draw::render(ui, SCREEN, st, &Data::fixture(true), Time::SAMPLE, &h, 0)?;
+    let node = at_rest(node)?;
     let tall = (p.height + 17) & !1;
     let scene = Node::leaf(SCREEN, tall, Paint::Empty)?
         .with_children(vec![(0, 0, wallpaper(t, SCREEN, tall)?), (0, 0, node)])?;
     Ok((p, tall, scene))
+}
+/// The bar's own key for the neck between the island and its first bubble.
+const NECK: usize = 1797;
+/// The bar at rest, without its neck: that is a film for the moment a drop comes off (20 pictures
+/// side by side, and none left once it is off). A still would show them all in a row.
+fn at_rest(bar: Node) -> Result<Node> {
+    let parts = (bar.children().iter())
+        .filter(|n| n.key() != Some(NECK))
+        .map(|n| (n.origin().0, n.origin().1, n.clone()))
+        .collect();
+    Ok(bar.clone().with_children(parts)?)
+}
+#[test]
+fn nothing_of_the_necks_film_shows_beside_the_island() -> Result<()> {
+    let (ui, root, mut s) = glass_apart_fixture("soft-neck")?;
+    for (look, wall) in [("light", 0xe5edff), ("default", 0x182233)] {
+        s.show("bar_island_look", look.into());
+        let t = Theme::new(&s, wall);
+        let st = bar_settings(&s, &t, true, None);
+        let (p, _, scene) = bar_strip(&ui, &t, &st, Deck::preview("timer", 0))?;
+        let side = *p.bubbles.first().ok_or("a bubble")?;
+        assert!(side.x > p.music.end());
+        let px = ui.offscreen(&scene, 200)?;
+        // Past the bubbles the wallpaper changes slowly; the film had a neck every 15 px.
+        let end = p.bubbles.iter().map(|b| b.end()).max().unwrap_or(0);
+        let y = 2 * side.y + side.h;
+        let at = |x: u32| &px[((y * 2 * SCREEN + x) * 4) as usize..][..3];
+        for x in 2 * end + 8..2 * end + 200 {
+            let next = at(x + 1).iter().zip(at(x));
+            assert!(
+                next.fold(0, |m, (a, b)| m.max(a.abs_diff(*b))) < 4,
+                "{look}: {x}"
+            );
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
 }
 /// The full-size strip's slice of the screen [x, width]: the bar's right end.
 fn near_span(island: bar::Rect, right_end: u32) -> (u32, u32) {
@@ -400,7 +454,7 @@ fn dock(
             &Interaction::default(),
             0,
         )?;
-        parts.push((0, 0, bar));
+        parts.push((0, 0, at_rest(bar)?));
     }
     if let Some(p) = crate::catalog::pages().iter().find(|p| p.name == page) {
         // Only catalogue labels and bounded settings appear in the card. No file,
@@ -846,7 +900,12 @@ pub fn for_page(
     // Cache only the fingerprint. Never retain settings text in preview keys.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (percent, look, t.light, t.wall, t.material.wash, t.liquid).hash(&mut hasher);
-    let page_ask = |k: &str| matches!(k, "settings_page" | "settings_page_ask");
+    let page_ask = |k: &str| {
+        matches!(
+            k,
+            "settings_page" | "settings_page_ask" | "settings_row_ask"
+        )
+    };
     for item in s.values.iter().filter(|(k, _)| !page_ask(k)) {
         item.hash(&mut hasher);
     }

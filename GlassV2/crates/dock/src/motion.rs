@@ -157,7 +157,8 @@ pub(super) enum Edit {
     Pin(Key, Option<Key>),
     /// Dragged off the Dock: no longer kept there.
     Unpin(Key),
-    /// Another part of the shell asked to keep this app (`pin_app`).
+    /// Kept after the last pin: an app another part of the shell asked for (`pin_app`), or a
+    /// folder dropped on the Dock (`Files::kept`).
     Keep(Key),
 }
 impl Edit {
@@ -522,7 +523,7 @@ impl Scene<'_> {
             id,
             from,
             to: landing(along, &self.centers, from, region),
-            off: matches!(self.slots[from].item.key, Key::App(_))
+            off: matches!(self.slots[from].item.key, Key::App(_) | Key::Folder(_))
                 && out > (self.size + 18.) / 2. + 40.,
             faded: self.fx.drag.as_ref().is_some_and(|d| d.faded),
         });
@@ -983,6 +984,32 @@ fn reorder_landing_and_pins() {
     assert_eq!(index_after(&pins, &app("a"), Some(&app("z"))), 0);
 }
 
+/// A folder kept in the Dock can leave it again the way an app does. Hidden host.
+#[test]
+fn a_folder_dragged_off_the_dock_leaves_it() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let item = |key| Item {
+        key,
+        pinned: true,
+        windows: vec![],
+    };
+    let folder = Key::Folder(r"c:\test\folder".into());
+    let one = Key::App(Identity::Exe(r"c:\test\one.exe".into()));
+    let items = vec![item(one), item(folder.clone())];
+    let slots = Cache::default().slots(items, &HashMap::new());
+    let motion = Motion::resolve(Preset::Default, "layout", |_| None, true, false, false);
+    let style = (48, Default::default(), 0x182233);
+    let mut s = Scene::present(&ui, None, slots, style, Edge::Bottom, motion, true)?;
+    let id = s.keys[1];
+    s.fx.sweep = Some(s.centers[1]);
+    s.drag(id, [-60, 0], Edge::Bottom);
+    assert!(s.release_tile(id, motion).is_none(), "still on the Dock");
+    s.drag(id, [-60, -400], Edge::Bottom);
+    let (left, change) = s.release_tile(id, motion).ok_or("no change")?;
+    assert!(matches!(change, Edit::Unpin(key) if key == folder));
+    assert_eq!(left.len(), 1);
+    Ok(())
+}
 #[test]
 fn swept_peak_carries_velocity_across_a_reversal() {
     for hz in [60, 96, 120] {

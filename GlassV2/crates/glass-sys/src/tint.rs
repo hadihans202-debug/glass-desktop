@@ -28,6 +28,46 @@ static SAVED: AtomicU8 = AtomicU8::new(255);
 /// The value this process last wrote to it (255: none since another one was read).
 static WRITING: AtomicU8 = AtomicU8::new(255);
 thread_local! {static FORCED_LIQUID: Cell<Option<u8>> = const { Cell::new(None) };}
+/// The owner's choice for the app in front, for the menu bar and the Dock only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AppLook {
+    #[default]
+    Same,
+    Clear,
+    Solid,
+    Hidden,
+}
+static APP: AtomicU8 = AtomicU8::new(AppLook::Same as u8);
+/// The app in front changed its look: bar and Dock plates retune, and their threads wake.
+pub fn set_app_look(look: AppLook) {
+    if APP.swap(look as u8, Ordering::AcqRel) != look as u8 {
+        changed();
+    }
+}
+/// The glass value `surface` is drawn with: the app look for the bar and the Dock, else
+/// [`liquid`], which the slider and the settings file keep seeing.
+pub fn look_of(surface: Option<Surface>) -> u8 {
+    let look = APP.load(Ordering::Acquire);
+    match surface {
+        Some(Surface::Bar | Surface::Dock) if look == AppLook::Clear as u8 => 100,
+        Some(Surface::Bar | Surface::Dock) if look == AppLook::Solid as u8 => 0,
+        _ => liquid(),
+    }
+}
+/// The app look that steps `surface` past the slider: bar and Dock only, `Same` for all else.
+pub fn app_step(surface: Option<Surface>) -> AppLook {
+    let look = APP.load(Ordering::Acquire);
+    match surface {
+        Some(Surface::Bar | Surface::Dock) if look == AppLook::Clear as u8 => AppLook::Clear,
+        Some(Surface::Bar | Surface::Dock) if look == AppLook::Solid as u8 => AppLook::Solid,
+        Some(Surface::Bar | Surface::Dock) if look == AppLook::Hidden as u8 => AppLook::Hidden,
+        _ => AppLook::Same,
+    }
+}
+/// The bar and the Dock are asked out of the app's way.
+pub fn app_hidden() -> bool {
+    APP.load(Ordering::Acquire) == AppLook::Hidden as u8
+}
 /// The value now (100 until a file or a slider said otherwise).
 pub fn liquid() -> u8 {
     FORCED_LIQUID
@@ -222,7 +262,7 @@ pub fn draw_as(surface: Option<Surface>) -> Option<Surface> {
 }
 /// How frosted the glass is (0 liquid, 100 frosted): the one value, turned round.
 pub fn thread_level() -> Option<u8> {
-    Some(100 - liquid())
+    Some(100 - look_of(drawing()))
 }
 /// The surface this thread draws, if it named one.
 pub fn drawing() -> Option<Surface> {
@@ -236,6 +276,8 @@ pub const MONO: u8 = 2;
 pub const NO_DOCK_DOWNLOAD: u8 = 4;
 /// The moving wallpaper (`velvet_wallpaper`) is on.
 pub const MOVING: u8 = 8;
+/// "Glass in Energy Saver" turned off: solid panels there.
+pub const NO_SAVER_GLASS: u8 = 16;
 thread_local! {static FORCED: Cell<Option<u8>> = const { Cell::new(None) };}
 /// Tests: this thread reads `bits` instead of the process's switches (`None`: the real ones).
 pub fn force_switches(bits: Option<u8>) {
@@ -252,6 +294,10 @@ pub fn solid() -> bool {
 /// The desktop shows the moving wallpaper, not the picture Windows has.
 pub fn moving_wallpaper() -> bool {
     switches() & MOVING != 0
+}
+/// One still picture of glass in Energy Saver (`saver_glass`, on unless turned off).
+pub fn saver_glass() -> bool {
+    switches() & NO_SAVER_GLASS == 0
 }
 pub fn colourful() -> bool {
     switches() & MONO == 0
@@ -275,6 +321,8 @@ pub fn grey(argb: u32) -> u32 {
 /// [`load_levels`] unless the caller redraws itself (Settings).
 pub fn load_switches(settings: &str) -> bool {
     let (mut solid, mut mono, mut quiet, mut moving) = (false, false, false, false);
+    // Depth at rest shows the Windows picture itself: the glass keeps its cheap still copy.
+    let (mut depth, mut plain) = (false, false);
     for (k, v) in settings.lines().filter_map(|line| line.split_once('=')) {
         let off = matches!(v.trim(), "0" | "false" | "off");
         let on = matches!(v.trim(), "1" | "true" | "on");
@@ -283,13 +331,16 @@ pub fn load_switches(settings: &str) -> bool {
             "velvet_wallpaper" => moving = on,
             "icon_color" => mono = off,
             "icon_color_dock_download" => quiet = off,
+            "wall_scene" => depth = v.trim().eq_ignore_ascii_case("depth"),
+            "saver_glass" => plain = off,
             _ => {}
         }
     }
     let bits = u8::from(solid) * SOLID
         + u8::from(mono) * MONO
         + u8::from(quiet) * NO_DOCK_DOWNLOAD
-        + u8::from(moving) * MOVING;
+        + u8::from(moving && !depth) * MOVING
+        + u8::from(plain) * NO_SAVER_GLASS;
     SWITCHES.swap(bits, Ordering::AcqRel) != bits
 }
 /// Wake this process's waiting glass loops so they draw the change now.
@@ -386,6 +437,27 @@ fn the_value_is_one_for_the_process_and_the_file_never_undoes_a_drag() {
     assert_eq!(thread_level(), Some(0));
     draw_as(Some(Surface::Dock));
     assert_eq!(drawing(), Some(Surface::Dock));
+    // An app's look: bar and Dock only; the slider and the file keep the saved value.
+    set_liquid(40);
+    let g = generation();
+    set_app_look(AppLook::Solid);
+    assert!(generation() > g, "the Dock hears of it");
+    assert_eq!((liquid(), thread_level()), (40, Some(100)));
+    assert_eq!(look_of(Some(Surface::Menus)), 40);
+    assert_eq!(look_of(None), 40);
+    assert!(app_step(Some(Surface::Dock)) == AppLook::Solid);
+    assert!(app_step(Some(Surface::Menus)) == AppLook::Same && app_step(None) == AppLook::Same);
+    set_app_look(AppLook::Clear);
+    assert_eq!(look_of(Some(Surface::Bar)), 100);
+    assert!(app_step(Some(Surface::Bar)) == AppLook::Clear);
+    set_app_look(AppLook::Hidden);
+    assert!(app_hidden() && look_of(Some(Surface::Bar)) == 40);
+    let g = generation();
+    set_app_look(AppLook::Hidden);
+    assert_eq!(generation(), g, "nothing moved");
+    set_app_look(AppLook::Same);
+    assert!(!app_hidden());
+    set_liquid(100);
     draw_as(None);
     // The two switches (same test: a change counts on the same generation).
     assert!(!solid() && colourful() && dock_download() && hue(1, 2) == 1);
@@ -403,6 +475,12 @@ fn the_value_is_one_for_the_process_and_the_file_never_undoes_a_drag() {
     assert!(!solid() && !colourful(), "this thread's override");
     force_switches(None);
     let g = generation();
+    load_switches("velvet_wallpaper=1\nwall_scene=depth");
+    assert!(!moving_wallpaper(), "depth at rest is the Windows picture");
+    load_switches("velvet_wallpaper=1\nwall_scene=sky\nsaver_glass=0");
+    assert!(moving_wallpaper() && !saver_glass());
+    load_switches("");
+    assert!(saver_glass() && !moving_wallpaper(), "both default");
     load_levels("solid_glass=1\nicon_color=on\nvelvet_wallpaper=1");
     assert!(
         moving_wallpaper() && generation() > g,

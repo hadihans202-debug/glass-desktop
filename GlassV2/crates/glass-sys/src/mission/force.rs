@@ -1,8 +1,11 @@
-//! One explicit, confirmed foreground app. No process trees, privilege changes or retries.
+//! One explicit, confirmed foreground app and its own processes. No privilege changes here: an
+//! elevated app is ended (or asked to close) by ModePicker's admin helper, never by a UAC prompt.
 use super::*;
 use windows::Win32::{
     Security::*,
-    System::{SystemInformation::GetWindowsDirectoryW, Threading::*},
+    System::{
+        RemoteDesktop::ProcessIdToSessionId, SystemInformation::GetWindowsDirectoryW, Threading::*,
+    },
 };
 
 struct Owned(HANDLE);
@@ -223,6 +226,8 @@ fn allowed_image(app: &AppWindow, windows: &str, hosted: bool) -> bool {
                 | "glass.exe"
                 | "glassv2.exe"
                 | "modepicker.exe"
+                | "modepickerv2.exe"
+                | "glassv2grab.exe"
                 | "startmenuexperiencehost.exe"
                 | "shellexperiencehost.exe"
                 | "runtimebroker.exe"
@@ -230,7 +235,27 @@ fn allowed_image(app: &AppWindow, windows: &str, hosted: bool) -> bool {
                 | "applicationframehost.exe"
         )
 }
-fn check(app: &AppWindow, rights: PROCESS_ACCESS_RIGHTS) -> Result<Owned> {
+/// Who may act on a checked app: this process, or only the admin helper (elevated target).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Direct,
+    Helper,
+}
+/// `elevated` None: the token would not open, as an elevated app's may not. The helper checks
+/// the user itself; here such an app is only listed and handed on.
+fn way(elevated: Option<bool>, ui_access: bool, same_user: bool) -> Option<Way> {
+    match elevated {
+        None | Some(true) => Some(Way::Helper),
+        Some(false) => (!ui_access && same_user).then_some(Way::Direct),
+    }
+}
+fn session(pid: u32) -> Result<u32> {
+    let mut id = 0;
+    // SAFETY: writes one u32.
+    unsafe { ProcessIdToSessionId(pid, &mut id)? };
+    Ok(id)
+}
+fn check(app: &AppWindow, rights: PROCESS_ACCESS_RIGHTS) -> Result<(Owned, Way)> {
     let mut dir = [0u16; 512];
     // SAFETY: system API receives a bounded writable slice. Fail closed on truncation.
     let n = unsafe { GetWindowsDirectoryW(Some(&mut dir)) } as usize;
@@ -244,13 +269,13 @@ fn check(app: &AppWindow, rights: PROCESS_ACCESS_RIGHTS) -> Result<Owned> {
     }
     // SAFETY: inspect the actual handle that will be used. No privilege adjustment.
     unsafe {
-        let process = Owned(OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | rights,
+        let query = Owned(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION,
             false,
             app.pid,
         )?);
         let mut critical = windows::core::BOOL::default();
-        IsProcessCritical(process.0, &mut critical)?;
+        IsProcessCritical(query.0, &mut critical)?;
         if critical.as_bool()
             || (app.hidden()? && !IsHungAppWindow(HWND(app.id as _)).as_bool())
             || HWND(app.id as _) == GetShellWindow()
@@ -258,19 +283,30 @@ fn check(app: &AppWindow, rights: PROCESS_ACCESS_RIGHTS) -> Result<Owned> {
             return Err(E_ACCESSDENIED.into());
         }
         let me = token(GetCurrentProcess())?;
-        let them = token(process.0)?;
-        let session = scalar(&me, TokenSessionId)?;
-        if session == 0
-            || session != scalar(&them, TokenSessionId)?
-            || scalar(&them, TokenElevation)? != 0
-            || scalar(&them, TokenUIAccess)? != 0
-            || scalar(&me, TokenElevation)? != 0
-        {
+        let mine = session(std::process::id())?;
+        if mine == 0 || mine != session(app.pid)? || scalar(&me, TokenElevation)? != 0 {
             return Err(E_ACCESSDENIED.into());
         }
-        let (mut a, mut b) = ([0usize; 64], [0usize; 64]);
-        EqualSid(user(&me, &mut a)?, user(&them, &mut b)?)?;
-        Ok(process)
+        let them = token(query.0).ok();
+        let elevated = them
+            .as_ref()
+            .and_then(|t| scalar(t, TokenElevation).ok())
+            .map(|e| e != 0);
+        let (mut ui_access, mut same_user) = (true, false);
+        if let Some(them) = &them {
+            ui_access = scalar(them, TokenUIAccess)? != 0;
+            let (mut a, mut b) = ([0usize; 64], [0usize; 64]);
+            same_user = EqualSid(user(&me, &mut a)?, user(them, &mut b)?).is_ok();
+        }
+        let mut way = way(elevated, ui_access, same_user).ok_or(E_ACCESSDENIED)?;
+        if way == Way::Direct && rights.0 != 0 {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | rights, false, app.pid) {
+                Ok(h) => return Ok((Owned(h), way)),
+                Err(e) if e.code() == E_ACCESSDENIED => way = Way::Helper,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((query, way))
     }
 }
 pub fn status(app: &AppWindow) -> Option<bool> {
@@ -278,45 +314,245 @@ pub fn status(app: &AppWindow) -> Option<bool> {
     // SAFETY: window identity has just been checked and this is a read-only query.
     Some(unsafe { IsHungAppWindow(HWND(app.id as _)).as_bool() })
 }
+/// Why an app is still there, in the owner's words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    HelperOff,
+    Busy,
+    Protected,
+    StillRunning,
+    Failed,
+}
+impl Failure {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::HelperOff => "Turn on the admin helper in ModePicker to end this app",
+            Self::Busy => "The admin helper is busy. Try again.",
+            Self::Protected => "Windows protects this app, so it can't be ended here.",
+            Self::StillRunning => "The app is still running.",
+            Self::Failed => "The app could not be stopped.",
+        }
+    }
+}
+/// The admin helper's two jobs, exactly as ModePicker's `Action::line` writes them.
+pub fn end_job(pid: u32, started: u64) -> String {
+    format!("end-task {pid} {started}")
+}
+pub fn close_job(pid: u32, started: u64, window: isize) -> String {
+    format!("close-window {pid} {started} {}", window as usize)
+}
+/// The helper's reply (None: it is not running).
+fn replied(reply: Option<std::result::Result<String, String>>) -> std::result::Result<(), Failure> {
+    let Some(reply) = reply else {
+        return Err(Failure::HelperOff);
+    };
+    let Err(e) = reply else {
+        return Ok(());
+    };
+    match e.as_str() {
+        "err gone" => Ok(()),
+        "helper busy" | "err busy" => Err(Failure::Busy),
+        "err still running" => Err(Failure::StillRunning),
+        "err protected" | "err other user" | "err no window" | "err critical" | "err windows"
+        | "err helper" | "err glass" => Err(Failure::Protected),
+        _ => Err(Failure::Failed),
+    }
+}
+/// Blocks while the helper works: not for a UI thread.
+fn helper(job: &str) -> std::result::Result<(), Failure> {
+    let picker = std::env::current_exe()
+        .map_err(|_| Failure::Failed)?
+        .with_file_name("ModePickerV2.exe");
+    replied(crate::energy::helper::ask(job, &picker))
+}
+/// Closes one window as its own X would; an elevated window through the admin helper. May wait
+/// for the helper, so call it off the UI thread.
+pub fn close_window(app: &AppWindow) -> std::result::Result<(), Failure> {
+    close_with(app.perform(crate::desktop::dock::Command::Close), || {
+        let start = started(app.pid).ok_or(Failure::Failed)?;
+        helper(&close_job(app.pid, start, app.id))
+    })
+}
+/// The Dock's X, "Close window" and "Quit": off this thread, and a window that stayed is said.
+pub fn close_off_thread(apps: Vec<AppWindow>) {
+    std::thread::spawn(move || {
+        let mut told = None;
+        for app in &apps {
+            if let Err(f) = close_window(app)
+                // SAFETY: only asks whether the id still names a window.
+                && unsafe { IsWindow(Some(HWND(app.id as _))) }.as_bool()
+            {
+                told = Some(f);
+            }
+        }
+        // Never over a game.
+        if let Some(f) = told
+            && matches!(crate::desktop::Fullscreen::default().active(&[]), Ok(false))
+        {
+            let body = windows::core::HSTRING::from(f.text());
+            // SAFETY: two terminated UTF-16 strings that outlive the call.
+            unsafe {
+                MessageBoxW(None, &body, windows::core::w!("Glass"), MB_ICONINFORMATION);
+            }
+        }
+    });
+}
+/// Windows refuses a message to an elevated window with "access denied": only then the helper.
+fn close_with(
+    posted: Result<()>,
+    elevated: impl FnOnce() -> std::result::Result<(), Failure>,
+) -> std::result::Result<(), Failure> {
+    match posted {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == E_ACCESSDENIED => elevated(),
+        Err(_) => Err(Failure::Failed),
+    }
+}
+/// Carries the picked app's process ids to a new Force Quit window.
+pub const END_PIDS: &str = "GLASS_END_PIDS";
+/// Opens Force Quit already asking about this app (the Dock's "End task").
+pub fn ask_end(apps: &[AppWindow]) -> std::io::Result<()> {
+    let pids: Vec<String> = apps.iter().map(|a| a.pid.to_string()).collect();
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("--force-quit")
+        .env(END_PIDS, pids.join(","))
+        .spawn()
+        .map(drop)
+}
+/// The process has exited (its handle keeps the id from being reused meanwhile).
+fn exited(process: HANDLE) -> bool {
+    let mut code = 0;
+    // SAFETY: a borrowed live handle with query rights, one writable u32.
+    unsafe { GetExitCodeProcess(process, &mut code).is_ok() && code != STILL_ACTIVE.0 as u32 }
+}
+/// Ends every process in `all` (the app's first one first, so it restarts nothing) and waits
+/// up to two seconds for them to go. Handles need terminate and query rights.
+pub fn stop_all(all: &[HANDLE]) -> std::result::Result<(), Failure> {
+    let mut refused = false;
+    for &h in all {
+        // SAFETY: the caller's live handle, checked by the caller.
+        refused |= unsafe { TerminateProcess(h, 1) }.is_err() && !exited(h);
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !all.iter().all(|&h| exited(h)) {
+        if refused {
+            return Err(Failure::Failed);
+        }
+        if std::time::Instant::now() >= end {
+            return Err(Failure::StillRunning);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
 /// Hold the original process object across confirmation so PID reuse cannot redirect the action.
 pub struct Pending {
     app: AppWindow,
     original: Owned,
+    started: u64,
 }
+// SAFETY: a process handle and plain data; kernel handles work from any thread.
+unsafe impl Send for Pending {}
 impl Pending {
     pub fn select(app: &AppWindow) -> Result<Self> {
+        let original = check(app, PROCESS_ACCESS_RIGHTS(0))?.0;
+        let started = started_of(original.0).ok_or(E_ACCESSDENIED)?;
         Ok(Self {
             app: app.clone(),
-            original: check(app, PROCESS_QUERY_LIMITED_INFORMATION)?,
+            original,
+            started,
         })
     }
-    pub fn confirm(self, owner: HWND) -> Result<()> {
-        let process = check(&self.app, PROCESS_TERMINATE)?;
+    /// Waits for the app to go (and for the helper): call it off the UI thread.
+    pub fn confirm(self, owner: isize) -> std::result::Result<(), Failure> {
         // SAFETY: single-use confirmation against an owned, still focused prompt.
-        // The original object stays alive, and the new handle is checked again.
         unsafe {
+            let owner = HWND(owner as _);
             let mut pid = 0;
             GetWindowThreadProcessId(owner, Some(&mut pid));
-            if pid != std::process::id()
-                || owner != GetForegroundWindow()
-                || !CompareObjectHandles(self.original.0, process.0).as_bool()
-            {
-                return Err(E_ACCESSDENIED.into());
+            if pid != std::process::id() || owner != GetForegroundWindow() {
+                return Err(Failure::Failed);
             }
-            // Electron/Chrome helpers outlive the main process: end them too (V1 L99).
-            let helpers = helpers(&self.app.path, self.app.pid, &processes(), started, |pid| {
-                crate::desktop::process_file(pid).ok()
-            });
-            TerminateProcess(process.0, 1)?;
-            for pid in helpers {
-                if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                    let h = Owned(h);
-                    let _ = TerminateProcess(h.0, 1);
-                }
-            }
-            Ok(())
         }
+        if exited(self.original.0) {
+            return Ok(());
+        }
+        let (process, way) = check(&self.app, PROCESS_TERMINATE).map_err(|_| Failure::Protected)?;
+        if way == Way::Helper {
+            return helper(&end_job(self.app.pid, self.started));
+        }
+        // SAFETY: both handles are owned and alive.
+        if !unsafe { CompareObjectHandles(self.original.0, process.0) }.as_bool() {
+            return Err(Failure::Failed);
+        }
+        // Electron/Chrome helpers outlive the main process: end them too (V1 L99).
+        let family = family(&self.app.path, self.app.pid);
+        let others: Vec<(u32, Owned)> = family
+            .iter()
+            .copied()
+            .filter_map(|pid| {
+                if pid == self.app.pid {
+                    return None;
+                }
+                // SAFETY: a new handle, closed by `Owned`.
+                unsafe {
+                    OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        pid,
+                    )
+                }
+                .ok()
+                .map(|h| (pid, Owned(h)))
+            })
+            .collect();
+        // In the family's order, the first one first.
+        let all: Vec<HANDLE> = family
+            .iter()
+            .filter_map(|&pid| {
+                if pid == self.app.pid {
+                    return Some(process.0);
+                }
+                others.iter().find(|o| o.0 == pid).map(|(_, h)| h.0)
+            })
+            .collect();
+        stop_all(&all)
     }
+}
+/// Every process of the app that `pid` belongs to, its first one first: up through parents that
+/// are the same program, then down to its own descendants. Includes `pid`.
+pub fn family(app: &str, pid: u32) -> Vec<u32> {
+    family_of(app, pid, &processes(), started, |p| {
+        crate::desktop::process_file(p).ok()
+    })
+}
+fn family_of(
+    app: &str,
+    pid: u32,
+    all: &[(u32, u32)],
+    started: impl Fn(u32) -> Option<u64>,
+    path: impl Fn(u32) -> Option<String>,
+) -> Vec<u32> {
+    let mut top = pid;
+    // A parent never started after its child: a recycled id is not followed.
+    for _ in 0..16 {
+        let Some(&(_, parent)) = all.iter().find(|p| p.0 == top) else {
+            break;
+        };
+        let older = started(parent)
+            .zip(started(top))
+            .is_some_and(|(p, c)| p <= c);
+        if parent == top || !older || !path(parent).is_some_and(|p| p.eq_ignore_ascii_case(app)) {
+            break;
+        }
+        top = parent;
+    }
+    let mut out = vec![top];
+    out.extend(helpers(app, top, all, started, path));
+    if !out.contains(&pid) {
+        out.push(pid);
+    }
+    out
 }
 /// Every running process as (id, parent id).
 fn processes() -> Vec<(u32, u32)> {
@@ -341,14 +577,17 @@ fn processes() -> Vec<(u32, u32)> {
     all
 }
 /// When a process started (100 ns units), or None if it can't be read.
-fn started(pid: u32) -> Option<u64> {
+pub fn started(pid: u32) -> Option<u64> {
+    // SAFETY: query-only handle closed by `Owned`.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    started_of(Owned(h.ok()?).0)
+}
+/// The same, from a handle with query rights.
+pub fn started_of(process: HANDLE) -> Option<u64> {
     let mut t = [FILETIME::default(); 4];
-    // SAFETY: query-only handle closed by `Owned`, four writable FILETIMEs.
-    unsafe {
-        let h = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
-        let [a, b, c, d] = &mut t;
-        GetProcessTimes(h.0, a, b, c, d).ok()?;
-    }
+    let [a, b, c, d] = &mut t;
+    // SAFETY: a borrowed handle, four writable FILETIMEs.
+    unsafe { GetProcessTimes(process, a, b, c, d).ok()? };
     Some(u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
 }
 /// The descendants that are the chosen app's own: the same program, or the web view it runs.
@@ -423,6 +662,68 @@ mod tests {
         assert!(tree(99, &all, born).is_empty());
         assert!(!processes().is_empty());
         assert!(started(std::process::id()).is_some());
+    }
+    #[test]
+    fn several_processes_end_together_from_the_first_one() {
+        // Explorer 1 -> App 10 -> App 11 (owns the window) -> web view 12; App 20 is a second,
+        // separate launch; 30 is a "parent" that started after its child (a recycled id).
+        let all = [(10, 1), (11, 10), (12, 11), (20, 1), (40, 30), (30, 2)];
+        let path = |pid| {
+            Some(
+                match pid {
+                    1 => r"C:\Windows\explorer.exe",
+                    12 => r"C:\Edge\msedgewebview2.exe",
+                    _ => r"D:\App\app.exe",
+                }
+                .to_string(),
+            )
+        };
+        let born = |pid| Some(if pid == 30 { 99 } else { u64::from(pid) });
+        let family = |pid| family_of(r"D:\App\app.exe", pid, &all, born, path);
+        assert_eq!(family(11), [10, 11, 12]);
+        assert_eq!(family(10), [10, 11, 12]);
+        assert_eq!(family(20), [20]);
+        assert_eq!(family(40), [40]);
+    }
+    #[test]
+    fn an_elevated_app_is_handed_to_the_helper() {
+        assert_eq!(way(Some(true), false, true), Some(Way::Helper));
+        assert_eq!(way(None, true, false), Some(Way::Helper));
+        assert_eq!(way(Some(false), false, true), Some(Way::Direct));
+        assert_eq!(way(Some(false), true, true), None);
+        assert_eq!(way(Some(false), false, false), None);
+    }
+    #[test]
+    fn every_failure_has_plain_words() {
+        assert_eq!(replied(None), Err(Failure::HelperOff));
+        assert_eq!(
+            Failure::HelperOff.text(),
+            "Turn on the admin helper in ModePicker to end this app"
+        );
+        assert_eq!(replied(Some(Ok("ok".into()))), Ok(()));
+        assert_eq!(replied(Some(Err("err gone".into()))), Ok(()));
+        for (reply, why) in [
+            ("err busy", Failure::Busy),
+            ("err windows", Failure::Protected),
+            ("err other user", Failure::Protected),
+            ("err still running", Failure::StillRunning),
+            ("no answer", Failure::Failed),
+        ] {
+            assert_eq!(replied(Some(Err(reply.into()))), Err(why), "{reply}");
+        }
+    }
+    #[test]
+    fn only_a_refused_close_goes_to_the_helper() {
+        let no = || panic!("helper asked");
+        assert_eq!(close_with(Ok(()), no), Ok(()));
+        assert_eq!(
+            close_with(Err(E_INVALIDARG.into()), no),
+            Err(Failure::Failed)
+        );
+        assert_eq!(
+            close_with(Err(E_ACCESSDENIED.into()), || Err(Failure::HelperOff)),
+            Err(Failure::HelperOff)
+        );
     }
     #[test]
     fn end_task_spares_other_programs_the_app_started() {

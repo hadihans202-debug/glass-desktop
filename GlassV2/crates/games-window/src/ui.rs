@@ -2,7 +2,7 @@
 //! 8-pt grid, one type scale (26 / 17 / 13 / 12 / 11), the bar's glass and tint table.
 use crate::{
     art::Bitmap,
-    model::{Filter, Sort, Title, ago, duration},
+    model::{CAPS, Filter, LIDS, Profile, Side, Sort, Title, ago, duration, lid_name},
     moments::Moment,
 };
 use glass_ui::{Appear, Material, Node, Paint, Ui};
@@ -122,11 +122,69 @@ const FOLDER_NAME: usize = FOLDER + (1 << 16);
 /// The folder list scrolls past three rows.
 pub const FOLDER_VIEW: usize = S + 140;
 pub const FOLDER_ROWS: usize = S + 141;
+/// Its soft edge (DIP).
+pub const FOLDER_FADE: f32 = 16.;
 pub const FORGET: usize = S + 50;
 pub const FAV: usize = S + 60;
 pub const HIDE: usize = S + 61;
 pub const ARGS: usize = S + 62;
-pub const PLAN: usize = S + 63; // None + up to five modes: ..+5
+/// "Change" beside "When you play", and that sheet's own controls.
+pub const CHANGE: usize = S + 200;
+/// "Done" on that second page: an id of its own, or the pages hand one button over and the new
+/// page waits for it.
+pub const PLAN_OK: usize = S + 208;
+/// On the Play button while the game's mode and GPU change.
+const GETTING: &str = "Getting ready\u{2026}";
+pub const SAME: usize = S + 201;
+pub const ON: usize = S + 202; // plugged in, on battery: ..+1
+/// A profile's values: each of the two sides has its own ids, so one set fades into the other.
+const VALUES: usize = S + 300;
+const PER_SIDE: usize = 100;
+pub const VALUES_END: usize = VALUES + 2 * PER_SIDE;
+/// Where the five rows start in a side's ids; a row's first choice is always "Leave".
+const ROW_AT: [usize; 5] = [0, 10, 20, 30, 40];
+/// What a click on a profile's value picks: the side, the row (mode, cap, rate, GPU, lid
+/// light) and the choice in it.
+pub fn picked(id: usize) -> Option<(usize, usize, usize)> {
+    let at = id.checked_sub(VALUES).filter(|a| *a < 2 * PER_SIDE)?;
+    let (side, at) = (at / PER_SIDE, at % PER_SIDE);
+    let row = ROW_AT.iter().rposition(|r| *r <= at)?;
+    Some((side, row, at - ROW_AT[row]))
+}
+fn value(side: usize, row: usize) -> usize {
+    VALUES + side * PER_SIDE + ROW_AT[row]
+}
+/// The first id of every segmented control.
+pub fn segments() -> impl Iterator<Item = usize> {
+    let values = (0..2).flat_map(|side| (0..4).map(move |row| value(side, row)));
+    [SORT, SET_SORT, ON].into_iter().chain(values)
+}
+/// The glass drop under the chosen option of the segmented control `base`.
+pub fn drop_of(base: usize) -> usize {
+    base | DECOR | 1 << 39
+}
+/// The words of its option `i`.
+pub fn word_of(base: usize, i: usize) -> usize {
+    (base + i) | DECOR
+}
+/// The plate that lights under the option `id` of a segmented control: under the drop, so the
+/// drop and the words stay clean. `None`: no such option. Bit 37 is also on covers' pictures
+/// (ids from `CARD` up) and on a picture chooser's second outline (`OPTION`..+8): never on an
+/// option's id.
+pub fn hover_plate(id: usize) -> Option<usize> {
+    let option = (SORT..SORT + 3).contains(&id)
+        || (SET_SORT..SET_SORT + 3).contains(&id)
+        || (ON..ON + 2).contains(&id)
+        // The fifth row, lid light, is made of chips.
+        || picked(id).is_some_and(|(_, row, _)| row < 4);
+    option.then_some(id | DECOR | 1 << 37)
+}
+/// The option its drop stands on in `tree`.
+pub fn chosen(tree: &Node, base: usize) -> Option<usize> {
+    let [x, _, w, _] = tree.rect_of(drop_of(base))?;
+    let [left, ..] = tree.rect_of(base | DECOR | 1 << 38)?;
+    Some(((x - left - 3) / w) as usize)
+}
 pub const REMOVE: usize = S + 69;
 pub const EDIT: usize = S + 71;
 pub const OPEN_FOLDER: usize = S + 72;
@@ -305,7 +363,8 @@ fn round_icon(
         .keyed(id)
         .with_children(vec![(mid(side, gw), mid(side, gh), g)])?)
 }
-/// A segmented control. The selected pill is one keyed layer, so a change glides (FLIP).
+/// A segmented control. The selected pill is one keyed layer, a glass drop, so a change glides
+/// (FLIP); the window lifts it on the way (`Window::hop`).
 fn segmented(
     ui: &Ui,
     t: &Theme,
@@ -316,11 +375,18 @@ fn segmented(
     h: u32,
 ) -> Result<Node> {
     let w = seg * labels.len() as u32 + 6;
-    let mut parts: Parts = vec![(
+    let r = (h - 6) as f32 / 2.;
+    let mut parts: Parts = vec![];
+    // Clear until the pointer is on their option (`hover_plate`).
+    for i in 0..labels.len() {
+        let plate = rect(seg, h - 6, 0, r)?.keyed((base + i) | DECOR | 1 << 37);
+        parts.push((3 + seg * i as u32, 3, plate));
+    }
+    parts.push((
         3 + seg * selected as u32,
         3,
-        rect(seg, h - 6, t.selected, (h - 6) as f32 / 2.)?.keyed(base | DECOR | 1 << 39),
-    )];
+        glass_ui::drop_rim(rect(seg, h - 6, t.selected, r)?).keyed(drop_of(base)),
+    ));
     for (i, s) in labels.iter().enumerate() {
         let on = i == selected;
         let label = text(
@@ -332,7 +398,7 @@ fn segmented(
             seg - 6,
             if on { t.ink } else { t.muted },
         )?
-        .keyed((base + i) | DECOR);
+        .keyed(word_of(base, i));
         let (lw, lh) = label.size();
         parts.push((
             3 + seg * i as u32,
@@ -486,6 +552,8 @@ pub struct Grid<'a> {
     pub banner: Option<&'a Bitmap>,
     /// The last failure, shown at the bottom of the grid.
     pub problem: &'a str,
+    /// The game whose mode and GPU are changing before it starts.
+    pub getting: Option<&'a str>,
     /// What was typed to find a game; `titles` holds only the matches.
     pub query: &'a str,
     pub flying: Option<Flyer<'a>>,
@@ -583,16 +651,21 @@ fn banner(ui: &Ui, t: &Theme, g: &Grid, title: &Title, keys: &mut Vec<usize>) ->
         ));
     }
     keys.push(BANNER);
+    let (play, pw) = if g.getting == Some(title.key.as_str()) {
+        (GETTING, 128)
+    } else {
+        ("▶   Play", 104)
+    };
     parts.push((
         32,
         127,
-        button(ui, t, HERO_PLAY, "▶   Play", 104, 36, Kind::Primary)?,
+        button(ui, t, HERO_PLAY, play, pw, 36, Kind::Primary)?,
     ));
     keys.push(HERO_PLAY);
     if title.watchable() {
         let label = text(ui, "Set a plan", 13., 600, 122, 0xffffffff)?.keyed(35);
         parts.push((
-            146,
+            42 + pw,
             127,
             rect(132, 36, 0x30ffffff, 18.)?
                 .keyed(HERO_PLAN)
@@ -1041,8 +1114,12 @@ pub fn window(
             .viewport(view_h)?
             .keyed(VIEW),
     ));
-    if !g.problem.is_empty() {
-        let l = text(ui, g.problem, 12., 500, 480, t.danger)?.keyed(23);
+    let (says, ink) = match g.getting {
+        Some(_) => (GETTING, t.ink),
+        None => (g.problem, t.danger),
+    };
+    if !says.is_empty() {
+        let l = text(ui, says, 12., 500, 480, ink)?.keyed(23);
         let ((lw, lh), h) = (l.size(), 28);
         parts.push((
             mid(W, lw + 28),
@@ -1638,8 +1715,12 @@ pub struct GameView<'a> {
     pub args: &'a str,
     pub focus: bool,
     pub takes_options: bool,
-    pub plans: &'a [(u8, &'a str)],
-    pub plan: Option<u8>,
+    /// What the game's profile does, in one or two lines.
+    pub when: &'a [String],
+    /// Glass can see the game run, so it can have a profile.
+    pub change: bool,
+    /// Its mode and GPU are changing before it starts.
+    pub getting: bool,
     pub now: u64,
     /// The flying cover lies here: the sheet leaves its place empty.
     pub flown: bool,
@@ -1796,13 +1877,18 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
         76,
         text(ui, &last, 12., 400, SW - 136, t.muted)?.keyed(S + 123),
     ));
+    let (play, pw) = if v.getting {
+        (GETTING, 128)
+    } else {
+        ("Play", 96)
+    };
     p.push((
         112,
         100,
-        button(ui, t, PLAY_NOW, "Play", 96, 32, Kind::Primary)?,
+        button(ui, t, PLAY_NOW, play, pw, 32, Kind::Primary)?,
     ));
     p.push((
-        220,
+        124 + pw,
         100,
         button(
             ui,
@@ -1833,15 +1919,6 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
             RH,
         )
     };
-    // ModePicker's own modes for this PC (G-Helper's Work and Max Battery only when set up);
-    // "None" leaves the mode alone.
-    let mut labels = vec!["None"];
-    labels.extend(v.plans.iter().map(|p| p.1));
-    let sel = v
-        .plan
-        .and_then(|id| v.plans.iter().position(|p| p.0 == id))
-        .map_or(0, |i| i + 1);
-    keys.extend((0..labels.len()).map(|i| PLAN + i));
     let rows = vec![
         vec![
             row_label(ui, t, "Favourite", S + 125, RH, 200)?,
@@ -1911,47 +1988,52 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
         ));
     }
     p.push((24, 152 + extra, group(t, GW, rows, S + 130, RH)?));
+    let mut when = vec![(
+        16,
+        10,
+        text(ui, "When you play", 13., 400, 280, t.ink)?.keyed(S + 128),
+    )];
+    for (i, line) in v.when.iter().enumerate() {
+        when.push((
+            16,
+            30 + 17 * i as u32,
+            text(ui, line, 12., 400, GW - 128, t.muted)?.keyed(S + 131 + i),
+        ));
+    }
+    let wh = 38 + 17 * v.when.len() as u32;
+    if v.change {
+        keys.push(CHANGE);
+        when.push(right(
+            GW,
+            button(ui, t, CHANGE, "Change", 80, 28, Kind::Secondary)?,
+            wh,
+        ));
+    }
     p.push((
-        40,
-        328 + extra,
-        text(ui, "POWER MODE", 12., 600, 300, t.muted)?.keyed(S + 128),
+        24,
+        324 + extra,
+        rect(GW, wh, t.group, 12.)?
+            .keyed(S + 207)
+            .with_children(when)?,
     ));
-    let seg = (GW - 6) / labels.len() as u32;
-    p.push((
-        24 + (GW - 6 - seg * labels.len() as u32) / 2,
-        352 + extra,
-        segmented(ui, t, PLAN, &labels, sel, seg, 32)?,
-    ));
-    p.push((
-        40,
-        392 + extra,
-        text(
-            ui,
-            "Your mode comes back when the game quits, unless you change it yourself.",
-            11.,
-            400,
-            GW - 16,
-            t.muted,
-        )?
-        .keyed(S + 131),
-    ));
+    let foot = 340 + extra + wh;
     if g.is_manual() {
         p.push((
             16,
-            424 + extra,
+            foot,
             button(ui, t, REMOVE, "Remove game", 120, 32, Kind::Danger)?,
         ));
         keys.push(REMOVE);
         p.push((
             144,
-            424 + extra,
+            foot,
             button(ui, t, EDIT, "Edit\u{2026}", 72, 32, Kind::Secondary)?,
         ));
         keys.push(EDIT);
         if g.program_folder().is_some() {
             p.push((
                 224,
-                424 + extra,
+                foot,
                 button(ui, t, OPEN_FOLDER, "Open folder", 104, 32, Kind::Secondary)?,
             ));
             keys.push(OPEN_FOLDER);
@@ -1959,10 +2041,241 @@ pub fn game(ui: &Ui, t: &Theme, v: &GameView) -> Result<(Node, Vec<usize>)> {
     }
     p.push((
         SW - 24 - 88,
-        424 + extra,
+        foot,
         button(ui, t, OK, "Done", 88, 32, Kind::Primary)?,
     ));
-    Ok((sheet(t, SW, 480 + extra, p)?, keys))
+    Ok((page(t, SW, foot + 56, p, S + 205)?, keys))
+}
+/// A sheet whose content is one page (`key`): it slides when another page takes its place on
+/// the same glass, 100 ms out and 220 ms in.
+fn page(t: &Theme, w: u32, h: u32, parts: Parts, key: usize) -> Result<Node> {
+    let content = (empty(w, h)?.keyed(key).with_children(parts)?)
+        .entering(Appear {
+            ms: 220.,
+            offset: [16., 0.],
+            scale: 1.,
+            ..Appear::ENTER
+        })
+        .leaving(Appear {
+            ms: 100.,
+            offset: [-8., 0.],
+            scale: 1.,
+            ..Appear::EXIT
+        });
+    sheet(t, w, h, vec![(0, 0, content)])
+}
+pub struct ProfileView<'a> {
+    pub name: &'a str,
+    pub profile: &'a Profile,
+    /// The side shown: 0 plugged in, 1 on battery.
+    pub on: usize,
+    /// ModePicker's modes for this PC (G-Helper's Work and Max Battery only when set up).
+    pub plans: &'a [(u8, String)],
+    /// The refresh rates on offer.
+    pub rates: &'a [u16],
+    pub note: &'a str,
+}
+/// The FPS cap's own line: what keeps it from working, if anything does.
+pub fn cap_note(side: &Side, known: bool, admin: bool) -> &'static str {
+    match side.cap {
+        Some(_) if side.gpu == Some(0) => "No FPS cap in Eco: only the RTX can hold it.",
+        Some(_) if admin => "NVIDIA lets only an administrator set the FPS cap, so it stays off.",
+        Some(_) if !known => "The cap starts with the next launch: Games learns the program first.",
+        _ => "The FPS cap needs the RTX. The GPU on Leave goes along with the mode.",
+    }
+}
+/// The second page of a game's sheet: what it sets while it runs, plugged in and on battery.
+pub fn profile(ui: &Ui, t: &Theme, v: &ProfileView) -> Result<Built> {
+    const SW: u32 = 480;
+    const GW: u32 = SW - 48;
+    let side = &v.profile[v.on];
+    let mut p = heading(ui, t, "When you play", v.name, SW)?;
+    p.push((
+        24,
+        78,
+        segmented(
+            ui,
+            t,
+            ON,
+            &["Plugged in", "On battery"],
+            v.on,
+            (GW - 6) / 2,
+            32,
+        )?,
+    ));
+    let mut keys = vec![ON, ON + 1, SAME, PLAN_OK];
+    let mut values: Parts = vec![];
+    let base = value(v.on, 0);
+    let at = |i: Option<usize>| i.map_or(0, |i| i + 1);
+    let leave = |rest: Vec<String>| [vec!["Leave".to_owned()], rest].concat();
+    let rows = [
+        (
+            "Power mode",
+            leave(v.plans.iter().map(|p| p.1.clone()).collect()),
+            at((v.plans.iter()).position(|p| Some(p.0) == side.mode)),
+            [0, 0, GW],
+        ),
+        (
+            "FPS cap",
+            leave(CAPS.iter().map(ToString::to_string).collect()),
+            at(CAPS.iter().position(|c| Some(*c) == side.cap)),
+            [0, 62, GW],
+        ),
+        (
+            "Refresh rate",
+            leave(v.rates.iter().map(ToString::to_string).collect()),
+            at(v.rates.iter().position(|r| *r == side.hz)),
+            [0, 124, 210],
+        ),
+        (
+            "GPU",
+            leave(vec!["Eco".into(), "Standard".into()]),
+            at(side.gpu.map(usize::from)),
+            [222, 124, 210],
+        ),
+    ];
+    for (i, (name, labels, sel, [x, y, w])) in rows.into_iter().enumerate() {
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let id = value(v.on, i);
+        keys.extend((0..labels.len()).map(|n| id + n));
+        values.push((
+            x + 4,
+            y,
+            text(ui, name, 12., 600, 200, t.muted)?.keyed(base + 70 + i),
+        ));
+        let seg = (w - 6) / labels.len() as u32;
+        values.push((x, y + 20, segmented(ui, t, id, &labels, sel, seg, 30)?));
+    }
+    values.push((
+        4,
+        186,
+        text(ui, "Lid light", 12., 600, 200, t.muted)?.keyed(base + 74),
+    ));
+    const COLS: usize = 5;
+    let id = value(v.on, 4);
+    for i in 0..LIDS {
+        let on = usize::from(side.lid) == i;
+        let name = lid_name(i as u16);
+        let (fill, ink) = if on {
+            (t.accent, 0xffffffff)
+        } else {
+            (t.control, t.ink)
+        };
+        let label = text(ui, name, 11., if on { 600 } else { 500 }, 78, ink)?;
+        let label = label.keyed((id + i) | DECOR);
+        let (lw, lh) = label.size();
+        values.push((
+            (i % COLS) as u32 * 87,
+            206 + (i / COLS) as u32 * 31,
+            rect(84, 26, fill, 13.)?
+                .keyed(id + i)
+                .accessible(name, glass_ui::Role::Button)
+                .with_children(vec![(mid(84, lw), mid(26, lh), label)])?,
+        ));
+        keys.push(id + i);
+    }
+    let vh = 206 + LIDS.div_ceil(COLS) as u32 * 31;
+    for (i, note) in [
+        v.note,
+        "Only for games started here. It all goes back when the game quits.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        values.push((
+            4,
+            vh + 6 + 17 * i as u32,
+            text(ui, note, 11., 400, GW - 8, t.muted)?.keyed(base + 75 + i),
+        ));
+    }
+    let vh = vh + 42;
+    // The other side's set takes this one's place: a plain crossfade.
+    let fade = Appear {
+        ms: 150.,
+        offset: [0.; 2],
+        scale: 1.,
+        ..Appear::ENTER
+    };
+    p.push((
+        24,
+        122,
+        empty(GW, vh)?
+            .keyed(base + 90)
+            .with_children(values)?
+            .entering(fade)
+            .leaving(Appear {
+                curve: glass_ui::Curve::Leave,
+                ..fade
+            }),
+    ));
+    let foot = 122 + vh + 12;
+    let same = ["Use the same on battery", "Use the same plugged in"][v.on];
+    p.push((
+        24,
+        foot,
+        button(ui, t, SAME, same, 188, 32, Kind::Secondary)?,
+    ));
+    p.push((
+        SW - 24 - 88,
+        foot,
+        button(ui, t, PLAN_OK, "Done", 88, 32, Kind::Primary)?,
+    ));
+    Ok((page(t, SW, foot + 56, p, S + 206)?, keys))
+}
+/// The game sheet's two pages share only their glass: a control on both would be handed over,
+/// and the new page would wait for it.
+#[test]
+fn a_games_two_pages_share_no_control() -> Result<()> {
+    fn ids(n: &Node, out: &mut Vec<usize>) {
+        out.extend(n.key());
+        n.children().iter().for_each(|c| ids(c, out));
+    }
+    let ui = Ui::new_proof()?;
+    let t = Theme::new(0xff101010, 0, false);
+    let g = Title {
+        key: "manual:example".into(),
+        name: "Example game".into(),
+        location: r"C:\Games\Example\Example.exe".into(),
+        ..Default::default()
+    };
+    let (first, first_keys) = game(
+        &ui,
+        &t,
+        &GameView {
+            title: &g,
+            cover: None,
+            pinned: false,
+            args: "",
+            focus: false,
+            takes_options: true,
+            when: &["Nothing changes".into()],
+            change: true,
+            getting: false,
+            now: 0,
+            flown: false,
+            moments: None,
+        },
+    )?;
+    let (second, second_keys) = profile(
+        &ui,
+        &t,
+        &ProfileView {
+            name: &g.name,
+            profile: &Profile::default(),
+            on: 0,
+            plans: &[(0, "Gaming".into())],
+            rates: &[60, 120],
+            note: "",
+        },
+    )?;
+    assert!(first_keys.contains(&OK) && second_keys.contains(&PLAN_OK));
+    assert!(!first_keys.iter().any(|k| second_keys.contains(k)));
+    let (mut a, mut b) = (vec![], vec![]);
+    ids(&first, &mut a);
+    ids(&second, &mut b);
+    a.retain(|k| b.contains(k));
+    assert!(a.iter().all(|k| k & !DECOR == PANEL), "{a:?}");
+    Ok(())
 }
 #[test]
 fn launch_details_at_double_scale() -> Result<()> {
@@ -1990,14 +2303,9 @@ fn launch_details_at_double_scale() -> Result<()> {
                 args: "",
                 focus: false,
                 takes_options: true,
-                plans: &[
-                    (1, "Silent"),
-                    (2, "Gaming"),
-                    (3, "Turbo"),
-                    (4, "Work"),
-                    (5, "Max Battery"),
-                ],
-                plan: None,
+                when: &["Plugged in: Turbo".into(), "On battery: Silent".into()],
+                change: true,
+                getting: true,
                 now: 0,
                 flown: false,
                 moments: None,
@@ -2046,8 +2354,9 @@ fn owner_launch_info() -> Result<()> {
                 args: "",
                 focus: false,
                 takes_options: g.takes_options(),
-                plans: &[],
-                plan: None,
+                when: &[],
+                change: false,
+                getting: false,
                 now: 0,
                 flown: false,
                 moments: None,
@@ -2155,6 +2464,7 @@ fn mono_favourite_star_is_white() -> Result<()> {
         recent: &[],
         banner: None,
         problem: "",
+        getting: None,
         query: "",
         flying: None,
     };
@@ -2228,16 +2538,82 @@ fn chooser_and_game_sheet_fit_at_double_scale() -> Result<()> {
             args: "",
             focus: false,
             takes_options: true,
-            plans: &[],
-            plan: None,
+            when: &["Nothing changes".into()],
+            change: true,
+            getting: false,
             now: 0,
             flown: false,
             moments: None,
         },
     )?;
-    assert!(keys.contains(&CHOOSE_COVER) && keys.contains(&CHOOSE_BANNER));
+    assert!(
+        keys.contains(&CHOOSE_COVER) && keys.contains(&CHANGE) && keys.contains(&CHOOSE_BANNER)
+    );
     assert_eq!(crate::pictures::check(&sheet, ""), None);
     proof(&ui, &sheet, "game-artwork-row")?;
+    Ok(())
+}
+/// Both pages of a game's sheet, on a light and a dark wallpaper: every word whole, every
+/// choice reachable, the two sides on their own ids, six modes in one row.
+#[test]
+fn a_profile_page_fits_and_every_choice_can_be_clicked() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let plans = crate::pictures::plans();
+    let full = Side {
+        mode: Some(1),
+        gpu: Some(0),
+        hz: 120,
+        cap: Some(90),
+        lid: 6,
+    };
+    let sides = [full, Side::default()];
+    for (tone, shade) in [(0xfffafafa, "light"), (0xff101010, "dark")] {
+        let t = Theme::new(tone, 0, false);
+        for on in [0, 1] {
+            let v = ProfileView {
+                name: "Example game",
+                profile: &sides,
+                on,
+                plans: &plans,
+                rates: &[60, 120],
+                note: cap_note(&sides[on], true, false),
+            };
+            let (sheet, keys) = profile(&ui, &t, &v)?;
+            let (w, h) = sheet.size();
+            assert!(w <= W && h <= 652, "{h}");
+            assert_eq!(crate::pictures::check(&sheet, ""), None);
+            for k in &keys {
+                assert!(sheet.rect_of(*k).is_some(), "{k}");
+            }
+            let values: Vec<_> = keys.iter().filter_map(|k| picked(*k)).collect();
+            assert!(values.iter().all(|v| v.0 == on));
+            let most = |row| values.iter().filter(|v| v.1 == row).map(|v| v.2).max();
+            assert_eq!([0, 1, 2, 3, 4].map(most), [5, 5, 2, 2, LIDS - 1].map(Some));
+            proof(&ui, &sheet, &format!("profile-{on}-{shade}"))?;
+            let px = ui.offscreen(&sheet, 100)?;
+            assert_eq!(px.len(), (w * h * 4) as usize);
+        }
+    }
+    let capped = |gpu, known, admin| {
+        let side = Side {
+            gpu,
+            cap: Some(60),
+            ..Side::default()
+        };
+        cap_note(&side, known, admin)
+    };
+    // Every line fits: the page was checked with only two of them.
+    for note in [
+        capped(None, true, true),
+        capped(None, false, false),
+        capped(Some(0), true, false),
+        capped(None, true, false),
+    ] {
+        let whole = text(&ui, note, 11., 400, 8192, 0xffffffff)?.size().0;
+        assert!(whole <= 424, "{whole}: {note}");
+    }
+    assert_eq!((picked(CHANGE), picked(VALUES_END)), (None, None));
+    assert!(text(&ui, GETTING, 13., 600, 8192, 0xffffffff)?.size().0 <= 112);
     Ok(())
 }
 #[test]
@@ -2282,8 +2658,9 @@ fn a_games_page_shows_its_captures_and_still_fits() -> Result<()> {
                     args: "",
                     focus: false,
                     takes_options: true,
-                    plans: &[],
-                    plan: None,
+                    when: &["Plugged in: Turbo".into(), "On battery: Silent".into()],
+                    change: true,
+                    getting: false,
                     now: 1_000_000,
                     flown: false,
                     moments: Some(moments),

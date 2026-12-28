@@ -3,6 +3,8 @@
 //! one is in progress its size is read every 2 s (V1's fast rate), a stalled one every 12 s.
 //! Steam's are in launchers.rs, Epic's in ../epic.rs. Store and FDM downloads are not read
 //! (shortcut: port the V1 parsers in Downloads.cs if the owner wants them).
+//! Which browser holds a partial file is asked of Windows' Restart Manager (a list of the
+//! processes using it; nothing is ever shut down), so the Dock shows its bar under that one only.
 use super::Download;
 use std::{
     collections::HashMap,
@@ -29,6 +31,8 @@ const SLOW: Duration = Duration::from_secs(12);
 /// The look-up rate for a download nobody has written to for ten minutes (paused).
 const IDLE: Duration = Duration::from_secs(60);
 const STALL: Duration = Duration::from_secs(30);
+/// A file that has not grown for this long shows no speed (it stays listed until `STALL`).
+const RESTS: Duration = Duration::from_secs(4);
 pub(super) const KEEP_DONE: Duration = Duration::from_secs(8);
 /// A partial file nobody writes: looked at rarely after this, given up after a day.
 const QUIET: Duration = Duration::from_secs(600);
@@ -94,15 +98,22 @@ pub fn eta(t: Duration) -> String {
 
 #[derive(Clone)]
 pub(super) struct Item {
+    /// Its own number in this process: the file's name changes while it is downloaded.
+    id: u64,
     pub(super) d: Download,
     pub(super) alive: Instant,
     moved: Option<Instant>,
     pub(super) ended: Option<Instant>,
     stamp: Option<SystemTime>,
+    /// The browser that holds the partial file, and how often that was asked.
+    program: Option<&'static str>,
+    asked: u8,
 }
 impl Item {
     pub(super) fn new(part: &str, now: Instant) -> Self {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
+            id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             d: Download {
                 key: part.into(),
                 name: pending_name(part),
@@ -120,6 +131,8 @@ impl Item {
             moved: None,
             ended: None,
             stamp: None,
+            program: None,
+            asked: 0,
         }
     }
     /// The bytes so far: speed (smoothed) from the growth since the last change.
@@ -232,6 +245,10 @@ impl State {
             };
             if let Some((len, stamp)) = stat(&k) {
                 i.sample(len, now);
+                // Here, not in `Item::sample`: Steam's reports come further apart.
+                if i.moved.is_some_and(|m| now - m >= RESTS) {
+                    i.d.speed = 0.;
+                }
                 if i.stamp != Some(stamp) {
                     if i.stamp.is_some() {
                         i.alive = now
@@ -254,6 +271,21 @@ impl State {
             None => now - i.alive <= ABANDONED,
         });
     }
+    /// Asks who holds each running download that nobody is known to hold: on its first read,
+    /// and twice more if that found none.
+    fn find_owners(&mut self, owner: impl Fn(&str) -> Option<&'static str>) {
+        let unknown = self
+            .items
+            .values_mut()
+            .filter(|i| !i.d.finished && i.program.is_none() && i.asked < 3);
+        for i in unknown {
+            i.asked += 1;
+            i.program = owner(&i.d.key);
+        }
+    }
+    pub(super) fn program(&self, key: &str) -> Option<&'static str> {
+        self.items.get(key)?.program
+    }
     /// Finished ones first (newest first), then the biggest.
     pub(super) fn list(&self, now: Instant) -> Vec<Download> {
         let mut v: Vec<&Item> = self.items.values().filter(|i| i.visible(now)).collect();
@@ -265,6 +297,23 @@ impl State {
             )
         });
         v.into_iter().map(|i| i.d.clone()).collect()
+    }
+    /// Each download `list` shows: its number, and whether it has finished (when_done.rs).
+    pub(super) fn work(&self, now: Instant) -> Vec<(u64, bool)> {
+        let shown = self.items.values().filter(|i| i.visible(now));
+        let mut v: Vec<_> = shown.map(|i| (i.id, i.d.finished)).collect();
+        v.sort_unstable();
+        v
+    }
+    /// Partial files that are known but hidden: paused less than ten minutes ago.
+    pub(super) fn quiet(&self, now: Instant) -> Vec<u64> {
+        let hidden = self
+            .items
+            .values()
+            .filter(|i| !i.d.finished && !i.visible(now) && now - i.alive <= QUIET);
+        let mut v: Vec<_> = hidden.map(|i| i.id).collect();
+        v.sort_unstable();
+        v
     }
     pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
         if self.items.values().any(|i| i.visible(now)) {
@@ -434,6 +483,70 @@ pub(super) fn parse(bytes: &[u8], dir: &Path) -> Vec<Change> {
     out
 }
 
+/// The browsers downloads are read from, by their program's name.
+const BROWSERS: [&str; 9] = [
+    "chrome", "msedge", "brave", "opera", "vivaldi", "arc", "chromium", "thorium", "firefox",
+];
+/// The programs a download mark's `source` stands for: one browser when Windows told which, else
+/// every one of its kind. Empty for Steam and Epic.
+pub fn browsers(source: &str) -> &'static [&'static str] {
+    match source {
+        "Browser" => &BROWSERS[..8],
+        "Firefox" => &BROWSERS[8..],
+        one => match BROWSERS.iter().position(|b| *b == one) {
+            Some(i) => &BROWSERS[i..=i],
+            None => &[],
+        },
+    }
+}
+fn browser(exe: &str) -> Option<&'static str> {
+    let stem = Path::new(exe).file_stem()?.to_str()?;
+    BROWSERS.into_iter().find(|b| stem.eq_ignore_ascii_case(b))
+}
+/// The processes that have `file` open (Restart Manager). Only asked, never shut down.
+fn holders(file: &str) -> Vec<u32> {
+    use windows::{
+        Win32::System::RestartManager::*,
+        core::{PCWSTR, PWSTR},
+    };
+    let mut session = 0;
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    // SAFETY: the session is ended before return; the name and the buffers outlive each call.
+    unsafe {
+        if RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())) != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let name = HSTRING::from(file);
+        let files = [PCWSTR(name.as_ptr())];
+        let mut found = Vec::new();
+        if RmRegisterResources(session, Some(&files), None, None) == ERROR_SUCCESS {
+            let mut apps = [RM_PROCESS_INFO::default(); 16];
+            let (mut needed, mut count, mut reasons) = (0, apps.len() as u32, 0);
+            let listed = RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                Some(apps.as_mut_ptr()),
+                &mut reasons,
+            );
+            if listed == ERROR_SUCCESS {
+                found = apps[..(count as usize).min(apps.len())]
+                    .iter()
+                    .map(|a| a.Process.dwProcessId)
+                    .collect();
+            }
+        }
+        let _ = RmEndSession(session);
+        found
+    }
+}
+/// The browser that holds `file`; an antivirus or anything else reading it is passed over.
+fn owner(file: &str) -> Option<&'static str> {
+    holders(file)
+        .into_iter()
+        .find_map(|pid| browser(&crate::desktop::process_file(pid).ok()?))
+}
+
 pub(super) struct Downloads {
     watch: Option<Watch>,
     state: State,
@@ -464,6 +577,10 @@ impl Downloads {
             next,
         }
     }
+    /// The browser a listed download belongs to, when known.
+    pub(super) fn program(&self, key: &str) -> Option<&'static str> {
+        self.state.program(key)
+    }
     pub(super) fn handle(&self) -> Option<HANDLE> {
         self.watch.as_ref().map(|w| HANDLE(w.event.as_raw_handle()))
     }
@@ -483,7 +600,7 @@ impl Downloads {
         }
         mine
     }
-    pub(super) fn read(&mut self, now: Instant) -> Vec<Download> {
+    pub(super) fn read(&mut self, now: Instant) -> (Vec<Download>, Vec<(u64, bool)>, Vec<u64>) {
         self.state.sample(
             now,
             |p| {
@@ -492,8 +609,13 @@ impl Downloads {
             },
             |p| Path::new(p).is_file(),
         );
+        self.state.find_owners(owner);
         self.next = self.state.wait(now).map(|d| now + d);
-        self.state.list(now)
+        (
+            self.state.list(now),
+            self.state.work(now),
+            self.state.quiet(now),
+        )
     }
 }
 
@@ -528,14 +650,17 @@ mod tests {
             state: State::default(),
             next: None,
         };
+        let mut first = None;
         let mut expect = |name: &str, finished| {
             let event = feed.handle().expect("directory watch");
             // SAFETY: our watcher holds the event for this bounded wait.
             assert_eq!(unsafe { WaitForSingleObject(event, 2000) }, WAIT_OBJECT_0);
             assert!(feed.noticed(Instant::now()));
-            let rows = feed.read(Instant::now());
+            let (rows, work, _) = feed.read(Instant::now());
             assert_eq!(rows.len(), 1);
             assert!(rows[0].name == name && rows[0].finished == finished);
+            // The same download through all its names.
+            assert_eq!(work[0], (*first.get_or_insert(work[0].0), finished));
         };
         let staged = dir.join("Unconfirmed 4826.crdownload");
         let named = dir.join("sample.zip.crdownload");
@@ -559,6 +684,23 @@ mod tests {
         std::fs::remove_dir(dir)
     }
     #[test]
+    fn a_download_that_rests_shows_no_speed() {
+        let t = Instant::now();
+        let at = |secs| t + Duration::from_secs(secs);
+        let mut st = State::default();
+        st.apply(Change::Added(r"C:\d\a.zip.crdownload".into()), t, |_| None);
+        let mut speed = |secs, len| {
+            st.sample(at(secs), |_| Some((len, SystemTime::UNIX_EPOCH)), |_| false);
+            let l = st.list(at(secs));
+            assert_eq!(l.len(), 1, "still listed");
+            l[0].speed
+        };
+        speed(0, 0);
+        assert!(speed(2, 2_000_000) > 0.);
+        assert!(speed(4, 2_000_000) > 0.);
+        assert_eq!(speed(6, 2_000_000), 0.);
+    }
+    #[test]
     fn a_download_paused_for_an_hour_comes_back() {
         let t = Instant::now();
         let at = |secs| t + Duration::from_secs(secs);
@@ -571,6 +713,7 @@ mod tests {
         st.sample(at(1), written(10, 1), |_| false);
         st.sample(at(3600), written(10, 1), |_| false);
         assert!(st.list(at(3600)).is_empty(), "stalled: hidden");
+        assert!(st.work(at(3600)).is_empty(), "and no running work");
         assert_eq!(st.wait(at(3600)), Some(IDLE), "and looked at rarely");
         st.sample(at(3660), written(20, 2), |_| false);
         assert_eq!(st.list(at(3660)).len(), 1);
@@ -616,6 +759,44 @@ mod tests {
         assert_eq!(st.list(s(60))[0].source, "Firefox");
         st.sample(s(62), |_| None, |_| false);
         assert!(st.list(s(62)).is_empty());
+    }
+    #[test]
+    fn the_holder_of_a_file_is_found_and_only_a_browser_counts() {
+        let file = std::env::temp_dir().join(format!("glass-holder-{}.part", std::process::id()));
+        let held = std::fs::File::create(&file).expect("file");
+        let name = file.to_string_lossy().into_owned();
+        assert!(holders(&name).contains(&std::process::id()));
+        assert_eq!(owner(&name), None, "this test is no browser");
+        drop(held);
+        std::fs::remove_file(&file).expect("tidy");
+        assert_eq!(browser(r"C:\x\MSEdge.exe"), Some("msedge"));
+        assert_eq!(browser(r"C:\x\MsMpEng.exe"), None);
+        assert_eq!(browsers("msedge"), ["msedge"]);
+        assert_eq!(browsers("Browser").len(), 8);
+        assert_eq!(browsers("Firefox"), ["firefox"]);
+        assert!(browsers("Steam").is_empty());
+    }
+    #[test]
+    fn who_holds_a_download_is_asked_three_times_and_kept_through_its_names() {
+        let t = Instant::now();
+        let mut st = State::default();
+        let part = r"C:\d\Unconfirmed 1.crdownload";
+        st.apply(Change::Added(part.into()), t, |_| None);
+        let asked = std::cell::Cell::new(0);
+        for _ in 0..5 {
+            st.find_owners(|_| {
+                asked.set(asked.get() + 1);
+                None
+            });
+        }
+        assert_eq!(asked.get(), 3);
+        let other = r"C:\d\b.zip.crdownload";
+        st.apply(Change::Added(other.into()), t, |_| None);
+        st.find_owners(|p| (p == other).then_some("msedge"));
+        let done = r"C:\d\b.zip";
+        st.apply(Change::Renamed(other.into(), done.into()), t, |_| Some(5));
+        assert_eq!(st.program(done), Some("msedge"));
+        assert_eq!(st.program(part), None);
     }
     #[test]
     fn notify_records() {

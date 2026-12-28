@@ -170,6 +170,17 @@ pub fn run(dir: &Path) -> Result<usize> {
                 )?
                 .tree,
             )?;
+            // Shut Down held: the little lid half way, and shut with its glow.
+            let held = key_of(&logo, Act::ShutDown);
+            for (name, now) in [("logo-menu-lid", 280), ("logo-menu-lid-shut", 500)] {
+                let mut lid = g14_model::lid::Lid::default();
+                lid.press(0);
+                let ring = held.map(|k| (k, now as f32 / menu::HOLD_MS as f32));
+                let width = menu::LOGO_WIDTH;
+                let frame = menu::render_held(&ui, look, &logo_items, width, held, ring)?;
+                let picture = menu::lid_picture(&lid, now, scale as f32 / 100.)?;
+                shot(name, menu::with_lid(frame, picture)?.tree)?;
+            }
             // Windows has an update staged: the power row offers to install it.
             let pending = Specs {
                 update_pending: true,
@@ -205,6 +216,14 @@ pub fn run(dir: &Path) -> Result<usize> {
             let laptop = crate::laptop::Laptop::new(2., sheets::accent(), true);
             for (name, hover) in [("about-laptop", None), ("about-chip", Some(120))] {
                 let frame = sheets::about(&ui, look, &specs, hover, Some(&laptop))?;
+                shot(name, frame.tree)?;
+            }
+            for (name, over) in [("about-apart", None), ("about-apart-fans", Some(5))] {
+                let mut laptop = crate::laptop::Laptop::new(2., sheets::accent(), true);
+                laptop.toggle();
+                laptop.step(1.);
+                laptop.focus(over.and_then(|i| laptop.boxes().get(i).map(|b| b.0)));
+                let frame = sheets::about(&ui, look, &specs, None, Some(&laptop))?;
                 shot(name, frame.tree)?;
             }
             shot("whats-new", sheets::whats_new(&ui, look, None)?.tree)?;

@@ -4,10 +4,12 @@ use crate::{
     Act, Frame, Look, MARGIN, Result, about::Specs, corners, fx, laptop::Laptop, menu, pictures,
     sheets, stacks,
 };
+use g14_model::lid::Lid;
+use glass_sys::rest;
 use glass_ui::{Event, Host, Input, Kind, Motion, Preset, Ui};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_RETURN, VK_SPACE};
 
 const LIMIT: Duration = Duration::from_secs(55);
 
@@ -22,6 +24,7 @@ fn keep(k: &str) -> bool {
                 | "desktop_menu"
                 | "stacks_shortcuts"
                 | "desktop_stacks"
+                | "hold_to_shut_down"
         )
 }
 fn settings() -> Result<glass_core::Settings> {
@@ -99,7 +102,7 @@ fn popup(
     m: Motion,
     end: Instant,
 ) -> Result<Option<Act>> {
-    sheet(ui, look, render, at, m, end, true, None, &|_| {})
+    sheet(ui, look, render, at, m, end, true, None, false, &|_| {})
 }
 /// The File tools menu of one stack file, where its own menu stood; a heading opens one more.
 fn file_tools(
@@ -145,6 +148,7 @@ fn about_sheet(
 ) -> Result<Option<Act>> {
     let laptop = spec().g14.then(|| {
         let mut l = Laptop::new(1., sheets::accent(), turn.instant || turn.fade);
+        l.lead /= m.speed;
         l.watch();
         RefCell::new(l)
     });
@@ -161,6 +165,7 @@ fn about_sheet(
         end,
         true,
         laptop.as_ref(),
+        false,
         &|_| {},
     )
 }
@@ -168,8 +173,9 @@ fn about_sheet(
 fn turn(host: &mut Host, l: &mut Laptop, dt: f32) -> Result<bool> {
     l.look();
     let turned = l.step(dt);
-    if turned {
-        host.replace(sheets::LAPTOP, sheets::picture(l, None)?)?;
+    // (when the big picture takes over or leaves, the sheet's new layout brings the frame)
+    if turned && host.layer(sheets::shown(l)).is_ok() {
+        host.replace(sheets::shown(l), sheets::picture(l, None)?)?;
     }
     Ok(turned)
 }
@@ -219,6 +225,246 @@ fn the_lid_opens_in_frames_and_a_card_lights_its_part() -> Result<()> {
     assert!(seen.len() > open + 2, "the light fades in");
     Ok(())
 }
+/// Apart and together again as `sheet` runs it, on a hidden window: a picture for every frame, no empty one where
+/// the two pictures change places, and nothing at rest.
+#[test]
+fn look_inside_in_frames() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let (look, specs) = (Look::new(|_| None, 0x101014), Specs::fixture());
+    let mut l = Laptop::new(1., sheets::accent(), true);
+    let render = |l: &Laptop| -> Result<glass_ui::Node> {
+        Ok(sheets::about(&ui, look, &specs, None, Some(l))?.tree)
+    };
+    let mut host = ui.host(Kind::Popup, &render(&l)?, 100, false)?;
+    l.rescale(host.scale());
+    host.set_tree(render(&l)?)?;
+    let m = Motion::resolve(Preset::Snappy, "menus", |_| None, true, false, false);
+    let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+    // The lid's screen stands about here from the first frame to the last.
+    let [x, y] = sheets::CORNER;
+    let (w, h) = (400, 184u32);
+    let mut seen: Vec<Vec<u8>> = vec![];
+    let mut dark = 0;
+    // Every frame as a picture, to look at.
+    let proof = std::env::var_os("GLASS_V6_PROOF").map(std::path::PathBuf::from);
+    let mut shot = 0;
+    let mut watch = |seen: &mut Vec<Vec<u8>>| -> Result<()> {
+        Input::pump(&mut [])?;
+        glass_ui::flush_frame()?;
+        shot += 1;
+        let file = proof.as_ref().map(|d| d.join(format!("way-{shot:03}.png")));
+        o.inspect_fixture(file.as_deref(), |wide, _, px| {
+            let row = |r: u32| &px[((r * wide + x) * 4) as usize..][..w * 4];
+            let now = (y..y + h).flat_map(row).copied().collect::<Vec<_>>();
+            if seen.last() != Some(&now) {
+                // The display's blue is the only strong blue here.
+                let blue = |p: &&[u8; 4]| p[0] > 90 && p[0] > p[2].saturating_add(40);
+                let blue = now.as_chunks::<4>().0.iter().filter(blue).count();
+                dark += usize::from(blue < 500);
+                seen.push(now);
+            }
+        })?;
+        Ok(())
+    };
+    for _ in 0..30 {
+        watch(&mut seen)?;
+    }
+    let mut scene = l.scene();
+    let mut run = |l: &mut Laptop, seen: &mut Vec<Vec<u8>>, steps: usize| -> Result<Vec<f32>> {
+        let mut cost = vec![];
+        for _ in 0..steps {
+            let start = Instant::now();
+            let turned = turn(&mut host, l, 1. / 60.)?;
+            if l.scene() != scene {
+                scene = l.scene();
+                host.animate_tree(render(l)?, m)?;
+            }
+            if turned {
+                cost.push(start.elapsed().as_secs_f32() * 1000.);
+            }
+            watch(seen)?;
+        }
+        Ok(cost)
+    };
+    let mut l = Laptop::new(l.scale(), sheets::accent(), false);
+    while l.step(1.) {}
+    for apart in [true, false] {
+        let from = seen.len();
+        l.toggle();
+        let mut cost = run(&mut l, &mut seen, 160)?;
+        cost.sort_by(f32::total_cmp);
+        let middle = cost[cost.len() / 2];
+        println!("apart {apart}: {} frames, {middle:.1} ms", cost.len());
+        assert!(l.at_rest() && l.big() == apart);
+        assert!(seen.len() > from + 20, "{} pictures", seen.len() - from);
+        let rest = seen.len();
+        assert!(run(&mut l, &mut seen, 30)?.is_empty());
+        assert_eq!(seen.len(), rest, "still at rest");
+    }
+    assert_eq!(dark, 0, "the laptop never goes missing");
+    Ok(())
+}
+/// What this event tells the laptop about the pointer or the keyboard (`at`: DIP on the sheet).
+fn pointed(l: &mut Laptop, ev: Event, at: [f32; 2]) {
+    match ev {
+        // Also a drag and its end, which say no `Move`: it looks where the pointer is now.
+        Event::Hover(Some(id)) | Event::Move(id) | Event::Drag(id, ..) | Event::Release(id)
+            if sheets::on_laptop(id) =>
+        {
+            let [left, top] = sheets::CORNER.map(|v| v as f32);
+            l.point(Some([at[0] - left, at[1] - top]));
+        }
+        Event::Hover(_) => l.point(None),
+        Event::Focus(id) => {
+            let spot = sheets::piece(id, l);
+            l.focus(spot);
+        }
+        _ => {}
+    }
+}
+#[test]
+fn a_drag_ends_looking_where_the_pointer_is() {
+    let mut l = Laptop::new(1., sheets::accent(), true);
+    l.toggle();
+    while l.step(1. / 120.) {}
+    let (spot, _) = l.boxes()[0];
+    let [left, top] = sheets::CORNER.map(|v| v as f32);
+    let [x, y] = l.anchor(spot);
+    let at = [left + x, top + y];
+    // (the key of the picture apart)
+    let id = 302;
+    pointed(&mut l, Event::Move(id), at);
+    assert!(l.over().is_some(), "a layer under its own anchor");
+    // Pressed there, dragged off the laptop and let go.
+    pointed(&mut l, Event::Drag(id, 150, 0), [left - 500., top]);
+    assert!(l.over().is_none());
+    pointed(&mut l, Event::Release(id), [left - 500., top]);
+    assert!(l.over().is_none());
+    pointed(&mut l, Event::Drag(id, 0, 0), at);
+    assert!(l.over().is_some());
+}
+/// The little laptop beside a held Shut Down: this laptop only, with moving animations (not on
+/// Reduce motion, simple battery animations or in a game: there the ring alone counts the hold).
+fn lid_wanted(set: Option<&str>, g14: bool, m: Motion) -> bool {
+    g14 && m.live && !matches!(set, Some("0" | "false" | "off"))
+}
+/// One pass of it: it comes with the hold, springs open when the hold ends and then goes.
+/// True when it came or went, so the menu needs a new layout. It only draws: `Hold` acts.
+fn lid_pass(host: &mut Host, lid: &mut Option<Lid>, held: bool, now: u64) -> Result<bool> {
+    let had = lid.is_some();
+    match lid {
+        _ if held => lid.get_or_insert_default().press(now),
+        Some(l) => l.cancel(now),
+        None => {}
+    }
+    if lid.as_ref().is_some_and(|l| !l.moving(now)) {
+        *lid = None;
+    }
+    if let Some(l) = lid
+        && had
+    {
+        host.replace(menu::LID, menu::lid_picture(l, now, host.scale())?)?;
+    }
+    Ok(had != lid.is_some())
+}
+#[test]
+fn the_little_lid_needs_its_laptop_its_switch_and_motion() {
+    let m = |battery, game| {
+        let still = |k: &str| (k == "reduce_motion").then_some("0");
+        Motion::resolve(Preset::Snappy, "menus", still, true, battery, game)
+    };
+    assert!(lid_wanted(None, true, m(false, false)), "on by default");
+    assert!(!lid_wanted(Some("0"), true, m(false, false)));
+    assert!(!lid_wanted(None, false, m(false, false)), "another laptop");
+    assert!(!lid_wanted(None, true, m(true, false)), "on battery");
+    assert!(!lid_wanted(None, true, m(false, true)), "in a game");
+    let calm = Motion::resolve(
+        Preset::Snappy,
+        "menus",
+        |k| (k == "reduce_motion").then_some("1"),
+        true,
+        false,
+        false,
+    );
+    assert!(!lid_wanted(None, true, calm), "Reduce motion");
+}
+/// Hold, let go, hold to the end, as `sheet` runs it, on a hidden window: nothing acts here.
+#[test]
+fn holding_shut_down_closes_a_lid_and_letting_go_opens_it() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let look = Look::new(|_| None, 0x101014);
+    let items = menu::logo(&Specs::fixture(), "1 download");
+    let plain = || menu::render(&ui, look, &items, menu::LOGO_WIDTH, None);
+    let mut host = ui.host(Kind::Popup, &plain()?.tree, 100, false)?;
+    let m = Motion::resolve(Preset::Snappy, "menus", |_| None, true, false, false);
+    let place = {
+        let [x, y] = menu::lid_at(&plain()?).ok_or("place")?;
+        [x, y, 96, 64].map(|v| v as usize)
+    };
+    let mut o = glass_ui::diagnostics::Observer::proof(&host)?;
+    let mut seen: Vec<Vec<u8>> = vec![];
+    let (mut lid, mut hold) = (None, menu::Hold::default());
+    let mut fired = vec![];
+    let mut pass = |now: u64, hold: &mut menu::Hold, lid: &mut Option<Lid>| -> Result<usize> {
+        if let Some(a) = hold.tick(now) {
+            fired.push(a);
+        }
+        if lid_pass(&mut host, lid, hold.shutting(), now)? {
+            let frame = with_lid(plain()?, lid.as_ref(), now, host.scale())?;
+            host.animate_tree(frame.tree, m)?;
+        }
+        Input::pump(&mut [])?;
+        glass_ui::flush_frame()?;
+        o.inspect_fixture(None, |wide, _, px| {
+            let [x, y, w, h] = place;
+            let row = |r: usize| &px[(r * wide as usize + x) * 4..][..w * 4];
+            let now = (y..y + h).flat_map(row).copied().collect::<Vec<_>>();
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        })?;
+        Ok(seen.len())
+    };
+    let mut frames = 0;
+    for now in (0..160).step_by(8) {
+        frames = pass(now, &mut hold, &mut lid)?;
+    }
+    assert!(lid.is_none(), "at rest there is no laptop");
+    // Held for 0.3 s, then let go: it opens again and leaves.
+    hold.press(1, Act::ShutDown, 200);
+    for now in (200..500).step_by(8) {
+        pass(now, &mut hold, &mut lid)?;
+    }
+    let closing = pass(500, &mut hold, &mut lid)?;
+    assert!(closing > frames + 15, "{}", closing - frames);
+    assert!(hold.release());
+    for now in (508..1500).step_by(8) {
+        pass(now, &mut hold, &mut lid)?;
+    }
+    let opened = pass(1500, &mut hold, &mut lid)?;
+    assert!(opened > closing + 15 && lid.is_none(), "back open and gone");
+    for now in (1508..1700).step_by(8) {
+        assert_eq!(pass(now, &mut hold, &mut lid)?, opened, "still at rest");
+    }
+    // Restart keeps its ring alone; Shut Down to the end acts once, exactly at the end.
+    hold.press(1, Act::Restart, 1700);
+    pass(1800, &mut hold, &mut lid)?;
+    assert!(lid.is_none());
+    hold.press(1, Act::UpdateShutDown, 2000);
+    for now in (2000..2600).step_by(8) {
+        pass(now, &mut hold, &mut lid)?;
+    }
+    assert!(lid.is_some_and(|l| l.moving(2599)));
+    pass(2600, &mut hold, &mut lid)?;
+    assert_eq!(fired, [Act::UpdateShutDown]);
+    Ok(())
+}
+fn with_lid(f: Frame, lid: Option<&Lid>, now: u64, scale: f32) -> Result<Frame> {
+    match lid {
+        Some(l) => menu::with_lid(f, menu::lid_picture(l, now, scale)?),
+        None => Ok(f),
+    }
+}
 /// The laptop's own switch in Settings > Animations.
 fn about_motion(s: &glass_core::Settings) -> Result<Motion> {
     Ok(Motion::resolve(
@@ -244,6 +490,7 @@ fn sheet(
     end: Instant,
     asked: bool,
     laptop: Option<&RefCell<Laptop>>,
+    lids: bool,
     picked: &dyn Fn(Act),
 ) -> Result<Option<Act>> {
     let mut frame = render(look, None)?;
@@ -309,7 +556,9 @@ fn sheet(
     }
     let mut keys = menu::nav_order(&frame);
     let mut hover = None;
-    let mut rested = laptop.is_none_or(|l| l.borrow().at_rest());
+    let mut scene = laptop.map(|l| l.borrow().scene());
+    // Which layer of the laptop apart is under the pointer changes without leaving the stage.
+    input.report_moves(laptop.is_some());
     let mut glass = glass_sys::tint::generation();
     // Restart, Shut Down and Log Out fill a ring for 0.6 s, held with the mouse or with
     // Enter/Space; letting go, sliding off, moving focus or Esc cancels.
@@ -319,6 +568,9 @@ fn sheet(
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
     let mut last = start;
+    let lids = lids && menu::lid_at(&frame).is_some();
+    let mut lid: Option<Lid> = None;
+    let draw = |hover, lid: Option<&Lid>| with_lid(render(look, hover)?, lid, now(), scale);
     let result = loop {
         let away = match &focus {
             Some(f) => f.lost(),
@@ -332,17 +584,21 @@ fn sheet(
             break None;
         }
         let turning = laptop.is_some_and(|l| l.borrow().moving());
-        let wait = match (turning, ring.is_some()) {
+        // The lid light's pattern: 30 frames, and none on a dark screen.
+        let glowing =
+            !turning && !glass_sys::screen::off() && laptop.is_some_and(|l| l.borrow().playing());
+        let wait = match (turning || lid.is_some(), ring.is_some()) {
             // `flush_frame` below paces it.
             (true, _) => 0,
             (_, true) => 16,
+            _ if glowing => 33,
             _ => 100,
         };
         Input::wait(&host, Duration::from_millis(wait))?;
         // The slider moved in Settings or Control Center: the inner cards and colours follow.
         if glass != glass_sys::tint::generation() {
             glass = glass_sys::tint::generation();
-            frame = render(look, hover)?;
+            frame = draw(hover, lid.as_ref())?;
             host.animate_tree(take_panel_tree(&mut frame)?, m)?;
         }
         if keyboard && !key_down(VK_RETURN) && !key_down(VK_SPACE) {
@@ -354,6 +610,9 @@ fn sheet(
         }
         let mut picked = None;
         while let Some(ev) = input.poll(&mut host, &keys)? {
+            if let Some(l) = laptop {
+                pointed(&mut l.borrow_mut(), ev, input.position());
+            }
             let held = hold.key();
             let moved = match ev {
                 Event::Hover(h) => Some(h),
@@ -410,9 +669,36 @@ fn sheet(
                     }
                     Some(id)
                 }
+                Event::Activate(id) if frame.act(id) == Some(Act::Inside) => {
+                    if let Some(l) = laptop {
+                        l.borrow_mut().toggle();
+                    }
+                    Some(id)
+                }
+                Event::Activate(id) if frame.act(id) == Some(Act::LidLight) => {
+                    if let Some(l) = laptop {
+                        l.borrow_mut().toggle_light(crate::laptop::lid_now());
+                        frame = draw(hover, lid.as_ref())?;
+                        keys = menu::nav_order(&frame);
+                        host.animate_tree(take_panel_tree(&mut frame)?, m)?;
+                    }
+                    Some(id)
+                }
                 Event::Activate(id) => {
                     picked = Some(frame.act(id));
                     break;
+                }
+                // Esc first puts the laptop back together.
+                // (Alt+F4 closes at once)
+                Event::Close
+                    if host.visible()
+                        && !key_down(VK_F4)
+                        && laptop.is_some_and(|l| l.borrow().inside()) =>
+                {
+                    if let Some(l) = laptop {
+                        l.borrow_mut().toggle();
+                    }
+                    hover
                 }
                 Event::Close => {
                     picked = Some(None);
@@ -422,7 +708,7 @@ fn sheet(
             };
             if next != hover {
                 hover = next;
-                frame = render(look, hover)?;
+                frame = draw(hover, lid.as_ref())?;
                 host.animate_tree(take_panel_tree(&mut frame)?, m)?;
                 if hover.and_then(|h| frame.act(h)) == Some(Act::Lock) {
                     fx::shackle(&host, m)?
@@ -436,20 +722,29 @@ fn sheet(
             }
             break p;
         }
+        if lids {
+            if lid_pass(&mut host, &mut lid, hold.shutting(), now())? {
+                frame = draw(hover, lid.as_ref())?;
+                host.animate_tree(take_panel_tree(&mut frame)?, m)?;
+            }
+            if lid.is_some() {
+                glass_ui::flush_frame()?;
+            }
+        }
         if let Some(l) = laptop {
             // The first frame of a move has nothing before it to measure.
-            let dt = if turning {
+            let dt = if turning || glowing {
                 last.elapsed().as_secs_f32().min(1. / 30.)
             } else {
                 1. / 120.
             };
             last = Instant::now();
             let turned = turn(&mut host, &mut l.borrow_mut(), dt)?;
-            let rest = l.borrow().at_rest();
-            // Its parts can be pointed at only while it stands still.
-            if rest != rested {
-                rested = rest;
-                frame = render(look, hover)?;
+            let now = Some(l.borrow().scene());
+            // Its parts can be pointed at only while it stands still; apart it takes the cards' place.
+            if now != scene {
+                scene = now;
+                frame = draw(hover, lid.as_ref())?;
                 keys = menu::nav_order(&frame);
                 host.animate_tree(take_panel_tree(&mut frame)?, m)?;
             }
@@ -1086,7 +1381,8 @@ pub fn run(args: &[String]) -> Result<()> {
         let start = Instant::now();
         while Instant::now() < end {
             let now = start.elapsed().as_millis() as u64;
-            let (fired, wait) = w.poll(now, false, |_| true, true);
+            // (as if woken each time: this preview arms no wake, so it keeps looking)
+            let (fired, wait) = w.poll(now, false, |_| true, true, true);
             match fired {
                 Some(corners::Fired::Corner(c)) => println!("{}: would run (preview)", c.key()),
                 Some(corners::Fired::Wallpaper) => {
@@ -1153,7 +1449,8 @@ pub fn run(args: &[String]) -> Result<()> {
             let a = area();
             // Read once: the menu keeps its height and its keys while it is open.
             let running = glass_sys::cut_off::line();
-            popup(
+            let g14 = specs.lock().is_ok_and(|s| s.g14);
+            sheet(
                 &ui,
                 look,
                 &|look, h| {
@@ -1164,6 +1461,10 @@ pub fn run(args: &[String]) -> Result<()> {
                 Some([a[0] + 8, a[1] + 6]),
                 m,
                 end,
+                true,
+                None,
+                lid_wanted(s.get("hold_to_shut_down"), g14, m),
+                &|_| {},
             )?
         }
         "about" => Some(Act::About),
@@ -1359,21 +1660,45 @@ pub fn shell_corners(stopped: &dyn Fn() -> bool) -> Result<()> {
     let (mut game, mut checked) = (false, start);
     let mut theme = crate::appearance::Appearance::default();
     let mut velvet = crate::velvet::Controller::default();
+    let mut flash: crate::flash::Controller = Default::default();
+    let mut care = Care::new(rest::publish);
     whats_new_later(live.get());
+    // A resting pointer is waited for, not polled.
+    let (told, used) = std::sync::mpsc::channel();
+    let mouse = glass_sys::raw_input::PointerWake::new(move || {
+        let _ = told.send(());
+    });
+    let mut woken = false;
     while !stopped() {
         let off = glass_sys::screen::off();
         // The full-screen test once a second, not on every 30-80 ms corner poll.
         if checked.elapsed() >= Duration::from_secs(1) {
             // Also with the screen off: the theme tick must not switch under a running game.
+            let played = game;
             (game, checked) = (glass_sys::desktop::game_holds_screen(), Instant::now());
+            // Pinned cards look at once and step aside for the game.
+            if game && !played {
+                let _ = glass_sys::preview::ask("pins");
+            }
             let power = glass_sys::status::power().ok();
             let plugged = power.as_ref().is_none_or(|p| p.ac != Some(false));
             let sync = velvet.tick(live.get(), power.as_ref(), game);
             theme.tick(live.get(), plugged, game, sync);
+            let s = live.get();
+            let may = !game && !off;
+            flash.tick(
+                may && matches!(s.get("flash_guard"), Some("1" | "true" | "on"))
+                    && crate::appearance::night_now(s),
+            );
+            care.tick(s, start.elapsed(), may);
+        } else if care.level == rest::Level::Idle {
+            // The first touch brings everything back at once, not a second later.
+            care.tick(live.get(), start.elapsed(), !game && !off);
         }
-        // Screen off or locked: no corner to reach. The theme still ticks once a second.
+        // Screen off or locked: no corner to reach. The theme still ticks, less often.
         if off {
-            glass_sys::screen::wait_on(Duration::from_secs(1));
+            mouse.disarm();
+            glass_sys::screen::wait_on(DARK);
             continue;
         }
         let s = live.get();
@@ -1391,15 +1716,75 @@ pub fn shell_corners(stopped: &dyn Fn() -> bool) -> Result<()> {
             game,
             |c| acts[index(c)] != "off",
             wallpaper,
+            woken,
         );
         match fired {
             Some(corners::Fired::Corner(c)) => corner_act(acts[index(c)]),
             Some(corners::Fired::Wallpaper) => corners::toggle_desktop(),
             None => {}
         }
-        std::thread::sleep(Duration::from_millis(corner_wait(game, wait)));
+        let wait = corner_wait(care.level == rest::Level::Idle, wait);
+        // Never armed in a game: its wait is another one.
+        if wait == corners::REST {
+            mouse.arm();
+        } else {
+            mouse.disarm();
+        }
+        woken = used.recv_timeout(Duration::from_millis(wait)).is_ok();
     }
     Ok(())
+}
+/// The longest a shell part sleeps with the screen off: the shell joins it when it quits.
+const DARK: Duration = Duration::from_secs(5);
+/// The once-a-second look of the desktop menu and the stacks, half as often in a game (short
+/// enough that they are back right after Alt+Tab).
+fn slow_look(game: bool) -> Duration {
+    Duration::from_secs(if game { 2 } else { 1 })
+}
+/// Screen care: how far every surface dims and shifts (`rest`), told to all of them. Awake is
+/// told again when the shell goes, so nothing stays dim.
+struct Care {
+    rest: rest::Rest,
+    level: rest::Level,
+    publish: fn(rest::Level, i32),
+}
+impl Care {
+    fn new(publish: fn(rest::Level, i32)) -> Self {
+        Self {
+            rest: Default::default(),
+            level: Default::default(),
+            publish,
+        }
+    }
+    /// `may`: no game holds the screen and it is lit. Both switches are on until turned off.
+    fn tick(&mut self, s: &glass_core::Settings, running: Duration, may: bool) {
+        let on = |key: &str| !matches!(s.get(key), Some("0" | "off" | "false"));
+        let protect = on("oled_protection");
+        let may = may && protect && on("oled_rest");
+        self.level = self
+            .rest
+            .step(Instant::now(), rest::idle(), rest::front(), may);
+        let shift = if protect { rest::shift_at(running) } else { 0 };
+        (self.publish)(self.level, shift);
+    }
+}
+impl Drop for Care {
+    fn drop(&mut self) {
+        (self.publish)(rest::Level::Awake, 0);
+    }
+}
+#[test]
+fn a_leaving_shell_wakes_every_surface() {
+    static TOLD: std::sync::Mutex<Vec<(rest::Level, i32)>> = std::sync::Mutex::new(Vec::new());
+    let dir = std::env::temp_dir().join(format!("glass-care-{}", std::process::id()));
+    let settings = glass_core::Settings::open(&dir, None).expect("settings in the temp folder");
+    let mut care = Care::new(|level, shift| TOLD.lock().expect("told").push((level, shift)));
+    care.tick(&settings, Duration::from_secs(700), false);
+    drop(care);
+    assert_eq!(
+        *TOLD.lock().expect("told"),
+        [(rest::Level::Awake, 1), (rest::Level::Awake, 0)]
+    );
 }
 #[derive(Debug, PartialEq)]
 enum News {
@@ -1467,7 +1852,18 @@ fn show_news(build: &str) -> Result<()> {
         false,
     );
     let news = |look, h| sheets::whats_new(&ui, look, h);
-    sheet(&ui, look, &news, None, m, later(), false, None, &|_| {})?;
+    sheet(
+        &ui,
+        look,
+        &news,
+        None,
+        m,
+        later(),
+        false,
+        None,
+        false,
+        &|_| {},
+    )?;
     Ok(())
 }
 #[test]
@@ -1502,17 +1898,15 @@ pub fn shell_menu(stopped: &dyn Fn() -> bool) -> Result<()> {
     while !stopped() {
         if glass_sys::screen::off() {
             hook::set(&WANT, false);
-            glass_sys::screen::wait_on(Duration::from_secs(1));
+            glass_sys::screen::wait_on(DARK);
             continue;
         }
         let on = live.get().get("desktop_menu") != Some("0");
         // Once a second, like V1: no hook at all while a game or full-screen app is in front.
         let full = fs.active(&[]).unwrap_or(true);
-        hook::set(
-            &WANT,
-            hook::wanted(on, true, full, glass_sys::desktop::game_holds_screen()),
-        );
-        let Ok(p) = points.recv_timeout(Duration::from_secs(1)) else {
+        let game = glass_sys::desktop::game_holds_screen();
+        hook::set(&WANT, hook::wanted(on, true, full, game));
+        let Ok(p) = points.recv_timeout(slow_look(game)) else {
             continue;
         };
         let s = live.get();
@@ -1539,7 +1933,18 @@ pub fn shell_menu(stopped: &dyn Fn() -> bool) -> Result<()> {
             }
         };
         let at = Some([p.x, p.y]);
-        let choice = sheet(&ui, look, &render, at, m, later(), true, None, &early)?;
+        let choice = sheet(
+            &ui,
+            look,
+            &render,
+            at,
+            m,
+            later(),
+            true,
+            None,
+            false,
+            &early,
+        )?;
         drop_queued(&points);
         if let Some(a) = choice.filter(|a| own_window(*a).is_none()) {
             menu_act(a, &mut live);
@@ -1559,7 +1964,7 @@ pub fn shell_stacks(stopped: &dyn Fn() -> bool) -> Result<()> {
     };
     while !stopped() {
         if !wanted(&mut live) {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(slow_look(glass_sys::desktop::game_holds_screen()));
             continue;
         }
         // The stacks window lives only while wanted; checked every pass of its loop.
@@ -1741,9 +2146,10 @@ fn stacks_wait(busy: bool, note: Option<Duration>) -> Duration {
         note.map_or(rest, |left| left.min(rest))
     }
 }
-/// No corner fires in a game, so it is looked at less often there.
-fn corner_wait(game: bool, wait: u64) -> u64 {
-    if game { wait.max(270) } else { wait }
+/// While screen care has everything dimmed for nobody, a key (which is no mouse input) must bring
+/// it back at once.
+fn corner_wait(idle: bool, wait: u64) -> u64 {
+    if idle { wait.min(100) } else { wait }
 }
 /// Whether a screen point misses every pile and fanned row of the stacks window.
 fn off_the_fan(
@@ -1817,8 +2223,18 @@ fn desktop_loops_rest_when_nothing_happens() {
         ms(300),
         "the note's time left"
     );
-    assert_eq!(corner_wait(true, 80), 270, "nothing fires in a game");
+    assert_eq!(corner_wait(true, corners::REST), 100, "a key ends the dim");
+    assert_eq!(corner_wait(false, corners::REST), corners::REST);
+    assert_eq!(corner_wait(false, corners::GAME), corners::GAME);
     assert_eq!(corner_wait(false, 80), 80, "same corner dwell");
+    assert_eq!((slow_look(false), slow_look(true)), (ms(1000), ms(2000)));
+    assert!(DARK <= Duration::from_secs(5), "a stop is answered in time");
     let src = include_str!("cli.rs");
-    assert!(src.contains(concat!("glass_sys::screen::", "wait_on")));
+    // Both loops with the screen off; the mouse wake only at rest, never in a game.
+    let dark = concat!("glass_sys::screen::wait_on", "(DARK)");
+    assert_eq!(src.matches(dark).count(), 2);
+    assert!(src.contains(concat!(
+        "if wait == corners::REST {\n            ",
+        "mouse.arm();"
+    )));
 }

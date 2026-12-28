@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod dock;
+pub mod lid_look;
 pub mod notes;
 pub fn linear(rgb: u32, n: u32) -> f64 {
     let v = ((rgb >> n) & 255) as f64 / 255.;

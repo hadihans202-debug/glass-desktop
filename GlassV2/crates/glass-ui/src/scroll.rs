@@ -153,13 +153,11 @@ impl Scroll {
         }
         let end = y.clamp(0., self.limit);
         // (A page that just got shorter is already at its new end; the sample is not yet.)
-        let current = self.position()?.min(self.limit);
+        let (current, velocity) = from(self.pending, self.position()?, Instant::now());
+        let current = current.min(self.limit);
         if motion.instant || motion.fade || (end - current).abs() < 0.5 {
             return self.drag_to(end);
         }
-        let velocity = self
-            .pending
-            .map_or(0., |c| c.sample(c.start.elapsed().as_secs_f32()).1);
         self.fine_goal = None;
         self.pull = None;
         self.animate(Curve::new(current, end, velocity, 0.22 / motion.speed, 0.))
@@ -197,7 +195,9 @@ impl Scroll {
         let now = Instant::now();
         let origin = match self.fine_goal {
             Some((y, until)) if now < until => y,
-            _ => self.position()?.clamp(0., self.limit),
+            _ => from(self.pending, self.position()?, now)
+                .0
+                .clamp(0., self.limit),
         };
         let (y, rest) = consume(origin, -(delta as f32) * 0.35 * scale, self.limit);
         if motion.instant || motion.fade {
@@ -235,14 +235,11 @@ impl Scroll {
         }
         self.fine_goal = None;
         self.pull = None;
-        let current = self.position()?;
-        let (start, velocity) = match self.pending {
-            Some(curve) if curve.start.elapsed().as_secs_f32() < curve.length + curve.hold => (
-                curve.end,
-                curve.sample(curve.start.elapsed().as_secs_f32()).1,
-            ),
-            _ => (current.clamp(0., self.limit), 0.),
-        };
+        let (current, velocity) = from(self.pending, self.position()?, Instant::now());
+        // (A curve's end stays true until `drag_to` or `resize` drops it.)
+        let start = self
+            .pending
+            .map_or(current.clamp(0., self.limit), |curve| curve.end);
         let (end, rest) = consume(start, delta, self.limit);
         if motion.instant || motion.fade {
             self.drag_to(end)?
@@ -267,19 +264,44 @@ impl Scroll {
         if curve.hold > 0. {
             animation.InsertKeyFrame(0., Vector3::new(0., curve.from, 0.))?;
         }
+        let w = 8. / curve.length;
         for i in 0..=20 {
-            let t = curve.hold + curve.length * i as f32 / 20.;
-            let y = if i == 20 {
-                curve.end
+            let t = curve.length * i as f32 / 20.;
+            let key = ((curve.hold + t) / duration).min(1.);
+            if i == 20 {
+                animation.InsertKeyFrame(key, Vector3::new(0., curve.end, 0.))?;
+            } else if curve.hold > 0. {
+                let y = curve.sample(curve.hold + t).0;
+                animation.InsertKeyFrame(key, Vector3::new(0., y, 0.))?;
             } else {
-                curve.sample(t).0
-            };
-            animation.InsertKeyFrame((t / duration).min(1.), Vector3::new(0., y, 0.))?;
+                // `Curve::sample` from where the compositor really is: our clock can be
+                // ahead of it, and a start of our own would take the rows back.
+                let decay = (-w * t).exp();
+                let a = (1. + w * t) * decay;
+                let b = curve.end * (1. - a) + curve.velocity * t * decay;
+                let y = format!("Vector3(0, this.StartingValue.Y * {a} + ({b}), 0)");
+                animation.InsertExpressionKeyFrame(key, &y.into())?;
+            }
         }
         self.tracker.TryUpdatePositionWithAnimation(&animation)?;
         self.pending = Some(curve);
         Ok(())
     }
+}
+/// Where a scroll is and how fast (px, px/s): on the curve it was last given, by our own
+/// clock, not by the last sample, which is old while the thread is busy.
+fn from(pending: Option<Curve>, sample: f32, now: Instant) -> (f32, f32) {
+    match pending {
+        Some(curve) => curve.sample(now.duration_since(curve.start).as_secs_f32()),
+        None => (sample, 0.),
+    }
+}
+#[test]
+fn a_running_scroll_is_read_off_its_curve_not_the_old_sample() {
+    let curve = Curve::new(0., 80., 0., 0.22, 0.);
+    let now = curve.start + Duration::from_millis(60);
+    assert_eq!(from(Some(curve), 5., now).0, curve.sample(0.06).0);
+    assert_eq!(from(None, 5., now), (5., 0.));
 }
 #[derive(Clone, Copy)]
 struct Curve {
@@ -364,4 +386,59 @@ fn edge_burst() {
     assert_eq!(accumulate(p, t + Duration::from_millis(80), -2.), -2.);
     assert_eq!(accumulate(p, t, 1.), 1.);
     assert_eq!(accumulate(p, t, 0.), 0.);
+}
+
+/// B108, on a real compositor: a second notch after a while in which the thread did nothing
+/// but redraw never takes the rows back to where the last sample saw them.
+#[test]
+fn a_busy_thread_never_makes_the_rows_jump_back() -> Result<()> {
+    use crate::{Input, Kind, Node, Paint};
+    let ui = crate::Ui::new_proof()?;
+    let rows = Node::leaf(
+        80,
+        1000,
+        Paint::Rect {
+            argb: u32::MAX,
+            radius: 0.,
+            border: None,
+        },
+    )?
+    .keyed(3);
+    let mut view = Node::leaf(80, 100, Paint::Empty)?.keyed(2);
+    view.children.push(rows);
+    let mut root = Node::leaf(80, 100, Paint::Empty)?.keyed(1).transparent();
+    root.children.push(view);
+    let host = ui.host(Kind::Bar, &root, 100, false)?;
+    let mut scroll = Scroll::attach(&host, 2, 3)?;
+    let motion = Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let mut seen = vec![0.];
+    let mut pump = |scroll: &Scroll, ms| -> Result<()> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(&host, Duration::from_millis(3))?;
+            if scroll.changed() {
+                seen.push(scroll.position()?);
+            }
+        }
+        Ok(())
+    };
+    pump(&scroll, 100)?;
+    scroll.scroll_by(80., motion)?;
+    pump(&scroll, 40)?;
+    std::thread::sleep(Duration::from_millis(60));
+    scroll.scroll_by(80., motion)?;
+    pump(&scroll, 500)?;
+    assert!(
+        seen.is_sorted_by(|a, b| *b >= *a - 0.01),
+        "never back: {seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&160.), "{seen:?}");
+    Ok(())
 }

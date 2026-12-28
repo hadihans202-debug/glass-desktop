@@ -17,6 +17,10 @@ pub(super) struct State {
     pub closed: bool,
     /// The screen was off at the last step.
     dark: bool,
+    /// A timer or a download the bar told us about.
+    pub(super) work: lid::Work,
+    /// What the About laptop was last told while nothing of ours shows; the inner None: not known.
+    told: Option<Option<Look>>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -29,6 +33,8 @@ impl Default for State {
             playing: false,
             closed: false,
             dark: false,
+            work: lid::Work::default(),
+            told: None,
         }
     }
 }
@@ -183,8 +189,13 @@ impl App<'_> {
     pub(super) fn lid_stop(&mut self) {
         self.lid.music = None;
         if std::mem::take(&mut self.lid.lid).ours() {
-            let _ = hw::slash_write(self.more.gate, None);
+            let _ = hw::slash_write(self.more.gate, None, true);
         }
+    }
+    /// The bar says how far a timer or a download is.
+    pub(super) fn lid_hear(&mut self, kind: usize, value: isize) {
+        let now = self.lid_now();
+        self.lid.work.hear(kind, value, now);
     }
     /// G-Helper's settings, at the start and when it saves them.
     pub(super) fn lid_read(&self) {
@@ -261,7 +272,25 @@ impl App<'_> {
         let (m, gate) = (&self.model, self.more.gate);
         let (ac, pct) = (m.ac(), m.percent());
         let blocked = host.blocked(ac).is_some();
+        // G-Helper keeps the strip dark, or shows its own look, or one that can't be read.
+        let rests = host.base.map(|b| if blocked { Look::Off } else { b });
+        let (own, now) = (self.own_game().1, self.lid_now());
         let s = &mut self.lid;
+        let mut picks = s.picks;
+        // A game that brought its own look has it in place of the one for all games.
+        let game = &mut picks[Moment::Game as usize];
+        *game = own.or(*game);
+        let (timer, download) = (s.work.timer(now), s.work.download(now));
+        for (what, level) in [
+            (
+                Moment::Charging,
+                pct.map(|p| lid::level28(f32::from(p) / 100.)),
+            ),
+            (Moment::Timing, timer),
+            (Moment::Loading, download),
+        ] {
+            s.lid.level(what, level.unwrap_or(0));
+        }
         let listen = gate.allow() && s.on && s.picks[Moment::Music as usize].is_some();
         if listen != s.music.is_some() {
             s.playing = false;
@@ -276,31 +305,52 @@ impl App<'_> {
         for (what, on) in [
             (Moment::Charging, lid::charging(ac, pct, m.status.stop_at())),
             (Moment::Low, !ac && pct.is_some_and(|p| p <= 20)),
-            (Moment::Game, m.status.game),
+            // (A game that brought a look may run in a window, where `status.game` is off.)
+            (Moment::Game, m.status.game || own.is_some()),
             (Moment::Music, s.playing),
             (Moment::Closed, s.closed),
+            (Moment::Timing, timer.is_some()),
+            (Moment::Loading, download.is_some()),
         ] {
             s.lid.state(what, on);
         }
-        let now = self.started.elapsed().as_millis() as u64;
-        let write = s.lid.next(now, &s.picks, s.on, blocked);
-        let shows = (s.on && !blocked)
-            .then(|| s.lid.wanted(&s.picks).map(|w| w.0))
-            .flatten();
-        if let Some(look) = write {
-            self.job(move || more::Done::Lid(Got::Wrote(hw::slash_write(gate, look).is_ok())));
+        let write = s.lid.next(now, &picks, s.on, blocked);
+        let setup = s.lid.setup();
+        let shows = (s.on && !blocked).then(|| s.lid.wanted(&picks)).flatten();
+        // Ours on the strip: its own write says so. (Blocked, it is dark whoever wrote last.)
+        let ours = s.lid.ours() && !blocked;
+        let tell = (!ours).then_some(rests);
+        if std::mem::replace(&mut s.told, tell) != tell
+            && let Some(look) = tell.filter(|_| gate.allow())
+        {
+            std::thread::spawn(move || hw::slash_rests(gate, look));
         }
-        if std::mem::replace(&mut self.model.more.lid.now, shows) != shows {
+        if let Some(look) = write {
+            self.job(move || {
+                let ok = hw::slash_write(gate, look, setup).is_ok();
+                more::Done::Lid(Got::Wrote(ok))
+            });
+        }
+        let shown = &mut self.model.more.lid;
+        let level = match shows {
+            Some((_, Look::Bar { level, .. })) => Some(level),
+            _ => None,
+        };
+        let shows = (shows.map(|w| w.0), level);
+        if (shown.now, shown.level) != shows {
+            (shown.now, shown.level) = shows;
             self.lid_redraw()?;
         }
         Ok(())
     }
     pub(super) fn lid_due(&self) -> Option<Duration> {
         let now = self.lid_now();
-        self.lid
-            .lid
-            .due(now)
-            .map(|t| Duration::from_millis(t - now))
+        // (With the switch off, or no strip, a timer's steps wake nothing.)
+        let steps = self.lid.on && self.model.more.lid.host.as_ref().is_some_and(|h| h.present);
+        let step = self.lid.work.due(now).filter(|_| steps);
+        (self.lid.lid.due(now).into_iter().chain(step))
+            .min()
+            .map(|t| Duration::from_millis(t.saturating_sub(now)))
     }
     pub(super) fn lid_act(&mut self, a: &Act) -> Result<()> {
         match a {
@@ -309,7 +359,11 @@ impl App<'_> {
                 self.act(Act::Open(View::LidPick))
             }
             Act::LidSet(i, look) => {
-                let key = lid::MOMENTS[*i].key;
+                let info = &lid::MOMENTS[*i];
+                if matches!(look, Some(Look::Bar { .. })) && !info.moment.fills() {
+                    return Ok(());
+                }
+                let key = info.key;
                 let values = &mut self.model.more.settings.values;
                 if let Some(v) = look.map(Look::store) {
                     self.more.store.set(key, &v);
@@ -371,6 +425,8 @@ mod tests {
     fn the_apps_events_pick_the_moment() {
         let ui = glass_ui::Ui::new_proof().unwrap();
         let mut app = super::super::tests::closing_home(&ui);
+        // (On the charger the strip would fill up with the battery.)
+        app.model.status.ac = Some(false);
         app.more.store = core::State::memory();
         app.model.more.lid.host = Some(Host {
             present: true,
@@ -388,6 +444,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(app.more.store.get("lid_game"), Some("Bit Stream:3:0"));
+        assert_eq!(shown(&mut app), Some(Moment::Normal as usize));
+        // A windowed game with its own look (the Games window's message) turns the moment on.
+        app.more.v2.game = (
+            glass_sys::picker_link::game_pair(0, 2),
+            glass_sys::picker_link::game_pair(0, 2),
+        );
+        assert_eq!(shown(&mut app), Some(Moment::Game as usize));
+        app.more.v2.game = (0, 0);
         assert_eq!(shown(&mut app), Some(Moment::Normal as usize));
         app.model.status.game = true;
         assert_eq!(shown(&mut app), Some(Moment::Game as usize));

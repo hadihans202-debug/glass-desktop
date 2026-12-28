@@ -65,11 +65,14 @@ pub use motion::*;
 mod bake;
 mod blur;
 mod faces;
+pub mod fade;
+pub mod fog;
 mod handoff;
 mod laptop_side;
 pub use laptop_side::{LAPTOP_SIDE, laptop_side};
 mod liquid;
 pub use glass_sys::tint::{Surface as GlassSurface, draw_as as glass_surface};
+pub use liquid::sample::LiveImage;
 pub use liquid::wall::{Backing, backing_step};
 pub use liquid::{CLEAR_END, Style as Material, effects_on, optical_mix, plate_alpha};
 mod native;
@@ -80,9 +83,56 @@ pub use native::{
     Front, Host, MenuFocus, Ui, allow_over_game, dismiss_front_menu, display_generation,
     halo_shade, preferences_epoch,
 };
-pub use tone::{Behind, Tone, lift_icon, tone, tone_at, wall_tone};
+pub use tone::{Behind, Tone, expect_panel, lift_icon, tone, tone_at, wall_tone};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::core::Result;
+/// The rim of a glass drop, for the solid pill under the chosen option of a segmented control:
+/// part of the pill's own picture, so it follows the round corners and lifts with
+/// [`Host::swell`]. Bright, but soft dark round a solid white pill, where a bright one would
+/// not show. The pill keeps its fill, so its ink stays readable.
+pub fn drop_rim(mut pill: Node) -> Node {
+    let Paint::Rect { argb, border, .. } = &mut pill.paint else {
+        return pill;
+    };
+    // (A see-through white pill, a dark look's, keeps the bright edge.)
+    let white = argb.to_be_bytes().iter().all(|&v| v >= 0xf0);
+    *border = Some(if white { 0x1400_0000 } else { 0x66ff_ffff });
+    pill
+}
+#[test]
+fn a_drop_keeps_its_pill_and_gains_one_round_rim() -> Result<()> {
+    let pill = |w, h, argb| {
+        Node::leaf(
+            w,
+            h,
+            Paint::Rect {
+                argb,
+                radius: 14.,
+                border: None,
+            },
+        )
+        .map(|n| n.keyed(7))
+    };
+    for (w, h) in [(90, 28), (200, 40), (10, 28), (90, 2)] {
+        for (fill, rim) in [
+            (0xff0a_84ff, 0x66ff_ffff),
+            (0x47ff_ffff, 0x66ff_ffff),
+            (0xffff_ffff, 0x1400_0000),
+        ] {
+            let drop = drop_rim(pill(w, h, fill)?);
+            assert_eq!((drop.key, drop.size()), (Some(7), (w, h)), "the same layer");
+            assert!(matches!(
+                drop.paint,
+                Paint::Rect { argb, radius, border: Some(b) }
+                    if argb == fill && radius == 14. && b == rim
+            ));
+            assert!(drop.children.is_empty(), "no straight line on top");
+        }
+    }
+    let bare = Node::leaf(4, 4, Paint::Empty)?;
+    assert!(drop_rim(bare).children.is_empty());
+    Ok(())
+}
 /// Retained lighting for circular buttons and rounded artwork. Both masks
 /// share their pixels across sizes and never depend on a sampled desktop.
 pub fn face_light(side: u32, round: bool) -> Result<Node> {
@@ -260,6 +310,8 @@ pub struct Node {
     children: Vec<Node>,
     enter: Option<Appear>,
     exit: Option<Appear>,
+    // `leaving_about`: where the exit shrinks about.
+    exit_pivot: Option<[f32; 2]>,
 }
 pub const POSITION: usize = 1 << (usize::BITS - 1);
 /// The one plate shadow: how far it reaches, how far down it falls (DIP) and its key.
@@ -291,8 +343,10 @@ fn preview_preserves_artwork_bounds() -> Result<()> {
         let sheet = Node::leaf(w, h, Paint::Empty)?
             .keyed(23)
             .preview_sheet(24)?;
-        assert_eq!(sheet.size(), (w + 12, h + 16));
-        let art = &sheet.children()[1].children()[0];
+        assert_eq!(sheet.size(), (w + 28, h + 30));
+        let face = &sheet.children()[1];
+        assert_eq!((face.x, face.y), (8, 8));
+        let art = &face.children()[0];
         assert_eq!(
             (art.key, art.x, art.y, art.size()),
             (Some(23), 6, 6, (w, h))
@@ -301,25 +355,78 @@ fn preview_preserves_artwork_bounds() -> Result<()> {
     }
     Ok(())
 }
+/// Over white: the frame round the picture stays white, and the shadow outside it fades out.
+/// Composited frames, as the raster path draws no shadow.
+#[test]
+fn a_preview_sheet_has_a_soft_shadow() -> Result<()> {
+    use diagnostics::Observer;
+    use std::time::{Duration, Instant};
+    let ui = Ui::new_proof()?;
+    let sheet = Node::leaf(100, 100, Paint::Empty)?.preview_sheet(24)?;
+    let face = &sheet.children()[1];
+    let (left, right) = (36 + face.x as usize, 36 + (face.x + face.width) as usize);
+    let white = Paint::Rect {
+        argb: u32::MAX,
+        radius: 0.,
+        border: None,
+    };
+    let tree = Node::leaf(200, 200, white)?
+        .keyed(1)
+        .with_children(vec![(36, 36, sheet)])?;
+    let host = ui.host(Kind::Bar, &tree, 100, false)?;
+    let mut observer = Observer::proof(&host)?;
+    // The green of the middle row, in the last frame after the sheet's 180 ms entrance.
+    let mut row = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        Input::pump(&mut [])?;
+        Input::wait(&host, Duration::from_millis(5))?;
+        observer.inspect_fixture(None, |w, h, px| {
+            let at = (h / 2 * w * 4) as usize;
+            row = (0..w as usize).map(|x| px[at + x * 4 + 1]).collect();
+        })?;
+    }
+    let band = [&row[left + 1..left + 5], &row[right - 5..right - 1]].concat();
+    assert!(band.iter().all(|&v| v >= 250), "grey frame: {row:?}");
+    // From the frame outwards: never darker again, and white in the end.
+    for outside in [
+        row[left - 8..left]
+            .iter()
+            .rev()
+            .copied()
+            .collect::<Vec<_>>(),
+        row[right..right + 8].to_vec(),
+    ] {
+        assert!(outside.windows(2).all(|p| p[1] >= p[0]), "a step: {row:?}");
+        let mut greys = outside.clone();
+        greys.dedup();
+        assert!(greys.len() >= 4, "a hard edge: {row:?}");
+        assert!(outside.last().is_some_and(|&v| v >= 252), "{row:?}");
+    }
+    Ok(())
+}
 
 impl Node {
-    /// The file stays flat and at the requested size. Six DIP around the
-    /// content hold the lit edge, with another four below for its shadow.
+    /// The file stays flat and at the requested size. Six DIP around it hold the lit edge, and
+    /// the plate's soft shadow lies round that: the picture lies [`SHADOW_REACH`] + 6 inside the
+    /// returned node, which is that much wider on each side and [`SHADOW_DROP`] more below.
     pub fn preview_sheet(self, key: usize) -> Result<Self> {
         let (w, h) = (self.width + 12, self.height + 12);
-        let plate = |argb, border| {
-            Self::leaf(
-                w,
-                h,
-                Paint::Rect {
-                    argb,
-                    border,
-                    radius: 8.,
-                },
-            )
-        };
-        let face = plate(0x27ffffff, Some(0x99ffffff))?.with_children(vec![(6, 6, self)])?;
-        Self::leaf(w, h + 4, Paint::Empty)?
+        let face = Self::leaf(
+            w,
+            h,
+            Paint::Rect {
+                argb: 0x27ffffff,
+                border: Some(0x99ffffff),
+                radius: 8.,
+            },
+        )?
+        .with_children(vec![(6, 6, self)])?;
+        let (reach, drop) = (SHADOW_REACH, SHADOW_DROP);
+        let (w, h) = (w + 2 * reach, h + 2 * reach);
+        // Not `Node::shadow`: its fixed key could meet another plate's in the same stack.
+        let shadow = Self::leaf(w, h, Paint::Shadow { radius: 8. })?;
+        Self::leaf(w, h + drop, Paint::Empty)?
             .keyed(key)
             .entering(Appear {
                 offset: [0., 4.],
@@ -332,7 +439,7 @@ impl Node {
                 scale: 1.,
                 ..Appear::EXIT
             })
-            .with_children(vec![(0, 4, plate(0x22000000, None)?), (0, 0, face)])
+            .with_children(vec![(0, drop, shadow), (reach, reach, face)])
     }
 
     fn same_accessibility(&self, other: &Node) -> bool {
@@ -446,6 +553,14 @@ impl Node {
     /// How this keyed node leaves when `animate_tree` drops it (default `Appear::EXIT`).
     pub fn leaving(mut self, a: Appear) -> Self {
         self.exit = Some(a);
+        self.exit_pivot = None;
+        self
+    }
+    /// `leaving`, shrinking about `pivot` (in the layer's own widths and heights) and staying
+    /// whole for the first 60 % of the time: a drop that goes back into its neighbour.
+    pub fn leaving_about(mut self, a: Appear, pivot: [f32; 2]) -> Self {
+        self.exit = Some(a);
+        self.exit_pivot = Some(pivot);
         self
     }
     /// Give a text leaf a fixed width with its text aligned inside, so a value that
@@ -565,7 +680,18 @@ impl Node {
             children: vec![],
             enter: None,
             exit: None,
+            exit_pivot: None,
         })
+    }
+    /// An empty, see-through node up to 40000 high: the length of a long list that only mounts
+    /// the rows in view. It has no picture, so it costs no memory.
+    pub fn tall(width: u32, height: u32) -> Result<Self> {
+        if height == 0 || height > 40_000 {
+            return Err(E_INVALIDARG.into());
+        }
+        let mut node = Self::leaf(width, 1, Paint::Empty)?;
+        node.height = height;
+        Ok(node)
     }
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)

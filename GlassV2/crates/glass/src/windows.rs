@@ -11,7 +11,15 @@ pub fn run(shell: Shell) -> Result<()> {
     let listen = |name| preview::listen(name).map(|l| l.ok_or("already listening"));
     let (about, settings) = (listen("window-about")??, listen("window-settings")??);
     let games = listen("window-games")??;
-    let signals = [about.signals(), settings.signals(), games.signals()].concat();
+    // Ctrl+Alt+X (keys.rs): the pill for the selected text.
+    let pill = listen("window-pill")??;
+    let signals = [
+        about.signals(),
+        settings.signals(),
+        games.signals(),
+        pill.signals(),
+    ]
+    .concat();
     // Nothing else wakes this part, so the end of the shell must.
     glass_sys::named("windows-stop", move || {
         while !shell.wait(u32::MAX) {}
@@ -20,6 +28,8 @@ pub fn run(shell: Shell) -> Result<()> {
     let ui = glass_ui::Ui::new()?;
     let stopped = || shell.stopped();
     // The glass effects are made once, in a quiet moment after the start.
+    // Asked for while the pill had the thread.
+    let mut held = [false; 3];
     let mut quiet = Some(Instant::now() + Duration::from_secs(6));
     // A few events a minute. A new window comes to the front (or is uncloaked).
     let stacking = glass_sys::desktop::WindowEvents::watch_stacking()?;
@@ -35,7 +45,29 @@ pub fn run(shell: Shell) -> Result<()> {
                 glass_sys::named("glass-looks", crate::mission::prepare);
             }
         }
-        let asked = [about.requested(), settings.requested(), games.requested()];
+        if pill.requested() && !in_game() {
+            ui.resume_device()?;
+            // Another window asked for while the pill is up closes it, and opens next.
+            crate::pill::show(&ui, &mut |host, wait| {
+                glass_ui::Input::wait_events(host, &signals, wait)?;
+                // The key again closes it (and the event, manual reset, must be taken).
+                let again = pill.requested();
+                let other = [&about, &settings, &games]
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, w)| w.requested());
+                if let Some((i, _)) = other {
+                    held[i] = true;
+                }
+                Ok(again || other.is_some() || shell.stopped())
+            })?;
+            ui.trim_idle();
+            continue;
+        }
+        let mut asked = [about.requested(), settings.requested(), games.requested()];
+        for (asked, held) in asked.iter_mut().zip(&mut held) {
+            *asked |= std::mem::take(held);
+        }
         if asked != [false; 3] && !in_game() {
             ui.resume_device()?;
             if asked[0] && !shell.stopped() {

@@ -202,16 +202,25 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
     let _foreground = sys::foreground_hook();
     let sharex = sys::ShareX::find();
     if thumbs {
-        if let Some(dir) = sys::screenshots() {
+        use glass_sys::shot_folders;
+        // The HUD never rests: a screenshot taken in a game is only not shown.
+        let watch = |dir, deep, lightshot| {
+            let (tx, wake) = (tx.clone(), wake.clone());
+            shot_folders::watch_folder(dir, deep, lightshot, Default::default(), move |path| {
+                let _ = tx.send(Ev::File(path.to_string_lossy().into()));
+                wake();
+            });
+        };
+        if let Some(dir) = shot_folders::screenshots() {
             let _ = std::fs::create_dir_all(&dir);
-            sys::watch_folder(dir, false, false, tx.clone(), wake.clone());
+            watch(dir, false, false);
         }
-        if let Some(dir) = sys::lightshot_folder() {
-            sys::watch_folder(dir, false, true, tx.clone(), wake.clone());
+        if let Some(dir) = shot_folders::lightshot_folder() {
+            watch(dir, false, true);
         }
         if let Some(dir) = sharex.as_ref().map(sys::ShareX::folder) {
             let _ = std::fs::create_dir_all(&dir);
-            sys::watch_folder(dir, true, false, tx.clone(), wake.clone());
+            watch(dir, true, false);
         }
     }
     let games = settings.games();
@@ -265,15 +274,14 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
         // A game in front: F6 goes back to it, and nothing of ours stays on top of it.
         let moved = sys::take_foreground();
         if moved || recheck.is_some_and(|t| now >= t) {
-            recheck = moved.then(|| now + Duration::from_secs(2));
             let full = full_now();
-            if full {
-                recheck = Some(now + Duration::from_secs(1));
-            }
             if !full && let Some(m) = &muted_talk {
                 m.front_changed();
             }
             want = logic::hold_f6(full, &sys::foreground_exe());
+            // (A full-screen film in any player is not a game.)
+            let game = full && glass_sys::desktop::game_holds_screen();
+            recheck = logic::look_again(moved, full, game).map(|wait| now + wait);
             if f6_on && want != held {
                 let ok = msgs.hotkey(want, key);
                 held = if want { ok } else { !ok };
@@ -337,7 +345,11 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
             shot_at = None;
             (launched, thumb) = (Some(now), None);
             let sharex = sharex.as_ref().filter(|s| s.usable());
-            let by = if sharex.is_some_and(|s| s.run(&[mode.sharex()])) {
+            let by = if mode == logic::Capture::Scrolling
+                && glass_sys::preview::launch_surface("scroll-shot").is_ok()
+            {
+                "Glass"
+            } else if (sharex.zip(mode.sharex())).is_some_and(|(s, action)| s.run(&[action])) {
                 "ShareX"
             } else {
                 sys::shell_open(mode.snip());
@@ -380,6 +392,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
             && thumbs
             && sys::clipboard_from_tool()
             && !full_now()
+            && !glass_sys::desktop::capture_overlay()
             && let Some(clip) = sys::read_clipboard(msgs.0)
         {
             let picture = sys::clip_picture(&clip);
@@ -395,13 +408,19 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
         for ev in rx.try_iter() {
             match ev {
                 Ev::Device(name) => hud.device(name),
-                Ev::MutedTalk(Tell::Failed) if !full_now() => {
+                Ev::MutedTalk(Tell::Failed)
+                    if !full_now() && !glass_sys::desktop::capture_overlay() =>
+                {
                     let made = nudge::Nudge::new(&ui, &look, true, hud_motion(Kind::Mic));
                     nudge = ok("nudge", made.and_then(|mut n| n.show(now).map(|()| n)));
                 }
                 Ev::MutedTalk(Tell::Talking) if !full_now() => {
-                    let made = nudge::Nudge::new(&ui, &look, false, hud_motion(Kind::Mic));
-                    nudge = ok("nudge", made.and_then(|mut n| n.show(now).map(|()| n)));
+                    // (no card over a capture picker: it would take a click meant for it)
+                    if !glass_sys::desktop::capture_overlay() {
+                        let made = nudge::Nudge::new(&ui, &look, false, hud_motion(Kind::Mic));
+                        nudge = ok("nudge", made.and_then(|mut n| n.show(now).map(|()| n)));
+                    }
+                    glass_sys::muted_talk::tell_island();
                 }
                 Ev::MutedTalk(_) => {
                     if let Some(n) = &mut nudge {
@@ -410,7 +429,12 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
                 }
                 Ev::Power(plugged) => {
                     power_at = Some(now);
-                    if let Some(p) = sys::battery_percent() {
+                    if live && !logic::charger_pill(plugged, &glass_sys::settings_text()) {
+                        // An "On battery" pill still up would say the opposite of the card.
+                        if pill.shown.is_some_and(|l| l.kind == Kind::Charger) && pill.hide() {
+                            ok("HUD", hud.away(hud_motion(Kind::Charger)));
+                        }
+                    } else if let Some(p) = sys::battery_percent() {
                         let level = Level {
                             kind: Kind::Charger,
                             value: f32::from(p) / 100.,
@@ -477,7 +501,8 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
                         click_sound();
                     }
                     let began = Instant::now();
-                    let step = pill.change(level, now, blocked);
+                    let step =
+                        pill.change(level, now, blocked || glass_sys::desktop::capture_overlay());
                     if let Some(level) = pill.shown.filter(|_| step != Step::Ignore) {
                         let shown = hud.set(&ui, level, step == Step::Show, hud_motion(level.kind));
                         if ok("HUD", shown).is_some()
@@ -518,7 +543,7 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
             && !full_now()
             && !osd::exclusive()
         {
-            let step = pill.change(level, now, false);
+            let step = pill.change(level, now, glass_sys::desktop::capture_overlay());
             if step != Step::Ignore {
                 ok(
                     "HUD",
@@ -541,6 +566,9 @@ fn serve(preview: bool, perf: Option<bool>) -> Result<()> {
         if let Some((path, tries, at)) = retry.take() {
             if now < at {
                 retry = Some((path, tries, at));
+            } else if glass_sys::desktop::capture_overlay() {
+                // (a picker is up: the thumbnail waits, or it would lie over it)
+                retry = Some((path, tries, now + Duration::from_millis(300)));
             } else if let Ok(p) = sys::file_picture(&path) {
                 drop(thumb.take());
                 let made = shot::Thumb::new(&ui, &look, &p, Some(path), None, shot_motion);
@@ -911,6 +939,26 @@ fn hud_matches_the_spec_and_the_shared_tint() -> windows::core::Result<()> {
 /// Nothing the HUD shows by itself may take the front (the banner that froze a game): the pill
 /// and the thumbnail's kind of window are no-activate tool windows, made hidden, and making
 /// them leaves the front where it was. The in-game feedback: osd.rs's own test.
+/// B148: each way this loop shows a window by itself asks for a picker first.
+#[test]
+fn nothing_of_the_hud_comes_up_over_a_picker() {
+    let source = include_str!("lib.rs").replace("\r\n", "\n");
+    let from = &source[source.find("\nfn serve(").expect("serve")..];
+    let run = &from[..from.find("\n// ---- --perf").expect("its end")];
+    let asks = concat!("desktop::capture_", "overlay()");
+    for (shows, ask) in [
+        ("sys::read_clipboard(msgs.0)", asks),
+        ("Ev::MutedTalk(Tell::Failed)", asks),
+        ("nudge::Nudge::new(&ui, &look, false", asks),
+        ("pill.change(level, now, blocked", asks),
+        ("pill.change(level, now, glass", asks),
+        ("sys::file_picture(&path)", asks),
+    ] {
+        let at = run.find(shows).expect(shows);
+        let near = &run[at.saturating_sub(300)..(at + 200).min(run.len())];
+        assert!(near.contains(ask), "{shows}");
+    }
+}
 #[test]
 fn unasked_windows_never_take_the_front() -> Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::*;

@@ -416,6 +416,25 @@ fn idle_limits_and_counters() {
     }
 }
 
+/// How long a closed panel is kept ready, by the `memory` setting: "fast" (the default) for as
+/// long as it is today, else it is let go after this.
+pub fn keep(settings: &str) -> Option<Duration> {
+    match crate::quick::value(settings, "memory") {
+        Some("balanced") => Some(Duration::from_secs(600)),
+        Some("small") => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+#[test]
+fn memory_is_fast_unless_asked() {
+    let secs = |text| keep(text).map(|d| d.as_secs());
+    assert_eq!(secs(""), None);
+    assert_eq!(secs("memory=fast"), None);
+    assert_eq!(secs("memory=junk"), None);
+    assert_eq!(secs("memory=balanced"), Some(600));
+    assert_eq!(secs("a=1\nmemory=small"), Some(30));
+}
+
 /// Release unused heap cache pages without evicting live code or artwork.
 pub fn release_idle_heap() -> Result<()> {
     use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};

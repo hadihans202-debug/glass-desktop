@@ -1,7 +1,7 @@
 //! Synthetic fixtures and hidden renders. Made-up games, generated art, no data from this PC.
 use crate::{
     art::{self, Bitmap},
-    model::{Filter, Sort, Title, shown, sorted},
+    model::{Filter, Side, Sort, Title, shown, sorted},
     ui::{self, Grid, Key, Result, Theme},
 };
 use glass_ui::{Node, Paint, Ui};
@@ -188,6 +188,7 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                 recent: &crate::model::recent(&all),
                 banner: hero.as_ref(),
                 problem: "",
+                getting: None,
                 query: "",
                 flying: None,
             };
@@ -197,7 +198,16 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                 .copied()
                 .ok_or("fixture")?;
             let plans = plans();
-            let plans: Vec<(u8, &str)> = plans.iter().map(|(i, n)| (*i, n.as_str())).collect();
+            let profile = [
+                Side {
+                    mode: Some(1),
+                    gpu: Some(1),
+                    hz: 120,
+                    cap: Some(90),
+                    lid: 7,
+                },
+                Side::default(),
+            ];
             let sheets: Vec<(&str, Option<ui::Built>)> = vec![
                 ("grid", None),
                 ("grid-scrolled", None),
@@ -291,11 +301,30 @@ pub fn render(dir: &Path) -> Result<Vec<String>> {
                             args: "-novid -high",
                             focus: false,
                             takes_options: true,
-                            plans: &plans,
-                            plan: Some(0),
+                            when: &[
+                                format!("Plugged in: {}", profile[0].words(&plans)),
+                                format!("On battery: {}", profile[1].words(&plans)),
+                            ],
+                            change: true,
+                            getting: false,
                             now: NOW,
                             flown: false,
                             moments: None,
+                        },
+                    )?),
+                ),
+                (
+                    "game-profile",
+                    Some(ui::profile(
+                        &ui,
+                        &t,
+                        &ui::ProfileView {
+                            name: &first.name,
+                            profile: &profile,
+                            on: 0,
+                            plans: &plans,
+                            rates: &[60, 120],
+                            note: ui::cap_note(&profile[0], true, false),
                         },
                     )?),
                 ),
@@ -386,9 +415,11 @@ fn save(
         .host(Kind::Bar, &scene, percent, false)
         .map_err(at("host"))?;
     // Only the grid scrolls; the learn prompt has no viewport.
-    let _fade = crate::fade::Fade::attach(&host, ui::VIEW, ui::ROWS, 32.).ok();
-    // The settings sheet's folder list clips and scrolls as in the window.
+    let _fade = glass_ui::fade::Fade::attach(&host, ui::VIEW, ui::ROWS, 32.).ok();
+    // The settings sheet's folder list clips, scrolls and fades as in the window.
     let _folders = glass_ui::Scroll::attach(&host, ui::FOLDER_VIEW, ui::FOLDER_ROWS).ok();
+    let _melt =
+        glass_ui::fade::Fade::attach(&host, ui::FOLDER_VIEW, ui::FOLDER_ROWS, ui::FOLDER_FADE).ok();
     if scrolled > 0. {
         let y = -scrolled * host.scale();
         host.layer(ui::ROWS)?
@@ -540,6 +571,7 @@ pub fn glass_levels(dir: &Path) -> Result<Vec<String>> {
                     recent: &recent,
                     banner: hero.as_ref(),
                     problem: "",
+                    getting: None,
                     query: "",
                     flying: None,
                 };
@@ -704,6 +736,7 @@ fn lens_pictures() -> Result<()> {
             recent: &recent,
             banner: hero.as_ref(),
             problem: "",
+            getting: None,
             query: "",
             flying: None,
         };

@@ -210,7 +210,12 @@ fn leave(host: &mut glass_ui::Host, input: &mut Input, motion: Motion) -> Result
 }
 
 /// Above the pointer and right of it, kept inside the work area (`m`: the shadow margin).
-fn place(at: [i32; 2], [w, h]: [i32; 2], m: i32, wa: windows::Win32::Foundation::RECT) -> [i32; 2] {
+pub(super) fn place(
+    at: [i32; 2],
+    [w, h]: [i32; 2],
+    m: i32,
+    wa: windows::Win32::Foundation::RECT,
+) -> [i32; 2] {
     let x = (at[0] - m).clamp(wa.left - m, wa.right - w + m);
     let y = (at[1] - h + m).clamp(wa.top - m, wa.bottom - h + m);
     [x, y]

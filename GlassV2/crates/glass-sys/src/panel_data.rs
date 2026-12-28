@@ -712,7 +712,8 @@ fn cached_studio() -> [Option<bool>; 4] {
     STUDIO_CACHE.lock().map(|v| *v).unwrap_or_default()
 }
 pub(crate) fn studio(
-    change: Option<(u8, bool, &crate::controls::Permit)>,
+    // (effect, on, a chosen level of it instead of the remembered one, the permit)
+    change: Option<(u8, bool, Option<u64>, &crate::controls::Permit)>,
 ) -> Result<[Option<bool>; 4]> {
     static REMEMBERED: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([1; 4]);
     let mut remembered = REMEMBERED.lock().map_err(|_| E_FAIL)?;
@@ -737,6 +738,8 @@ pub(crate) fn studio(
                 )?;
                 let defaults = manager.LoadDefaults(&attributes)?;
                 let mut states = [Some(false); 4];
+                // (capability, flags) for the sub-options.
+                let mut levels = [(0u64, 0u64); 4];
                 for i in 0..defaults.GetControlCount().min(256) {
                     let entry = defaults.GetControl(i)?;
                     if entry.GetType() != MF_CAMERA_CONTROL_CONFIGURATION_TYPE_POSTSTART {
@@ -751,13 +754,21 @@ pub(crate) fn studio(
                                 remembered[n] = flags;
                             }
                             states[n] = Some(flags != 0);
+                            let capability = data
+                                .get(24..32)
+                                .and_then(|b| b.try_into().ok())
+                                .map_or(0, u64::from_le_bytes);
+                            levels[n] = (capability, flags);
                         }
                         Ok(())
                     });
                 }
-                if let Some((index, on, permit)) = change {
+                if let Some((index, on, pick, permit)) = change {
                     let i = usize::from(index);
                     let &(set, id, size) = EFFECTS.get(i).ok_or(E_INVALIDARG)?;
+                    if let Some(flags) = pick {
+                        remembered[i] = flags;
+                    }
                     let phase = MF_CAMERA_CONTROL_CONFIGURATION_TYPE_POSTSTART;
                     let entry = if set == EXTENDED {
                         defaults.GetOrAddExtendedControl(phase, id, u32::MAX, size)?
@@ -770,7 +781,9 @@ pub(crate) fn studio(
                     permit.check()?;
                     manager.SaveDefaults(&defaults)?;
                     states[i] = Some(on);
+                    levels[i].1 = if on { remembered[i] } else { 0 };
                 }
+                crate::controls::studio_levels::note(levels);
                 Ok(states)
             })();
             manager.Shutdown();

@@ -34,6 +34,10 @@ pub const COLOUR: u32 = 0xff1c1c1e;
 
 /// Opens the editor for one picture. The caller has just been clicked, so it may hand the front on.
 pub fn open(file: &Path) -> Result<(), Why> {
+    window(Tool::Cover, "--cover", file)
+}
+/// Starts a file tool that has a window of its own: `GlassV2.exe <flag> <our process id>`.
+pub(super) fn window(tool: Tool, flag: &str, file: &Path) -> Result<(), Why> {
     if !enabled() {
         return Err(Why::Off);
     }
@@ -50,13 +54,13 @@ pub fn open(file: &Path) -> Result<(), Why> {
         return Err(Why::Broken);
     }
     let request = Request {
-        tool: Tool::Cover,
+        tool,
         files: vec![file.to_owned()],
         typed: String::new(),
     };
     let bytes = request.encode().ok_or(Why::Broken)?;
     let mut cmd = Command::new(exe);
-    cmd.args(["--cover", &std::process::id().to_string()])
+    cmd.args([flag, &std::process::id().to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -75,11 +79,14 @@ pub fn open(file: &Path) -> Result<(), Why> {
 }
 /// In the editor's process: the picture it was started for.
 pub fn asked() -> Option<PathBuf> {
+    given(Tool::Cover)
+}
+pub(super) fn given(tool: Tool) -> Option<PathBuf> {
     if elevated() != Some(false) || !enabled() {
         return None;
     }
     let mut request = Request::read(&mut std::io::stdin().lock())?;
-    (request.tool == Tool::Cover && fits(&request))
+    (request.tool == tool && fits(&request))
         .then(|| request.files.pop())
         .flatten()
 }
@@ -189,7 +196,7 @@ impl Shot {
 }
 
 /// The picture as Windows' oldest clipboard form: a header, then the rows from the bottom up.
-fn dib((w, h): (u32, u32), dots: &[u8]) -> Vec<u8> {
+pub(super) fn dib((w, h): (u32, u32), dots: &[u8]) -> Vec<u8> {
     let mut block = Vec::with_capacity(40 + dots.len());
     for v in [40, w, h, 1 | 32 << 16, 0, dots.len() as u32, 0, 0, 0, 0] {
         block.extend(v.to_le_bytes());

@@ -138,7 +138,7 @@ pub fn wallpaper_click(down: [i32; 2], up: [i32; 2], held_ms: u64, icon_selected
         && !icon_selected
 }
 
-// ---- live side: polled at 80 ms, never in a game, no hooks.
+// ---- live side: polled at 80 ms while the pointer moves, never in a game, no hooks.
 
 pub fn cursor() -> [i32; 2] {
     let mut p = POINT::default();
@@ -211,7 +211,7 @@ pub fn class(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 /// The top window's class at a screen point.
-fn class_under([x, y]: [i32; 2]) -> String {
+pub(crate) fn class_under([x, y]: [i32; 2]) -> String {
     // SAFETY: read-only window queries; a null handle yields an empty class.
     class(unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) })
 }
@@ -301,7 +301,7 @@ pub fn toggle_desktop() {
 }
 
 /// The desktop's own top windows: the only place a wallpaper click can land.
-fn on_wallpaper(root_class: &str) -> bool {
+pub(crate) fn on_wallpaper(root_class: &str) -> bool {
     matches!(root_class, "Progman" | "WorkerW")
 }
 #[test]
@@ -320,31 +320,57 @@ pub struct Watch {
     front: bool,
     press: Option<([i32; 2], u64)>,
     monitors: (u64, Vec<[i32; 4]>),
+    /// Where the pointer was at the last look.
+    seen: Option<[i32; 2]>,
+    /// No look since a game: a pointer it left in a corner does not count.
+    played: bool,
 }
 pub enum Fired {
     Corner(Corner),
     Wallpaper,
 }
+/// The wait (ms) at rest: the caller arms a raw-mouse wake, which ends it at once. Touch and pen
+/// send no raw mouse input and wait it out.
+pub const REST: u64 = 1000;
+/// The wait (ms) in a game, where nothing fires and the pointer is not read.
+pub const GAME: u64 = 2000;
+/// The wait (ms) after a look. `still`: the pointer has not moved since the last one; `held`: a
+/// button is down; `dwell`: what is left of a corner's; `woken`: the mouse itself asked for this
+/// look, so what it did (a press that brings the desktop forward) may show only in the next one.
+fn next_look(still: bool, held: bool, dwell: Option<u64>, woken: bool) -> u64 {
+    match dwell {
+        Some(left) => left.min(80),
+        None if woken => 30,
+        None if still && !held => REST,
+        None => 80,
+    }
+}
 impl Watch {
+    /// `woken`: the mouse ended the last wait. The wait it returns is [`REST`] only when the
+    /// caller may sleep until the mouse is used.
     pub fn poll(
         &mut self,
         now: u64,
         game: bool,
         enabled: impl Fn(Corner) -> bool,
         wallpaper: bool,
+        woken: bool,
     ) -> (Option<Fired>, u64) {
+        if game {
+            (self.press, self.played) = (None, true);
+            return (None, GAME);
+        }
         if resting() {
-            // Only read the input tick while idle. A full second asleep can miss
-            // the entire first 250 ms dwell after the user returns.
+            // Only read the input tick while idle.
             self.press = None;
-            return (None, 100);
+            return (None, next_look(true, false, None, woken));
         }
         let mut point = POINT::default();
         // SAFETY: stack output. Never interpret a locked desktop as (0, 0).
         if unsafe { GetCursorPos(&mut point) }.is_err() {
             self.press = None;
             self.corners = Corners::default();
-            return (None, 1000);
+            return (None, next_look(true, false, None, woken));
         }
         if self.monitors.1.is_empty() || now.saturating_sub(self.monitors.0) > 2000 {
             self.monitors = (now, monitors());
@@ -354,19 +380,21 @@ impl Watch {
         let at = hot_corner(p, &self.monitors.1).filter(|&c| enabled(c));
         // The once-a-second wallpaper cache can still say "game" after Alt+Tab
         // (or miss a game starting). Recheck only during an enabled dwell.
-        let blocked = left
+        let blocked = std::mem::take(&mut self.played)
+            || left
             || right
             || (at.is_some() && !self.corners.done && glass_sys::desktop::game_holds_screen());
         let step = self.corners.tick(now, at, |_| true, blocked);
         if let Step::Fire(c) = step {
             return (Some(Fired::Corner(c)), 80);
         }
-        let wait = if let Step::Waiting(ms) = step {
-            ms.min(80)
-        } else {
-            80
+        let dwell = match step {
+            Step::Waiting(ms) => Some(ms),
+            _ => None,
         };
-        if !wallpaper || game || right {
+        let still = self.seen.replace(p) == Some(p);
+        let wait = next_look(still, left || right || self.press.is_some(), dwell, woken);
+        if !wallpaper || right {
             // A right-click on the wallpaper is the desktop menu, never "show desktop".
             self.press = None;
             return (None, wait);
@@ -395,6 +423,33 @@ fn any_window() -> bool {
     glass_sys::desktop::windows().is_ok_and(|w| w.iter().any(|w| !w.minimized))
 }
 
+#[test]
+fn a_resting_pointer_is_waited_for() {
+    assert_eq!(next_look(true, false, None, false), REST, "at rest");
+    assert_eq!(next_look(false, false, None, false), 80, "it moves");
+    assert_eq!(next_look(true, true, None, false), 80, "a button is held");
+    assert_eq!(next_look(true, false, Some(250), false), 80, "a corner");
+    assert_eq!(next_look(true, false, Some(20), true), 20, "its last bit");
+    assert_eq!(next_look(true, true, None, true), 30, "a press woke it");
+    assert_eq!(next_look(true, false, None, true), 30, "read again first");
+}
+#[test]
+fn a_game_reads_no_pointer_and_leaves_no_corner_behind() {
+    let mut w = Watch {
+        press: Some(([5, 5], 0)),
+        ..Default::default()
+    };
+    // `enabled` is asked only once the pointer was read.
+    let unread = |_: Corner| -> bool { unreachable!("the pointer was read") };
+    let (fired, wait) = w.poll(0, true, unread, true, true);
+    assert!(fired.is_none() && wait == GAME);
+    assert!(w.press.is_none() && w.seen.is_none() && w.played);
+    // The first look after it counts as blocked, which uses that visit up.
+    let tl = Some(Corner::TopLeft);
+    w.corners.tick(0, tl, |_| true, w.played);
+    assert_eq!(w.corners.tick(900, tl, |_| true, false), Step::Idle);
+    assert!(include_str!("corners.rs").contains(concat!("take(&mut ", "self.played)")));
+}
 #[test]
 fn corners_and_clicks() {
     let r = [0, 0, 1920, 1080];

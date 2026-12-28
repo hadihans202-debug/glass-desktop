@@ -1,6 +1,9 @@
 //! The Windows calls the Games window needs that glass-sys doesn't offer. Live mode only;
 //! fixture mode never reaches launch, power or network code. Errors carry no paths or titles.
-use crate::art::{self, Bitmap};
+use crate::{
+    art::{self, Bitmap},
+    model::Power,
+};
 use std::{ptr::null_mut, sync::mpsc};
 use windows::{
     Win32::{
@@ -661,7 +664,7 @@ pub fn product_name(exe: &std::path::Path) -> Option<String> {
 }
 pub use glass_sys::live::steam_root;
 /// The active ModePicker / G-Helper slot.
-pub fn mode() -> Option<u8> {
+fn mode() -> Option<u8> {
     glass_sys::panel_data::plans()
         .ok()?
         .into_iter()
@@ -673,41 +676,89 @@ pub fn plans() -> Vec<(u8, String)> {
         .map(|v| v.into_iter().map(|p| (p.id, p.name)).collect())
         .unwrap_or_default()
 }
+/// The slot and the GPU mode, both from G-Helper's own file.
+pub fn power_now() -> Option<Power> {
+    let gpu = || {
+        let file = std::path::PathBuf::from(std::env::var_os("APPDATA")?);
+        let text = std::fs::read_to_string(file.join(r"GHelper\config.json")).ok()?;
+        let json: serde_json::Value =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        u8::try_from(json.get("gpu_mode")?.as_u64()?).ok()
+    };
+    Some((mode()?, gpu()))
+}
+pub fn on_battery() -> bool {
+    glass_sys::status::power().is_ok_and(|p| p.ac == Some(false))
+}
+/// The refresh rates the screen offers at its resolution. Blocks: on a worker.
+pub fn rates() -> Vec<u16> {
+    glass_sys::display::read().map_or(vec![], |d| {
+        (d.rates.iter())
+            .filter_map(|r| u16::try_from(*r).ok())
+            .collect()
+    })
+}
 /// `--mode` answers as soon as ModePicker has the request, so the switch counts only once the
-/// slot shows as active (looked at every 250 ms for 10 s: a GPU switch takes several seconds).
-fn took(id: u8, mut mode: impl FnMut() -> Option<u8>, mut sleep: impl FnMut()) -> bool {
-    for _ in 0..40 {
-        if mode() == Some(id) {
-            return true;
+/// slot (looked at every 250 ms for 20 s) and the asked GPU show. G-Helper writes both down as it
+/// starts on them, so a GPU still missing `GPU_LOOKS` later was left out by ModePicker (it needs
+/// a question): the game does not wait for it. True when the slot shows.
+fn took(
+    id: u8,
+    gpu: Option<u8>,
+    mut now: impl FnMut() -> Option<Power>,
+    mut sleep: impl FnMut(),
+) -> bool {
+    const GPU_LOOKS: usize = 24;
+    let (mut on, mut waited) = (false, 0);
+    for _ in 0..80 {
+        let at = now();
+        on = at.is_some_and(|n| n.0 == id);
+        if on && (gpu.is_none() || at.is_some_and(|n| n.1 == gpu) || waited == GPU_LOOKS) {
+            break;
         }
+        waited += usize::from(on);
         sleep();
     }
-    false
+    on
 }
 #[test]
 fn a_mode_change_counts_only_once_it_shows() {
     let mut reads = 0;
     let late = || {
         reads += 1;
-        Some(if reads < 3 { 0 } else { 2 })
+        Some((if reads < 3 { 0 } else { 2 }, Some((reads > 5).into())))
     };
-    assert!(took(2, late, || {}));
+    assert!(took(2, Some(1), late, || {}));
+    assert_eq!(reads, 6, "the slot and then the GPU");
     let mut waits = 0;
-    assert!(!took(2, || Some(0), || waits += 1), "G-Helper is closed");
-    assert!((32..=60).contains(&waits), "8 to 15 seconds: {waits}");
-    assert!(!took(2, || None, || {}));
+    let closed = took(2, None, || Some((0, None)), || waits += 1);
+    assert!(!closed, "G-Helper is closed");
+    assert!((60..=100).contains(&waits), "15 to 25 seconds: {waits}");
+    assert!(!took(2, None, || None, || {}));
+    // Eco was refused (an app is on the RTX): the mode still counts, after 6 s and not 20.
+    let mut waits = 0;
+    assert!(took(2, Some(0), || Some((2, Some(1))), || waits += 1));
+    assert_eq!(waits, 24);
 }
-/// Switch through ModePicker V2's `--mode` (glass-sys's one mode path, V1 only as the last
-/// fallback). Refused while a game is in front.
-pub fn set_mode(id: u8) -> bool {
+/// Switch the slot and, unless it goes along as it pairs, the GPU in one request through
+/// ModePicker V2's `--mode` (glass-sys's one mode path, V1 only as the last fallback). Refused
+/// while a game is in front.
+pub fn set_power(id: u8, gpu: Option<u8>) -> bool {
+    switch(id, gpu, gpu)
+}
+/// [`set_power`] that does not wait for the GPU: whoever gives it back looks again later.
+pub fn give_power(id: u8, gpu: Option<u8>) -> bool {
+    switch(id, gpu, None)
+}
+fn switch(id: u8, gpu: Option<u8>, awaited: Option<u8>) -> bool {
     if glass_sys::desktop::Fullscreen::default()
         .active(&[])
         .unwrap_or(true)
     {
         return false;
     }
-    glass_sys::controls::set_power_mode(id)
-        && took(id, mode, || {
+    glass_sys::controls::set_power(id, gpu)
+        && took(id, awaited, power_now, || {
             std::thread::sleep(std::time::Duration::from_millis(250))
         })
 }

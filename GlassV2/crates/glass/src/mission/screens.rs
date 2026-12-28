@@ -363,9 +363,11 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                         panes = create(&ui, &screens, fixture, m)?;
                     }
                     if panes[0].open {
-                        // Closing: it turns around.
-                        for p in &mut panes {
-                            p.show(&ui)?;
+                        // Closing: it turns around, unless a picked window already took off.
+                        if flight.is_none() {
+                            for p in &mut panes {
+                                p.show(&ui)?;
+                            }
                         }
                     } else {
                         opening = ask();
@@ -415,8 +417,11 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                     let [x, y] = p.input.position();
                     let app = &p.model.sources[k].app;
                     if matches!(e, Event::Release(_)) {
-                        if let Some(target) = p.frame.tree.hit(x as i32, y as i32, &p.frame.keys) {
-                            p.model.ribbon.drop_app(m, &p.host, app, target);
+                        if let Some(target) = p.frame.tree.hit(x as i32, y as i32, &p.frame.keys)
+                            && p.model.ribbon.drop_app(m, &p.host, app, target)
+                            && let Some(button) = p.frame.tree.rect_of(target)
+                        {
+                            p.glides.drop_in(app, button, p.host.scale());
                         }
                         p.render(&ui, false)?;
                     } else {
@@ -438,14 +443,45 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                     }
                 }
             }
+            // A dropped window Windows did not move: its picture flies back.
+            if panes[0].closing.is_none()
+                && mover.as_ref().is_some_and(sys::moves::Mover::take_refused)
+            {
+                panes[0].glides.release();
+                panes[0].render(&ui, false)?;
+            }
             let lost = panes[0].focus.as_ref().is_some_and(MenuFocus::lost);
             if lost || panes.iter().any(|p| p.closing.is_some()) {
                 for p in &mut panes {
                     if lost {
                         p.action = None;
+                        p.desktop = None;
                     }
                     if p.closing.is_none() {
                         p.close()?;
+                    }
+                }
+            }
+            if panes.iter().any(|p| p.action.is_some())
+                && !fullscreen.active(&manual)?
+                && !glass_sys::notifications::sharing()
+            {
+                for s in panes.iter_mut().filter_map(Pane::raise) {
+                    let _ = s.app.perform(Command::Restore);
+                }
+                // A picked minimised window takes off as the overview begins to fade: the
+                // flight starts exactly on its picture, so the picture never blinks out.
+                if let Some((app, rect)) = panes.iter_mut().find_map(Pane::take_off) {
+                    flight = Flight::start(&app, rect, true, None).ok();
+                    if let Some(f) = &mut flight {
+                        // On screen before the picture under it goes (a failed wait only blinks).
+                        let _ = glass_ui::flush_frame();
+                        for p in &mut panes {
+                            p.glides.hand_over(&app);
+                        }
+                        f.begin();
+                    } else {
+                        let _ = app.perform(Command::Restore);
                     }
                 }
             }
@@ -457,25 +493,28 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 .as_ref()
                 .is_some_and(glass_ui::Done::finished)
             {
-                let mut action = None;
+                let (mut action, mut desktop) = (None, None);
                 for p in &mut panes {
-                    p.hide(&ui)?;
-                    if let Some((s, mut rect)) = p.action.take() {
-                        rect[0] += p.model.origin[0];
-                        rect[1] += p.model.origin[1];
-                        action = Some((s, rect));
+                    p.vanish();
+                    if let Some(d) = p.desktop.take() {
+                        desktop = Some(d);
+                    }
+                    if let Some((s, _)) = p.action.take() {
+                        action = Some(s);
                     }
                 }
-                if let Some((s, rect)) = action
+                // The keys go out only now, with the overview hidden.
+                if let Some((strip, index)) = desktop
                     && !fullscreen.active(&manual)?
                     && !glass_sys::notifications::sharing()
                 {
-                    if s.app.minimized && !m.instant && !m.fade {
-                        flight = Flight::start(&s.app, rect, true, None).ok();
-                    }
-                    if flight.is_none() {
-                        let _ = s.app.perform(Command::Restore);
-                    }
+                    switch(&strip, index);
+                }
+                if let Some(s) = action
+                    && !fullscreen.active(&manual)?
+                    && !glass_sys::notifications::sharing()
+                {
+                    let _ = s.app.perform(Command::Restore);
                 }
             }
         }
@@ -484,6 +523,12 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 moving = true
             } else {
                 flight = None;
+            }
+        }
+        // The hidden panes are made ready once nothing flies over them.
+        if flight.is_none() {
+            for p in panes.iter_mut().filter(|p| p.stale) {
+                p.settle(&ui)?;
             }
         }
         if !panes[0].open && opening.is_none() {
@@ -498,6 +543,14 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
                 Duration::MAX
             };
             let wait = p.closing.as_ref().map_or(wait, |d| wait.min(d.left()));
+            // Awake for a take-off. (A past time is a pick the guard refused: no spin.)
+            let now = Instant::now();
+            let wait = panes
+                .iter()
+                .filter(|p| p.action.is_some())
+                .filter_map(|p| p.fades)
+                .filter(|at| *at > now)
+                .fold(wait, |wait, at| wait.min(at - now));
             let wait = wait_looks.left().map_or(wait, |left| wait.min(left));
             let wait = opening.map_or(wait, |at| {
                 wait.min(at.saturating_duration_since(Instant::now()))
@@ -515,6 +568,76 @@ pub(super) fn run(watch: Option<std::sync::Arc<preview::Surface>>) -> Result<()>
             Input::wait_events(Some(&p.host), &watch.signals(), wait)?;
         }
     }
+    Ok(())
+}
+/// A refused switch leaves a line in the error log; it never ends Mission Control.
+fn switch(strip: &sys::desktops::Strip, index: usize) {
+    use glass_sys::error_log::{self, Call};
+    use std::io::Write;
+    if let Err(e) = strip.choose(index).call("mission.desktop")
+        && let Some(line) = error_log::line("mission", &e, "desktop switch refused")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("v2-errors.txt")
+    {
+        let _ = writeln!(file, "{} {line}", error_log::stamp());
+    }
+}
+#[test]
+fn a_picked_minimised_window_flies_before_the_overview_is_gone() {
+    let source = include_str!("screens.rs");
+    let at = |what: &str| source.find(what).expect("step of the close");
+    let hand = at(concat!(".hand_", "over("));
+    assert!(at(concat!("Flight::", "start(")) < hand, "the flight is up");
+    assert!(hand < at(concat!(".beg", "in()")), "then its clock starts");
+    let end = at(concat!("Done::", "finished"));
+    assert!(hand < end, "while the overview still fades");
+    assert!(end < at(concat!(".van", "ish()")), "no tree work in flight");
+}
+#[test]
+fn a_picked_minimised_window_takes_off_as_the_overview_fades() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = synthetic(1).motion;
+    // Of four fixtures the last two are minimised.
+    for pick in [3, 0] {
+        let mut p = Pane::new(&ui, Model::new([1280, 720], false, m))?;
+        p.model.update(fixtures(4));
+        p.settle(&ui)?;
+        p.before = Some(1);
+        let t0 = Instant::now();
+        p.event(&ui, Event::Activate(p.model.id(pick)))?;
+        let t1 = Instant::now();
+        let delay = Duration::from_millis(180);
+        assert!(
+            p.fades
+                .is_some_and(|at| t0 + delay <= at && at <= t1 + delay)
+        );
+        p.fades = Some(Instant::now() + Duration::from_secs(60));
+        assert!(p.take_off().is_none() && p.action.is_some(), "not yet");
+        p.fades = Some(Instant::now());
+        let minimised = pick == 3;
+        assert_eq!(p.take_off().is_some(), minimised, "window {pick}");
+        assert_eq!(
+            (p.action.is_none(), p.before.is_none()),
+            (minimised, minimised)
+        );
+        assert!(p.closing.is_some(), "the close runs on");
+    }
+    Ok(())
+}
+#[test]
+fn the_lit_parts_go_at_the_close_and_come_back_with_a_reopen() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut p = Pane::new(&ui, synthetic(4))?;
+    let id = p.model.id(1);
+    p.event(&ui, Event::Hover(Some(id)))?;
+    assert_eq!(p.lit, Some(id));
+    p.close()?;
+    assert_eq!((p.lit, p.model.selected), (None, Some(1)));
+    p.closing = None;
+    p.render(&ui, true)?;
+    assert_eq!(p.lit, Some(id));
     Ok(())
 }
 /// Retirement may shorten a closed pane's wait, never lengthen a closing
@@ -638,6 +761,8 @@ mod cross_process {
                     return Err("interrupted".into());
                 }
                 let hooks = WindowEvents::watch()?;
+                // Every other opening has it on the shelf.
+                source.app.minimized = i % 2 == 1;
                 p.model.update(vec![source.clone()]);
                 p.render(&ui, true)?;
                 if !p.glides.has_source() {
@@ -682,5 +807,71 @@ fn a_middle_click_closes_a_window_like_its_x() -> Result<()> {
     p.event(&ui, Event::Middle(id))?;
     assert_eq!(p.model.sources.len(), 3);
     assert_eq!(p.model.index(id), None);
+    Ok(())
+}
+#[test]
+fn a_click_on_another_desktop_or_new_closes_and_keeps_the_switch() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = synthetic(1).motion;
+    // FIRST + 1 is desktop 2, ADD is New desktop.
+    for (id, index) in [(101, 1), (300, 2)] {
+        let mut p = Pane::new(&ui, Model::new([1280, 720], false, m))?;
+        p.model.ribbon.sync(Some(sys::desktops::Strip {
+            ids: vec![Default::default(); 2],
+            current: 0,
+            windows: vec![],
+        }));
+        p.settle(&ui)?;
+        p.event(&ui, Event::Activate(id))?;
+        assert!(p.closing.is_some(), "closes with its normal motion");
+        assert_eq!(
+            p.desktop.as_ref().map(|d| d.1),
+            Some(index),
+            "switch waits for the close"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn a_picked_window_is_raised_as_the_close_starts() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let m = synthetic(1).motion;
+    // Of four fixtures the last two are minimised.
+    for (pick, early) in [(0, true), (3, false)] {
+        let mut p = Pane::new(&ui, Model::new([1280, 720], false, m))?;
+        p.model.update(fixtures(4));
+        p.settle(&ui)?;
+        assert!(p.raise().is_none(), "nothing is picked");
+        p.before = Some(1);
+        p.event(&ui, Event::Activate(p.model.id(pick)))?;
+        assert!(p.closing.is_some(), "the close runs on");
+        assert_eq!(p.raise().is_some(), early, "window {pick}");
+        // Raised now: nothing is left to do, or to hand the front to, after the fade.
+        assert_eq!((p.action.is_none(), p.before.is_none()), (early, early));
+    }
+    Ok(())
+}
+#[test]
+fn the_overview_insists_on_the_keyboard() {
+    let source = include_str!("../mission.rs");
+    let show = &source[source.find("fn show(&mut self, ui").expect("show")..];
+    let at = |what: &str| show.find(what).expect("step of the show");
+    assert!(at("self.host.insist_front()") < at("self.host.show_menu()?"));
+}
+#[test]
+fn a_hovered_desktop_lights_and_the_current_one_does_not() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let mut p = Pane::new(&ui, synthetic(4))?;
+    p.event(&ui, Event::Hover(None))?;
+    assert_eq!(p.lit, None);
+    for id in [101, 300] {
+        assert!(p.frame.tree.rect_of(id + desktops::LIGHT).is_some());
+        p.event(&ui, Event::Hover(Some(id)))?;
+        assert_eq!(p.lit, Some(id));
+    }
+    p.event(&ui, Event::Hover(Some(100)))?;
+    assert_eq!(p.lit, None, "the current desktop has its ring");
+    p.event(&ui, Event::Hover(Some(p.model.id(1))))?;
+    assert_eq!(p.lit, Some(p.model.id(1)));
     Ok(())
 }

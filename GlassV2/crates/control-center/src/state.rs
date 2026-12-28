@@ -2,15 +2,27 @@ use crate::{
     calendar::{Calendar, Date},
     grid::{Grid, Tile},
     links::Links,
-    ui::{Action, FOCUS_MODES, Launch, Level, Page},
+    ui::{Action, FOCUS_MODES, Frame, Launch, Level, Page},
 };
 use glass_sys::{
     app_menus::Menu,
-    controls::{Command, Failure, Media as Transport, Open, Power, Secret, Tool, system, tray},
+    controls::{
+        Command, Failure, Media as Transport, Open, Power, Secret, Tool,
+        studio_levels::{self, Level as Choice},
+        system, tray,
+    },
+    display::{Change, Display},
+    energy::Use,
     panel_data::Snapshot,
+    pilot_data::Image,
+    sounds::Sound,
+    tint::AppLook,
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 /// A switched radio keeps its new look until Windows answers (or this long passes).
@@ -40,11 +52,31 @@ pub enum Energy {
     #[default]
     Idle,
     Loading,
-    /// (app name, share text), biggest first.
-    Ready(Vec<(String, String)>),
+    /// Biggest first.
+    Ready(Vec<EnergyRow>),
+    /// Windows shows its log to admins only, and the admin helper is off.
+    NeedsHelper,
+}
+/// One app of the list. Its name is never logged or saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnergyRow {
+    pub name: String,
+    pub share: String,
+    /// None: the app has none, the row shows a plain symbol.
+    pub icon: Option<Image>,
+}
+impl Energy {
+    /// `icon` runs for the rows shown only.
+    pub(crate) fn new(top: glass_sys::energy::Top, icon: impl Fn(&Use) -> Option<Image>) -> Self {
+        match top {
+            Ok(list) => Self::Ready(energy_rows(&list, icon)),
+            Err(glass_sys::energy::Missing::NeedsHelper) => Self::NeedsHelper,
+            Err(_) => Self::Ready(Vec::new()),
+        }
+    }
 }
 /// V1's rows: the five biggest users, named by their exe's file name or package name, "34 %".
-pub fn energy_rows(list: &[glass_sys::energy::Use]) -> Vec<(String, String)> {
+pub(crate) fn energy_rows(list: &[Use], icon: impl Fn(&Use) -> Option<Image>) -> Vec<EnergyRow> {
     let mut list: Vec<_> = list.iter().collect();
     list.sort_by(|a, b| b.share.total_cmp(&a.share));
     list.iter()
@@ -60,7 +92,11 @@ pub fn energy_rows(list: &[glass_sys::energy::Use]) -> Vec<(String, String)> {
                     _ => return None,
                 }
             };
-            Some((name.to_string(), format!("{} %", (u.share * 100.).round())))
+            Some(EnergyRow {
+                name: name.to_string(),
+                share: format!("{} %", (u.share * 100.).round()),
+                icon: icon(u),
+            })
         })
         .collect()
 }
@@ -72,9 +108,86 @@ pub fn connected_text(level: Option<u8>) -> String {
 pub fn charge_limit_text(limit: Option<u8>, ac: bool) -> Option<String> {
     limit.filter(|_| ac).map(|l| format!("Charge limit {l} %"))
 }
-fn fill(slot: &Mutex<Energy>, list: Option<Vec<glass_sys::energy::Use>>) {
-    if let (Some(list), Ok(mut e)) = (list, slot.lock()) {
-        *e = Energy::Ready(energy_rows(&list))
+/// In its place while ModePicker rests the battery of a hot laptop.
+pub(crate) fn paused_text(limit: Option<u8>) -> String {
+    let after = limit.map_or(String::new(), |l| format!(" \u{b7} limit {l} %"));
+    format!("Paused while hot{after}")
+}
+/// The app the "Glass over" page is about.
+#[derive(Clone, Default)]
+pub struct AppGlass {
+    /// `pilot_data::Sample::app_key`.
+    pub key: String,
+    pub name: String,
+    pub look: AppLook,
+}
+/// Fog on the panel that opens now: the switch, the weather, and nothing against it. (Solid
+/// glass and Energy Saver can come later: `Effects::fog` asks again.)
+fn fog(settings: &str) -> bool {
+    glass_sys::quick::value(settings, "glass_fog") != Some("0")
+        && glass_sys::widget_data::fog_now()
+        && fog_allowed()
+        && !glass_sys::desktop::game_holds_screen()
+}
+/// No fog on solid glass, nor in Energy Saver.
+pub(crate) fn fog_allowed() -> bool {
+    !glass_sys::tint::solid() && glass_sys::status::power().is_ok_and(|p| !p.saver)
+}
+/// The app's own icon, as the Sound page shows it. Reads files: on a COM worker only.
+fn energy_icon(u: &Use) -> Option<Image> {
+    use glass_sys::{catalog, pilot_data};
+    if let Some(exe) = &u.exe {
+        return pilot_data::icon(exe).ok();
+    }
+    // The log knows a Store app's package only; Start knows the app in it.
+    let start = catalog::start_index().ok()?;
+    let Ok(catalog::Update::Indexed(index)) = start.recv_timeout(Duration::from_secs(5)) else {
+        return None;
+    };
+    let ids = index.apps().iter().filter_map(|a| match &a.launch {
+        catalog::Launch::AppId(id) => Some(id.as_str()),
+        _ => None,
+    });
+    pilot_data::app_icon(store_app(u.family.as_ref()?, ids)?).ok()
+}
+/// The app of package `family` among Start's ids ("Family!App"): its main one, else its first.
+fn store_app<'a>(family: &str, ids: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let own = |id: &&str| {
+        id.split_once('!')
+            .is_some_and(|(f, _)| f.eq_ignore_ascii_case(family))
+    };
+    ids.filter(own).min_by_key(|id| !id.ends_with("!App"))
+}
+/// The read list with its icons, put on the page. On a worker. A Store app's icon takes seconds
+/// (`icon`), so with one on the list a page still waiting gets the list itself first. A page that
+/// shows the last list keeps it, icons and all, until the new one is whole.
+fn fill(
+    slot: &Mutex<Energy>,
+    new: &AtomicBool,
+    top: Option<glass_sys::energy::Top>,
+    icon: impl Fn(&Use) -> Option<Image>,
+    wake: &dyn Fn(),
+) {
+    let Some(top) = top else { return };
+    let _com = glass_sys::status::Worker::new();
+    let put = |list| {
+        if let Ok(mut e) = slot.lock() {
+            *e = list;
+            new.store(true, Ordering::Release);
+        }
+        wake();
+    };
+    let waiting = slot.lock().is_ok_and(|e| *e == Energy::Loading);
+    let store = std::cell::Cell::new(false);
+    let quick = Energy::new(top.clone(), |u| {
+        store.set(store.get() || u.exe.is_none());
+        glass_sys::pilot_data::icon(u.exe.as_ref()?).ok()
+    });
+    if waiting || !store.get() {
+        put(quick);
+    }
+    if store.get() {
+        put(Energy::new(top, icon));
     }
 }
 
@@ -90,6 +203,10 @@ pub struct State {
     preview_rx: Option<std::sync::mpsc::Receiver<Option<glass_sys::pilot_data::Image>>>,
     pub editing: bool,
     pub picked: Option<Tile>,
+    /// The tile he drags in Edit; the layout itself changes when he lets go.
+    pub held: Option<Held>,
+    /// The tile let go last, where on the panel its copy was, and since when it glides home.
+    pub(crate) landed: Option<(Tile, [f32; 2], Option<std::time::Instant>)>,
     pub plans: bool,
     pub calendar: Calendar,
     pub(crate) schedule: crate::calendar::Schedule,
@@ -112,6 +229,8 @@ pub struct State {
     pub presenting: bool,
     /// What [`Page::Confirm`] would cut off ("2 downloads · call"); empty: no line.
     pub running: String,
+    /// The little laptop of a held Shut Down is wanted (setting, this laptop, motion).
+    pub little_lid: bool,
     /// What [`Page::Confirm`] asks about.
     pub confirm: Power,
     pub tray: Vec<tray::Icon>,
@@ -133,9 +252,18 @@ pub struct State {
     pub charging: bool,
     /// G-Helper's charge limit, read when the Battery page opens (live).
     pub charge_limit: Option<u8>,
+    /// ModePicker rests the battery while the laptop is hot (read with the limit).
+    pub(crate) charging_paused: bool,
+    /// This opening has fog on its glass.
+    pub(crate) fog: bool,
+    /// What [`Page::AppGlass`] is about; its key is what the bar saves the look under.
+    pub app_glass: AppGlass,
     /// Filled from glass-sys's own thread, hence shared; the wake redraws the panel.
     pub energy: Arc<Mutex<Energy>>,
-    energy_pending: bool,
+    /// A list came since the last look.
+    energy_new: Arc<AtomicBool>,
+    /// When the list on show, or the one on its way, was asked for.
+    energy_asked: Option<Instant>,
     pub song: String,
     pub playing: bool,
     pub cover: Option<glass_ui::Node>,
@@ -157,6 +285,15 @@ pub struct State {
     /// The same for the system switches, by [`system::Toggle`].
     pub toggling: [Option<(bool, Instant)>; 8],
     pub(crate) last_switch: Option<(usize, bool)>,
+    /// Picks on the Display page not yet answered: the change, the one that takes it back, and
+    /// since when.
+    display_wait: Vec<(Change, Change, Instant)>,
+    /// The choices inside each Studio effect, as last read.
+    pub studio_levels: [Vec<Choice>; 4],
+    /// They were not read yet: none is "Unavailable" so far.
+    pub studio_wait: bool,
+    /// What he clicked here and Windows has not answered, for its sound.
+    asked: Vec<Command>,
     pub join: Option<Join>,
     /// The Wi-Fi and Bluetooth rows' clicks and places.
     pub links: Links,
@@ -179,6 +316,8 @@ pub struct State {
     pub(crate) retry_theme: Option<usize>,
     pub(crate) retry_light: Option<u8>,
     armed: Option<(Tool, Instant)>,
+    /// Who plays, and "only this app", while the Sound page shows.
+    pub(crate) sounds: Option<crate::only::Sounds>,
     home_scroll: u32,
     /// Where the rows stood when the last action came: `Effects` starts from there.
     pub(crate) scrolled: u32,
@@ -201,6 +340,8 @@ impl State {
             preview_rx: None,
             editing: false,
             picked: None,
+            held: None,
+            landed: None,
             plans: false,
             schedule: Default::default(),
             google: Default::default(),
@@ -220,6 +361,7 @@ impl State {
             last_focus: "dnd".into(),
             presenting: false,
             running: String::new(),
+            little_lid: false,
             confirm: Power::Restart,
             tray: vec![],
             hidden: vec![],
@@ -235,8 +377,12 @@ impl State {
             charge: None,
             charging: false,
             charge_limit: None,
+            charging_paused: false,
+            fog: false,
+            app_glass: Default::default(),
             energy: Arc::default(),
-            energy_pending: false,
+            energy_new: Arc::default(),
+            energy_asked: None,
             song: String::new(),
             playing: false,
             cover: None,
@@ -254,6 +400,10 @@ impl State {
             picked_output: None,
             toggling: [None; 8],
             last_switch: None,
+            display_wait: vec![],
+            studio_levels: Default::default(),
+            studio_wait: false,
+            asked: vec![],
             join: None,
             links: Default::default(),
             search_until: None,
@@ -270,6 +420,7 @@ impl State {
             retry_theme: None,
             retry_light: None,
             armed: None,
+            sounds: None,
             home_scroll: 0,
             scrolled: 0,
         }
@@ -323,6 +474,8 @@ impl State {
         self.plans = false;
         self.editing = false;
         self.picked = None;
+        self.held = None;
+        self.landed = None;
         self.message = "";
         self.hover = None;
         self.focus = None;
@@ -332,7 +485,12 @@ impl State {
         self.armed = None;
         // (Tests never read the owner's files.)
         if self.live && !cfg!(test) {
-            self.last_focus = crate::focus::last(&glass_sys::settings_text()).into();
+            self.studio_wait = !studio_levels::was_read();
+            let settings = glass_sys::settings_text();
+            self.last_focus = crate::focus::last(&settings).into();
+            // (The menus are no Control Center panels.)
+            let panel = page == Page::Center || page.source().is_some();
+            self.fog = panel && fog(&settings);
         }
         if self.live && !cfg!(test) && page == Page::Calendar {
             // The World Clock widget's own key and default.
@@ -347,6 +505,15 @@ impl State {
         }
         self.arrange();
         self.battery_extras();
+    }
+    /// The glass page of the app in front (`now`: its look).
+    pub fn open_app_glass(&mut self, app_key: &str, name: &str, now: AppLook) {
+        self.app_glass = AppGlass {
+            key: app_key.into(),
+            name: name.into(),
+            look: now,
+        };
+        self.open(Page::AppGlass);
     }
     /// A Wi-Fi or Bluetooth list comes on: from here its rows keep their places.
     fn arrange(&mut self) {
@@ -412,15 +579,21 @@ impl State {
     pub fn rows_next(&self) -> Option<Instant> {
         self.links.next().into_iter().chain(self.search_until).min()
     }
-    /// True once when a list that was loading has arrived (the caller redraws).
+    /// True once when a new list has arrived (the caller redraws).
     pub fn energy_arrived(&mut self) -> bool {
-        let ready = self
-            .energy
-            .lock()
-            .is_ok_and(|e| !matches!(*e, Energy::Loading));
-        let arrived = self.energy_pending && ready;
-        self.energy_pending &= !arrived;
-        arrived
+        self.energy_new.swap(false, Ordering::AcqRel)
+    }
+    /// What the page shows until the next list is in: the last one while part of its hour is
+    /// still "the last hour", else the wait.
+    fn await_energy(&mut self, now: Instant) {
+        let recent = self
+            .energy_asked
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(3600));
+        if let Ok(mut e) = self.energy.lock()
+            && !(recent && matches!(&*e, Energy::Ready(rows) if !rows.is_empty()))
+        {
+            *e = Energy::Loading;
+        }
     }
     /// The Battery page's charge limit and energy list: never blocks, the list arrives later.
     fn battery_extras(&mut self) {
@@ -429,21 +602,25 @@ impl State {
         }
         use glass_sys::energy;
         self.charge_limit = energy::charge_limit();
-        let slot = self.energy.clone();
-        let wake = glass_sys::preview::wake();
-        // Publish Loading before the reader can finish. Never acquire the slot
-        // a second time while a match scrutinee still owns its lock.
-        if let Ok(mut state) = self.energy.lock() {
-            *state = Energy::Loading;
-        }
-        self.energy_pending = true;
-        if let Some(list) = energy::top(move || {
-            fill(&slot, energy::top(|| {}));
-            wake();
-        }) && let Ok(mut state) = self.energy.lock()
-            && matches!(*state, Energy::Loading)
-        {
-            *state = Energy::Ready(energy_rows(&list));
+        self.charging_paused = energy::charging_paused();
+        let now = Instant::now();
+        // Before the reader can finish.
+        self.await_energy(now);
+        let job = || {
+            let (slot, new) = (self.energy.clone(), self.energy_new.clone());
+            let wake = glass_sys::preview::wake();
+            move |top| fill(&slot, &new, top, energy_icon, &wake)
+        };
+        let read = job();
+        match energy::top(move || read(energy::top(|| {}))) {
+            None => self.energy_asked = Some(now),
+            // Read a moment ago, and not on this page: only its icons take a worker.
+            Some(top) if self.energy.lock().is_ok_and(|e| *e == Energy::Loading) => {
+                let show = job();
+                crate::live::run("cc-energy", move || show(Some(top)));
+                self.energy_asked = Some(now);
+            }
+            Some(_) => {}
         }
     }
     /// A typed character (WM_CHAR) on the join page: the field takes it, Backspace removes one,
@@ -497,6 +674,7 @@ impl State {
             Level::Glass => Some(self.glass),
             Level::Mic => self.inputs.iter().find(|i| i.connected)?.level,
             Level::App(i) => self.data.apps.get(i).map(|a| a.volume),
+            Level::Warmth => self.system.display.as_ref()?.warmth,
         }
     }
     /// Ctrl+V on the join page.
@@ -563,16 +741,47 @@ impl State {
                 }
                 None
             }
+            // Steps of 5: every write moves Windows' own time stamp on.
+            Level::Warmth => self.pick_display(Change::Warmth((v + 2) / 5 * 5)),
         }
+    }
+    /// Shows a pick on the Display page at once. None: it is that already.
+    fn pick_display(&mut self, change: Change) -> Option<Command> {
+        let display = self.system.display.as_mut()?;
+        let was = display_now(display, change).filter(|was| *was != change)?;
+        show(display, change);
+        // (Several picks in a row: taken back, it is what Windows last had.)
+        let old = self.display_wait.iter().position(|w| same(w.0, change));
+        let was = old.map_or(was, |i| self.display_wait.remove(i).1);
+        self.display_wait.push((change, was, Instant::now()));
+        Some(Command::Display(change))
     }
     pub fn dispatch(&mut self, action: Action, value: u8, submit: impl FnOnce(Command) -> bool) {
         self.message = "";
         self.last_switch = None;
         self.scrolled = self.scroll;
-        if let Some(command) = self.act(action, value) {
+        let command = self.act(action, value);
+        // Glass's own switch: on or off at once.
+        if let Action::FocusMode(_) = action {
+            self.sound(on_off(!self.focus_mode.is_empty()));
+        }
+        if let Some(command) = command {
+            if self.live
+                && sound(&command, Ok(()))
+                    .or(sound(&command, FAILED))
+                    .is_some()
+            {
+                self.asked.retain(|c| *c != command);
+                // (One replaced by a newer one in the queue is never answered.)
+                if self.asked.len() > 15 {
+                    self.asked.remove(0);
+                }
+                self.asked.push(command.clone());
+            }
             if !self.live {
                 self.switching = [None; 2];
                 self.toggling = [None; 8];
+                self.display_wait.clear();
                 self.links.forget(true, None);
                 self.links.forget(false, None);
                 if let Some(j) = &mut self.join {
@@ -648,6 +857,9 @@ impl State {
         }
         // The reader's stand-in name for a program it could not identify: nothing to pick by.
         data.apps.retain(|a| a.name != "App" || a.icon.is_some());
+        if let Some(sounds) = &self.sounds {
+            sounds.mark(&mut data.apps);
+        }
         // A read begun before the speaker switch keeps the tick where it was put.
         if let Some((_, to, until)) = &self.picked_output {
             if now >= *until || in_use(&data.outputs) == Some(to) {
@@ -685,9 +897,29 @@ impl State {
             *value = v;
             true
         });
-        let changed = self.data != data;
+        let mut changed = self.data != data;
         self.data = data;
+        // (Tests and previews keep their own.)
+        if self.live && !cfg!(test) {
+            let levels = studio_levels::cached();
+            changed |= levels != self.studio_levels;
+            self.studio_levels = levels;
+            // (Also redrawn when the read found nothing: the page has to say so.)
+            let wait = !studio_levels::was_read();
+            changed |= wait != self.studio_wait;
+            self.studio_wait = wait;
+        }
         changed
+    }
+    /// The first read of the Studio effects is on its way.
+    pub(crate) fn studio_reading(&self) -> bool {
+        self.studio_wait && self.data.studio.iter().all(Option::is_none)
+    }
+    /// Only in the shell: a preview and the tests make no sound.
+    fn sound(&self, sound: Sound) {
+        if self.live && glass_sys::preview::in_shell() {
+            glass_sys::sounds::play(sound)
+        }
     }
     pub(crate) fn quick_wait(&self, index: usize) -> bool {
         self.quick_results.get(index).is_some_and(Option::is_some)
@@ -797,12 +1029,24 @@ impl State {
         if self.quick_results[1].is_some() || pending(keyboard, status.keyboard == self.keyboard) {
             status.keyboard = self.keyboard;
         }
+        // A read without the screen keeps the last one; a pick stays until Windows has answered.
+        if status.display.is_none() {
+            status.display = self.system.display.clone();
+        }
+        self.display_wait
+            .retain(|w| now.saturating_duration_since(w.2) < SWITCHING);
+        if let Some(display) = &mut status.display {
+            for (change, ..) in &self.display_wait {
+                show(display, *change);
+            }
+        }
         // The bar owns the keep-awake timer, including automatic expiry.
         status.awake_mode = self.system.awake_mode;
         let changed = quick_changed
             || !self.system_ready
             || !status.device.is_empty()
             || status.toggles != self.system.toggles
+            || status.display != self.system.display
             || status.staged != self.system.staged
             || status.picker != self.system.picker
             || status.appearance != self.appearance
@@ -855,6 +1099,32 @@ impl State {
         {
             self.data.volume = level.or(self.data.volume);
         }
+        // Asked here, not by the bar itself (a timer, a wheel): its answer has a sound.
+        let own = self.asked.iter().position(|c| c == command);
+        let own = own.map(|i| self.asked.remove(i)).is_some();
+        if let Command::Display(change) = command {
+            let at = self.display_wait.iter().position(|w| same(w.0, *change));
+            if let Some(i) = at {
+                if self.display_wait[i].0 != *change {
+                    return;
+                }
+                let (_, was, _) = self.display_wait.remove(i);
+                if let (Err(_), Some(display)) = (result, &mut self.system.display) {
+                    show(display, was);
+                }
+            }
+        }
+        if let Command::Studio(i, _) | Command::StudioLevel(i, _) = command {
+            let i = usize::from(*i);
+            // Written: the cache has it. Refused: it still has what Windows last said.
+            let real = studio_levels::cached();
+            if let (Some(levels), Some(real)) = (self.studio_levels.get_mut(i), real.get(i))
+                && let Some(now) = real.iter().find(|l| l.now)
+            {
+                self.data.studio[i] = Some(now.flags != 0);
+                levels.clone_from(real);
+            }
+        }
         let radio = match command {
             Command::Wifi(on) => Some((0, *on)),
             Command::Bluetooth(on) => Some((1, *on)),
@@ -879,6 +1149,9 @@ impl State {
             if result.is_err() {
                 *[&mut self.data.wifi, &mut self.data.bluetooth][i] = Some(!on);
             }
+        }
+        if own && let Some(heard) = sound(command, result) {
+            self.sound(heard);
         }
         if !command.link() {
             self.message = match result {
@@ -1018,11 +1291,14 @@ impl State {
             Edit => {
                 self.editing = !self.editing;
                 self.picked = std::option::Option::None;
+                (self.held, self.landed) = (Option::None, Option::None);
                 self.scroll = 0
             }
+            AppGlass(look) => self.app_glass.look = look,
             Pick(tile) => self.picked = Some(tile),
             Change(tile, edit) => {
                 self.grid.edit(tile, edit);
+                (self.held, self.landed) = (Option::None, Option::None);
                 self.picked = std::option::Option::None;
                 self.scroll = 0
             }
@@ -1041,6 +1317,7 @@ impl State {
                 app.muted = !app.muted;
                 return Some(Command::AppMute(app.pid, app.muted));
             }
+            Only(index) => self.toggle_only(index),
             KeyPreview(index) => {
                 if !self.color_busy() && index < crate::render::KEY_COLORS.len() {
                     self.key_preview = index;
@@ -1070,7 +1347,29 @@ impl State {
             }
             Mute => return flip(&mut d.muted).map(Command::Mute),
             Mic => return flip(&mut d.mic_muted).map(Command::MicMute),
-            Studio(i) => return flip(d.studio.get_mut(i)?).map(|v| Command::Studio(i as u8, v)),
+            Studio(i) => {
+                let on = flip(d.studio.get_mut(i)?)?;
+                // On again is the choice he last had: Windows' answer says which.
+                for level in self.studio_levels.get_mut(i).into_iter().flatten() {
+                    level.now = !on && level.flags == 0;
+                }
+                return Some(Command::Studio(i as u8, on));
+            }
+            StudioLevel(i, j) => {
+                let levels = self.studio_levels.get_mut(i)?;
+                let flags = levels.get(j).filter(|l| !l.now)?.flags;
+                for level in levels {
+                    level.now = level.flags == flags;
+                }
+                *d.studio.get_mut(i)? = Some(flags != 0);
+                return Some(Command::StudioLevel(i as u8, flags));
+            }
+            Rate(hz) => return self.pick_display(self::Change::Rate(hz)),
+            Hdr => {
+                let on = self.system.display.as_ref()?.hdr?.wanted;
+                return self.pick_display(self::Change::Hdr(!on));
+            }
+            Scale(percent) => return self.pick_display(self::Change::Scale(percent)),
             Level(l) => return self.level(l, value),
             Plans => self.plans = !self.plans,
             Plan(i) => {
@@ -1225,11 +1524,21 @@ impl State {
             Appearance(_)
             | Keyboard(_)
             | KeepAwake(_)
-            | Launch(self::Launch::Shot(_) | self::Launch::Cast(_) | self::Launch::Join(_))
-                if !self.live =>
-            {
-                self.message = "Preview only"
-            }
+            | Launch(
+                self::Launch::Shot(_)
+                | self::Launch::Cast(_)
+                | self::Launch::Join(_)
+                | self::Launch::HotspotQr
+                | self::Launch::Mirror
+                | self::Launch::Prompter,
+            ) if !self.live => self.message = "Preview only",
+            // The island opens it (it listens).
+            Launch(self::Launch::Mirror) => crate::live::run("cc-mirror", || {
+                let _ = glass_sys::preview::ask("mirror");
+            }),
+            Launch(self::Launch::Prompter) => crate::live::run("cc-prompter", || {
+                let _ = glass_sys::preview::launch_surface(prompter(&script()));
+            }),
             Appearance(i) => {
                 if self.quick_results[0].is_none() {
                     self.previous_theme = self.appearance;
@@ -1255,6 +1564,9 @@ impl State {
             Launch(self::Launch::Cast(project)) => {
                 crate::live::after_close(move || glass_sys::quick::cast(project))
             }
+            Launch(self::Launch::HotspotQr) => crate::live::after_close(|| {
+                glass_sys::phone_qr::ask_hotspot();
+            }),
             Launch(self::Launch::Player) => return Some(Command::Media(Transport::Show)),
             Launch(self::Launch::Join(i)) => {
                 let event = self.schedule.event(i)?.clone();
@@ -1287,6 +1599,7 @@ impl State {
                     self::Launch::SelectedFile => {
                         self::Open::File(self.selected_file.as_ref()?.path.clone())
                     }
+                    self::Launch::NightLight => self::Open::NightLightSettings,
                     self::Launch::Store => self::Open::Store,
                     self::Launch::Updates => self::Open::Updates,
                     self::Launch::Tasks => self::Open::Tasks,
@@ -1298,6 +1611,9 @@ impl State {
                     }
                     self::Launch::Shot(_)
                     | self::Launch::Cast(_)
+                    | self::Launch::HotspotQr
+                    | self::Launch::Mirror
+                    | self::Launch::Prompter
                     | self::Launch::Player
                     | self::Launch::Join(_)
                     | self::Launch::Picker => {
@@ -1359,6 +1675,223 @@ impl State {
             Close | None => {}
         }
         std::option::Option::None
+    }
+}
+/// A tile on the pointer in Edit.
+pub struct Held {
+    pub tile: Tile,
+    /// Its place in the layout; None: it came from the tray.
+    pub from: Option<usize>,
+    /// Where it lands now; None: back in the tray.
+    pub at: Option<usize>,
+    /// Its middle and corner on the panel when he took it.
+    corner: [f32; 2],
+    size: [u32; 2],
+}
+/// Dragging in Edit. `drag` is always the pointer's way since the press, in DIP.
+impl State {
+    /// The layout to draw: with the held tile where it would land.
+    pub(crate) fn shown_grid(&self) -> Grid {
+        match &self.held {
+            Some(h) => match h.at {
+                Some(at) => self.grid.with(h.tile, at),
+                None => self.grid.without(h.tile),
+            },
+            None => self.grid.clone(),
+        }
+    }
+    pub(crate) fn held_size(&self) -> Option<[u32; 2]> {
+        self.held.as_ref().map(|h| h.size)
+    }
+    /// A drag began on target `id`: takes that tile up. `pointer` is where it was pressed.
+    /// False: nothing to drag there (the minus, a button).
+    pub fn pick_up(&mut self, f: &Frame, id: usize, pointer: [f32; 2], scroll: f32) -> bool {
+        if !self.editing || self.page != Page::Center || self.held.is_some() {
+            return false;
+        }
+        let (tile, from, corner, size) = match f.find(id).map(|h| h.action) {
+            Some(Action::Pick(tile)) => {
+                let Some(s) = f.slots.iter().find(|s| s.tile == tile) else {
+                    return false;
+                };
+                let corner = [s.x as f32, s.y as f32 - scroll];
+                (tile, self.grid.place(tile), corner, [s.w, s.h])
+            }
+            Some(Action::Change(tile, crate::grid::Edit::Add)) => {
+                let size = Grid::fresh_size(tile);
+                let mut corner = [0, 1].map(|i| pointer[i] - size[i] as f32 / 2.);
+                // Taken from the first or last column it still starts whole, inside the panel.
+                let (left, room) = (crate::ui::OUTER, crate::grid::GRID - size[0]);
+                corner[0] = corner[0].clamp(left as f32, (left + room) as f32);
+                (tile, None, corner, size)
+            }
+            _ => return false,
+        };
+        self.landed = None;
+        self.picked = None;
+        self.held = Some(Held {
+            tile,
+            from,
+            at: from,
+            corner,
+            size,
+        });
+        true
+    }
+    /// The held tile's corner on the panel.
+    fn held_at(&self, drag: [f32; 2]) -> Option<[f32; 2]> {
+        let h = self.held.as_ref()?;
+        Some([h.corner[0] + drag[0], h.corner[1] + drag[1]])
+    }
+    /// How far the copy's layer ([`crate::render::HELD`]) stands from its own place, in DIP: for
+    /// `Host::carry`, times the scale.
+    pub fn lifted(&self, drag: [f32; 2]) -> Option<[f32; 2]> {
+        let at = self.held_at(drag)?;
+        Some([0, 1].map(|i| at[i] - crate::render::HELD_AT[i] as f32))
+    }
+    /// The pointer moved, or the rows scrolled under it: true when another place opens for the
+    /// tile, and the panel must be drawn again.
+    pub fn drag_to(&mut self, f: &Frame, drag: [f32; 2], pointer: [f32; 2], scroll: f32) -> bool {
+        let Some(corner) = self.held_at(drag) else {
+            return false;
+        };
+        let Some(h) = &mut self.held else {
+            return false;
+        };
+        // Over the strip it goes back to the tray; the last tile has to stay.
+        let at = if pointer[1] < f.top as f32 && (h.from.is_none() || self.grid.len() > 1) {
+            None
+        } else {
+            let y = (f.top + crate::render::BADGE_ROOM) as f32;
+            let centre = [
+                corner[0] + h.size[0] as f32 / 2. - crate::ui::OUTER as f32,
+                corner[1] + h.size[1] as f32 / 2. - y + scroll,
+            ];
+            Some(self.grid.landing(h.tile, centre, h.at))
+        };
+        std::mem::replace(&mut h.at, at) != at
+    }
+    /// He let go: true when the layout changed (save it).
+    pub fn let_go(&mut self, drag: [f32; 2]) -> bool {
+        let at = self.held_at(drag);
+        let grid = self.shown_grid();
+        let Some(h) = self.held.take() else {
+            return false;
+        };
+        self.landed = h.at.and(at).map(|at| (h.tile, at, None));
+        let changed = grid != self.grid;
+        self.grid = grid;
+        changed
+    }
+    /// Esc, a lost pointer, the panel goes: all is as before he took it.
+    pub fn put_back(&mut self, drag: [f32; 2]) {
+        if let Some(h) = &mut self.held {
+            h.at = h.from;
+        }
+        self.let_go(drag);
+    }
+    /// After the panel is drawn with the tile in its place: every layer of it, and where it
+    /// starts from there, for `Host::land`, in DIP. None once it is on its way.
+    pub fn landing(&self, f: &Frame, scroll: f32) -> Option<([usize; 5], [f32; 2])> {
+        let (tile, at, None) = self.landed? else {
+            return None;
+        };
+        let s = f.slots.iter().find(|s| s.tile == tile)?;
+        let from = [at[0] - s.x as f32, at[1] - (s.y as f32 - scroll)];
+        Some((crate::render::tile_layers(tile), from))
+    }
+    /// The tile is on its way home, and the plate of its copy fades under it. The plate stays in
+    /// the tree, so a draw on the way neither cuts that fade nor lets the neighbours over it.
+    pub fn settled(&mut self) {
+        if let Some((.., since)) = &mut self.landed {
+            since.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+    /// Since when that plate fades: a panel built anew must not show it again.
+    pub fn landed_since(&self) -> Option<std::time::Instant> {
+        self.landed?.2
+    }
+}
+/// The teleprompter has a script to show.
+fn script() -> Option<u64> {
+    let file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(r"GlassV2\teleprompter.txt");
+    Some(std::fs::metadata(file).ok()?.len())
+}
+/// What the Teleprompter tile opens: the strip, or the script to write first.
+fn prompter(script: &Option<u64>) -> &'static str {
+    if script.is_some_and(|len| len > 0) {
+        "prompter"
+    } else {
+        "prompter-edit"
+    }
+}
+fn same(a: Change, b: Change) -> bool {
+    std::mem::discriminant(&a) == std::mem::discriminant(&b)
+}
+/// What the screen has now, of the kind of `like`; None: it has no such thing.
+fn display_now(d: &Display, like: Change) -> Option<Change> {
+    Some(match like {
+        Change::Rate(_) => Change::Rate(d.hz),
+        Change::Hdr(_) => Change::Hdr(d.hdr?.wanted),
+        Change::Scale(_) => Change::Scale(d.scale.as_ref()?.now),
+        Change::Warmth(_) => Change::Warmth(d.warmth?),
+    })
+}
+fn show(d: &mut Display, change: Change) {
+    match change {
+        Change::Rate(hz) => d.hz = hz,
+        Change::Hdr(on) => {
+            if let Some(hdr) = &mut d.hdr {
+                // (Whether it really shows is the next read's to say.)
+                (hdr.wanted, hdr.active) = (on, on);
+            }
+        }
+        Change::Scale(percent) => {
+            if let Some(scale) = &mut d.scale {
+                scale.now = percent;
+            }
+        }
+        Change::Warmth(percent) => d.warmth = d.warmth.map(|_| percent),
+    }
+}
+const FAILED: Result<(), Failure> = Err(Failure::Failed);
+fn on_off(on: bool) -> Sound {
+    if on {
+        Sound::ToggleOn
+    } else {
+        Sound::ToggleOff
+    }
+}
+/// What an answer sounds like: a switch that took, or something he clicked that did not work.
+fn sound(command: &Command, result: Result<(), Failure>) -> Option<Sound> {
+    use Command::*;
+    let switch = match command {
+        Wifi(on) | Bluetooth(on) | Toggle(_, on) | Studio(_, on) | Display(Change::Hdr(on)) => {
+            Some(*on)
+        }
+        StudioLevel(_, flags) => Some(*flags != 0),
+        // A muted one is off.
+        Mute(muted) | MicMute(muted) | AppMute(_, muted) => Some(!muted),
+        _ => None,
+    };
+    match result {
+        Ok(()) => switch.map(on_off),
+        // Never ran: he closed the panel, or a game came.
+        Err(Failure::Disabled) => None,
+        Err(_) => (switch.is_some()
+            || matches!(
+                command,
+                Display(Change::Rate(_) | Change::Scale(_))
+                    | PowerPlan(_)
+                    | NetTool(_)
+                    | DefaultOutput(_)
+                    | DefaultInput(_)
+                    | ConnectWifi(_)
+                    | ConnectDevice(_)
+                    | PairDevice(_)
+            ))
+        .then_some(Sound::Error),
     }
 }
 fn in_use(list: &[glass_sys::panel_data::Item]) -> Option<&String> {
@@ -1537,6 +2070,10 @@ fn failure(command: &Command, e: Failure) -> &'static str {
         (PowerPlan(_), _) => "G-Helper is still switching",
         (Tray(..), _) => "That app didn't answer",
         (DefaultOutput(_), _) => "Couldn't switch the speaker",
+        (Display(Change::Rate(_)), _) => "The screen didn't take that rate",
+        (Display(Change::Hdr(_)), _) => "Couldn't switch HDR",
+        (Display(Change::Scale(_)), _) => "Couldn't change the scale",
+        (Display(Change::Warmth(_)), _) => "Set warmth once in Windows Settings",
         _ => "Unavailable",
     }
 }
@@ -2008,13 +2545,41 @@ fn energy_arrival_redraws_once() {
     if let Ok(mut e) = s.energy.lock() {
         *e = Energy::Loading
     }
-    s.energy_pending = true;
     assert!(!s.energy_arrived());
-    if let Ok(mut e) = s.energy.lock() {
-        *e = Energy::Ready(vec![])
-    }
+    fill(&s.energy, &s.energy_new, None, |_| None, &|| {});
+    assert!(!s.energy_arrived(), "nothing came");
+    let none = Some(Ok(vec![]));
+    fill(&s.energy, &s.energy_new, none, |_| None, &|| {});
+    assert_eq!(
+        s.energy.lock().ok().as_deref(),
+        Some(&Energy::Ready(vec![]))
+    );
     assert!(s.energy_arrived());
     assert!(!s.energy_arrived());
+}
+/// A Store app's icon takes seconds: the list is on the page before it is asked for.
+#[test]
+fn the_energy_list_does_not_wait_for_a_slow_icon() {
+    let (slot, new) = (Mutex::new(Energy::Loading), AtomicBool::new(false));
+    let (seen, woken) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    let app = Use {
+        display: Some("App".into()),
+        exe: None,
+        family: Some("App_1".into()),
+        share: 0.5,
+    };
+    let icon = |_: &Use| {
+        let ready = matches!(slot.lock().as_deref(), Ok(Energy::Ready(rows)) if rows.len() == 1);
+        assert!(ready && woken.get() == 1, "still loading");
+        seen.set(seen.get() + 1);
+        None
+    };
+    let wake = || woken.set(woken.get() + 1);
+    fill(&slot, &new, Some(Ok(vec![app.clone()])), icon, &wake);
+    assert_eq!((seen.get(), woken.get()), (1, 2));
+    // The last list is on the page: its icons stay, one swap.
+    fill(&slot, &new, Some(Ok(vec![app])), |_| None, &wake);
+    assert_eq!(woken.get(), 3);
 }
 
 #[test]
@@ -2056,4 +2621,186 @@ fn the_glass_tile_shows_the_one_value_100_clear() {
     let shown = s.level_now(Level::Glass);
     glass_sys::tint::force_liquid(None);
     assert_eq!(shown, Some(30));
+}
+/// The page opens on the last list while the next is read, but never on one from hours ago.
+#[test]
+fn the_last_energy_list_stays_while_the_next_is_read() {
+    let mut s = crate::fixtures::sample();
+    let asked = Instant::now();
+    let row = EnergyRow {
+        name: "a".into(),
+        share: "50 %".into(),
+        icon: None,
+    };
+    let list = Energy::Ready(vec![row]);
+    let put = |s: &State, e: &Energy| *s.energy.lock().expect("lock") = e.clone();
+    let shown = |s: &State| s.energy.lock().expect("lock").clone();
+    s.await_energy(asked);
+    assert_eq!(shown(&s), Energy::Loading, "the first time");
+    s.energy_asked = Some(asked);
+    put(&s, &list);
+    s.await_energy(asked + Duration::from_secs(400));
+    assert_eq!(shown(&s), list);
+    s.await_energy(asked + Duration::from_secs(3600));
+    assert_eq!(shown(&s), Energy::Loading, "none of it is the last hour's");
+    for e in [Energy::NeedsHelper, Energy::Ready(vec![])] {
+        put(&s, &e);
+        s.await_energy(asked);
+        assert_eq!(shown(&s), Energy::Loading, "tried again");
+    }
+}
+/// A live panel with the sample's screen, and what a click sends.
+#[cfg(test)]
+fn live_sample() -> State {
+    let mut s = crate::fixtures::sample();
+    s.live = true;
+    s
+}
+#[cfg(test)]
+fn click(s: &mut State, action: Action, value: u8) -> Option<Command> {
+    let mut out = None;
+    s.dispatch(action, value, |c| {
+        out = Some(c);
+        true
+    });
+    out
+}
+#[test]
+fn a_late_read_keeps_the_picked_rate() {
+    let mut s = live_sample();
+    let mut old = s.system.clone();
+    old.device.clear(); // the short read
+    let pick = Command::Display(Change::Rate(60));
+    assert!(click(&mut s, Action::Rate(60), 0).as_ref() == Some(&pick));
+    let again = click(&mut s, Action::Rate(60), 0);
+    assert!(again.is_none(), "it is that already");
+    let hz = |s: &State| s.system.display.as_ref().expect("screen").hz;
+    let now = Instant::now();
+    s.absorb_system(old.clone(), now);
+    assert_eq!(hz(&s), 60);
+    s.settle(&pick, Ok(()));
+    let mut read = old.clone();
+    read.display.as_mut().expect("screen").hz = 60;
+    s.absorb_system(read.clone(), now);
+    assert_eq!(hz(&s), 60);
+    // Only the screen changed: drawn again. A read without it keeps the last one.
+    assert!(s.absorb_system(old.clone(), now));
+    read.display = None;
+    assert!(!s.absorb_system(read, now) && hz(&s) == 120);
+    // Never answered: Windows' word counts again.
+    click(&mut s, Action::Rate(60), 0);
+    s.absorb_system(old, now + SWITCHING + Duration::from_secs(1));
+    assert_eq!(hz(&s), 120);
+}
+#[test]
+fn a_refused_pick_goes_back_and_says_why() {
+    let mut s = live_sample();
+    let refuse = |s: &mut State, action, value| {
+        let sent = click(s, action, value).expect("command");
+        s.settle(&sent, FAILED);
+        s.message
+    };
+    assert_eq!(
+        refuse(&mut s, Action::Rate(60), 0),
+        "The screen didn't take that rate"
+    );
+    assert_eq!(refuse(&mut s, Action::Hdr, 0), "Couldn't switch HDR");
+    assert_eq!(
+        refuse(&mut s, Action::Scale(150), 0),
+        "Couldn't change the scale"
+    );
+    let warm = Action::Level(Level::Warmth);
+    assert_eq!(
+        refuse(&mut s, warm, 80),
+        "Set warmth once in Windows Settings"
+    );
+    assert!(s.system.display == crate::fixtures::sample().system.display);
+    // Two picks, the older answer late: the newer one stays, and refused it is the first again.
+    click(&mut s, warm, 60);
+    click(&mut s, warm, 70);
+    s.settle(&Command::Display(Change::Warmth(60)), FAILED);
+    assert_eq!(s.level_now(Level::Warmth), Some(70));
+    s.settle(&Command::Display(Change::Warmth(70)), FAILED);
+    assert_eq!(s.level_now(Level::Warmth), Some(48));
+}
+#[test]
+fn warmth_moves_in_steps_of_five() {
+    let mut s = live_sample();
+    let warm = Action::Level(Level::Warmth);
+    let sent: Vec<_> = (0..=100).filter_map(|v| click(&mut s, warm, v)).collect();
+    assert!(sent.len() <= 21, "{}", sent.len());
+    let step = |c: &Command| matches!(c, Command::Display(Change::Warmth(v)) if v % 5 == 0);
+    assert!(sent.iter().all(step));
+    assert_eq!(s.level_now(Level::Warmth), Some(100));
+}
+#[test]
+fn a_preview_never_sends_a_display_command() {
+    let mut s = crate::fixtures::sample();
+    for (action, value) in [
+        (Action::Rate(60), 0),
+        (Action::Hdr, 0),
+        (Action::Scale(150), 0),
+        (Action::Level(Level::Warmth), 90),
+        (Action::StudioLevel(0, 2), 0),
+        (Action::Launch(Launch::Mirror), 0),
+        (Action::Launch(Launch::Prompter), 0),
+        (Action::Launch(Launch::NightLight), 0),
+    ] {
+        s.dispatch(action, value, |_| panic!("a command from a preview"));
+    }
+}
+#[test]
+fn a_studio_choice_lights_and_switches_its_effect() {
+    let mut s = live_sample();
+    let flags = s.studio_levels[0][2].flags;
+    let lit = |s: &State| s.studio_levels[0].iter().position(|l| l.now);
+    let sent = click(&mut s, Action::StudioLevel(0, 2), 0);
+    assert!(sent == Some(Command::StudioLevel(0, flags)));
+    assert!(lit(&s) == Some(2) && s.data.studio[0] == Some(true));
+    assert!(click(&mut s, Action::StudioLevel(0, 2), 0).is_none());
+    click(&mut s, Action::StudioLevel(0, 0), 0);
+    assert!(lit(&s) == Some(0) && s.data.studio[0] == Some(false));
+    click(&mut s, Action::Studio(0), 0);
+    assert!(lit(&s).is_none() && s.data.studio[0] == Some(true));
+    assert!(click(&mut s, Action::StudioLevel(9, 0), 0).is_none());
+}
+#[test]
+fn a_switch_sounds_like_its_answer() {
+    use system::Toggle::Camera;
+    let on = Command::Toggle(Camera, true);
+    assert_eq!(sound(&on, Ok(())), Some(Sound::ToggleOn));
+    assert_eq!(sound(&on, FAILED), Some(Sound::Error), "not the on sound");
+    let off = Command::Toggle(Camera, false);
+    assert_eq!(sound(&off, Ok(())), Some(Sound::ToggleOff));
+    assert_eq!(sound(&Command::Mute(true), Ok(())), Some(Sound::ToggleOff));
+    // Never ran; a slider; a pick that is no switch.
+    assert_eq!(sound(&on, Err(Failure::Disabled)), None);
+    for quiet in [Command::Volume(3), Command::Display(Change::Warmth(5))] {
+        assert!(sound(&quiet, Ok(())).is_none() && sound(&quiet, FAILED).is_none());
+    }
+    let rate = Command::Display(Change::Rate(60));
+    assert_eq!(sound(&rate, Ok(())), None);
+    assert_eq!(sound(&rate, FAILED), Some(Sound::Error));
+    // Only what he clicked here: asked once, answered once.
+    let mut s = live_sample();
+    click(&mut s, Action::Toggle(Camera), 0).expect("sent");
+    assert_eq!(s.asked.len(), 1);
+    let sent = s.asked[0].clone();
+    s.settle(&off, Ok(()));
+    s.settle(&sent, Ok(()));
+    assert!(s.asked.is_empty());
+}
+#[test]
+fn the_prompter_opens_its_script_first() {
+    assert_eq!(prompter(&None), "prompter-edit");
+    assert_eq!(prompter(&Some(0)), "prompter-edit");
+    assert_eq!(prompter(&Some(12)), "prompter");
+}
+#[test]
+fn a_store_app_is_found_by_its_package() {
+    let ids = ["Chrome", "Pkg_1!Helper", "pkg_1!App", "Claude_2!Claude"];
+    let of = |f| store_app(f, ids.into_iter());
+    assert_eq!(of("Pkg_1"), Some("pkg_1!App"));
+    assert_eq!(of("Claude_2"), Some("Claude_2!Claude"));
+    assert_eq!(of("Chrome"), None);
 }

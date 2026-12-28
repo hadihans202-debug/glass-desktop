@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
+pub mod cards;
+pub mod globe;
+pub mod laptop;
 pub mod picks;
+mod units;
+pub use units::{Conversion, conversion, convert};
 struct Parser<'a>(&'a str, bool);
 impl Parser<'_> {
     fn take(&mut self, c: char) -> bool {
@@ -138,62 +143,6 @@ fn ungroup(text: &str) -> Option<String> {
         }
     }
     Some(text.replace(',', ""))
-}
-fn unit(name: &str) -> Option<(u8, f64, f64)> {
-    let result = match name.trim().trim_start_matches('\u{b0}') {
-        "c" | "celsius" => (9, 1., 0.),
-        "f" | "fahrenheit" => (9, 5. / 9., -32.),
-        "k" | "kelvin" => (9, 1., -273.15),
-        "m" | "meter" | "meters" | "metre" | "metres" => (0, 1., 0.),
-        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => (0, 1000., 0.),
-        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => (0, 0.01, 0.),
-        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => (0, 0.001, 0.),
-        "mi" | "mile" | "miles" => (0, 1609.344, 0.),
-        "ft" | "foot" | "feet" => (0, 0.3048, 0.),
-        "in" | "inch" | "inches" => (0, 0.0254, 0.),
-        "yd" | "yard" | "yards" => (0, 0.9144, 0.),
-        "nmi" => (0, 1852., 0.),
-        "kg" | "kgs" | "kilo" | "kilos" | "kilogram" | "kilograms" => (1, 1., 0.),
-        "g" | "gram" | "grams" => (1, 0.001, 0.),
-        "mg" | "milligram" | "milligrams" => (1, 0.000001, 0.),
-        "lb" | "lbs" | "pound" | "pounds" => (1, 0.45359237, 0.),
-        "oz" | "ounce" | "ounces" => (1, 0.028349523125, 0.),
-        "st" | "stone" | "stones" => (1, 6.35029318, 0.),
-        "t" | "tonne" | "tonnes" => (1, 1000., 0.),
-        "l" | "liter" | "liters" | "litre" | "litres" => (2, 1., 0.),
-        "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" => (2, 0.001, 0.),
-        "gal" | "gallon" | "gallons" => (2, 3.785411784, 0.),
-        "cup" | "cups" => (2, 0.2365882365, 0.),
-        "tbsp" | "tablespoon" | "tablespoons" => (2, 0.0147867648, 0.),
-        "tsp" | "teaspoon" | "teaspoons" => (2, 0.00492892159, 0.),
-        "pt" | "pint" | "pints" => (2, 0.473176473, 0.),
-        "m/s" | "mps" => (3, 1., 0.),
-        "km/h" | "kmh" | "kph" => (3, 0.2777777778, 0.),
-        "mph" => (3, 0.44704, 0.),
-        "kn" | "knot" | "knots" => (3, 0.5144444444, 0.),
-        "bit" | "bits" => (4, 0.125, 0.),
-        "b" | "byte" | "bytes" => (4, 1., 0.),
-        "kb" | "kib" => (4, 1024., 0.),
-        "mb" | "mib" => (4, 1048576., 0.),
-        "gb" | "gib" => (4, 1073741824., 0.),
-        "tb" | "tib" => (4, 1099511627776., 0.),
-        "ms" | "millisecond" | "milliseconds" => (5, 0.001, 0.),
-        "s" | "sec" | "secs" | "second" | "seconds" => (5, 1., 0.),
-        "min" | "mins" | "minute" | "minutes" => (5, 60., 0.),
-        "h" | "hr" | "hrs" | "hour" | "hours" => (5, 3600., 0.),
-        "d" | "day" | "days" => (5, 86400., 0.),
-        "wk" | "week" | "weeks" => (5, 604800., 0.),
-        "mo" | "month" | "months" => (5, 2629800., 0.),
-        "yr" | "yrs" | "year" | "years" => (5, 31557600., 0.),
-        _ => return None,
-    };
-    Some(result)
-}
-pub fn convert(n: f64, from: &str, to: &str) -> Option<f64> {
-    let (a, f, b) = unit(&from.to_ascii_lowercase())?;
-    let (c, g, d) = unit(&to.to_ascii_lowercase())?;
-    let value = (n + b) * f / g - d;
-    (a == c && value.is_finite()).then_some(value)
 }
 /// Approximate V1 fallback snapshot. Always display its date alongside the answer.
 pub const AS_OF: &str = "2026-06-01";
@@ -641,6 +590,81 @@ pub fn answer_clock(
 ) -> Option<Answer> {
     regional_answer(query, now, rates, offset, hour24, "usd")
 }
+/// The city of "time in Tokyo", "what time is it in Tokyo?" or "Tokyo time"; `q` in small letters.
+fn asked_city(q: &str) -> Option<&str> {
+    let phrase = q.trim_end_matches('?').trim_end();
+    let prefixes = [
+        "what is the ",
+        "what's the ",
+        "what is ",
+        "what's ",
+        "what ",
+    ];
+    let phrase = prefixes
+        .iter()
+        .find_map(|p| phrase.strip_prefix(p))
+        .unwrap_or(phrase);
+    [
+        "time is it in ",
+        "time is it at ",
+        "time in ",
+        "time at ",
+        "time ",
+    ]
+    .iter()
+    .find_map(|p| phrase.strip_prefix(p))
+    .or_else(|| phrase.strip_suffix(" time"))
+    .map(str::trim)
+}
+/// The query with its last word written out, where that is a month's or a weekday's name on its
+/// way (three letters or more): "14 marc" is "14 march" soon.
+pub fn finish_day_name(query: &str) -> Option<String> {
+    const NAMES: [&str; 19] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    let (before, word) = query.rsplit_once(' ')?;
+    let word = word.to_lowercase();
+    let name = NAMES.iter().find(|n| n.starts_with(&word))?;
+    (word.len() >= 3 && word != *name).then(|| format!("{before} {name}"))
+}
+#[test]
+fn a_day_name_on_its_way_is_written_out() {
+    for (typed, whole) in [
+        ("days until 14 marc", Some("days until 14 march")),
+        ("Days until 14 Septe", Some("Days until 14 september")),
+        ("days until frid", Some("days until friday")),
+        ("days until ma", None),
+        ("days until 14 march", None),
+        ("days until 14 marx", None),
+        ("days until ", None),
+        ("marc", None),
+    ] {
+        assert_eq!(finish_day_name(typed).as_deref(), whole, "{typed}");
+    }
+}
+/// The place on the globe of a "time in ..." question: latitude and longitude.
+pub fn city_place(query: &str) -> Option<[f32; 2]> {
+    let q = query.trim().to_lowercase();
+    Some(globe::named(asked_city(&q)?)?.at)
+}
 pub fn regional_answer(
     query: &str,
     now: i64,
@@ -657,70 +681,8 @@ pub fn regional_answer(
             stale: false,
         })
     };
-    let phrase = q.trim_end_matches('?').trim_end();
-    let prefixes = [
-        "what is the ",
-        "what's the ",
-        "what is ",
-        "what's ",
-        "what ",
-    ];
-    let phrase = prefixes
-        .iter()
-        .find_map(|p| phrase.strip_prefix(p))
-        .unwrap_or(phrase);
-    if let Some(city) = [
-        "time is it in ",
-        "time is it at ",
-        "time in ",
-        "time at ",
-        "time ",
-    ]
-    .iter()
-    .find_map(|p| phrase.strip_prefix(p))
-    .or_else(|| phrase.strip_suffix(" time"))
-    {
-        let city = city.trim();
-        let zone = match city {
-            "tokyo" | "japan" | "osaka" => "Asia/Tokyo",
-            "london" | "uk" | "dublin" | "lisbon" => "GMT Standard Time",
-            "new york" | "nyc" | "toronto" | "miami" | "boston" | "washington" => {
-                "Eastern Standard Time"
-            }
-            "los angeles" | "la" | "san francisco" | "seattle" | "vancouver" => {
-                "Pacific Standard Time"
-            }
-            "chicago" | "dallas" | "houston" => "Central Standard Time",
-            "denver" => "Mountain Standard Time",
-            "dubai" | "abu dhabi" | "uae" => "Arabian Standard Time",
-            "karachi" | "lahore" | "islamabad" | "pakistan" => "Pakistan Standard Time",
-            "delhi" | "new delhi" | "mumbai" | "kolkata" | "india" | "bangalore" => {
-                "India Standard Time"
-            }
-            "dhaka" => "Bangladesh Standard Time",
-            "beijing" | "shanghai" | "hong kong" | "china" => "China Standard Time",
-            "singapore" | "kuala lumpur" | "manila" => "Singapore Standard Time",
-            "sydney" | "melbourne" | "canberra" => "AUS Eastern Standard Time",
-            "auckland" | "wellington" => "New Zealand Standard Time",
-            "paris" | "berlin" | "rome" | "madrid" | "amsterdam" | "vienna" | "zurich"
-            | "stockholm" | "oslo" => "W. Europe Standard Time",
-            "istanbul" | "ankara" => "Turkey Standard Time",
-            "moscow" => "Russian Standard Time",
-            "cairo" => "Egypt Standard Time",
-            "riyadh" | "doha" | "kuwait" | "baghdad" | "mecca" => "Arab Standard Time",
-            "tehran" => "Iran Standard Time",
-            "kabul" => "Afghanistan Standard Time",
-            "mexico city" => "Central Standard Time (Mexico)",
-            "sao paulo" | "são paulo" | "rio" => "E. South America Standard Time",
-            "johannesburg" | "cape town" => "South Africa Standard Time",
-            "lagos" => "W. Central Africa Standard Time",
-            "nairobi" | "addis ababa" => "E. Africa Standard Time",
-            "seoul" => "Korea Standard Time",
-            "bangkok" | "jakarta" | "hanoi" => "SE Asia Standard Time",
-            "jerusalem" | "tel aviv" => "Israel Standard Time",
-            "reykjavik" | "accra" => "Greenwich Standard Time",
-            _ => return None,
-        };
+    if let Some(name) = asked_city(&q) {
+        let zone = globe::named(name)?.zone;
         let delta = offset(zone, now)?;
         let local = now.checked_add(delta)?;
         let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
@@ -748,9 +710,9 @@ pub fn regional_answer(
                 )
             }
         };
-        let label = match city {
-            "uk" | "uae" | "nyc" | "la" => city.to_uppercase(),
-            _ => city
+        let label = match name {
+            "uk" | "uae" | "nyc" | "la" => name.to_uppercase(),
+            _ => name
                 .split_whitespace()
                 .map(|w| {
                     let mut chars = w.chars();
@@ -768,23 +730,11 @@ pub fn regional_answer(
     if let Some(n) = calculate(&q) {
         return simple(format_number(n)?, "Calculator");
     }
-    let mut words: Vec<&str> = q.split_whitespace().collect();
-    // "10kg": a number with its unit attached. "1e3" stays a number ("e3" is no unit).
-    if let Some(&first) = words.first()
-        && let Some(at) = first.find(|c: char| !(c.is_ascii_digit() || ".,+-".contains(c)))
-        && at > 0
-        && unit(&first[at..]).is_some()
-    {
-        words.splice(..1, [&first[..at], &first[at..]]);
+    let conversion = conversion(&q, local, rates)?;
+    let value = conversion.exact()?;
+    if !conversion.is_money() {
+        return simple(value, "Conversion");
     }
-    if let [raw, from, "to" | "in" | "as", to] = words[..]
-        && let Some(n) = ungroup(raw).and_then(|n| n.parse().ok())
-        && let Some(v) = convert(n, from, to)
-    {
-        return simple(format!("{} {to}", format_number(v)?), "Conversion");
-    }
-    let (n, from, to) = money(&q, local, &rates.table)?;
-    let v = currency(n, &from, &to, &rates.table)?;
     let age = now.div_euclid(86400).saturating_sub(rates.day);
     let note = if rates.builtin {
         format!("Built-in rates · {AS_OF}")
@@ -799,10 +749,24 @@ pub fn regional_answer(
         )
     };
     Some(Answer {
-        value: format!("{} {}", price(v), to.to_ascii_uppercase()),
+        value,
         note,
         stale: age > 7,
     })
+}
+#[test]
+fn a_question_for_the_time_has_a_place_on_the_globe() {
+    for q in [
+        "time in Tokyo",
+        "What time is it in tokyo?",
+        "Tokyo time",
+        "time japan",
+    ] {
+        assert_eq!(city_place(q), Some([35.7, 139.7]), "{q}");
+    }
+    for q in ["tokyo", "time in unknown", "20% of 150", ""] {
+        assert_eq!(city_place(q), None, "{q}");
+    }
 }
 #[test]
 fn offline_answers() {

@@ -13,6 +13,8 @@ pub(crate) const TOOL_ROW: usize = 1180;
 const TOOL_ROWS: usize = 20;
 pub(crate) const SHELF_MORE: usize = SHELF_ROW + 2;
 const SHELF_DOTS: usize = SHELF_ROW + 6;
+/// A file row's "Phone" button; its word is the next id.
+pub(crate) const SHELF_PHONE: usize = SHELF_ROW + 7;
 
 /// What the open shelf card knows of the tools. Read once per click, never while drawing.
 #[derive(Clone, Default)]
@@ -20,6 +22,8 @@ pub struct ShelfTools {
     /// Settings > File tools, when the card opened.
     pub on: bool,
     pub page: Option<Page>,
+    /// Settings > Send a file to your phone, when the card opened.
+    pub phone: bool,
 }
 /// The menu for one file or the whole shelf.
 #[derive(Clone)]
@@ -244,6 +248,7 @@ fn the_card_shows_the_job_and_the_tools_inside_its_edge() -> Result<()> {
     let mut tools = ShelfTools {
         on: true,
         page: None,
+        phone: true,
     };
     let ids = |job: Option<&View>, tools: &ShelfTools| -> Result<Vec<usize>> {
         let (card, hits) = super::shelf_card(&ui, &s, &files, job, tools)?;
@@ -268,6 +273,8 @@ fn the_card_shows_the_job_and_the_tools_inside_its_edge() -> Result<()> {
     };
     let rested = ids(None, &tools)?;
     assert!(rested.contains(&SHELF_TOOLS) && rested.contains(&(SHELF_MORE + SHELF_STEP)));
+    // Phone on each file row, also while the tools work (the loop above: nothing overlaps).
+    assert!(rested.contains(&SHELF_PHONE) && rested.contains(&(SHELF_PHONE + SHELF_STEP)));
     // While a job works its Cancel is there, and no other tool can be picked.
     let mut work = job(1, None);
     let working = ids(Some(&work), &tools)?;

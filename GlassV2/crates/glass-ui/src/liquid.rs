@@ -49,6 +49,16 @@ pub(crate) struct Materials {
     masks: RefCell<HashMap<MaskKey, CompositionSurfaceBrush>>,
     /// Shadow masks by corner radius, squircle flag and reach, all in px.
     shadows: RefCell<HashMap<(u32, bool, u32), CompositionSurfaceBrush>>,
+    /// The soft white dot every press light is made of.
+    dot: RefCell<Option<CompositionDrawingSurface>>,
+}
+/// The dot's side in px.
+const DOT: u32 = 128;
+/// One press light of a plate: kept at opacity 0 for the plate's life, so it costs nothing at
+/// rest and needs no cleanup.
+struct Light {
+    sprite: SpriteVisual,
+    source: CompositionSurfaceBrush,
 }
 /// Corner radius (px), squircle, border kind (see `rect_alpha`).
 type MaskKey = (u32, bool, Option<bool>);
@@ -83,6 +93,10 @@ struct Tune {
     /// The plate's outline, which also cuts the picture.
     mask: Option<CompositionNineGridBrush>,
     body: Option<CompositionPropertySet>,
+    /// Energy Saver: glass with a picture and no live body. `nested`: a plate on a plate,
+    /// which keeps only its tint and rim, or it would be a flat box on the glass.
+    still: bool,
+    nested: bool,
     /// The host's device pixels per DIP.
     scale: f32,
     body_visual: Option<Visual>,
@@ -104,12 +118,19 @@ struct Tune {
     maker: RefCell<Option<(CompositionGraphicsDevice, CompositionEffectFactory)>>,
     /// A new picture is owed once what is behind rests (`sample::Tune::look`).
     want: RefCell<Option<sample::Want>>,
+    /// The strips round a pop-up, read by the privacy thread.
+    looked: sample::Slot,
     /// The picture on its way out, until its fade landed.
     fading: RefCell<Option<(SpriteVisual, crate::Done)>>,
     /// An opaque fill of the same window lies right under the plate.
     covered: Cell<bool>,
+    /// A layer above the plate is fading out: the picture leaves with it, on its curve, and
+    /// nothing drops or reads it again (`Lighting::leaving`).
+    leaving: Cell<bool>,
     light: Option<Visual>,
     line: Option<Visual>,
+    /// The press lights and which is next: a quick second click must not stop the first.
+    press: RefCell<([Option<Light>; 2], usize)>,
 }
 /// Every material parameter at the glass value `g` (100 pure liquid glass, 0 frosted with a
 /// hint of liquid). Check A (2026-12-23): Windows hands the host backdrop over already
@@ -147,6 +168,10 @@ pub(crate) fn look(g: u8) -> Look {
 /// The least opacity of the tint of a plate that lies over other windows (it holds a read of
 /// them): one even dim over the middle and the rim, so their words stay under its own.
 const DIM: f32 = 0.40;
+/// The least opacity of the bar's and the Dock's tint under the app's own "More solid".
+const APP_SOLID: f32 = 0.92;
+/// The Dock's under "Clearer": it has no words to keep readable.
+const APP_CLEAR_DOCK: f32 = 0.10;
 /// How strongly a plate's own colour shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum Fill {
@@ -197,21 +222,17 @@ fn readable_as(words_in: Option<crate::Tone>, rgb: u32, behind: Option<[f32; 2]>
     };
     let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
     let ink = |t: crate::Tone| seen(t.ink(), 1., 0.);
-    let plate = seen(rgb, 1., 0.);
-    // The ink a plate of this colour carries.
-    let by_colour = if contrast(plate, ink(Dark)) >= contrast(plate, ink(Light)) {
-        Dark
-    } else {
-        Light
-    };
-    let (tone, worst, quiet) = if words_in.unwrap_or(by_colour) == Dark {
+    let (tone, worst, quiet) = if words_in.unwrap_or_else(|| ink_on(rgb)) == Dark {
         (Dark, 1., 0xd0d0da)
     } else {
         (Light, 0., 0x535864)
     };
+    // The second ink over a picture: `Theme::new`'s `muted` values (weekdays, day numbers),
+    // which read worse than the plate's own ink.
+    let second = if tone == Dark { 0xeff3ff } else { 0x232630 };
     let words = [
-        Some(ink(tone)),
-        behind.is_none().then(|| seen(quiet, 1., 0.)),
+        ink(tone),
+        seen(if behind.is_none() { quiet } else { second }, 1., 0.),
     ];
     let reads = |a: &f32| {
         let against = behind.map(|[darkest, brightest]| match tone {
@@ -219,7 +240,7 @@ fn readable_as(words_in: Option<crate::Tone>, rgb: u32, behind: Option<[f32; 2]>
             Light => darkest,
         });
         let under = seen(rgb, *a, against.unwrap_or(worst));
-        (words.iter().flatten()).all(|ink| contrast(under, *ink) >= 4.5)
+        words.iter().all(|ink| contrast(under, *ink) >= 4.5)
     };
     // A colour these inks never read on: whole where nobody may look, else as it is.
     let never = if behind.is_none() { 1. } else { 0. };
@@ -227,6 +248,26 @@ fn readable_as(words_in: Option<crate::Tone>, rgb: u32, behind: Option<[f32; 2]>
         .map(|a| a as f32 / 100.)
         .find(reads)
         .unwrap_or(never)
+}
+/// The ink a plate of the colour `rgb` carries: `Dark` is a dark plate with white words.
+fn ink_on(rgb: u32) -> crate::Tone {
+    use crate::Tone::{Dark, Light};
+    let level = |v: u32| {
+        let v = f32::from(v as u8) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let seen = |c: u32| 0.0722 * level(c) + 0.7152 * level(c >> 8) + 0.2126 * level(c >> 16);
+    let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    let plate = seen(rgb);
+    if contrast(plate, seen(Dark.ink())) >= contrast(plate, seen(Light.ink())) {
+        Dark
+    } else {
+        Light
+    }
 }
 /// The alpha (0 to 255) a glass plate's own colour is drawn with at glass value `g` while its
 /// picture is known (without one the engine makes it more solid, see `readable`); `song`:
@@ -243,7 +284,7 @@ fn a_mixed_background_is_dimmed_by_its_worst_part() {
     let px: Vec<u8> = (0..32 * 16)
         .flat_map(|i| [if i % 32 < 16 { 0 } else { 255 }; 4])
         .collect();
-    let [darkest, brightest] = sample::spread(&px, 32, 16);
+    let [darkest, brightest] = sample::spread(&px, 32, 16, 1.);
     assert!(darkest < 0.01 && brightest > 0.99);
     for (rgb, plain, mean) in [(0x0c1016, 0.1, 0.5), (0xf5f5f7, 0.9, 0.5)] {
         let mixed = readable(rgb, Some([darkest, brightest]));
@@ -253,6 +294,60 @@ fn a_mixed_background_is_dimmed_by_its_worst_part() {
         );
         assert!(readable(rgb, Some([plain; 2])) < DIM);
     }
+}
+/// A calendar card over strong stripes: its quieter words read too, and a stripe narrower
+/// than an eighth of the card still counts as dark.
+#[test]
+fn quiet_words_read_over_a_picture_and_a_narrow_stripe_counts() {
+    // 0x232630 over the plate's colour at `a`, over a grey of 0.05.
+    let level = |v: f32| ((v + 0.055) / 1.055).powf(2.4);
+    let a = readable(0xf5f5f7, Some([0.05, 0.9]));
+    let seen = |rgb: u32, a: f32| {
+        [0.0722, 0.7152, 0.2126]
+            .iter()
+            .zip(0..)
+            .map(|(k, i)| k * level(f32::from((rgb >> (8 * i)) as u8) / 255. * a + 0.05 * (1. - a)))
+            .sum::<f32>()
+    };
+    let contrast = (seen(0xf5f5f7, a) + 0.05) / (seen(0x232630, 1.) + 0.05);
+    assert!(contrast >= 4.5, "{a}: {contrast}");
+    // 24 px black and white stripes, 376 px across.
+    let px: Vec<u8> = (0..376 * 64)
+        .flat_map(|i| [if (i % 376) / 24 % 2 == 0 { 0 } else { 255 }; 4])
+        .collect();
+    let [darkest, _] = sample::spread(&px, 376, 64, 1.);
+    assert!(darkest < 0.1, "{darkest}");
+}
+/// A tall window (Settings) over a dark patch about a heading high: wherever it lies, one block
+/// falls whole inside it, so the fill rises for the heading over it.
+#[test]
+fn a_dark_patch_under_a_tall_window_is_found_wherever_it_lies() {
+    let (w, h) = (930, 982);
+    let level = |v: f32| ((v + 0.055) / 1.055).powf(2.4);
+    let lit = |rgb: u32, a: f32| {
+        [0.0722, 0.7152, 0.2126]
+            .iter()
+            .zip(0..)
+            .map(|(k, i)| k * level(f32::from((rgb >> (8 * i)) as u8) / 255. * a))
+            .sum::<f32>()
+    };
+    for top in 400..462 {
+        let mut px = vec![255; w * h * 4];
+        for y in top..top + 70 {
+            px[(y * w + 300) * 4..(y * w + 600) * 4].fill(0);
+        }
+        let range = sample::spread(&px, w, h, 1.);
+        assert!(range[0] < 0.05, "at {top}: {range:?}");
+        let a = readable(0xffffff, Some(range));
+        let contrast = (lit(0xffffff, a) + 0.05) / (lit(0x232630, 1.) + 0.05);
+        assert!(contrast >= 4.5, "at {top}: {a} {contrast}");
+    }
+    // A bar or a pill keeps the 16 rows it had.
+    let px: Vec<u8> = (0..64 * 30).flat_map(|i| [(i / 64 * 8) as u8; 4]).collect();
+    assert_eq!(
+        sample::spread(&px, 64, 30, 1.),
+        sample::spread(&px, 64, 30, 100.)
+    );
 }
 /// The music card (a cover's colour washed in) over a half dark, half light window: its words
 /// read on both halves, dark ones over the dark half too.
@@ -347,22 +442,49 @@ fn game_active() -> bool {
     GAME_CHECK.set(Some((std::time::Instant::now(), active)));
     active
 }
-thread_local! {static EFFECTS:Cell<Option<(u64,std::time::Instant,bool)>>=const{Cell::new(None)};}
-fn windows_allows() -> bool {
-    glass_allowed(
+/// What Windows and the settings allow a plate to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// Live glass.
+    Live,
+    /// Energy Saver: one still picture, bent at the rim; nothing under it is blurred live.
+    Still,
+    Solid,
+}
+thread_local! {static EFFECTS:Cell<Option<(u64,std::time::Instant,Shown)>>=const{Cell::new(None)};}
+#[cfg(test)]
+thread_local! {static FORCE_SHOWN:Cell<Option<Shown>>=const{Cell::new(None)};}
+/// `advanced`: Windows' effects run now; `chosen`: the user's own transparency switch (Windows
+/// may answer "no effects" just because the saver runs); `wanted`: "Glass in Energy Saver".
+/// Plugged in, Windows reports the saver `Disabled` (not `Off`): that once made every live
+/// panel opaque slate whenever the laptop was on the charger.
+fn shown(advanced: bool, chosen: bool, saver: Result<EnergySaverStatus>, wanted: bool) -> Shown {
+    match saver {
+        Ok(EnergySaverStatus::On) if chosen && wanted => Shown::Still,
+        Ok(s) if s != EnergySaverStatus::On && advanced => Shown::Live,
+        _ => Shown::Solid,
+    }
+}
+fn windows_allows() -> Shown {
+    shown(
         UISettings::new()
             .and_then(|s| s.AdvancedEffectsEnabled())
             .unwrap_or(false),
+        glass_sys::theme::transparency(),
         PowerManager::EnergySaverStatus(),
+        tint::saver_glass(),
     )
 }
-/// Windows shows glass now: its transparency effects are on and no energy saver runs. Read
-/// once a second at most, and again when a preference changed. A forced value (tests, proof
-/// pictures) stands for a machine that does.
-pub fn effects_on() -> bool {
+/// Read once a second at most, and again when a preference changed. A forced glass value
+/// (tests, proof pictures) stands for a machine with live glass.
+fn glass_shown() -> Shown {
     use std::time::{Duration, Instant};
+    #[cfg(test)]
+    if let Some(forced) = FORCE_SHOWN.get() {
+        return forced;
+    }
     if tint::liquid_forced() {
-        return true;
+        return Shown::Live;
     }
     let epoch = crate::preferences_epoch();
     if let Some((seen, at, on)) = EFFECTS.get()
@@ -375,18 +497,26 @@ pub fn effects_on() -> bool {
     EFFECTS.set(Some((epoch, Instant::now(), on)));
     on
 }
+/// Windows shows glass now, live or as still pictures: inner cards thin with it.
+pub fn effects_on() -> bool {
+    glass_shown() != Shown::Solid
+}
+/// Plates are still pictures (Energy Saver).
+pub(crate) fn still_mode() -> bool {
+    !tint::solid() && glass_shown() == Shown::Still
+}
 /// The glass value as 0 frosted .. 1 liquid, for callers that thin their own inner fills
 /// with it (0 where plates mount solid: "Reduce transparency", or Windows shows no glass).
 pub fn optical_mix() -> f32 {
     if tint::solid() || !effects_on() {
         0.
     } else {
-        f32::from(tint::liquid()) / 100.
+        f32::from(tint::look_of(tint::drawing())) / 100.
     }
 }
 #[test]
 fn inner_fills_stay_whole_where_plates_mount_solid() {
-    // Energy saver on, or Windows' transparency effects off.
+    // Energy saver with no still glass, or Windows' transparency effects off.
     let windows = |on| {
         EFFECTS.set(Some((
             crate::preferences_epoch(),
@@ -394,20 +524,27 @@ fn inner_fills_stay_whole_where_plates_mount_solid() {
             on,
         )))
     };
-    windows(true);
+    windows(Shown::Live);
     assert_eq!(optical_mix(), f32::from(tint::liquid()) / 100.);
-    windows(false);
+    windows(Shown::Solid);
     assert_eq!(optical_mix(), 0.);
+    // Still glass thins the inner cards as real glass does.
+    windows(Shown::Still);
+    assert_eq!(optical_mix(), f32::from(tint::liquid()) / 100.);
     // A changed preference is read again, not remembered.
     EFFECTS.set(Some((
         crate::preferences_epoch().wrapping_sub(1),
         std::time::Instant::now(),
-        false,
+        Shown::Solid,
     )));
-    assert_eq!(effects_on(), windows_allows());
+    assert_eq!(effects_on(), windows_allows() != Shown::Solid);
     EFFECTS.set(None);
 }
 impl Tune {
+    /// Glass that can carry a picture, live or still.
+    fn glass(&self) -> bool {
+        self.body.is_some() || self.still
+    }
     fn apply(&self, t: f32) -> Result<()> {
         self.t.set(t);
         let g = ((1. - t) * 100.).round() as u8;
@@ -459,36 +596,58 @@ impl Tune {
     /// picture to judge by, the colour is strong enough for its ink over anything. `blend`:
     /// what is known just changed, so a plate on screen crossfades (150 ms).
     fn tint_fill(&self, blend: bool) -> Result<()> {
-        let (Some(fill), Some(_)) = (&self.fill, &self.body) else {
+        let Some(fill) = self.fill.as_ref().filter(|_| self.glass()) else {
             return Ok(());
         };
         let g = ((1. - self.t.get()) * 100.).round() as u8;
         let (glass, kind) = (fill_opacity(g, self.fill_kind.get()), self.fill_kind.get());
         let rgb = self.fill_rgb.get();
+        // The front app's own glass goes a step past the slider, on the bar and the Dock.
+        let step = tint::app_step(self.surface);
         let to = match self.behind() {
+            // Energy Saver and no picture anywhere in the window: nothing to see through.
+            None if self.still && !self.nested && self.sample.borrow().is_none() => 1.,
             // On an opaque fill of its own window: that is what the ink was picked on.
             _ if self.covered.get() => glass,
             // The Dock carries icons, no words: its plate follows the slider on the wallpaper.
             // With no picture it lies over a window, which must be as soft as under the bar.
             _ if self.surface == Some(tint::Surface::Dock) => {
                 let wall = self.sample.borrow().is_some() && !self.over_windows();
-                if wall { glass } else { glass.max(DIM) }
+                if step == tint::AppLook::Clear {
+                    APP_CLEAR_DOCK
+                } else if wall {
+                    glass
+                } else {
+                    glass.max(DIM)
+                }
             }
             // A state's colour does not tell which ink it carries, nor does a card without words.
             Some(_) if kind == Fill::Colour || (kind == Fill::Song && self.ink.get().is_none()) => {
                 glass
             }
             behind => {
+                // "Clearer" on the bar: no dim, and with no picture only the main and second
+                // ink are kept readable over anything. (A picked colour keeps its rule.)
+                let clear = step == tint::AppLook::Clear && kind != Fill::Colour;
                 // (A wallpaper picture, a widget's or the bar's, has no words to dim.)
                 glass
                     .max(readable_as(
                         // (Words vote on the song card only: a glass plate is judged by its colour.)
                         (kind == Fill::Song).then(|| self.ink.get()).flatten(),
                         rgb,
-                        behind,
+                        behind.or(clear.then_some([0., 1.])),
                     ))
-                    .max(if self.over_windows() { DIM } else { 0. })
+                    .max(if !clear && self.over_windows() {
+                        DIM
+                    } else {
+                        0.
+                    })
             }
+        };
+        let to = if step == tint::AppLook::Solid && !self.covered.get() {
+            to.max(APP_SOLID)
+        } else {
+            to
         };
         if self.filled.replace(Some(to)) == Some(to) {
             return Ok(());
@@ -529,6 +688,7 @@ impl Tune {
 thread_local! {
     static PLATES: RefCell<Vec<Weak<Tune>>> = const { RefCell::new(Vec::new()) };
     static SEEN: Cell<u32> = const { Cell::new(0) };
+    static APP_SEEN: Cell<tint::AppLook> = const { Cell::new(tint::AppLook::Same) };
 }
 /// Every mounted plate of this thread.
 fn plates() -> Vec<Rc<Tune>> {
@@ -540,13 +700,26 @@ pub(crate) fn follow() {
     if SEEN.replace(now) == now {
         return;
     }
+    // The app in front changed its look: the tint crosses over (`apply` then finds the same
+    // value and leaves the fade running). A slider drag stays unblended.
+    let app = tint::app_step(Some(tint::Surface::Bar));
+    let switched = APP_SEEN.replace(app) != app;
     for tune in plates() {
-        let _ = tune.apply(strength().1);
+        if switched {
+            tune.t.set(frost(tune.surface));
+            let _ = tune.tint_fill(true);
+        }
+        let _ = tune.apply(frost(tune.surface));
     }
 }
 /// The surface this thread named (lens policy) and how frosted every plate is now.
 fn strength() -> (Option<tint::Surface>, f32) {
-    (tint::drawing(), f32::from(100 - tint::liquid()) / 100.)
+    (tint::drawing(), frost(tint::drawing()))
+}
+/// How frosted a plate of `surface` is: the front app's own glass counts on the bar and the
+/// Dock (`tint::look_of`), the slider's value everywhere else.
+fn frost(surface: Option<tint::Surface>) -> f32 {
+    f32::from(100 - tint::look_of(surface)) / 100.
 }
 /// One (liquid) rim geometry serves every value: the old `glass_material` no longer picks one.
 fn geometry(style: Style) -> Style {
@@ -594,21 +767,40 @@ pub(crate) fn highlights() -> bool {
         {
             return on;
         }
-        let on = shine_on(&glass_sys::settings_text());
+        let on = switch_on(&glass_sys::settings_text(), "highlights");
         cache.set(Some((Instant::now(), on)));
         on
     })
 }
-fn shine_on(settings: &str) -> bool {
+/// A switch that is on unless its line says 0, false or off.
+fn switch_on(settings: &str, key: &str) -> bool {
     !settings
         .lines()
         .filter_map(|l| l.split_once('='))
-        .any(|(k, v)| k.trim() == "highlights" && matches!(v.trim(), "0" | "false" | "off"))
+        .any(|(k, v)| k.trim() == key && matches!(v.trim(), "0" | "false" | "off"))
 }
 #[test]
 fn highlights_key() {
-    assert!(shine_on("") && shine_on("highlights=1\r\n") && shine_on("x_highlights=0"));
-    assert!(!shine_on("a=1\r\nhighlights=0\r\n") && !shine_on("highlights = off"));
+    let shine = |s| switch_on(s, "highlights");
+    assert!(shine("") && shine("highlights=1\r\n") && shine("x_highlights=0"));
+    assert!(!shine("a=1\r\nhighlights=0\r\n") && !shine("highlights = off"));
+    assert!(!switch_on("press_light=0", "press_light"));
+}
+thread_local! {static PRESS:std::cell::Cell<Option<(std::time::Instant,bool)>>=const{std::cell::Cell::new(None)};}
+/// Settings > Appearance "Light where you press" (`press_light`, on by default), read like
+/// `highlights`; applies at the next click.
+pub(crate) fn press_light_on() -> bool {
+    use std::time::{Duration, Instant};
+    PRESS.with(|cache| {
+        if let Some((stamp, on)) = cache.get()
+            && stamp.elapsed() < Duration::from_secs(2)
+        {
+            return on;
+        }
+        let on = switch_on(&glass_sys::settings_text(), "press_light");
+        cache.set(Some((Instant::now(), on)));
+        on
+    })
 }
 
 // Scale about the plate center, `depth` px at the sides (x) and at the top and bottom (y).
@@ -630,6 +822,19 @@ impl Lighting {
     pub(crate) fn resize(&self, size: Vector2) -> Result<()> {
         self.tune.as_ref().map_or(Ok(()), |tune| tune.resize(size))
     }
+    /// `layer` starts to fade out (`on`) or comes (back) in: it matters to a plate inside it.
+    pub(crate) fn leaving(&self, layer: &ContainerVisual, on: bool) {
+        let Some(t) = &self.tune else {
+            return;
+        };
+        let mut up = t.root.as_ref().and_then(|r| r.cast::<Visual>().ok());
+        while let Some(v) = up {
+            if layer.cast::<Visual>().is_ok_and(|l| l == v) {
+                return t.leaving.set(on);
+            }
+            up = v.Parent().ok().and_then(|p| p.cast().ok());
+        }
+    }
     /// Whether an opaque fill of the same window lies right under the plate.
     pub(crate) fn cover(&self, covered: bool) {
         if let Some(t) = &self.tune
@@ -638,10 +843,6 @@ impl Lighting {
             t.expose();
             let _ = t.tint_fill(false);
         }
-    }
-    /// The surface the plate was mounted for.
-    pub(crate) fn surface(&self) -> Option<tint::Surface> {
-        self.tune.as_ref().and_then(|t| t.surface)
     }
     /// A retained plate changed what its colour means (a tile switched on): no remount.
     pub(crate) fn set_fill(&self, kind: Fill) -> Result<()> {
@@ -665,6 +866,72 @@ impl Lighting {
             tune.ink.set(ink);
             tune.tint_fill(true)
         })
+    }
+    /// A click at `at` (px inside the plate): a soft light spreads through the glass from
+    /// there and is gone in 450 ms. Under the tint and the words, cut to the plate's outline.
+    /// Only on live glass (none in Energy Saver or on a solid plate). Returns whether it lit.
+    pub(crate) fn press_at(&self, ui: &Ui, at: [f32; 2], motion: crate::Motion) -> Result<bool> {
+        let Some(t) = &self.tune else {
+            return Ok(false);
+        };
+        let (Some(group), Some(mask), Some(_)) = (&t.group, &t.mask, &t.body) else {
+            return Ok(false);
+        };
+        if t.covered.get() || motion.instant {
+            return Ok(false);
+        }
+        let c = &ui.c;
+        let mut press = t.press.borrow_mut();
+        let (lights, next) = &mut *press;
+        let slot = &mut lights[*next % 2];
+        if slot.is_none() {
+            let source = c.CreateSurfaceBrushWithSurface(&ui.materials().dot(ui)?)?;
+            source.SetStretch(CompositionStretch::None)?;
+            source.SetHorizontalAlignmentRatio(0.)?;
+            source.SetVerticalAlignmentRatio(0.)?;
+            // On top of the group, so under the tint and the content.
+            let sprite = layer(c, group, &source.cast()?, Some(mask), 0.)?;
+            *slot = Some(Light { sprite, source });
+        }
+        let Some(light) = slot else {
+            return Ok(false);
+        };
+        *next += 1;
+        let words = t.ink.get().unwrap_or_else(|| ink_on(t.fill_rgb.get()));
+        let peak = match words {
+            crate::Tone::Dark => 0.16,
+            crate::Tone::Light => 0.45,
+        };
+        // Reduce motion: no spreading, one light of 120 DIP.
+        let (from, to) = if motion.fade {
+            (120., 120.)
+        } else {
+            (20., 220.)
+        };
+        let time = crate::effects::time(450., motion);
+        let scale = c.CreateVector2KeyFrameAnimation()?;
+        let offset = c.CreateVector2KeyFrameAnimation()?;
+        let ease = crate::Curve::Enter.easing(c)?;
+        for (key, radius) in [(0., from), (1., to)] {
+            // (The offset is a straight function of the size, so one curve keeps them true.)
+            let k = radius * t.scale / (DOT / 2) as f32;
+            let half = k * (DOT / 2) as f32;
+            scale.InsertKeyFrameWithEasingFunction(key, Vector2::new(k, k), &ease)?;
+            let corner = Vector2::new(at[0] - half, at[1] - half);
+            offset.InsertKeyFrameWithEasingFunction(key, corner, &ease)?;
+        }
+        scale.SetDuration(time)?;
+        offset.SetDuration(time)?;
+        light.source.StartAnimation(h!("Scale"), &scale)?;
+        light.source.StartAnimation(h!("Offset"), &offset)?;
+        let glow = c.CreateScalarKeyFrameAnimation()?;
+        let out = crate::Curve::Out.easing(c)?;
+        glow.InsertKeyFrame(0., 0.)?;
+        glow.InsertKeyFrameWithEasingFunction(100. / 450., peak, &out)?;
+        glow.InsertKeyFrameWithEasingFunction(1., 0., &out)?;
+        glow.SetDuration(time)?;
+        light.sprite.StartAnimation(h!("Opacity"), &glow)?;
+        Ok(true)
     }
     /// Start the key light a little bright and let it settle to where it rests, in one
     /// compositor animation. False on a plate without lit glass (plain or solid).
@@ -754,6 +1021,8 @@ pub(crate) enum Still {
 }
 pub(crate) fn still(surface: Option<tint::Surface>, g: u8, game: bool) -> Still {
     use tint::Surface::{Bar, Dock, Menus};
+    // (In Energy Saver the picture is the whole glass, so the slider's frosted end has one too.)
+    let g = if still_mode() { g.max(1) } else { g };
     match surface {
         _ if game => Still::None,
         s if keeps_still(s) => Still::Screen,
@@ -772,13 +1041,12 @@ fn big(size: Vector2, scale: f32) -> bool {
     size.X.min(size.Y) > 96. * scale
 }
 /// Which live bands a plate gets. Small plates: `Pill`. Big ones: `Edges`, also under a still
-/// picture, so the rim never goes empty when that fades. The two surfaces that are always up
-/// (menu bar, Dock) pay for bands only on mains.
+/// picture, so the rim never goes empty when that fades. The menu bar and Dock keep theirs on
+/// battery too (the owner's look; over the bare wallpaper a picture covers them, and they cost
+/// nothing there).
 /// In a game nothing new: a big plate has none, a small one only on mains.
-fn policy(big: bool, surface: Option<tint::Surface>, mains: bool, game: bool) -> Lens {
-    use tint::Surface::{Bar, Dock};
-    let always_up = matches!(surface, Some(Dock | Bar));
-    if (!mains && (always_up || game)) || (big && game) {
+fn policy(big: bool, mains: bool, game: bool) -> Lens {
+    if (!mains && game) || (big && game) {
         Lens::Off
     } else if big {
         Lens::Edges
@@ -786,16 +1054,12 @@ fn policy(big: bool, surface: Option<tint::Surface>, mains: bool, game: bool) ->
         Lens::Pill
     }
 }
-pub(crate) fn live_lens(
-    surface: Option<tint::Surface>,
-    size: Vector2,
-    scale: f32,
-    style: Style,
-) -> Lens {
-    if geometry(style).frosted {
+pub(crate) fn live_lens(size: Vector2, scale: f32, style: Style) -> Lens {
+    // (A still plate has no live glass at all, or it would mount again on every layout.)
+    if geometry(style).frosted || still_mode() {
         return Lens::Off;
     }
-    policy(big(size, scale), surface, on_mains(), game_active())
+    policy(big(size, scale), on_mains(), game_active())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -926,7 +1190,7 @@ impl Profile {
         let refract = if style.frosted {
             Lens::Off
         } else {
-            policy(big(size, scale), tint::drawing(), true, false)
+            policy(big(size, scale), true, false)
         };
         let reach =
             if refract == Lens::Off || (refract == Lens::Edges && keeps_still(tint::drawing())) {
@@ -935,7 +1199,7 @@ impl Profile {
                 bend::REACH * (bend::band(limit * 2. / scale) * scale).min(limit)
             };
         Self {
-            radius: radius.min(limit).round().clamp(0., 128.) as u32,
+            radius: radius.min(limit).round().clamp(0., 256.) as u32,
             rim: (scale * if style.frosted { 2. } else { 11. })
                 .round()
                 .clamp(1., (limit * 0.60).floor().clamp(1., 32.)) as u32,
@@ -1315,18 +1579,25 @@ fn color(c: &Compositor, rgb: u32, alpha: u8) -> Result<CompositionBrush> {
     })?
     .cast()
 }
-/// Glass needs Windows' transparency effects and no energy saver running. Plugged in,
-/// Windows reports the saver `Disabled` (not `Off`): that once made every live panel
-/// opaque slate whenever the laptop was on the charger.
-fn glass_allowed(transparency: bool, saver: Result<EnergySaverStatus>) -> bool {
-    transparency && saver.is_ok_and(|s| s != EnergySaverStatus::On)
-}
 #[test]
-fn glass_on_the_charger() {
-    assert!(glass_allowed(true, Ok(EnergySaverStatus::Disabled)));
-    assert!(glass_allowed(true, Ok(EnergySaverStatus::Off)));
-    assert!(!glass_allowed(true, Ok(EnergySaverStatus::On)));
-    assert!(!glass_allowed(false, Ok(EnergySaverStatus::Off)));
+fn what_a_plate_may_be() {
+    use EnergySaverStatus as S;
+    let at = |advanced, chosen, saver, wanted| shown(advanced, chosen, Ok(saver), wanted);
+    // On the charger.
+    assert_eq!(at(true, true, S::Disabled, true), Shown::Live);
+    assert_eq!(at(true, true, S::Off, false), Shown::Live);
+    assert_eq!(at(false, true, S::Off, true), Shown::Solid);
+    // The saver, whatever Windows says about effects meanwhile.
+    for advanced in [true, false] {
+        assert_eq!(at(advanced, true, S::On, true), Shown::Still);
+        assert_eq!(at(advanced, true, S::On, false), Shown::Solid);
+        assert_eq!(at(advanced, false, S::On, true), Shown::Solid);
+    }
+    assert_eq!(
+        shown(true, true, Err(E_FAIL.into()), true),
+        Shown::Solid,
+        "a failed read"
+    );
 }
 impl Materials {
     fn settings(&self) -> Result<&UISettings> {
@@ -1340,9 +1611,13 @@ impl Materials {
             .and_then(|s| s.GetColorValue(UIColorType::Background))
             .is_ok_and(|v| v.G > 127)
     }
-    /// False also with "Reduce transparency": plates and panels mount solid.
+    /// Glass, live or still. False with "Reduce transparency": plates and panels mount solid.
     pub(crate) fn effects(&self) -> bool {
         !tint::solid() && effects_on()
+    }
+    /// Live glass: the only case that makes a host backdrop.
+    pub(crate) fn live(&self) -> bool {
+        !tint::solid() && glass_shown() == Shown::Live
     }
     pub(crate) fn outline(
         &self,
@@ -1376,6 +1651,33 @@ impl Materials {
         self.filters.borrow_mut().clear();
         self.lighting.borrow_mut().take();
         self.lens.borrow_mut().take();
+        self.dot.borrow_mut().take();
+    }
+    fn dot(&self, ui: &Ui) -> Result<CompositionDrawingSurface> {
+        if let Some(dot) = self.dot.borrow().clone() {
+            return Ok(dot);
+        }
+        let half = DOT as f32 / 2.;
+        let pixels: Vec<u8> = (0..DOT * DOT)
+            .flat_map(|i| {
+                let [x, y] = [i % DOT, i / DOT].map(|v| (v as f32 + 0.5 - half) / half);
+                let a = (1. - (x * x + y * y)).max(0.);
+                [(255. * a * a).round() as u8; 4]
+            })
+            .collect();
+        let n = Node::leaf(
+            DOT,
+            DOT,
+            Paint::Image {
+                width: DOT,
+                height: DOT,
+                bgra: pixels.into(),
+            },
+        )?;
+        let dot = ui.raster(&n, 1.)?;
+        self.dot.replace(Some(dot.clone()));
+        self.created.set(self.created.get() + 1);
+        Ok(dot)
     }
     /// Corner radius (px) and squircle flag a `Rect` paint is drawn with, as the
     /// plate maps and the D2D raster decide them.
@@ -1567,11 +1869,12 @@ impl Materials {
         scale: f32,
         style: Style,
         fill: Option<(Visual, Fill, u32)>,
+        nested: bool,
     ) -> Result<Lighting> {
         let size = root.Size()?;
         let mut profile = Profile::new(size, radius_px, scale, style);
         let (surface, t) = strength();
-        profile.refract = live_lens(surface, size, scale, style);
+        profile.refract = live_lens(size, scale, style);
         if !self.proof
             && still(surface, tint::liquid(), false) == Still::Screen
             && !sample::on_screen(hwnd)
@@ -1676,7 +1979,24 @@ impl Materials {
             }
             Ok(())
         };
-        if self.proof && !tint::solid() {
+        // One opaque layer: a solid plate, and what lies under a still plate's picture.
+        let solid = || -> Result<()> {
+            let light = self.light_theme();
+            layer(
+                c,
+                &group,
+                &color(c, if light { 0xf6f9fe } else { 0x171e2b }, 255)?,
+                Some(&maps.body),
+                1.,
+            )
+            .map(drop)
+        };
+        if still_mode() {
+            (tune.still, tune.nested) = (true, nested);
+            if !nested {
+                solid()?;
+            }
+        } else if self.proof && !tint::solid() {
             live(&mut tune)?
         } else if !effects || live(&mut tune).is_err() {
             tune = Tune {
@@ -1685,14 +2005,7 @@ impl Materials {
                 ..Default::default()
             };
             group.Children()?.RemoveAll()?;
-            let light = self.light_theme();
-            layer(
-                c,
-                &group,
-                &color(c, if light { 0xf6f9fe } else { 0x171e2b }, 255)?,
-                Some(&maps.body),
-                1.,
-            )?;
+            solid()?;
         }
         let mut lights = Lighting::default();
         if highlights()
@@ -1709,7 +2022,7 @@ impl Materials {
         }
         // The tint is a sibling, not part of the backdrop. A reflection
         // behind it loses up to 90% of its brightness on text-heavy plates.
-        let face = if tune.body.is_some() { root } else { &group };
+        let face = if tune.glass() { root } else { &group };
         tune.line = Some(layer(c, face, &maps.line.cast()?, None, 1.)?.cast()?);
         tune.apply(t)?;
         root.Children()?.InsertAtBottom(&group)?;
@@ -2454,7 +2767,7 @@ mod tests {
             assert!((least..0.95).contains(&blind), "{rgb:x}: {blind}");
         }
         // A picture its tone was chosen for changes nothing, one of the other side does.
-        for (rgb, fits, wrong) in [(0x0c1016, 0.55, 1.), (0xffffff, 0.45, 0.)] {
+        for (rgb, fits, wrong) in [(0x0c1016, 0.5, 1.), (0xffffff, 0.45, 0.)] {
             assert!(readable(rgb, Some([fits; 2])) <= look(100).fill, "{rgb:x}");
             assert!(readable(rgb, Some([wrong; 2])) > 0.45, "{rgb:x}");
         }
@@ -3132,6 +3445,11 @@ mod tests {
     }
     #[test]
     fn still_sample_budget() {
+        // The colour picker's loupe: a round plate 168 DIP across the middle, at 200 %.
+        let loupe = Profile::new(Vector2::new(672., 672.), 336., 2., Style::default());
+        assert_eq!(loupe.radius, 256);
+        let round = Profile::new(Vector2::new(336., 336.), 168., 2., Style::default());
+        assert_eq!(round.radius, 168);
         assert!(!plate_fits(Vector2::new(4096., 2160.), 2.));
         assert!(!plate_fits(Vector2::new(400., 38.), 2.), "a 19 DIP mark");
         for (w, h) in [
@@ -3421,6 +3739,7 @@ mod tests {
                 2.,
                 Style::default(),
                 None,
+                false,
             )?;
             assert_eq!(light.refract, Lens::Edges);
             let t = light.tune.as_ref().expect("tuning");
@@ -3440,31 +3759,16 @@ mod tests {
     }
     #[test]
     fn live_for_small_still_for_big() {
-        use tint::Surface::*;
-        for s in [None, Some(Menus), Some(Apps), Some(Games)] {
-            // Small plates bend the live backdrop on every surface, on battery too.
-            assert_eq!(policy(false, s, true, false), Lens::Pill);
-            assert_eq!(policy(false, s, false, false), Lens::Pill);
-        }
-        for s in [None, Some(Menus)] {
-            assert_eq!(policy(true, s, true, false), Lens::Edges);
-            assert_eq!(policy(true, s, false, false), Lens::Edges);
-        }
-        // Also under a big panel's picture: when that fades the rim is live, not empty.
-        for s in [Some(Apps), Some(Games), Some(tint::Surface::PANEL)] {
-            assert_eq!(policy(true, s, true, false), Lens::Edges);
-            assert_eq!(policy(true, s, true, true), Lens::Off, "in a game");
-        }
-        // Menu bar and Dock: bands only on mains.
-        for s in [Some(Dock), Some(Bar)] {
-            assert_eq!(policy(false, s, true, false), Lens::Pill);
-            assert_eq!(policy(false, s, false, false), Lens::Off);
-            assert_eq!(policy(true, s, false, false), Lens::Off);
+        // Small plates bend the live backdrop on every surface, on battery too; big ones keep
+        // two bands at their edges, also under a picture, so a fade never leaves them empty.
+        for mains in [true, false] {
+            assert_eq!(policy(false, mains, false), Lens::Pill);
+            assert_eq!(policy(true, mains, false), Lens::Edges);
         }
         // In a game, as before.
-        assert_eq!(policy(true, Some(Menus), true, true), Lens::Off);
-        assert_eq!(policy(false, Some(Menus), true, true), Lens::Pill);
-        assert_eq!(policy(false, Some(Menus), false, true), Lens::Off);
+        assert_eq!(policy(true, true, true), Lens::Off);
+        assert_eq!(policy(false, true, true), Lens::Pill);
+        assert_eq!(policy(false, false, true), Lens::Off);
     }
     #[test]
     fn which_picture_a_rim_bends() {
@@ -3634,6 +3938,7 @@ mod tests {
                 scale,
                 Style::default(),
                 None,
+                false,
             )?;
             synthetic_rim(&ui, profile, size)?;
         }
@@ -3891,4 +4196,97 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// The front app's glass retunes the bar's plate and no other on the same thread; the slider's
+/// own value is not touched.
+#[test]
+fn an_apps_glass_reaches_the_bar_plate_only() -> Result<()> {
+    let ui = crate::Ui::new_proof()?;
+    let node = |key| -> Result<Node> {
+        Ok(Node::leaf(
+            120,
+            40,
+            Paint::Rect {
+                argb: 0x40172648,
+                radius: 12.,
+                border: None,
+            },
+        )?
+        .keyed(key)
+        .material(Style::default())
+        .transparent())
+    };
+    tint::set_liquid(40);
+    PLATES.with_borrow_mut(Vec::clear);
+    tint::draw_as(Some(tint::Surface::Bar));
+    let _bar = ui.host(crate::Kind::Bar, &node(2)?, 100, false)?;
+    tint::draw_as(Some(tint::Surface::Menus));
+    let _menu = ui.host(crate::Kind::Bar, &node(2)?, 100, false)?;
+    let frosted = || {
+        plates()
+            .iter()
+            .map(|t| (t.surface, (t.t.get() * 100.).round() as u8))
+            .collect::<Vec<_>>()
+    };
+    let want = |bar| {
+        vec![
+            (Some(tint::Surface::Bar), bar),
+            (Some(tint::Surface::Menus), 60),
+        ]
+    };
+    follow();
+    assert_eq!(frosted(), want(60));
+    tint::set_app_look(tint::AppLook::Clear);
+    follow();
+    assert_eq!(frosted(), want(0));
+    assert_eq!(
+        tint::liquid(),
+        40,
+        "the slider and the file keep the real value"
+    );
+    tint::set_app_look(tint::AppLook::Solid);
+    follow();
+    assert_eq!(frosted(), want(100));
+    tint::set_app_look(tint::AppLook::Same);
+    follow();
+    assert_eq!(frosted(), want(60));
+
+    // B101: at the slider's clear end both choices still show, on the bar and the Dock.
+    tint::set_liquid(100);
+    PLATES.with_borrow_mut(Vec::clear);
+    let mut hosts = Vec::new();
+    for surface in [
+        tint::Surface::Bar,
+        tint::Surface::Dock,
+        tint::Surface::Menus,
+    ] {
+        tint::draw_as(Some(surface));
+        hosts.push(ui.host(crate::Kind::Bar, &node(2)?, 100, false)?);
+    }
+    let filled = |look| {
+        tint::set_app_look(look);
+        follow();
+        let all = plates();
+        assert_eq!(all.len(), 3);
+        all.iter()
+            .map(|t| t.filled.get().expect("a tinted plate"))
+            .collect::<Vec<_>>()
+    };
+    let same = filled(tint::AppLook::Same);
+    let clear = filled(tint::AppLook::Clear);
+    let solid = filled(tint::AppLook::Solid);
+    for i in [0, 1] {
+        assert!(clear[i] < same[i], "clearer: {clear:?} {same:?}");
+        assert!(solid[i] >= same[i] + 0.15, "more solid: {solid:?} {same:?}");
+    }
+    assert_eq!([clear[2], solid[2]], [same[2]; 2], "menus do not follow");
+    assert!(
+        clear[0] >= readable(0x172648, Some([0., 1.])),
+        "the main ink over white and black"
+    );
+    tint::set_app_look(tint::AppLook::Same);
+    follow();
+    tint::draw_as(None);
+    Ok(())
 }

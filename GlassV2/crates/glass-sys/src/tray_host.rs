@@ -503,7 +503,8 @@ fn serve(ready: &std::sync::mpsc::Sender<bool>) -> windows::core::Result<()> {
             set_bar(bar);
         }
         keep_on_top(h);
-        SetTimer(Some(h), 1, 2000, None);
+        // Up to a second late, so Windows can wake the PC once for several timers.
+        SetCoalescableTimer(Some(h), 1, 2000, None, 1000);
         // Every app re-adds its icons when "the taskbar restarts": how the current ones arrive.
         let created = RegisterWindowMessageW(w!("TaskbarCreated"));
         let _ = PostMessageW(Some(HWND_BROADCAST), created, WPARAM(0), LPARAM(0));

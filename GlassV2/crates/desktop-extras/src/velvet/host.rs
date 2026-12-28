@@ -1,4 +1,7 @@
-use super::gpu::Gpu;
+use super::{
+    gpu::{Gpu, Over, Uniform},
+    scene::Scene,
+};
 use std::path::Path;
 use windows::{
     Win32::{Foundation::*, UI::WindowsAndMessaging::*},
@@ -26,14 +29,14 @@ impl Drop for Owned {
     }
 }
 pub(super) struct Panel {
-    gpu: Gpu,
+    pub(super) gpu: Gpu,
     window: Owned,
     width: i32,
     height: i32,
     shown: bool,
 }
 impl Panel {
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    pub(super) fn open(scene: Scene, path: Option<&Path>) -> Result<Self> {
         // SAFETY: locate the existing Explorer desktop. Never move its icons,
         // request WorkerW creation, alter wallpaper settings or claim focus.
         unsafe {
@@ -80,7 +83,7 @@ impl Panel {
                 height,
                 SWP_NOACTIVATE | SWP_NOSENDCHANGING,
             )?;
-            let gpu = Gpu::new(window.0, width as u32, height as u32, path)?;
+            let gpu = Gpu::new(Some(window.0), width as u32, height as u32, scene, path)?;
             Ok(Self {
                 gpu,
                 window,
@@ -113,9 +116,9 @@ impl Panel {
             Ok(())
         }
     }
-    pub(super) fn draw(&mut self, p: [f32; 12]) -> Result<()> {
+    pub(super) fn draw(&mut self, p: Uniform, over: Over, sync: u32) -> Result<()> {
         self.pump()?;
-        self.gpu.draw(p)?;
+        self.gpu.draw(p, over, sync)?;
         // SAFETY: show only our valid child and keep the desktop icons above it.
         unsafe {
             let h = self.window.0;
@@ -152,11 +155,12 @@ fn velvet_live_layer() -> crate::Result<()> {
     // SAFETY: only the current dedicated test thread changes DPI awareness.
     let _dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let base = glass_sys::sample()?;
-    let mut panel = Panel::open(&path)?;
+    let mut panel = Panel::open(Scene::Velvet, Some(&path))?;
     let mut state = super::State::read(&settings, glass_sys::status::power().ok().as_ref());
     let fps = state.fps;
     if fps == 0 {
-        panel.draw(state.params(0., if state.dim { 0.67 } else { 1. }))?;
+        let light = if state.dim { 0.67 } else { 1. };
+        panel.draw(state.velvet(0., light, panel.gpu.fit), Over::default(), 1)?;
         panel.pump()?;
         eprintln!("velvet still; timed animation skipped");
         return Ok(());
@@ -179,7 +183,7 @@ fn velvet_live_layer() -> crate::Result<()> {
         assert_eq!(state.fps, fps, "power change during timing");
         shown = super::transition(shown, state, 1. / fps as f32);
         phase += shown.amp / 0.42 / fps as f32 * if fps == 12 { 0.65 } else { 1. };
-        panel.draw(shown.params(phase, 1.))?;
+        panel.draw(shown.velvet(phase, 1., panel.gpu.fit), Over::default(), 1)?;
         times.push(start.elapsed());
         // SAFETY: only Z-order and visibility of our own child are checked.
         unsafe {

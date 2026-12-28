@@ -3,7 +3,7 @@
 use crate::logic::{Kind, Level, LightKey, Signs};
 use std::{
     cell::Cell,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     sync::mpsc::Sender,
 };
@@ -903,10 +903,6 @@ fn known(id: &GUID) -> Option<PathBuf> {
         s.map(PathBuf::from)
     }
 }
-/// Pictures\Screenshots (it can be moved).
-pub fn screenshots() -> Option<PathBuf> {
-    known(&FOLDERID_Screenshots)
-}
 fn reg_string(root: HKEY, key: &str, value: Option<&str>) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut bytes = (buf.len() * 2) as u32;
@@ -936,15 +932,6 @@ fn expand(s: &str) -> String {
         return s.into();
     }
     String::from_utf16_lossy(&out[..n - 1])
-}
-pub fn lightshot_folder() -> Option<PathBuf> {
-    reg_string(
-        HKEY_CURRENT_USER,
-        r"Software\SkillBrains\Lightshot",
-        Some("LastSavedDir"),
-    )
-    .map(PathBuf::from)
-    .filter(|p| p.is_dir())
 }
 pub struct ShareX {
     pub exe: String,
@@ -997,7 +984,7 @@ impl ShareX {
         !crate::logic::uploads_every_capture(self.config().as_deref())
     }
     pub fn folder(&self) -> PathBuf {
-        PathBuf::from(expand(&crate::logic::sharex_folder(
+        PathBuf::from(expand(&glass_sys::shot_folders::sharex_folder(
             &self.personal,
             self.config().as_deref(),
         )))
@@ -1027,7 +1014,13 @@ impl ShareX {
                 }
             }
         }
-        let Ok(child) = std::process::Command::new(&self.exe).args(args).spawn() else {
+        // Glass runs below normal (its task's priority) and a child would inherit that: the
+        // picker must not wait behind all normal work (B148).
+        let Ok(child) = std::process::Command::new(&self.exe)
+            .args(args)
+            .creation_flags(windows::Win32::System::Threading::NORMAL_PRIORITY_CLASS.0)
+            .spawn()
+        else {
             return false;
         };
         // SAFETY: as above, for the process just started.
@@ -1081,76 +1074,6 @@ pub fn shell_open(target: &str) -> bool {
         .0 as usize
             > 32
     }
-}
-
-/// New screenshots in a folder: a blocking directory read on a worker (no polling).
-pub fn watch_folder(dir: PathBuf, deep: bool, lightshot: bool, tx: Sender<Ev>, wake: Wake) {
-    std::thread::spawn(move || -> Result<()> {
-        // SAFETY: one directory handle owned by this worker; the buffer is u32-aligned and
-        // each record is bounds-checked against the bytes Windows returned.
-        unsafe {
-            let handle = CreateFileW(
-                &HSTRING::from(dir.as_os_str()),
-                FILE_LIST_DIRECTORY.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )?;
-            let mut buf = vec![0u32; 16 * 1024];
-            loop {
-                let mut got = 0;
-                if ReadDirectoryChangesW(
-                    handle,
-                    buf.as_mut_ptr().cast(),
-                    (buf.len() * 4) as u32,
-                    deep,
-                    FILE_NOTIFY_CHANGE_FILE_NAME,
-                    Some(&mut got),
-                    None,
-                    None,
-                )
-                .is_err()
-                {
-                    let _ = CloseHandle(handle);
-                    return Ok(());
-                }
-                let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), got as usize);
-                let mut at = 0usize;
-                while at + 12 <= bytes.len() {
-                    let word = |i: usize| {
-                        u32::from_le_bytes([
-                            bytes[at + i],
-                            bytes[at + i + 1],
-                            bytes[at + i + 2],
-                            bytes[at + i + 3],
-                        ])
-                    };
-                    let (next, action, len) = (word(0) as usize, word(4), word(8) as usize);
-                    let name: Vec<u16> = bytes
-                        .get(at + 12..at + 12 + len)
-                        .unwrap_or_default()
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes(*c))
-                        .collect();
-                    let name = String::from_utf16_lossy(&name);
-                    if [FILE_ACTION_ADDED.0, FILE_ACTION_RENAMED_NEW_NAME.0].contains(&action)
-                        && crate::logic::counts(&name, lightshot)
-                    {
-                        let _ = tx.send(Ev::File(dir.join(&name).to_string_lossy().into()));
-                        wake();
-                    }
-                    if next == 0 {
-                        break;
-                    }
-                    at += next;
-                }
-            }
-        }
-    });
 }
 
 // ---- pictures
@@ -1270,9 +1193,22 @@ fn picture(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Pi
     unsafe {
         let (mut w, mut h) = (0, 0);
         source.GetSize(&mut w, &mut h)?;
-        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        // By area: a scrolling screenshot is far taller than any screen.
+        if !(1..=16384).contains(&w) || h == 0 || u64::from(w) * u64::from(h) > 16384 * 16384 {
             return Err(E_INVALIDARG.into());
         }
+        // Its card shows the top of the page: the whole of it would be a thread.
+        let h = h.min(w * 4);
+        let top = factory.CreateBitmapClipper()?;
+        top.Initialize(
+            source,
+            &WICRect {
+                X: 0,
+                Y: 0,
+                Width: w as i32,
+                Height: h as i32,
+            },
+        )?;
         let dip = crate::logic::fit(
             w,
             h,
@@ -1281,12 +1217,7 @@ fn picture(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Pi
         );
         let px = (dip.0 * 2, dip.1 * 2);
         let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(
-            source,
-            px.0,
-            px.1,
-            WICBitmapInterpolationModeHighQualityCubic,
-        )?;
+        scaler.Initialize(&top, px.0, px.1, WICBitmapInterpolationModeHighQualityCubic)?;
         let pbgra = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &scaler)?;
         let mut bgra = vec![0; (px.0 * px.1 * 4) as usize];
         pbgra.CopyPixels(std::ptr::null(), px.0 * 4, &mut bgra)?;
@@ -1352,11 +1283,11 @@ pub fn send_f6() {
 }
 /// Saves a clipboard-only screenshot where V1 does (Pictures\Screenshots), as V1 names it.
 pub fn save_clip(clip: &Clip) -> Option<PathBuf> {
-    let dir = screenshots()?;
+    let dir = glass_sys::shot_folders::screenshots()?;
     std::fs::create_dir_all(&dir).ok()?;
     // SAFETY: GetLocalTime returns a copied value.
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let name = crate::logic::shot_name(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let name = glass_sys::tall::shot_name(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     // Never overwrites: the name is taken with create_new, " (2)", " (3)" ... when in use.
     let (path, mut out) = (1..100).find_map(|n| {
         let path = if n == 1 {
@@ -1451,6 +1382,14 @@ fn open_clipboard(hwnd: HWND) -> bool {
         || unsafe { OpenClipboard(Some(hwnd)) }.is_ok(),
         || std::thread::sleep(std::time::Duration::from_millis(40)),
     )
+}
+/// B148: the flag is on the spawn itself (nothing here starts ShareX).
+#[test]
+fn sharex_is_not_started_below_normal() {
+    assert!(include_str!("sys.rs").contains(concat!(
+        "creation_flags(windows::Win32::System::Threading::",
+        "NORMAL_PRIORITY_CLASS.0)"
+    )));
 }
 #[test]
 fn a_busy_clipboard_is_tried_again() {
@@ -1590,6 +1529,26 @@ fn clipboard_bmp_decodes_at_two_x_without_a_second_header() -> Result<()> {
     let thumbnail = clip_picture(&clip)?;
     assert_eq!(thumbnail.px, (thumbnail.dip.0 * 2, thumbnail.dip.1 * 2));
     assert!(thumbnail.px.0 > thumbnail.px.1);
+    Ok(())
+}
+#[test]
+fn a_scrolling_screenshot_shows_its_top_on_the_card() -> Result<()> {
+    let _com = glass_sys::status::Worker::new()?;
+    let (w, h) = (100i32, 30_000i32);
+    let mut dib = vec![0u8; 40];
+    dib[..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&w.to_le_bytes());
+    dib[8..12].copy_from_slice(&(-h).to_le_bytes()); // top row first
+    dib[12] = 1;
+    dib[14] = 32;
+    for y in 0..h {
+        let gray = if y < w * 4 { 200 } else { 20 };
+        dib.extend([gray, gray, gray, 255].repeat(w as usize));
+    }
+    let bytes = bmp(&dib).expect("bitmap");
+    let card = clip_picture(&Clip { bytes, png: false })?;
+    assert_eq!((card.dip, card.px), ((35, 140), (70, 280)));
+    assert!(card.bgra.as_chunks::<4>().0.iter().all(|p| p[0] == 200));
     Ok(())
 }
 

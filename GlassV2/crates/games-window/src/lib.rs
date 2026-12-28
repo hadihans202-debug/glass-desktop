@@ -5,7 +5,6 @@ pub mod app;
 pub mod art;
 pub mod covers;
 pub mod edit;
-pub mod fade;
 pub mod model;
 pub mod moments;
 pub mod pictures;

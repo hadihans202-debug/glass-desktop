@@ -53,6 +53,10 @@ pub struct Status {
     pub calib: i32,
     pub last_session: Option<String>,
     pub settings_problem: Option<&'static str>,
+    /// The mode with an end.
+    pub timed: Option<core::Timed>,
+    /// Charging rests because the laptop is hot.
+    pub heat_pause: bool,
 }
 impl Status {
     pub fn of<B: Backend>(p: &mut Picker<B>) -> Self {
@@ -66,6 +70,8 @@ impl Status {
             calib: p.calib_step(),
             last_session: p.state.get("last_session").map(str::to_owned),
             settings_problem: p.state.problem(),
+            timed: p.timed(),
+            heat_pause: p.heat_paused(),
         }
     }
     pub fn mode(&self) -> Option<i32> {
@@ -102,8 +108,10 @@ impl Status {
 pub enum Cmd {
     /// A plan, only for this power source (None = any).
     Plan(Plan, Option<bool>),
-    /// A mode slot with the GPU that pairs with it (`--mode`).
-    Mode(i32),
+    /// The same until a time, then the mode from before.
+    PlanFor(Plan, Option<bool>, core::Until),
+    /// A mode slot with a GPU, or (None) the one that pairs with it (`--mode`, `--gpu`).
+    Mode(i32, Option<i32>),
     Gpu(i32),
     /// After the user agreed to an Eco or restart step.
     GpuConfirm(i32),
@@ -111,6 +119,10 @@ pub enum Cmd {
     Trip(bool),
     CalibStart(i32),
     CalibCancel,
+    /// "Pause charging when very hot" starts or ends a pause.
+    HeatPause(bool),
+    /// The PC is going to sleep: a pause ends first, then the answer.
+    Sleep(Sender<()>),
     Event(Event),
     /// One planner step through core's queue; the answer is whether it took.
     Act(Action, Sender<bool>),
@@ -148,8 +160,12 @@ pub fn handle<B: Backend>(p: &mut Picker<B>, cmd: Cmd, now: u64) -> Vec<Reply> {
             Some((id, screen)) => Reply::Queued { id, screen },
             None => Reply::Unavailable,
         }],
-        Cmd::Mode(m) => {
-            let (id, screen) = p.switch(m);
+        Cmd::PlanFor(plan, ac, until) => vec![match p.choose_for(plan, ac, until, now) {
+            Some((id, screen)) => Reply::Queued { id, screen },
+            None => Reply::Unavailable,
+        }],
+        Cmd::Mode(m, gpu) => {
+            let (id, screen) = p.switch(m, gpu);
             vec![Reply::Queued { id, screen }]
         }
         Cmd::Gpu(target) => {
@@ -181,6 +197,19 @@ pub fn handle<B: Backend>(p: &mut Picker<B>, cmd: Cmd, now: u64) -> Vec<Reply> {
             .collect(),
         Cmd::CalibCancel => {
             p.calib_cancel();
+            Vec::new()
+        }
+        Cmd::HeatPause(on) => {
+            if on {
+                p.heat_pause(now);
+            } else {
+                p.end_pause();
+            }
+            Vec::new()
+        }
+        Cmd::Sleep(done) => {
+            p.end_pause();
+            let _ = done.send(());
             Vec::new()
         }
         Cmd::Event(e) => p.on(e, now).into_iter().map(Reply::Notice).collect(),
@@ -251,7 +280,7 @@ pub fn serve<B: Backend>(
             .and_then(|i| cmds.drain(i..).next());
         let mut cmds = cmds.into_iter();
         while let Some(c) = cmds.next() {
-            let last_plan = cmds.len() == 0 && matches!(&c, Cmd::Plan(..));
+            let last_plan = cmds.len() == 0 && matches!(&c, Cmd::Plan(..) | Cmd::PlanFor(..));
             let mut replies = handle(&mut p, c, clock());
             // The click already rendered the requested plan. Dispatch before
             // Status::of walks processes, then deliver the ID and readback in
@@ -279,6 +308,10 @@ pub fn serve<B: Backend>(
                 n.into_iter().map(Reply::Notice).collect(),
                 Status::of(&mut p),
             );
+            // What a job queued runs now, not at the next wake.
+            while let Some(d) = p.work(Duration::ZERO, clock()) {
+                out(vec![Reply::Done(d)], Status::of(&mut p));
+            }
         }
     }
 }
@@ -287,6 +320,7 @@ pub fn serve<B: Backend>(
 pub fn command(act: &Act, m: &Model) -> Option<Cmd> {
     Some(match act {
         Act::Plan(p) => Cmd::Plan(*p, Some(m.ac())),
+        Act::PlanFor(p, until) => Cmd::PlanFor(*p, Some(m.ac()), *until),
         Act::Gpu(g) => Cmd::Gpu(*g),
         Act::GpuConfirm(g) => Cmd::GpuConfirm(*g),
         Act::Limit(p) => Cmd::Limit(*p),
@@ -446,6 +480,10 @@ pub enum Act {
     Open(View),
     GHelper,
     Plan(Plan),
+    /// A plan until a time (the row a hold or right click on its icon opens).
+    PlanFor(Plan, core::Until),
+    /// Opens (or closes) that row.
+    Timing(Option<Plan>),
     Gpu(i32),
     GpuConfirm(i32),
     Limit(i32),
@@ -533,6 +571,8 @@ pub enum Act {
     SpaceOpen,
     /// A block that is no folder: pointing at it says its name, a tap does nothing.
     SpaceName,
+    /// The battery log's graph: pointing along it reads the log there, a tap does nothing.
+    GraphTouch,
     /// A note (its first line in the file): flip its pin (true) or its tick.
     NoteFlip(usize, bool),
     NoteClip,
@@ -551,8 +591,12 @@ pub enum Act {
     HzRule(String),
     BtDisconnect(String),
     AppsSort,
+    /// Lists the quieter apps too, or hides them again.
+    AppsMore,
     /// Pause (true) or resume an app by exe name.
     AppPause(String, bool),
+    /// Calms (true) an app by exe name, or puts it back.
+    AppCalm(String, bool),
     AppTreeAsk(String),
     AppTree(String),
     /// Frees memory now and reports what came back.
@@ -638,6 +682,12 @@ pub struct Model {
     pub max_h: u32,
     /// The battery log's graphed run; None = the newest.
     pub run_pick: Option<usize>,
+    /// Where along the battery log's graph the pointer is, 0 to 1.
+    pub touch_at: Option<f32>,
+    /// What used the runs tapped on the open battery log (app names: never stored or logged).
+    pub run_use: Vec<(i64, panel::RunUse)>,
+    /// The plan whose end time is being picked, on its card.
+    pub timing: Option<Plan>,
     pub more: Extras,
     /// The AI features (ui::app::advice keeps it current).
     pub advice: crate::advisor::Board,
@@ -692,8 +742,9 @@ pub struct Extras {
 pub struct LidLight {
     /// The strip and G-Helper's settings for it; None: not read yet.
     pub host: Option<crate::lid::Host>,
-    /// The moment it shows now.
+    /// The moment it shows now, and how full its bar is (of `lid::FULL`; None: no bar).
     pub now: Option<usize>,
+    pub level: Option<u8>,
     /// The moment whose choices are open.
     pub pick: usize,
     pub failed: bool,
@@ -744,6 +795,9 @@ impl Model {
             preview,
             max_h: 1000,
             run_pick: None,
+            touch_at: None,
+            run_use: Vec::new(),
+            timing: None,
             more: Extras::default(),
             advice: crate::advisor::Board::default(),
             motion: Moving::default(),
@@ -895,7 +949,8 @@ pub fn slow_line(m: &Model) -> Option<String> {
     }
     let s = &m.stats;
     // Trip charge and calibration drain on the charger on purpose.
-    if s.weak_charger && !m.status.held() && s.battery.is_some() {
+    // (Paused for heat, the battery may help the charger.)
+    if s.weak_charger && !m.status.held() && !m.status.heat_pause && s.battery.is_some() {
         return Some("Charger too weak: battery still draining".into());
     }
     if let Some(t) = s.cpu_temp_c.filter(|_| s.cpu_hot) {
@@ -1009,6 +1064,23 @@ pub fn stat_cells(m: &Model) -> [(String, String); 4] {
     ]
 }
 
+/// The page is one of the three live graphs.
+pub fn is_live(v: View) -> bool {
+    matches!(v, View::Cpu | View::Mem | View::Gpu)
+}
+/// The numbers that count up on the open page: the four on Home, or a live page's big one.
+pub fn counted(m: &Model) -> [String; 4] {
+    if is_live(m.view) {
+        return [
+            panel::live_graph::number(m),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+    }
+    stat_cells(m).map(|c| c.0)
+}
+
 /// V1 StatusChips (the parts V2 has).
 pub fn chips(s: &Status) -> Vec<String> {
     let mut c = Vec::new();
@@ -1055,17 +1127,24 @@ pub fn reason_text(r: Reason) -> &'static str {
         Reason::Selected => "Selected in ModePicker",
         Reason::External => "External change",
         Reason::Power => "Your pick for this power source",
+        Reason::Timed => "A timed mode ended",
     }
+}
+/// FILETIME: 100 ns since 1601.
+fn file_time(at: SystemTime) -> i64 {
+    let ms = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    ms * 10_000 + 11_644_473_600 * glass_sys::notifications::SECOND
+}
+/// "14:05", local time, as Windows writes it.
+pub fn clock_time(at: SystemTime) -> String {
+    glass_sys::widget_data::local_time(file_time(at))
 }
 /// "Today 14:05", "Yesterday 09:12", "Mon 14:05" within a week, else "12 days ago", local time.
 pub fn day_time(at: SystemTime) -> String {
     use glass_sys::notifications::{SECOND, today, yesterday};
-    // FILETIME: 100 ns since 1601.
-    let ms = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64);
-    let ft = ms * 10_000 + 11_644_473_600 * SECOND;
-    let hm = glass_sys::widget_data::local_time(ft);
+    let (ft, hm) = (file_time(at), clock_time(at));
     let today = today();
     if ft >= today {
         format!("Today {hm}")
@@ -1229,6 +1308,7 @@ pub fn notice_group(n: &Notice) -> &'static str {
         Notice::Plugged { .. } | Notice::Unplugged => "source",
         Notice::BatteryLow(_) | Notice::BatteryCritical(_) | Notice::WeakCharger(_) => "battery",
         Notice::Calibration(_) | Notice::CalibrationDone { .. } => "calibration",
+        Notice::TimedGaveUp => "timed",
     }
 }
 #[test]

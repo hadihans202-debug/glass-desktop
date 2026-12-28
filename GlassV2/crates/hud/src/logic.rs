@@ -61,6 +61,24 @@ pub fn after_power(kind: Kind, since_power: Option<Duration>) -> bool {
     matches!(kind, Kind::Brightness | Kind::Keyboard | Kind::Mode)
         && since_power.is_some_and(|d| d < POWER_QUIET)
 }
+/// The pill for a plug-in or an unplug. On a plug-in the island's battery card says it instead
+/// (`live_battery_fill`, on unless switched off); an unplug has only the pill.
+pub fn charger_pill(plugged: bool, settings: &str) -> bool {
+    !plugged
+        || matches!(
+            glass_sys::quick::value(settings, "live_battery_fill"),
+            Some("0" | "false" | "off")
+        )
+}
+#[test]
+fn one_plug_gives_only_the_card() {
+    assert!(!charger_pill(true, ""), "the card is on by default");
+    assert!(!charger_pill(true, "live_battery_fill=1\r\n"));
+    assert!(charger_pill(true, "a=1\r\nlive_battery_fill=0\r\n"));
+    for settings in ["", "live_battery_fill=0"] {
+        assert!(charger_pill(false, settings), "an unplug keeps its pill");
+    }
+}
 /// G-Helper keeps one keyboard-light level per power source ("keyboard_brightness" on the
 /// charger, "keyboard_brightness_ac" on battery: its naming, as glass-sys reads it). A key
 /// press changes the current source's level; a plug-in only switches source, so it is compared
@@ -639,26 +657,48 @@ pub fn hold_f6(fullscreen: bool, exe: &str) -> bool {
     let file = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     !fullscreen || BROWSERS.contains(&file.as_str())
 }
+/// When to look at the front window again without Windows telling of a change: 2 s behind a game
+/// (less work there), 1 s under any other full screen, once more after a change, else never.
+pub fn look_again(moved: bool, full: bool, game: bool) -> Option<Duration> {
+    match (full, game) {
+        (true, true) => Some(Duration::from_secs(2)),
+        (true, false) => Some(Duration::from_secs(1)),
+        _ => moved.then_some(Duration::from_secs(2)),
+    }
+}
+#[test]
+fn a_game_is_looked_at_less_often() {
+    let secs = |m, f, g| look_again(m, f, g).map(|d| d.as_secs());
+    assert_eq!(secs(false, true, true), Some(2));
+    assert_eq!(secs(true, true, true), Some(2));
+    assert_eq!(secs(false, true, false), Some(1), "a full-screen film");
+    assert_eq!(secs(true, false, false), Some(2), "one more look");
+    assert_eq!(secs(false, false, false), None, "the desktop: no timer");
+}
 /// The capture shortcut's mode (`shot_mode`, V1 ShotMode names; Settings > Screenshots).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Capture {
     Area,
     Window,
     Screen,
+    /// A long page in one picture: Glass's own window (`--scroll-shot`).
+    Scrolling,
 }
 impl Capture {
-    /// ShareX's own hotkey actions (V1 ShareX.Action).
-    pub fn sharex(self) -> &'static str {
+    /// ShareX's own hotkey actions (V1 ShareX.Action); a scrolling shot is never ShareX's.
+    pub fn sharex(self) -> Option<&'static str> {
         match self {
-            Self::Area => "-RectangleRegion",
-            Self::Window => "-ActiveWindow",
-            Self::Screen => "-PrintScreen",
+            Self::Area => Some("-RectangleRegion"),
+            Self::Window => Some("-ActiveWindow"),
+            Self::Screen => Some("-PrintScreen"),
+            Self::Scrolling => None,
         }
     }
-    /// Windows' Snipping Tool, opened straight in that mode.
+    /// Windows' Snipping Tool, opened straight in that mode (its area picker should Glass's own
+    /// scrolling window not start).
     pub fn snip(self) -> &'static str {
         match self {
-            Self::Area => "ms-screenclip:",
+            Self::Area | Self::Scrolling => "ms-screenclip:",
             Self::Window => "ms-screenclip:?clippingMode=Window",
             Self::Screen => "ms-screenclip:?clippingMode=Fullscreen",
         }
@@ -671,6 +711,7 @@ pub fn capture(settings: &str) -> (Capture, u64) {
     let mode = match get("shot_mode") {
         Some("Window") => Capture::Window,
         Some("Screen") => Capture::Screen,
+        Some("Scrolling") => Capture::Scrolling,
         _ => Capture::Area,
     };
     let timer = get("shot_timer")
@@ -696,7 +737,12 @@ fn capture_reads_mode_and_timer() {
         capture("shot_mode=Screen\nshot_timer=7"),
         (Capture::Screen, 0)
     );
-    assert_eq!(Capture::Screen.sharex(), "-PrintScreen");
+    assert_eq!(
+        capture("shot_mode=Scrolling\nshot_timer=3"),
+        (Capture::Scrolling, 3)
+    );
+    assert_eq!(Capture::Screen.sharex(), Some("-PrintScreen"));
+    assert_eq!(Capture::Scrolling.sharex(), None, "ShareX never gets it");
     assert_eq!(shot_key(false), (0x4006, 0x35));
 }
 /// (modifiers, virtual key). Production takes the plain F6 key (no modifier), exactly like
@@ -728,19 +774,6 @@ pub fn from_tool(owner: &str, foreground: &str) -> bool {
     [owner, foreground]
         .iter()
         .any(|p| !p.is_empty() && TOOLS.contains(&file_name(p).as_str()))
-}
-/// A new file in a watched folder is a screenshot: an image; in Lightshot's folder (often
-/// Downloads) only its own "Screenshot..." names.
-pub fn counts(name: &str, lightshot: bool) -> bool {
-    let n = file_name(name);
-    let image = [".png", ".jpg", ".jpeg", ".bmp", ".gif"]
-        .iter()
-        .any(|e| n.ends_with(e));
-    image && (!lightshot || n.starts_with("screenshot"))
-}
-/// V1's name for a clipboard-only screenshot saved on first drag or click.
-pub fn shot_name(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16) -> String {
-    format!("Screenshot {y:04}-{mo:02}-{d:02} {h:02}{mi:02}{s:02}.png")
 }
 /// The picture's size inside the card (aspect kept), in DIP.
 pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -820,16 +853,6 @@ pub fn uploads_every_capture(json: Option<&str>) -> bool {
     };
     value.to_lowercase().contains("uploadimagetohost")
 }
-/// Where ShareX saves: its custom folder when switched on, else <personal>\Screenshots.
-pub fn sharex_folder(personal: &str, json: Option<&str>) -> String {
-    if let Some(j) = json
-        && bool_value(j, "UseCustomScreenshotsPath")
-        && let Some(custom) = string_value(j, "CustomScreenshotsPath").filter(|c| !c.is_empty())
-    {
-        return custom;
-    }
-    format!("{}\\Screenshots", personal.trim_end_matches('\\'))
-}
 /// The first candidate that exists (App Paths, Program Files, per-user install).
 pub fn pick_exe(candidates: &[String], exists: impl Fn(&str) -> bool) -> Option<String> {
     candidates
@@ -842,10 +865,7 @@ fn after_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let at = json.find(&format!("\"{key}\""))? + key.len() + 2;
     Some(json[at..].trim_start().strip_prefix(':')?.trim_start())
 }
-fn bool_value(json: &str, key: &str) -> bool {
-    after_key(json, key).is_some_and(|v| v.starts_with("true"))
-}
-/// A JSON string value with its escapes undone (enough for paths and enum names).
+/// A JSON string value with its escapes undone (enough for enum names).
 fn string_value(json: &str, key: &str) -> Option<String> {
     let mut chars = after_key(json, key)?.strip_prefix('"')?.chars();
     let mut out = String::new();
@@ -1141,13 +1161,6 @@ mod tests {
         assert!(from_tool("", r"C:\W\SnippingTool.exe"));
         assert!(!from_tool(r"C:\x\chrome.exe", r"C:\x\Discord.exe"));
         assert!(!from_tool("", ""));
-        assert!(counts("Screenshot 2026-12-05 190307.png", false) && counts("x.JPG", false));
-        assert!(!counts("x.tmp", false) && !counts("x.png.part", false));
-        assert!(counts("Screenshot_3.png", true) && !counts("photo.png", true));
-        assert_eq!(
-            shot_name(2026, 12, 5, 19, 3, 7),
-            "Screenshot 2026-12-05 190307.png"
-        );
         assert_eq!(fit(1920, 1080, 186, 140), (186, 105));
         assert_eq!(fit(400, 1600, 186, 140), (35, 140));
     }
@@ -1161,13 +1174,6 @@ mod tests {
         assert!(uploads_every_capture(Some(
             r#"{"AfterCaptureJob":"CopyImageToClipboard, UploadImageToHost"}"#
         )));
-        assert_eq!(sharex_folder(r"C:\P", None), r"C:\P\Screenshots");
-        let custom = r#"{"UseCustomScreenshotsPath": true, "CustomScreenshotsPath": "D:\\Shots"}"#;
-        assert_eq!(sharex_folder(r"C:\P", Some(custom)), r"D:\Shots");
-        let off = r#"{"UseCustomScreenshotsPath": false, "CustomScreenshotsPath": "D:\\S"}"#;
-        assert_eq!(sharex_folder(r"C:\P\", Some(off)), r"C:\P\Screenshots");
-        let empty = r#"{"UseCustomScreenshotsPath": true, "CustomScreenshotsPath": ""}"#;
-        assert_eq!(sharex_folder(r"C:\P", Some(empty)), r"C:\P\Screenshots");
         let c = [
             String::new(),
             r#""C:\Program Files\ShareX\ShareX.exe""#.into(),

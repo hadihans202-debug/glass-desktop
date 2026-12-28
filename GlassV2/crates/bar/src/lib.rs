@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 //! Pure menu bar layout. Units are logical pixels. Actual text widths come from the renderer.
 pub mod activities;
+pub use control_center::lid as hold_lid;
 pub mod animations;
 #[cfg(test)]
 mod assistant_tour;
+mod cc_drag;
 pub mod center;
 pub mod config;
 pub mod draw;
+mod extras;
 pub mod fixture;
 pub mod friday;
 mod listening;
@@ -64,6 +67,8 @@ pub enum Route {
     Privacy,
     Notifications,
     Grab,
+    /// "Glass over <App>", from a right click on the app's name.
+    AppGlass,
     Bubble = 30,
     Bubble2,
     Bubble3,
@@ -102,6 +107,7 @@ impl Route {
             Self::Privacy => "Privacy",
             Self::Notifications => "Notifications",
             Self::Grab => "Grab",
+            Self::AppGlass => "Glass over an app",
             _ => "Live activity",
         }
     }
@@ -400,6 +406,8 @@ pub struct Data {
     pub timeline_only: bool,
     pub media_online: bool,
     pub app: String,
+    /// The app in front (`pilot_data::Sample::app_key`); empty for Glass and the desktop.
+    pub app_key: String,
     pub menu_labels: Vec<String>,
     pub maximized: bool,
     pub media_id: String,
@@ -650,6 +658,8 @@ pub struct Interaction {
     pub activities: activities::Deck,
     pub fan: bool,
     pub player: draw::Player,
+    /// The island's glow as it was painted last.
+    pub glow: draw::Glow,
     pub hover: Option<Route>,
     pub pressed: Option<Route>,
     pub pinned: bool,
@@ -666,6 +676,16 @@ pub struct Interaction {
     pub presenting: bool,
     /// A press on FRIDAY's island, for the loop to send to her process.
     pub friday_out: Option<friday::Command>,
+    /// Resume was pressed on the "headphones out" pill, for the loop.
+    resume: bool,
+    /// The camera chip was pressed, for the loop.
+    mirror_asked: bool,
+    /// A right click on the app's name, for the loop.
+    app_glass_asked: bool,
+    /// "Phone" on a shelf row, for the loop.
+    phone_asked: Option<std::path::PathBuf>,
+    /// The speaking island was clicked: the loop gives the dictation up.
+    speak_hushed: bool,
     /// "Tray icons: On hover" (V1 TrayPill): shown until then (the right pill hovered + 600 ms).
     pub tray_until: u64,
     /// A tray icon just clicked (its key, when): its menu or flyout may be coming up.
@@ -701,6 +721,8 @@ pub struct Interaction {
     pub tools: draw::ShelfTools,
     /// The timer's or stopwatch's card, open under the island.
     pub clock_card: Option<activities::Kind>,
+    /// The shutdown countdown's card has the keyboard: any key stops it.
+    pub closing_keys: bool,
     /// A finished download pulled off the island, for the loop to drag out.
     pub pill_drag: Option<std::path::PathBuf>,
     /// The microphone card's button: the mute it offered.
@@ -725,6 +747,8 @@ pub enum Outside {
     Steam,
     /// The Epic launcher's own window.
     Epic,
+    /// The window an AI helper works in.
+    Helper(glass_sys::ai_door::Window),
     /// ShareX, from the recording card.
     StopRecording,
     RecordingFolder,
@@ -807,10 +831,22 @@ impl Interaction {
             now
         };
     }
+    /// A capture picker takes the pointer (B148). Its leave and release are not read while it
+    /// is up, so what they end is ended here; a pinned card stays.
+    pub fn picker_up(&mut self, now: u64) {
+        self.enter(None, now);
+        if std::mem::take(&mut self.over_card) {
+            self.leave_until = now + 360;
+        }
+        self.pressed = None;
+        self.player.seek = None;
+        self.tray_drag = None;
+    }
     /// Presenter mode each pass: the song card and FRIDAY's answer go, and none asked for meanwhile waits to
     /// open once the mode ends.
     pub fn present(&mut self, on: bool) {
         self.presenting = on;
+        self.activities.presenting = on;
         if on {
             (self.pinned, self.over_card, self.returning) = (false, false, false);
             (self.leave_until, self.peek_until) = (0, 0);
@@ -1000,6 +1036,8 @@ pub struct Placement {
     pub uncovered: bool,
     /// Compositor rings the island painted (key, progress, colour, clock-driven).
     pub rings: Vec<(usize, f32, u32, bool)>,
+    /// The island's glow, for [`Interaction::glow`] at the next redraw.
+    pub glow: draw::Glow,
 }
 impl Placement {
     pub fn alternate(&self) -> Option<&activities::Item> {
@@ -1149,6 +1187,8 @@ const CLOCK_GAP: u32 = 10;
 /// "Status bubbles": the room between two bubbles, and inside each bubble's ends (with a
 /// cell's own 4 DIP the icons' ink stays 10 DIP from the edge).
 pub(crate) const BUBBLE_GAP: u32 = 8;
+/// Between the island and its side bubbles.
+pub(crate) const SIDE_GAP: u32 = 5;
 pub(crate) const BUBBLE_PAD: u32 = 8;
 const ART: u32 = 11;
 const GLYPH: u32 = 10;
@@ -1448,7 +1488,7 @@ fn arrange_measured(
                 measured.saturating_add(48).clamp(168, 300)
             } else {
                 // Alive 12's line is long and short-lived; `available` still bounds it.
-                measured.min(if matches!(item.kind, Notice | Job) {
+                measured.min(if matches!(item.kind, Notice | Job | Closing) {
                     420
                 } else {
                     220
@@ -1460,7 +1500,9 @@ fn arrange_measured(
             Charging => 64,
             Battery => 53,
             Port => 45 + glass_ui::LAPTOP_SIDE.0 - 18,
-            Friday => {
+            Unplugged => 45 + draw::UNPLUGGED_ROOM,
+            Calendar if s.live.mirror_chip => 45 + draw::CHIP_ROOM,
+            Friday | Speak => {
                 45 + item
                     .friday
                     .map_or(0, |ph| friday::extra(ph, &s.live.friday))
@@ -1472,9 +1514,13 @@ fn arrange_measured(
         if !d.artist.is_empty() {
             desired += 14 + measure(&d.artist, false).min(100)
         }
+        // With bars for the icon the words need 6 more than `min_music` leaves them.
+        if s.options.get("island_song_icon").is_some_and(|v| v == "eq") {
+            desired += 6;
+        }
     }
     // Keep a contiguous hit strip across the gaps, without expanding the painted shapes.
-    let stride = ph + 5;
+    let stride = ph + SIDE_GAP;
     let count = items
         .len()
         .saturating_sub(1)
@@ -1486,7 +1532,7 @@ fn arrange_measured(
         if extra == 0 || spread == 0 {
             break 0;
         }
-        let width = (measure(&format!("+{extra}"), true) + 10).max(ph) + 5;
+        let width = (measure(&format!("+{extra}"), true) + 10).max(ph) + SIDE_GAP;
         if available >= min_music + 48 + stride * spread as u32 + width {
             break width;
         }
@@ -1529,11 +1575,11 @@ fn arrange_measured(
     }
     let mut bubbles = Vec::with_capacity(count);
     for (i, route) in Route::SIDE.iter().copied().enumerate().take(count) {
-        let x = music.end() + 5 + stride * i.min(spread - 1) as u32;
+        let x = music.end() + SIDE_GAP + stride * i.min(spread - 1) as u32;
         bubbles.push(dims(x, ph));
         if i < spread {
             let tail = if i + 1 == spread { badge_width } else { 0 };
-            hit.push((route, hit_box(x - 5, stride + tail)));
+            hit.push((route, hit_box(x - SIDE_GAP, stride + tail)));
         }
     }
     let badge = (badge_width != 0).then(|| dims(music.end() + stride * spread as u32, badge_width));
@@ -1617,6 +1663,7 @@ fn arrange_measured(
         tray,
         uncovered: !song && !d.title.is_empty(),
         rings: Vec::new(),
+        glow: Default::default(),
     })
 }
 
@@ -1936,6 +1983,21 @@ mod tests {
         h.playback(&d, &blank, 1600);
         assert!(!h.pinned);
         Ok(())
+    }
+    #[test]
+    fn a_picker_ends_what_the_pointer_held() {
+        let mut h = Interaction {
+            over_card: true,
+            hover: Some(Route::Song),
+            pressed: Some(Route::Song),
+            tray_drag: Some((1, 2, 3)),
+            ..Default::default()
+        };
+        h.player.seek = Some(1);
+        h.picker_up(100);
+        assert!(!h.over_card && h.pressed.is_none() && h.tray_drag.is_none());
+        assert!(h.player.seek.is_none());
+        assert!(h.song_card(101) && !h.song_card(460), "the card closes");
     }
     #[test]
     fn returning_card_and_battery_threshold() {

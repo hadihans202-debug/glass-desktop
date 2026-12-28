@@ -290,6 +290,8 @@ impl<'a> Gallery<'a> {
         host.place(origin(W), 22., 0)?;
         let mut input = Input::default();
         input.separate_space();
+        // Its rows melt at the list's edges.
+        input.soft_edges(16.);
         input.viewport(&host, TOP, Some((VIEW, ROWS)))?;
         host.arrive(1, [0., -18.], o.motion("widgets"))?;
         preview_eq(&host, &data, o)?;

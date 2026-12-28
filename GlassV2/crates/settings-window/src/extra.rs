@@ -271,6 +271,26 @@ pub fn entries(s: &Store, key: &str, def: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+/// The lines Claude Code needs for "Ask on the island" (glass-sys ai_ask.rs), with this
+/// install's own program in them. Shown and copied, never written to a helper's settings.
+pub fn ask_lines() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    ask_lines_for(&exe.with_file_name("GlassV2.exe").to_string_lossy())
+}
+/// Spaces only where a line may break on screen: what is read there is what is copied.
+fn ask_lines_for(exe: &str) -> String {
+    let exe = exe.replace('\\', r"\\");
+    format!(
+        r#""PermissionRequest": [{{ "matcher": "Bash|PowerShell", "hooks": [{{ "type": "command", "command": "\"{exe}\" --ai-ask", "timeout": 70 }}] }}]"#
+    )
+}
+#[test]
+fn the_hook_lines_name_the_installed_program() {
+    assert_eq!(
+        ask_lines_for(r"C:\Program Files\Fixture\GlassV2.exe"),
+        r#""PermissionRequest": [{ "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": "\"C:\\Program Files\\Fixture\\GlassV2.exe\" --ai-ask", "timeout": 70 }] }]"#
+    );
+}
 // ---------------------------------------------------------------- secrets
 /// Whether Credential Manager holds a value for `target`. The value itself is never read out.
 pub fn secret_saved(target: &str) -> bool {

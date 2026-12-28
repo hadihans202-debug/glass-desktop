@@ -2,7 +2,7 @@
 //! the padlock's shackle drop, the trash squash and the wallpaper crossfade.
 //! Reduced motion swaps movement for quick fades; "instant" sets the end state.
 use crate::{BODY, Result};
-use glass_ui::{Curve, Host, Motion, Preset, Transform};
+use glass_ui::{Appear, Host, Motion, Preset, Transform};
 use windows::{Foundation::TimeSpan, core::h};
 use windows_numerics::Vector3;
 
@@ -25,12 +25,48 @@ pub fn open(host: &Host, pivot: [f32; 2], m: Motion) -> Result<Transform> {
     t.opacity(1., m)?;
     Ok(t)
 }
-/// Fade out 120 ms on the leave curve and shrink to 0.96; keep the window until
+/// Out in 120 ms, the words before their glass, and shrink to 0.96; keep the window until
 /// the batch's `Done` (pumped, see `cli::settle`).
 pub fn close(host: &Host, t: &mut Transform, m: Motion) -> windows::core::Result<()> {
-    host.ease(BODY, "Opacity", 0., 120., Curve::Leave, m)?;
+    let out = Appear {
+        ms: 120.,
+        scale: 1.,
+        ..Appear::EXIT
+    };
+    host.leave(BODY, out, m)?;
     if !m.instant && !m.fade {
         t.press(0.96, m)?
+    }
+    Ok(())
+}
+#[test]
+fn a_closing_sheet_takes_its_words_out_before_its_glass() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let words = crate::rect(40, 10, u32::MAX, 2.)?.keyed(9);
+    let look = crate::Look::new(|_| None, 0x101014);
+    let sheet = look.sheet(120, 80, 12., vec![(20, 20, words)])?;
+    let host = ui.host(glass_ui::Kind::Popup, &sheet, 100, false)?;
+    let fades = |id| -> Result<bool> {
+        Ok(host
+            .layer(id)?
+            .TryGetAnimationController(h!("Opacity"))
+            .is_ok())
+    };
+    let full = Motion {
+        preset: Preset::Snappy,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    for m in [full, Motion { fade: true, ..full }] {
+        host.seed(BODY, 1., 1.)?;
+        host.seed(9, 1., 1.)?;
+        assert!(!fades(9)? && !fades(BODY)?);
+        let mut t = host.anchored(BODY, [0.5, 0.5])?;
+        close(&host, &mut t, m)?;
+        assert!(fades(9)?, "the words have a fade of their own");
+        assert!(fades(BODY)?, "and the glass follows");
     }
     Ok(())
 }

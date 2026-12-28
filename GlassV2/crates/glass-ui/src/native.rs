@@ -103,6 +103,13 @@ impl Drop for Removal {
         }
     }
 }
+/// Which font a label is set in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Face {
+    Words,
+    Symbol,
+    Mono,
+}
 #[derive(PartialEq, Eq, Hash)]
 struct LabelKey {
     text: String,
@@ -230,7 +237,7 @@ pub struct Ui {
     materials: crate::liquid::Materials,
     hourly: RefCell<glass_sys::memory::Recorder>,
     removal: RefCell<Removal>,
-    formats: RefCell<HashMap<(u32, i32, bool), IDWriteTextFormat>>,
+    formats: RefCell<HashMap<(u32, i32, Face), IDWriteTextFormat>>,
     write: IDWriteFactory,
     pub(crate) graphics: CompositionGraphicsDevice,
     device: RefCell<ID3D11Device>,
@@ -313,12 +320,12 @@ impl MountPass {
             .find(|([x, y, w, h], _)| (*x..x + w).contains(&at.X) && (*y..y + h).contains(&at.Y))
             .map_or(self.under, |(_, glass)| *glass)
     }
-    /// An opaque fill of this window is what lies right under `at`.
+    /// An opaque fill of this window lies somewhere under `at`. Glass between does not uncover
+    /// it: Windows' backdrop shows what is behind the whole window.
     fn on_solid(&self, at: Vector2) -> bool {
-        let over = |([x, y, w, h], _): &&([f32; 4], bool)| {
-            (*x..x + w).contains(&at.X) && (*y..y + h).contains(&at.Y)
-        };
-        self.covers.iter().rev().find(over).is_some_and(|c| !c.1)
+        self.covers.iter().any(|&([x, y, w, h], glass)| {
+            !glass && (x..x + w).contains(&at.X) && (y..y + h).contains(&at.Y)
+        })
     }
     fn tint(
         &mut self,
@@ -371,8 +378,18 @@ pub struct Host<'a> {
     pub(crate) settling: RefCell<HashMap<(usize, bool), std::time::Instant>>,
     // How long each layer that arrived with the latest update waits for the old content.
     pub(crate) holds: HashMap<usize, f32>,
+    // The opacity each layer was last sent to (`seed`, `ease`, `transition`); 1 when unsaid.
+    pub(crate) rests: RefCell<HashMap<usize, f32>>,
+    // Layers still in their entrance's delay, with its end: nobody has seen them yet.
+    pub(crate) waits: RefCell<HashMap<usize, std::time::Instant>>,
+    // The layer `leave` took out and the words in it that left first, to bring back.
+    pub(crate) words: RefCell<(usize, Vec<usize>)>,
+    // An app window lies behind (`backing`): the Dock reads the screen as a pop-up does.
+    over: std::cell::Cell<bool>,
     // The live offset (px) of each scrolling content layer, while its `Scroll` exists.
     pub(crate) scrolls: RefCell<HashMap<usize, std::sync::Weak<std::sync::atomic::AtomicU32>>>,
+    // Where the rows were last seen (all offsets summed), and since when they rest there unplaced.
+    rows_seen: std::cell::Cell<(f32, Option<std::time::Instant>)>,
     // The root clip's rounded rectangle and the spring that follows a new panel size.
     clip_geo: RefCell<Option<CompositionRoundedRectangleGeometry>>,
     clip_flight: RefCell<Option<crate::Transform>>,
@@ -384,7 +401,7 @@ pub struct Host<'a> {
     // `tilt` and `turn` state. Unlike `flips` it outlives repaints and DPI changes:
     // a lean must stay known for as long as its layer can still be drawn.
     pub(crate) leans: HashMap<usize, crate::Transform>,
-    geometry: HashMap<usize, (CompositionRoundedRectangleGeometry, ContainerVisual)>,
+    pub(crate) geometry: HashMap<usize, (CompositionRoundedRectangleGeometry, ContainerVisual)>,
     // Fills a glide owns: Some(target) from `fill_track_to`, None from `fill_seek`.
     glides: RefCell<HashMap<usize, Option<f32>>>,
     pub(crate) rings: RefCell<HashMap<usize, RingParts>>,
@@ -421,10 +438,14 @@ pub struct Host<'a> {
 thread_local! {static CLOSING:std::cell::RefCell<HashMap<usize,bool>>=std::cell::RefCell::new(HashMap::new());}
 impl Drop for Host<'_> {
     fn drop(&mut self) {
+        glass_sys::calm::unboost();
         CLOSING.with_borrow_mut(|m| m.remove(&(self.hwnd().0 as usize)));
         crate::liquid::sample::mark_popup(self.hwnd(), false);
         if self.catches_empty() {
             CATCH.set(HWND::default());
+        }
+        if KEEPS_FRONT.get() == self.hwnd() {
+            KEEPS_FRONT.set(HWND::default());
         }
         crate::edit::forget(self.hwnd());
         REGIONS.with_borrow_mut(|map| {
@@ -674,10 +695,23 @@ impl Ui {
         digits: bool,
         argb: u32,
     ) -> Result<Node> {
-        self.text(text, size, weight, max, digits, argb, false)
+        self.text(text, size, weight, max, digits, argb, Face::Words)
+    }
+    /// `label` in the fixed-width font, for code and plain files. Not kept in the label
+    /// cache: a scrolled file would push out the window's own words.
+    pub fn mono(&self, text: &str, size: f32, max: u32, argb: u32) -> Result<Node> {
+        self.text(text, size, 400, max, false, argb, Face::Mono)
     }
     pub fn symbol(&self, glyph: char, size: f32, argb: u32) -> Result<Node> {
-        self.text(&glyph.to_string(), size, 400, 128, false, argb, true)
+        self.text(
+            &glyph.to_string(),
+            size,
+            400,
+            128,
+            false,
+            argb,
+            Face::Symbol,
+        )
     }
     #[allow(clippy::too_many_arguments)]
     fn text(
@@ -688,12 +722,13 @@ impl Ui {
         max: u32,
         digits: bool,
         argb: u32,
-        symbol: bool,
+        face: Face,
     ) -> Result<Node> {
         if !size.is_finite() || size <= 0. || max == 0 || max > 8192 || !(1..=999).contains(&weight)
         {
             return Err(E_INVALIDARG.into());
         }
+        let symbol = face == Face::Symbol;
         // Small words one step heavier: thin strokes are the first to go over a busy picture.
         let weight = if !symbol && size < 15. && weight == 400 {
             500
@@ -701,7 +736,7 @@ impl Ui {
             weight
         };
         let mut formats = self.formats.borrow_mut();
-        let key = (size.to_bits(), weight, symbol);
+        let key = (size.to_bits(), weight, face);
         let label = LabelKey {
             text: text.into(),
             size: key.0,
@@ -710,7 +745,9 @@ impl Ui {
             digits,
             symbol,
         };
-        if let Some(cached) = self.labels.borrow().get(&label) {
+        if face != Face::Mono
+            && let Some(cached) = self.labels.borrow().get(&label)
+        {
             return cached.node(argb);
         }
         // SAFETY: DirectWrite copies the supplied UTF-16 input and retains format references.
@@ -721,6 +758,8 @@ impl Ui {
                 let fonts = fonts.ok_or(E_FAIL)?;
                 let mut family = if symbol {
                     w!("Segoe Fluent Icons")
+                } else if face == Face::Mono {
+                    w!("Cascadia Mono")
                 } else if size >= 20. {
                     w!("Segoe UI Variable Display")
                 } else {
@@ -732,6 +771,8 @@ impl Ui {
                 if !exists.as_bool() {
                     family = if symbol {
                         w!("Segoe MDL2 Assets")
+                    } else if face == Face::Mono {
+                        w!("Consolas")
                     } else {
                         w!("Segoe UI")
                     }
@@ -783,7 +824,7 @@ impl Ui {
                 layout,
             };
             let node = shaped.node(argb)?;
-            if text.len() <= 512 {
+            if face != Face::Mono && text.len() <= 512 {
                 let mut cache = self.labels.borrow_mut();
                 crate::make_room(&mut cache, 256);
                 cache.insert(label, shaped);
@@ -799,6 +840,8 @@ impl Ui {
         preview: bool,
     ) -> Result<Host<'a>> {
         let interactive = percent == 0 && !preview;
+        // A panel being built: not slowed down by Windows (nothing over a game).
+        glass_sys::calm::boost();
         let percent = if interactive { 100 } else { percent };
         if !(50..=400).contains(&percent) {
             return Err(E_INVALIDARG.into());
@@ -904,7 +947,12 @@ impl Ui {
             departing: HashMap::new(),
             settling: Default::default(),
             holds: HashMap::new(),
+            rests: Default::default(),
+            waits: Default::default(),
+            words: Default::default(),
+            over: Default::default(),
             scrolls: Default::default(),
+            rows_seen: Default::default(),
             clip_geo: Default::default(),
             clip_flight: Default::default(),
             window_key: Default::default(),
@@ -935,7 +983,11 @@ impl Ui {
             broken: false,
             ui: self,
         };
-        if glass_sys::tint::drawing() == Some(glass_sys::tint::Surface::Menus) {
+        // An overlay (a tooltip, a toast) comes and goes too: unmarked, a menu that opened over
+        // the Dock's name pill took it into its picture and read again once it had hidden.
+        if glass_sys::tint::drawing() == Some(glass_sys::tint::Surface::Menus)
+            || matches!(kind, Kind::Overlay)
+        {
             crate::liquid::sample::mark_popup(host.hwnd(), true);
         }
         host.set_tree(node.clone())?;
@@ -1350,6 +1402,7 @@ fn travel(m: crate::Motion) -> f32 {
     }
 }
 thread_local! {static CATCH:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
+thread_local! {static KEEPS_FRONT:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
 /// Marks our own "you are inactive" (`dismiss`): meant, whatever the buttons say.
 const DISMISSED: isize = 1;
 fn dismiss(hwnd: HWND) {
@@ -1409,6 +1462,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return LRESULT(HTCLIENT as isize);
             }
         }
+        // The click is still delivered; only the front stays where it is (`keep_front`).
+        if msg == WM_MOUSEACTIVATE && KEEPS_FRONT.get() == hwnd {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
         if msg == WM_ACTIVATE {
             if w.0 & 0xffff != WA_INACTIVE as usize {
                 if GetForegroundWindow() == hwnd {
@@ -1439,7 +1496,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                 return LRESULT(0);
             }
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            // The bar and the Dock (no-activate, clickable) are never closed: a stray WM_CLOSE
+            // from another program hid them with nothing to show them again.
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_NOACTIVATE.0 == 0 || ex & WS_EX_TRANSPARENT.0 != 0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             return LRESULT(0);
         }
         // WM_SETTINGCHANGE carries a system-owned UTF-16 section name
@@ -1509,6 +1571,12 @@ thread_local!(static OVER_GAME: std::cell::Cell<bool> = const { std::cell::Cell:
 pub fn allow_over_game(on: bool) {
     OVER_GAME.set(on);
 }
+thread_local!(static INSIST: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) });
+/// The third try of `take_front`, only for a window that asked (`insist_front`), only while it
+/// is not in front and no game is about.
+fn may_nudge(in_front: bool, over_game: bool, game: bool) -> bool {
+    !in_front && !over_game && !game
+}
 /// The shared game gate of every show path. Tests force it on their own thread.
 fn game_holds_screen() -> bool {
     if OVER_GAME.get() {
@@ -1553,9 +1621,53 @@ fn take_front(menu: HWND) {
             let _ = SetForegroundWindow(menu);
             let _ = AttachThreadInput(me, front, false);
         }
+        if INSIST.get() == menu
+            && may_nudge(
+                GetForegroundWindow() == menu,
+                OVER_GAME.get(),
+                game_holds_screen(),
+            )
+        {
+            nudge(menu);
+        }
         if GetForegroundWindow() == menu {
             FRONTED.set(menu)
         }
+    }
+}
+/// Windows gives the foreground to the process that sent the last input: one mouse event that
+/// neither moves nor clicks, then one more try.
+fn nudge(menu: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+    // A test never sends input to the desktop, nor writes a log.
+    if cfg!(test) {
+        return;
+    }
+    let still = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    };
+    // SAFETY: one zeroed mouse input of the right size; `menu` is this thread's own window.
+    unsafe {
+        SendInput(&[still], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(menu);
+        if GetForegroundWindow() == menu {
+            return;
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("v2-errors.txt")
+    {
+        // The program's name only, never a window title.
+        let _ = writeln!(
+            file,
+            "{} no keyboard: {} holds the front",
+            glass_sys::error_log::stamp(),
+            glass_sys::mission::front_exe().unwrap_or_default()
+        );
     }
 }
 /// The Menus animation settings, read now (a menu is opening).
@@ -1623,6 +1735,8 @@ fn a_window_that_just_froze_does_not_answer() {
     assert!(!answered);
 }
 const ACTIVATE_LATER: u32 = WM_APP + 0x47;
+// Scrolled rows are placed for screen readers once still this long.
+const ROWS_REST: std::time::Duration = std::time::Duration::from_millis(150);
 thread_local! {static ACTIVATING:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
 // Windows may give focus to Explorer's taskbar or clear it while Show
 // Desktop animates. Only a direct hit on a verified desktop counts then.
@@ -1733,6 +1847,12 @@ impl Host<'_> {
     pub(crate) fn catches_empty(&self) -> bool {
         CATCH.get() == self.hwnd()
     }
+    /// A no-activate card of a window that holds the front: a click on it must not take the
+    /// front from that window (inside one thread `WS_EX_NOACTIVATE` does not stop that).
+    /// One card per thread.
+    pub fn keep_front(&self) {
+        KEEPS_FRONT.set(self.hwnd());
+    }
     /// Explicit logical hit areas for stationary targets or transparent gaps.
     pub fn regions(&self, areas: &[(usize, [u32; 4])]) -> Result<()> {
         // Validate before touching the live map. Animated hit targets retain capacity.
@@ -1809,8 +1929,92 @@ impl Host<'_> {
     }
     /// Marks a host that is on its way out, so what opens over it cuts its glass from what
     /// lies behind both; `false` once it is parked.
+    ///
+    /// Also for an overlay that is not a pop-up (a full-screen dimming sheet): every overlay
+    /// carries the mark from the start, so take it off with `false` right after making one.
     pub fn out_of_reads(&self, on: bool) {
         crate::liquid::sample::mark_popup(self.hwnd(), on);
+    }
+    /// The picture in the keyed box `id`, `size` pixels, redrawn in place by
+    /// [`crate::LiveImage::draw`]. It fills the box. Ask again after a new tree remounts the
+    /// box or the graphics device is replaced.
+    pub fn live_image(&self, id: usize, size: [u32; 2]) -> Result<crate::LiveImage> {
+        let [w, h] = size;
+        if !(2..=4096).contains(&w) || !(2..=4096).contains(&h) {
+            return Err(E_INVALIDARG.into());
+        }
+        let layer = self.layer(id)?;
+        let surface = self.ui.graphics.CreateDrawingSurface(
+            Size {
+                Width: w as f32,
+                Height: h as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let brush = self.ui.c.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        let sprite = self.ui.c.CreateSpriteVisual()?;
+        sprite.SetRelativeSizeAdjustment(Vector2::new(1., 1.))?;
+        sprite.SetBrush(&brush)?;
+        layer.Children()?.RemoveAll()?;
+        layer.Children()?.InsertAtTop(&sprite)?;
+        Ok(crate::LiveImage::new(surface, [w as i32, h as i32]))
+    }
+    /// Stand directly over another app's window, never over everything (rain on a window):
+    /// out of the topmost group, without focus, at `origin` (where the content's top left
+    /// goes, physical px). This also shows the host; never `show` it. Over a game it stays
+    /// hidden. Call it again when the windows are restacked.
+    pub fn above(&self, target: HWND, origin: [i32; 2]) -> Result<()> {
+        if self.hidden {
+            return Err(E_INVALIDARG.into());
+        }
+        if game_holds_screen() {
+            return Ok(());
+        }
+        self.unpark()?;
+        self.stack_over(target, origin, SWP_SHOWWINDOW)
+    }
+    /// The placing of `above`; tests pass no show flag, so nothing appears.
+    fn stack_over(&self, target: HWND, origin: [i32; 2], show: SET_WINDOW_POS_FLAGS) -> Result<()> {
+        let hwnd = self.hwnd();
+        // SAFETY: only our own no-activate tool window is moved; `target` is a Z anchor.
+        unsafe {
+            let flags = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if flags & WS_EX_NOACTIVATE.0 == 0
+                || flags & WS_EX_TOOLWINDOW.0 == 0
+                || target == hwnd
+                || !IsWindow(Some(target)).as_bool()
+            {
+                return Err(E_INVALIDARG.into());
+            }
+            let [x, y] = origin.map(|v| v.saturating_sub(self.margin));
+            let topmost = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            let still = SWP_NOACTIVATE | SWP_NOSIZE;
+            // Insert after the window just in front of the target. None, or a topmost one:
+            // the target leads the ordinary windows, so leave the topmost group for its top.
+            let front = GetWindow(target, GW_HWNDPREV).ok();
+            match front {
+                Some(front) if front == hwnd => {
+                    SetWindowPos(hwnd, None, x, y, 0, 0, still | show | SWP_NOZORDER)
+                }
+                Some(front) if !topmost(front) => {
+                    SetWindowPos(hwnd, Some(front), x, y, 0, 0, still | show)
+                }
+                _ => {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    )?;
+                    SetWindowPos(hwnd, Some(HWND_TOP), x, y, 0, 0, still | show)
+                }
+            }
+        }
     }
     /// Explorer teardown may destroy a popup it owned. Only the creating
     /// thread may reuse or position its own hosts.
@@ -2110,7 +2314,9 @@ impl Host<'_> {
     /// A resident surface keeps its redirection target initialized. The caller
     /// has released focus and capture before parking it.
     pub fn park(&self) {
+        glass_sys::calm::unboost();
         self.drop_lens();
+        self.words_back();
         if ACTIVATING.get() == self.hwnd() {
             ACTIVATING.set(HWND::default());
         }
@@ -2175,6 +2381,13 @@ impl Host<'_> {
         }
     }
     /// The window is about to go: nothing of the screen stays behind on it.
+    /// `layer` starts to fade out (`on`) or comes in: the plates inside it keep their pictures
+    /// until it is gone, so the blur leaves with the words.
+    pub(crate) fn leaving(&self, layer: &ContainerVisual, on: bool) {
+        for light in self.lighting.values() {
+            light.leaving(layer, on);
+        }
+    }
     pub(crate) fn drop_lens(&self) {
         for light in self.lighting.values() {
             light.clear_sample();
@@ -2207,6 +2420,7 @@ impl Host<'_> {
             &self.lighting,
             self.scale,
             self.margin,
+            self.over.get(),
         )
     }
     /// Tests: what a theme or power change does to every plate.
@@ -2230,6 +2444,7 @@ impl Host<'_> {
             &self.lighting,
             self.scale,
             self.margin,
+            self.over.get(),
         );
     }
     pub fn show_inactive(&self) -> Result<()> {
@@ -2244,6 +2459,7 @@ impl Host<'_> {
             if game_holds_screen() {
                 return Ok(());
             }
+            glass_sys::calm::boost();
             if !self.visible() || self.parked.get() {
                 self.prepare_lens();
             }
@@ -2301,7 +2517,9 @@ impl Host<'_> {
     /// app window lies behind it ([`crate::backing_step`]), so its rim bends the wallpaper there.
     /// Call it at a layout, a cover change and a wallpaper change; the same answer again costs a
     /// compare. False: the wallpaper is still being read, call again at the next wake (one comes).
+    /// Over a window the Dock reads the screen instead, as a pop-up does.
     pub fn backing(&self, clear: bool) -> Result<bool> {
+        self.over.set(!clear);
         crate::liquid::wall::back(
             self.ui,
             self.hwnd(),
@@ -2612,14 +2830,33 @@ impl Host<'_> {
             }
             dropped.push(id);
         }
+        // Sent out already (`transition`, `ease`) and not there yet: how long that still takes.
+        let under_way: HashMap<usize, std::time::Duration> = {
+            let now = std::time::Instant::now();
+            let rests = self.rests.borrow();
+            (self.settling.borrow().iter())
+                .filter(|((id, shift), end)| {
+                    !shift && **end > now && !next.contains_key(id) && rests.get(id) == Some(&0.)
+                })
+                .map(|((id, _), end)| (*id, *end - now))
+                .collect()
+        };
         let moving = animate.filter(|m| !m.instant && !old.is_empty());
         let plan = moving.map_or_else(Default::default, |m| {
             let scrolls = self.scrolls.borrow();
-            crate::handoff::plan(previous, &tree, travel(m), &|id| {
+            let scrolled = |id| {
                 scrolls.get(&id).and_then(|y| y.upgrade()).map_or(0., |y| {
                     f32::from_bits(y.load(std::sync::atomic::Ordering::Relaxed)) / self.scale
                 })
-            })
+            };
+            let rests = self.rests.borrow();
+            let (waits, now) = (self.waits.borrow(), std::time::Instant::now());
+            // One still on its way out is seen until it lands.
+            let unseen = |id| {
+                (rests.get(&id) == Some(&0.) && !under_way.contains_key(&id))
+                    || waits.get(&id).is_some_and(|end| *end > now)
+            };
+            crate::handoff::plan(previous, &tree, travel(m), &scrolled, &unseen)
         });
         // A flight that carried a layer out of sight still holds it there: land it in its new
         // place now, because a layer that arrives in place gets no flight of its own.
@@ -2732,15 +2969,21 @@ impl Host<'_> {
                 if top != id && exit(top).is_some_and(|(_, n)| n.exit.is_none_or(|a| a.ms > 0.)) {
                     // Carried inside a departing ancestor.
                 } else if let Some((m, n, a)) = leave.filter(|(_, _, a)| a.ms > 0.) {
-                    // A label in a resizing parent holds until the clip has hidden it.
-                    // Not when something arrives over it: that would be text over text.
-                    let hold = n.exit.is_none()
-                        && !plan.crowded.contains(&id)
-                        && matches!(n.paint, Paint::Text { .. })
-                        && n.parent.and_then(|p| changed.get(&p)).is_some_and(
-                            |(a, b): &(crate::Bounds, crate::Bounds)| a.size != b.size,
-                        );
-                    let exit = crate::effects::Exit::new(v, (!hold).then_some(a), m, self.scale)?;
+                    // A second exit over one that runs would show the layer again.
+                    let exit = if let Some(&left) = under_way.get(&id) {
+                        crate::effects::Exit::after(v, left)?
+                    } else {
+                        // A label in a resizing parent holds until the clip has hidden it.
+                        // Not when something arrives over it: that would be text over text.
+                        let hold = n.exit.is_none()
+                            && !plan.crowded.contains(&id)
+                            && matches!(n.paint, Paint::Text { .. })
+                            && n.parent.and_then(|p| changed.get(&p)).is_some_and(
+                                |(a, b): &(crate::Bounds, crate::Bounds)| a.size != b.size,
+                            );
+                        let a = (!hold).then_some(a);
+                        crate::effects::Exit::new(v, a, n.exit_pivot, m, self.scale)?
+                    };
                     self.departing.insert(id, exit);
                 } else {
                     if let Ok(parent) = v.Parent() {
@@ -2821,19 +3064,49 @@ impl Host<'_> {
                 || !previous.same_accessibility(&tree))
         {
             self.accessible_margin = self.margin_dip;
-            let hwnd = self.hwnd();
-            crate::edit::elements(
-                &self.accessibility,
-                hwnd,
-                &tree,
-                self.scale,
-                self.margin_dip as u32,
-            )?;
+            self.accessible_windows(&tree)?;
         }
         self.tree = tree;
         self.scale_before = self.scale;
         self.settle_lens();
         Ok(changed)
+    }
+    /// The accessible child windows of `tree`, where scrolling shows their rows now.
+    fn accessible_windows(&self, tree: &Node) -> Result<()> {
+        let scrolls = self.scrolls.borrow();
+        let scrolled = |id| {
+            let live = scrolls.get(&id)?.upgrade()?;
+            Some(f32::from_bits(
+                live.load(std::sync::atomic::Ordering::Relaxed),
+            ))
+        };
+        let margin = self.margin_dip as u32;
+        crate::edit::elements(
+            &self.accessibility,
+            self.hwnd(),
+            tree,
+            self.scale,
+            margin,
+            &scrolled,
+        )
+    }
+    /// Places them again once scrolled rows have rested 150 ms (a move costs ~0.4 ms per
+    /// child window). Every pump calls it, so every `Scroll::attach` list is followed.
+    pub(crate) fn follow_rows(&self) {
+        if self.hidden {
+            return;
+        }
+        let y: f32 = (self.scrolls.borrow().values())
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|v| f32::from_bits(v.load(std::sync::atomic::Ordering::Relaxed)))
+            .sum();
+        let (was, since) = self.rows_seen.get();
+        if y != was {
+            self.rows_seen.set((y, Some(std::time::Instant::now())));
+        } else if since.is_some_and(|t| t.elapsed() >= ROWS_REST) {
+            self.rows_seen.set((y, None));
+            let _ = self.accessible_windows(&self.tree);
+        }
     }
     /// A layer sliding out of sight: gone in 100 ms, whole again once nobody can see it.
     fn fade_away(&self, id: usize, motion: crate::Motion) -> Result<()> {
@@ -2896,6 +3169,8 @@ impl Host<'_> {
         }
         if existing.is_none() {
             self.layers.insert(id, v.clone());
+            self.rests.get_mut().remove(&id);
+            self.waits.get_mut().remove(&id);
         }
         let retained = if let Some(previous) = prev
             && let (
@@ -2985,7 +3260,7 @@ impl Host<'_> {
                             || self.lighting.get(&id).is_none_or(|light| {
                                 light.refract
                                     != node.material.map_or(crate::liquid::Lens::Off, |style| {
-                                        crate::liquid::live_lens(light.surface(), size, s, style)
+                                        crate::liquid::live_lens(size, s, style)
                                     })
                             })
                             || self.scale_before != s
@@ -3004,12 +3279,53 @@ impl Host<'_> {
         {
             light.resize(size)?;
         }
+        let mut leaving = Vec::new();
         if remount {
             let kept = (self.lighting.remove(&id)).and_then(|light| light.release_picture());
-            self.fills.remove(&id);
+            // A plate mounted again in other colours fades to them: the fill from what is on
+            // screen now, the border from the one it had.
+            let had = self.fills.remove(&id);
+            let recolour = if had.is_some()
+                && let Some(motion) = animate.filter(|m| !m.instant)
+                && let Some(previous) = prev
+                && let (
+                    Paint::Rect {
+                        argb: a,
+                        radius: r,
+                        border: b,
+                    },
+                    Paint::Rect {
+                        argb: z,
+                        radius: x,
+                        border: y,
+                    },
+                ) = (&previous.paint, &node.paint)
+                && r == x
+                && (a != z || b != y)
+            {
+                let shown = self.tinted.get_mut().get(&id).map_or(*a, Tinted::now);
+                Some((shown, *b, motion))
+            } else {
+                None
+            };
             self.tinted.get_mut().remove(&id);
-            self.geometry.remove(&id);
-            if let Some(flight) = self.flips.get_mut(&id) {
+            // On its way to a new size, the plate keeps its geometry: the layer's size (blur,
+            // rim, shadow) is bound to that one, and the flight goes on in it. A new one left
+            // the rim standing at the width of that moment.
+            let flying = (self.geometry.remove(&id))
+                .map(|(geo, _)| geo)
+                .filter(|_| self.flips.contains_key(&id) && node.progress.is_none());
+            // What is still fading out of this plate goes on fading over its new content.
+            for exit in self.departing.values() {
+                if let Some(layer) = exit.held()
+                    && layer.Parent().is_ok_and(|p| p == v)
+                {
+                    leaving.push(layer);
+                }
+            }
+            if flying.is_none()
+                && let Some(flight) = self.flips.get_mut(&id)
+            {
                 flight.forget_size();
             }
             v.SetClip(None::<&CompositionClip>)?;
@@ -3030,8 +3346,15 @@ impl Host<'_> {
                     // sprites follow its size. No vector shape: DWM tessellates those.
                     let shape = c.CreateContainerVisual()?;
                     shape.SetSize(size)?;
-                    let geo = c.CreateRoundedRectangleGeometry()?;
-                    geo.SetSize(size)?;
+                    let moves = flying.is_some();
+                    let geo = match flying {
+                        Some(geo) => geo,
+                        None => {
+                            let geo = c.CreateRoundedRectangleGeometry()?;
+                            geo.SetSize(size)?;
+                            geo
+                        }
+                    };
                     let squircle = node.material.map_or(node.continuous, |m| m.squircle);
                     let (corner, continuous) =
                         crate::liquid::Materials::rect_corner(size, *radius * s, s, squircle);
@@ -3082,9 +3405,34 @@ impl Host<'_> {
                         };
                     paint(&brush, None)?;
                     let fill: Visual = shape.Children()?.First()?.Current()?;
+                    if let Some((shown, _, motion)) = recolour {
+                        let (start, to) = tint_ends(shown, false, *argb);
+                        let from = start.unwrap_or(shown);
+                        let plate = |argb| {
+                            if node.material.is_some() {
+                                plate_fill(argb)
+                            } else {
+                                argb
+                            }
+                        };
+                        pass.tint(c, &brush, [plate(from), plate(to)], 150, motion)?;
+                        let d = if motion.fade {
+                            motion.fade_duration()
+                        } else {
+                            crate::effects::time(150., motion)
+                        };
+                        let faded = Tinted::new(from, to, d, crate::Curve::Standard);
+                        self.tinted.get_mut().insert(id, faded);
+                    }
                     self.fills.insert(id, brush);
                     if let Some(color) = border {
-                        paint(&c.CreateColorBrushWithColor(rgba(*color))?, Some(outer))?;
+                        let edge = c.CreateColorBrushWithColor(rgba(*color))?;
+                        paint(&edge, Some(outer))?;
+                        if let Some((_, Some(was), motion)) = recolour
+                            && was != *color
+                        {
+                            pass.tint(c, &edge, [was, *color], 150, motion)?;
+                        }
                     }
                     // Mount the tint first. Materials place the blur behind it
                     // and their reflection above it, below all child content.
@@ -3101,6 +3449,7 @@ impl Host<'_> {
                                 s,
                                 style,
                                 Some((fill, node.fill, *argb)),
+                                pass.on_glass(middle),
                             )?,
                         );
                         if let Some(light) = self.lighting.get(&id) {
@@ -3113,7 +3462,12 @@ impl Host<'_> {
                         }
                     }
                     // Clips cost DWM CPU every dirty frame: only when a child reaches a corner.
-                    if (node.material.is_some() || continuous) && spills(node, corner as f32 / s) {
+                    if moves {
+                        // (As `flip` clips it.)
+                        v.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+                    } else if (node.material.is_some() || node.continuous)
+                        && spills(node, corner as f32 / s)
+                    {
                         let outline = if continuous {
                             self.ui.materials.outline(
                                 c,
@@ -3290,6 +3644,9 @@ impl Host<'_> {
         for moved in pending {
             attach(&v, &self.layers[&moved], None)?;
         }
+        for layer in leaving {
+            attach(&v, &layer, None)?;
+        }
         pass.origin = origin;
         if let Some(outside) = outside {
             (pass.under, pass.covers) = outside;
@@ -3423,6 +3780,15 @@ impl Host<'_> {
         }
         transform.flip(first, last, motion)
     }
+    /// `arrive` for a layer let go at `from`: a FLIP still carrying it home ends there first,
+    /// so the arrival starts under the hand and not that far from it.
+    pub fn land(&mut self, id: usize, from: [f32; 2], motion: crate::Motion) -> Result<()> {
+        if let Some(flight) = self.flips.get_mut(&id) {
+            flight.land()?;
+        }
+        self.settling.borrow_mut().remove(&(id, true));
+        self.arrive(id, from, motion)
+    }
     /// Press feedback on the `Press` spring: `down` scales the layer to `depth`
     /// (0.96 rows, 0.94 tiles, 0.85 toggles) about its centre and holds while the
     /// button is held; release springs back from the presented scale and velocity.
@@ -3523,6 +3889,50 @@ impl Host<'_> {
             .values()
             .filter(|light| light.catch_light(motion).unwrap_or(false))
             .count()
+    }
+    /// A click at `at` (DIP in the panel): a soft light spreads from there through every
+    /// glass plate that holds the point. `Input` calls it on each press; nothing with the
+    /// switch or animations off, with "Reduce transparency" or over a game. Returns how many
+    /// plates were lit.
+    pub fn press_light(&self, at: [f32; 2]) -> Result<usize> {
+        let motion = crate::input::feel();
+        if motion.instant
+            || !crate::liquid::press_light_on()
+            || glass_sys::tint::solid()
+            || game_holds_screen()
+            || glass_sys::desktop::over_game()
+        {
+            return Ok(0);
+        }
+        self.light_at(&self.tree, &mut 0, [0., 0.], at, motion)
+    }
+    fn light_at(
+        &self,
+        node: &Node,
+        index: &mut usize,
+        [x, y]: [f32; 2],
+        at: [f32; 2],
+        motion: crate::Motion,
+    ) -> Result<usize> {
+        let id = node.id(*index);
+        *index += 1;
+        let (dx, dy) = node.origin();
+        let (x, mut y) = (x + dx as f32, y + dy as f32);
+        // A scrolled list is where its scroller shows it, not where layout put it.
+        if let Some(live) = self.scrolls.borrow().get(&id).and_then(|v| v.upgrade()) {
+            y -= f32::from_bits(live.load(std::sync::atomic::Ordering::Relaxed)) / self.scale;
+        }
+        let (w, h) = node.size();
+        let inside = (x..x + w as f32).contains(&at[0]) && (y..y + h as f32).contains(&at[1]);
+        let mut lit = 0;
+        if inside && let Some(light) = self.lighting.get(&id) {
+            let local = [(at[0] - x) * self.scale, (at[1] - y) * self.scale];
+            lit += usize::from(light.press_at(self.ui, local, motion)?);
+        }
+        for child in node.children() {
+            lit += self.light_at(child, index, [x, y], at, motion)?;
+        }
+        Ok(lit)
     }
     /// The resting colour of a plain filled target (no glass plate), for hover tints.
     pub(crate) fn fill(&self, id: usize) -> Option<u32> {
@@ -3715,6 +4125,10 @@ impl Host<'_> {
             .TryGetAnimationController(windows::core::h!("Color"))
             .is_ok())
     }
+    /// Every mounted node's layer.
+    pub(crate) fn layers(&self) -> impl Iterator<Item = &ContainerVisual> {
+        self.layers.values()
+    }
     pub fn layer(&self, id: usize) -> Result<&ContainerVisual> {
         self.layers.get(&id).ok_or(E_INVALIDARG.into())
     }
@@ -3754,17 +4168,28 @@ impl Host<'_> {
     pub fn hwnd(&self) -> HWND {
         self.window.0
     }
+    /// This thread's next activation of this window (`show_menu`) tries harder for the
+    /// keyboard. For Mission Control, which the owner opens himself; no menu that opens by
+    /// itself may ask.
+    pub fn insist_front(&self) {
+        INSIST.set(self.hwnd());
+    }
     pub fn adapter(&self) -> Result<IDXGIAdapter3> {
         // SAFETY: the device retains its DXGI adapter for this synchronous query.
         unsafe { self.device().cast::<IDXGIDevice>()?.GetAdapter()?.cast() }
     }
     pub(crate) fn wait_limit(&self, timeout: std::time::Duration) -> std::time::Duration {
         let left = self.ui.hourly.borrow().remaining(std::time::Instant::now());
-        if self.hidden || left.is_zero() {
-            timeout
-        } else {
-            timeout.min(left)
+        if self.hidden {
+            return timeout;
         }
+        // One wake to place rows that came to rest; a spent deadline adds none.
+        let rest = (self.rows_seen.get().1).map(|t| ROWS_REST.saturating_sub(t.elapsed()));
+        [Some(left), rest]
+            .into_iter()
+            .flatten()
+            .filter(|d| !d.is_zero())
+            .fold(timeout, std::time::Duration::min)
     }
     fn observe_hour(&self) {
         if self.hidden {
@@ -3805,6 +4230,10 @@ impl Host<'_> {
     pub fn visible(&self) -> bool {
         // SAFETY: host retains its window.
         unsafe { IsWindowVisible(self.window.0).as_bool() }
+    }
+    /// Visible and not parked behind the cloak.
+    pub fn shown(&self) -> bool {
+        self.visible() && !self.parked.get()
     }
 }
 /// Room round a halo's text surface: 4 DIP in whole pixels.
@@ -4318,9 +4747,9 @@ impl MenuFocus {
                 && windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.menu
         }
     }
-}
-impl Drop for MenuFocus {
-    fn drop(&mut self) {
+    /// Hands the keyboard back while the window stays up (a capture picker needs Esc, B148).
+    /// Nothing happens unless that window is in front.
+    pub fn give_back(&self) {
         // Closed before its queued activation ran: it must not take focus any more.
         if ACTIVATING.get() == self.menu {
             ACTIVATING.set(HWND::default());
@@ -4335,6 +4764,11 @@ impl Drop for MenuFocus {
                 let _ = SetForegroundWindow(self.prior);
             }
         }
+    }
+}
+impl Drop for MenuFocus {
+    fn drop(&mut self) {
+        self.give_back();
     }
 }
 impl Host<'_> {
@@ -4855,8 +5289,84 @@ fn accessible_rename_keeps_windows() -> Result<()> {
     assert!(took < std::time::Duration::from_millis(budget), "{took:?}");
     Ok(())
 }
+/// The accessible child windows stand where scrolling shows their rows.
+#[test]
+fn accessible_places_follow_a_scroll() -> Result<()> {
+    use crate::{Input, Kind, Role};
+    use std::time::{Duration, Instant};
+    let ui = Ui::new_proof()?;
+    let tree = |v: u32| -> Result<Node> {
+        let rows = (0..30u32)
+            .map(|i| {
+                let name = format!("Row {i} {}", if i == 5 { v } else { 0 });
+                let row = Node::leaf(100, 20, Paint::Empty)?.keyed(10 + i as usize);
+                Ok((0, i * 20, row.accessible(&name, Role::Button)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let content = Node::leaf(100, 600, Paint::Empty)?
+            .keyed(3)
+            .with_children(rows)?;
+        let viewport = content.viewport(100)?.keyed(2);
+        let header = Node::leaf(100, 20, Paint::Empty)?
+            .keyed(4)
+            .accessible("Header", Role::Button);
+        Node::leaf(100, 130, Paint::Empty)?
+            .keyed(1)
+            .with_children(vec![(0, 0, header), (0, 30, viewport)])
+    };
+    // 500 ms of pumping: the position arrives, rests 150 ms and the places are queued.
+    // A bare `Scroll::attach`, as Settings has: the pump alone follows it.
+    let scroll = |host: &mut Host, list: &mut crate::Scroll, y: f32| -> Result<()> {
+        let mut input = Input::default();
+        list.drag_to(y)?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            Input::pump(&mut [(&mut input, &mut *host, &[])])?;
+            Input::wait(host, Duration::from_millis(5))?;
+        }
+        Ok(())
+    };
+    let rects = |h: &Host| -> Result<Vec<RECT>> {
+        crate::edit::flush(h.hwnd())?;
+        (h.accessibility.borrow().iter())
+            .map(|e| {
+                let mut r = RECT::default();
+                // SAFETY: reads the rectangle of our own child window.
+                unsafe { GetWindowRect(e.0, &mut r)? };
+                Ok(r)
+            })
+            .collect()
+    };
+    let mut host = ui.host(Kind::Popup, &tree(0)?, 0, false)?;
+    let before = rects(&host)?;
+    let mut list = crate::Scroll::attach(&host, 2, 3)?;
+    scroll(&mut host, &mut list, 60.)?;
+    let after = rects(&host)?;
+    // 0 is the header, then row i at 1 + i.
+    assert_eq!(after[0], before[0], "the header moved");
+    assert_eq!(after[5].top, before[5].top - 60, "row 4: {after:?}");
+    assert_eq!(after[1].bottom, after[1].top, "row 0 is scrolled out");
+    let view = (30. * host.scale()).round() as i32 + before[0].top;
+    for r in &after[1..] {
+        assert!(r.bottom == r.top || r.top >= view, "over the header: {r:?}");
+    }
+    host.set_tree(tree(1)?)?;
+    assert_eq!(rects(&host)?, after, "a rename put the places back");
+    scroll(&mut host, &mut list, 0.)?;
+    // The header and the five rows in sight (those below are cut off from now on).
+    assert_eq!(rects(&host)?[..6], before[..6], "scrolled back to the top");
+    drop(list);
+    let mut hidden = ui.host(Kind::Popup, &tree(0)?, 100, false)?;
+    let mut list = crate::Scroll::attach(&hidden, 2, 3)?;
+    scroll(&mut hidden, &mut list, 60.)?;
+    assert!(
+        rects(&hidden)?.is_empty(),
+        "a hidden host got child windows"
+    );
+    Ok(())
+}
 /// The node with `id` and its preorder index (positional ids count every node).
-fn locate<'n>(n: &'n Node, id: usize, i: &mut usize) -> Option<(&'n Node, usize)> {
+pub(crate) fn locate<'n>(n: &'n Node, id: usize, i: &mut usize) -> Option<(&'n Node, usize)> {
     let at = *i;
     *i += 1;
     if n.id(at) == id {
@@ -5005,6 +5515,243 @@ fn pulse_tint_reuses_one_template_and_respects_instant() -> Result<()> {
     Ok(())
 }
 
+/// The shared parts of round 5: `above`, `mono`, `LiveImage`, the press light, `carry`,
+/// `roll` and `film`. Hidden hosts only.
+#[cfg(test)]
+mod shared_parts {
+    use super::*;
+    use crate::diagnostics::Observer;
+    use crate::effects::Axis;
+    use crate::{Curve, Input, Kind, Material};
+    use std::time::{Duration, Instant};
+
+    fn rect(w: u32, h: u32, argb: u32) -> Result<Node> {
+        let paint = Paint::Rect {
+            argb,
+            radius: 0.,
+            border: None,
+        };
+        Node::leaf(w, h, paint)
+    }
+    /// The newest composed frame of a hidden proof host: its width and pixels.
+    fn composed(host: &Host, observer: &mut Observer) -> Result<(u32, Vec<u8>)> {
+        let path = std::env::temp_dir().join("glass-ui-shared-parts.png");
+        let mut out = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(200) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(3))?;
+            observer.inspect_bar(&path, |w, _, px| out = Some((w, px.to_vec())))?;
+        }
+        out.ok_or(E_FAIL.into())
+    }
+    fn alpha((w, px): &(u32, Vec<u8>), x: u32, y: u32) -> u8 {
+        px[((y * w + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn a_host_stands_directly_above_a_window_without_topmost() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let target = offscreen_host(&ui, Kind::Popup, false)?;
+        let strip = offscreen_host(&ui, Kind::Overlay, false)?;
+        let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: the test's own hidden window.
+        unsafe { SetWindowPos(target.hwnd(), Some(HWND_NOTOPMOST), 0, 0, 0, 0, still)? };
+        for _ in 0..2 {
+            strip.stack_over(target.hwnd(), [-16_000, -16_000], SET_WINDOW_POS_FLAGS(0))?;
+            // SAFETY: queries of the test's own hidden windows.
+            unsafe {
+                assert_eq!(GetWindow(target.hwnd(), GW_HWNDPREV)?, strip.hwnd());
+                let ex = GetWindowLongW(strip.hwnd(), GWL_EXSTYLE) as u32;
+                assert_eq!(ex & WS_EX_TOPMOST.0, 0);
+                assert!(!IsWindowVisible(strip.hwnd()).as_bool());
+            }
+        }
+        let own = strip.hwnd();
+        assert!(
+            strip
+                .stack_over(own, [0, 0], SET_WINDOW_POS_FLAGS(0))
+                .is_err()
+        );
+        // (Never call `above` on a host that can show: it would.)
+        let hidden = ui.host(Kind::Overlay, &rect(8, 8, u32::MAX)?, 100, false)?;
+        assert!(hidden.hidden && !hidden.visible());
+        assert!(
+            hidden.above(target.hwnd(), [0, 0]).is_err(),
+            "a hidden host"
+        );
+        // Every overlay is born a pop-up to the screen reads; a dimming sheet takes that off.
+        // SAFETY: a window property of the test's own window.
+        let marked =
+            || unsafe { !GetPropW(strip.hwnd(), windows::core::w!("GlassV2.Popup")).is_invalid() };
+        assert!(marked());
+        strip.out_of_reads(false);
+        assert!(!marked());
+        Ok(())
+    }
+
+    #[test]
+    fn mono_tall_and_carry() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let narrow = ui.mono("iiii", 14., 400, u32::MAX)?;
+        assert_eq!(narrow.size(), ui.mono("MMMM", 14., 400, u32::MAX)?.size());
+        let words = ui.label("iiii", 14., 400, 400, false, u32::MAX)?;
+        assert_ne!(narrow.size().0, words.size().0, "another font");
+
+        // A long list: taller than a picture may be, inside a viewport.
+        assert!(Node::leaf(400, 40_000, Paint::Empty).is_err());
+        assert!(Node::tall(400, 40_001).is_err());
+        let list = Node::tall(400, 40_000)?
+            .with_children(vec![(0, 39_000, rect(20, 20, u32::MAX)?.keyed(3))])?
+            .keyed(2)
+            .viewport(300)?;
+        let host = ui.host(Kind::Bar, &list, 100, false)?;
+        assert!(host.layer(2).is_ok() && host.layer(3).is_ok());
+
+        host.carry(3, [12., -7.])?;
+        let mut at = Vector3::default();
+        let props = host.layer(3)?.Properties()?;
+        props.TryGetVector3(windows::core::h!("Shift"), &mut at)?;
+        assert_eq!([at.X, at.Y], [12., -7.]);
+        assert!(host.carry(3, [f32::NAN, 0.]).is_err());
+        // Minutes long, and at once.
+        host.roll(3, Axis::Y, -500., 600., Curve::Linear, 30)?;
+        host.roll(3, Axis::Y, 0., 0., Curve::Linear, 60)?;
+        assert!(host.roll(3, Axis::Y, 0., 4000., Curve::Linear, 30).is_err());
+        assert!(host.roll(3, Axis::X, 0., 1., Curve::Linear, 25).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_picture_is_drawn_over_in_place() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let tree = Node::leaf(100, 60, Paint::Empty)?
+            .transparent()
+            .with_children(vec![(10, 10, Node::leaf(40, 40, Paint::Empty)?.keyed(1))])?;
+        let host = ui.host(Kind::Bar, &tree, 100, false)?;
+        let mut observer = Observer::proof(&host)?;
+        let image = host.live_image(1, [8, 8])?;
+        image.draw(&[255; 256])?;
+        assert!(alpha(&composed(&host, &mut observer)?, 30, 30) > 250);
+        image.draw(&[0; 256])?;
+        assert_eq!(alpha(&composed(&host, &mut observer)?, 30, 30), 0);
+        assert!(image.draw(&[0; 255]).is_err());
+        assert!(host.live_image(1, [1, 8]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_press_lights_the_plates_under_it() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        glass_sys::tint::force_liquid(Some(100));
+        let tile = rect(80, 40, 0x30ff_ffff)?
+            .keyed(2)
+            .material(Material::default());
+        let panel = rect(300, 200, 0x6017_2648)?
+            .keyed(1)
+            .material(Material::default())
+            .with_children(vec![(20, 20, tile)])?;
+        let host = ui.host(Kind::Bar, &panel, 100, false)?;
+        let calm = crate::Motion {
+            preset: crate::Preset::Default,
+            fade: false,
+            live: true,
+            instant: false,
+            speed: 1.,
+        };
+        let light = |at, m| host.light_at(&host.tree, &mut 0, [0., 0.], at, m);
+        assert_eq!(light([200., 150.], calm)?, 1, "the panel");
+        assert_eq!(light([40., 30.], calm)?, 2, "a tile on the panel");
+        assert_eq!(light([400., 30.], calm)?, 0, "outside");
+        let off = crate::Motion {
+            instant: true,
+            ..calm
+        };
+        assert_eq!(light([40., 30.], off)?, 0, "no animations, no light");
+        let made = host.layer(1)?.Children()?.Count()?;
+        for _ in 0..20 {
+            light([40., 30.], calm)?;
+        }
+        assert_eq!(
+            host.layer(1)?.Children()?.Count()?,
+            made,
+            "no pile of layers"
+        );
+        glass_sys::tint::force_liquid(None);
+        Ok(())
+    }
+
+    #[test]
+    fn drops_show_the_picture_of_their_real_gap() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        // Three pictures of 20 DIP side by side, told apart by their alpha.
+        let strip = Node::leaf(60, 40, Paint::Empty)?.with_children(vec![
+            (0, 0, rect(20, 40, 0x40ff_ffff)?),
+            (20, 0, rect(20, 40, 0x80ff_ffff)?),
+            (40, 0, rect(20, 40, 0xffff_ffff)?),
+        ])?;
+        let tree = Node::leaf(300, 40, Paint::Empty)?
+            .transparent()
+            .with_children(vec![
+                (0, 0, rect(100, 40, 0xff00_0000)?.keyed(1)),
+                // (Nearly clear: it slides under the pixel that is read.)
+                (120, 0, rect(30, 40, 0x0100_0000)?.keyed(2)),
+                (100, 0, strip.horizontal_viewport(20)?.keyed(3)),
+            ])?;
+        let host = ui.host(Kind::Bar, &tree, 100, false)?;
+        let mut observer = Observer::proof(&host)?;
+        assert!(host.film(3, 1, 2, 1, [0., 40.], 60.).is_err());
+        host.film(3, 1, 2, 3, [0., 40.], 60.)?;
+        // Gap 20 DIP, then touching, then apart, then past its reach: the last picture.
+        for (shift, want) in [(0., 0x80), (-20., 0x40), (20., 0xff), (90., 0xff)] {
+            host.carry(2, [shift, 0.])?;
+            let frame = composed(&host, &mut observer)?;
+            assert!(
+                alpha(&frame, 110, 20).abs_diff(want) <= 2,
+                "shift {shift}: {}",
+                alpha(&frame, 110, 20)
+            );
+            assert_eq!(alpha(&frame, 180, 20), 0, "nothing outside the clip");
+        }
+        // A shrinking drop: the scale shrinks its shift too. Half size and 20 to the left is a
+        // real gap of 17.5 DIP (the middle picture), not 7.5 (the touching one).
+        let drop = host.layer(2)?;
+        drop.SetCenterPoint(Vector3::new(15., 20., 0.))?;
+        drop.SetScale(Vector3::new(0.5, 0.5, 1.))?;
+        host.carry(2, [-20., 0.])?;
+        let frame = composed(&host, &mut observer)?;
+        assert!(
+            alpha(&frame, 110, 20).abs_diff(0x80) <= 2,
+            "shrunk: {}",
+            alpha(&frame, 110, 20)
+        );
+        // No drop, nothing drawn.
+        host.layer(2)?.SetOpacity(0.)?;
+        assert_eq!(alpha(&composed(&host, &mut observer)?, 110, 20), 0);
+        Ok(())
+    }
+
+    /// The order `film` relies on, by pixels: Windows shifts a layer first and scales it then.
+    #[test]
+    fn a_shift_is_scaled_with_its_layer() -> Result<()> {
+        let ui = Ui::new_proof()?;
+        let tree = Node::leaf(100, 40, Paint::Empty)?
+            .transparent()
+            .with_children(vec![(40, 0, rect(40, 40, 0xffff_ffff)?.keyed(1))])?;
+        let host = ui.host(Kind::Bar, &tree, 100, false)?;
+        let mut observer = Observer::proof(&host)?;
+        let layer = host.layer(1)?;
+        layer.SetCenterPoint(Vector3::new(20., 20., 0.))?;
+        layer.SetScale(Vector3::new(0.5, 0.5, 1.))?;
+        host.carry(1, [-20., 0.])?;
+        let frame = composed(&host, &mut observer)?;
+        let first = (0..100).find(|&x| alpha(&frame, x, 20) > 128);
+        // Shift then scale: 40 + 10 - 10. (Scale then shift would be 30.)
+        assert!(first.is_some_and(|x| x.abs_diff(40) <= 1), "{first:?}");
+        Ok(())
+    }
+}
+
 /// Never on screen, so a broken gate cannot put a window in front of anyone.
 #[cfg(test)]
 fn offscreen_host<'a>(ui: &'a Ui, kind: Kind, preview: bool) -> Result<Host<'a>> {
@@ -5078,6 +5825,14 @@ fn the_over_game_switch_turns_off_again() -> Result<()> {
     bar.show_inactive()?;
     assert!(!bar.visible(), "the gate is closed again");
     Ok(())
+}
+
+#[test]
+fn the_nudge_is_only_for_a_lost_front_with_no_game() {
+    for bits in 0..8 {
+        let (front, over, game) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        assert_eq!(may_nudge(front, over, game), bits == 0, "{bits}");
+    }
 }
 
 #[test]
@@ -5364,6 +6119,81 @@ fn a_replaced_page_makes_the_new_one_wait() -> Result<()> {
     assert!(host.holds.is_empty());
     Ok(())
 }
+/// A line still in its entrance's delay was never seen, so what replaces it does not wait.
+#[test]
+fn a_page_replaced_before_it_showed_makes_nothing_wait() -> Result<()> {
+    let ui = Ui::new()?;
+    let motion = crate::Motion {
+        preset: crate::Preset::Default,
+        live: true,
+        fade: false,
+        instant: false,
+        speed: 1.,
+    };
+    let held = |delay: f32| -> Result<Option<f32>> {
+        let page = |key| -> Result<Node> {
+            let mut line = Node::leaf(100, 40, Paint::Empty)?.keyed(key);
+            if key == 2 {
+                line = line.leaving(crate::Appear::NONE);
+            }
+            if key == 3 {
+                line = line.entering(crate::Appear {
+                    delay,
+                    ms: 120.,
+                    ..crate::Appear::ENTER
+                });
+            }
+            Node::leaf(100, 100, Paint::Empty)?
+                .keyed(1)
+                .with_children(vec![(0, 0, line)])
+        };
+        let mut host = ui.host(Kind::Bar, &page(2)?, 100, false)?;
+        host.animate_tree(page(3)?, motion)?;
+        host.animate_tree(page(4)?, motion)?;
+        Ok(host.holds.get(&4).copied())
+    };
+    assert_eq!(held(180.)?, None);
+    assert_eq!(held(0.)?, Some(90.));
+    Ok(())
+}
+
+/// A round continuous plate clips what reaches its curve, and a landing ends the flight home.
+#[test]
+fn a_round_plate_clips_and_a_landing_ends_the_flight() -> Result<()> {
+    let ui = Ui::new()?;
+    let tree = |x: u32| -> Result<Node> {
+        let fill = |w, h, radius| {
+            let paint = Paint::Rect {
+                argb: u32::MAX,
+                radius,
+                border: None,
+            };
+            Node::leaf(w, h, paint)
+        };
+        let tube = fill(44, 120, 22.)?
+            .continuous(true)
+            .keyed(2)
+            .with_children(vec![(0, 60, fill(44, 60, 0.)?)])?;
+        Node::leaf(200, 140, Paint::Empty)?
+            .keyed(1)
+            .with_children(vec![(x, 10, tube)])
+    };
+    let mut host = ui.host(Kind::Bar, &tree(10)?, 100, false)?;
+    assert!(host.layer(2)?.Clip().is_ok(), "no round clip");
+    let motion = crate::Motion {
+        preset: crate::Preset::Default,
+        live: true,
+        fade: false,
+        instant: false,
+        speed: 1.,
+    };
+    host.animate_tree(tree(60)?, motion)?;
+    assert_eq!(host.flips[&2].aim(), [60., 10.]);
+    host.land(2, [5., 5.], motion)?;
+    assert_eq!(host.flips[&2].aim(), [0., 0.]);
+    Ok(())
+}
+
 #[test]
 fn a_row_waits_for_the_one_leaving_at_every_animation_speed() {
     let at = |speed| {
@@ -5622,7 +6452,12 @@ mod clear_glass {
         pass.covers.push(([0., 0., 100., 30.], false));
         assert!(pass.on_solid(at(5., 5.)) && !pass.on_solid(at(5., 40.)));
         pass.covers.push(([0., 0., 50., 30.], true));
-        assert!(!pass.on_solid(at(5., 5.)), "glass on top of it");
+        assert!(
+            pass.on_solid(at(5., 5.)),
+            "glass between does not uncover it"
+        );
+        pass.covers.push(([0., 40., 50., 30.], true));
+        assert!(!pass.on_solid(at(5., 45.)), "glass beside the opaque fill");
     }
 
     /// Both tones at the liquid end: the ink over the brightest (or darkest) picture its tone
@@ -5780,5 +6615,283 @@ fn a_pinned_card_may_take_the_keyboard() -> Result<()> {
         [style, GetWindowLongW(hwnd, GWL_EXSTYLE)]
     };
     assert_eq!(is, was & !(WS_EX_NOACTIVATE.0 as i32));
+    Ok(())
+}
+
+/// A plate that takes a new colour while it grows (a song's name first, its cover a moment later)
+/// is mounted again: its fill and its rim go on together from where they were.
+#[test]
+fn a_plate_recoloured_on_its_way_keeps_its_rim_at_its_end() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let tree = |w: u32, wash: u32| -> Result<Node> {
+        let paint = Paint::Rect {
+            argb: 0xff202838,
+            radius: 14.,
+            border: None,
+        };
+        let plate = Node::leaf(w, 28, paint)?
+            .keyed(2)
+            .material(crate::Material {
+                wash,
+                ..Default::default()
+            });
+        Node::leaf(320, 40, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(10, 6, plate)])
+    };
+    let motion = crate::Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    // On the middle row: where the plate ends, and where its lightest pixel (the rim) is.
+    let end = |px: &[u8], w: usize| {
+        let row = &px.as_chunks::<4>().0[40 * w..][..w];
+        let last = row.iter().rposition(|p| p[3] > 128)?;
+        let light = |x: &usize| row[*x][..3].iter().map(|&v| u32::from(v)).sum::<u32>();
+        Some((last, (last / 2..=last).max_by_key(light)?))
+    };
+    // (`fade`: the second colour comes with Reduce motion's crossfade, as a new tone does.)
+    for (from, to, fade) in [(100, 260, false), (260, 100, false), (100, 260, true)] {
+        let mut host = ui.host(Kind::Bar, &tree(from, 0x802020)?, 200, false)?;
+        let mut shot = crate::diagnostics::Observer::proof(&host)?;
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for (step, ms) in [(0, 200), (1, 100), (2, 900)] {
+            if step > 0 {
+                let wash = [0x802020, 0x203080][step - 1];
+                let fade = fade && step == 2;
+                host.animate_tree(tree(to, wash)?, crate::Motion { fade, ..motion })?;
+            }
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(ms) {
+                crate::Input::pump(&mut [])?;
+                crate::Input::wait(&host, std::time::Duration::from_millis(3))?;
+                shot.inspect_fading(None, |w, _, px| seen.extend(end(px, w as usize)))?;
+            }
+        }
+        let rest = 2 * to as usize + 19;
+        assert!(
+            seen.last().is_some_and(|s| s.0.abs_diff(rest) <= 1),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|&(plate, rim)| plate - rim <= 6),
+            "the rim is not at the plate's end: {seen:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A plate mounted again in other colours (its border changes too) fades to them instead of
+/// changing in one frame.
+#[test]
+fn a_remounted_plate_fades_to_its_new_colours() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let tree = |argb: u32, edge: u32, radius: f32| -> Result<Node> {
+        let paint = Paint::Rect {
+            argb,
+            radius,
+            border: Some(edge),
+        };
+        Node::leaf(80, 40, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(10, 6, Node::leaf(60, 28, paint)?.keyed(2))])
+    };
+    let [red, blue] = [0xffc0_2020, 0xff20_30c0];
+    let motion = crate::Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let mut host = ui.host(Kind::Bar, &tree(red, red, 14.)?, 100, false)?;
+    let mut shot = crate::diagnostics::Observer::proof(&host)?;
+    // [blue, green, red] of the middle, frame by frame.
+    let mut watch = |host: &Host| -> Result<Vec<[u8; 3]>> {
+        let mut seen = vec![];
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(400) {
+            crate::Input::pump(&mut [])?;
+            crate::Input::wait(host, std::time::Duration::from_millis(3))?;
+            shot.inspect_fixture(None, |w, h, px| {
+                let at = ((h / 2 * w + w / 2) * 4) as usize;
+                seen.push([px[at], px[at + 1], px[at + 2]]);
+            })?;
+        }
+        Ok(seen)
+    };
+    watch(&host)?;
+    host.animate_tree(tree(blue, blue, 14.)?, motion)?;
+    let faded = host.tinted.borrow().get(&2).map(|t| (t.from, t.to));
+    assert_eq!(faded, Some((red, blue)), "no fade");
+    let seen = watch(&host)?;
+    // A frame takes about 55 ms to read here, so the first one is already on its way: it must
+    // not be the end colour yet (blue 192, red 32).
+    assert!(
+        seen.first().is_some_and(|p| p[0] < 180 && p[2] > 48),
+        "changed at once: {seen:?}"
+    );
+    assert!(
+        seen.last().is_some_and(|p| p[0] > 180 && p[2] < 50),
+        "did not arrive: {seen:?}"
+    );
+    // Another corner is another shape, and an instant change stays instant.
+    host.animate_tree(tree(red, red, 6.)?, motion)?;
+    assert!(host.tinted.borrow().get(&2).is_none());
+    let instant = crate::Motion {
+        instant: true,
+        ..motion
+    };
+    host.animate_tree(tree(blue, blue, 6.)?, instant)?;
+    assert!(host.tinted.borrow().get(&2).is_none());
+    Ok(())
+}
+
+/// A press on a card that keeps the front reaches it without activating it.
+#[test]
+fn a_card_that_keeps_the_front_refuses_activation() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let tree = crate::Node::leaf(40, 40, Paint::Empty)?;
+    let card = ui.host(Kind::Bar, &tree, 100, false)?;
+    let other = ui.host(Kind::Bar, &tree, 100, false)?;
+    card.keep_front();
+    let ask = |hwnd| {
+        // SAFETY: a message with no pointers to this thread's own hidden window.
+        unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) }
+    };
+    let refused = LRESULT(MA_NOACTIVATE as isize);
+    assert_eq!(ask(card.hwnd()), refused);
+    assert_ne!(ask(other.hwnd()), refused, "only that window");
+    drop(card);
+    assert_eq!(KEEPS_FRONT.get(), HWND::default());
+    Ok(())
+}
+
+/// A panel being built or shown runs at full speed; parked or gone, Windows decides again.
+#[test]
+fn a_panel_is_boosted_until_it_is_parked_or_gone() -> Result<()> {
+    use std::time::Duration;
+    let long = Duration::from_secs(10);
+    let boosted = || glass_sys::calm::settle(long) < long;
+    let ui = Ui::new_proof()?;
+    let tree = Node::leaf(40, 40, Paint::Empty)?;
+    // (With the measuring switch set there is nothing to prove.)
+    let off = std::env::var_os("GLASS_NO_BOOST").is_some();
+    let host = ui.host(Kind::Popup, &tree, 0, false)?;
+    assert!(off || boosted());
+    host.park();
+    assert!(!boosted());
+    drop(host);
+    let host = ui.host(Kind::Popup, &tree, 0, false)?;
+    assert!(off || boosted());
+    drop(host);
+    assert!(!boosted());
+    Ok(())
+}
+
+/// A squircle plate that changes size mounts again: a page still fading out of it goes on
+/// fading over the new content instead of being cut in one frame.
+#[test]
+fn a_page_leaving_a_remounted_plate_keeps_fading() -> Result<()> {
+    let ui = Ui::new_proof()?;
+    let rect = |w, h, key| -> Result<Node> {
+        let paint = Paint::Rect {
+            argb: 0x40ff_ffff,
+            radius: 14.,
+            border: None,
+        };
+        Ok(Node::leaf(w, h, paint)?.keyed(key))
+    };
+    let out = crate::Appear {
+        ms: 100.,
+        ..crate::Appear::EXIT
+    };
+    let tree = |h: u32, page: usize| -> Result<Node> {
+        let plate = rect(100, h, 2)?
+            .material(crate::Material {
+                squircle: true,
+                ..Default::default()
+            })
+            .with_children(vec![
+                (0, 0, rect(100, 40, 3)?),
+                (10, 10, rect(40, 20, page)?.leaving(out)),
+            ])?;
+        Node::leaf(100, 200, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(0, 0, plate)])
+    };
+    let motion = crate::Motion {
+        preset: crate::Preset::Default,
+        fade: false,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let mut host = ui.host(Kind::Bar, &tree(80, 4)?, 100, false)?;
+    let old = host.layer(4)?.clone();
+    host.animate_tree(tree(120, 5)?, motion)?;
+    let plate = host.layer(2)?;
+    assert_eq!(old.Parent()?, *plate);
+    let [body, left] = [host.layer(3)?.cast::<Visual>()?, old.cast()?];
+    let order: Vec<Visual> = plate.Children()?.into_iter().collect();
+    let at = |v: &Visual| order.iter().position(|o| o == v);
+    assert!(at(&left) > at(&body), "under the body");
+    Ok(())
+}
+
+/// Reduce motion: the old row is gone before the new one in its place reads.
+#[test]
+fn reduce_motion_never_shows_old_and_new_words_together() -> Result<()> {
+    use crate::{Input, diagnostics::Observer};
+    use std::time::{Duration, Instant};
+    let ui = Ui::new_proof()?;
+    let tree = |argb, key| -> Result<Node> {
+        let paint = Paint::Rect {
+            argb,
+            radius: 0.,
+            border: None,
+        };
+        Node::leaf(60, 40, Paint::Empty)?
+            .keyed(1)
+            .transparent()
+            .with_children(vec![(0, 0, Node::leaf(60, 40, paint)?.keyed(key))])
+    };
+    let motion = crate::Motion {
+        preset: crate::Preset::Default,
+        fade: true,
+        live: true,
+        instant: false,
+        speed: 1.,
+    };
+    let mut host = ui.host(Kind::Bar, &tree(0xffff_0000, 2)?, 100, false)?;
+    let mut observer = Observer::proof(&host)?;
+    // (red, blue) of the middle, premultiplied, frame by frame.
+    let mut watch = |host: &Host, ms| -> Result<Vec<(f32, f32)>> {
+        let (mut seen, start) = (vec![], Instant::now());
+        while start.elapsed() < Duration::from_millis(ms) {
+            Input::pump(&mut [])?;
+            Input::wait(host, Duration::from_millis(3))?;
+            observer.inspect_press(|w, h, px| {
+                let at = ((h / 2 * w + w / 2) * 4) as usize;
+                seen.push((f32::from(px[at + 2]) / 255., f32::from(px[at]) / 255.));
+            })?;
+        }
+        Ok(seen)
+    };
+    watch(&host, 200)?;
+    host.animate_tree(tree(0xff00_00ff, 3)?, motion)?;
+    let seen = watch(&host, 600)?;
+    // The new row lies on the old one: `blue` is its opacity, `red` shows through the rest.
+    assert!(
+        (seen.iter()).all(|&(red, blue)| blue <= 0.3 || red <= 0.3 * (1. - blue) + 0.02),
+        "{seen:?}"
+    );
+    assert!(seen.last().is_some_and(|s| s.1 > 0.9), "{seen:?}");
     Ok(())
 }

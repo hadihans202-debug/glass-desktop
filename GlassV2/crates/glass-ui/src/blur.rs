@@ -220,7 +220,7 @@ pub fn apply(
     root: &ContainerVisual,
 ) -> Result<()> {
     let light = materials.light_theme();
-    let blur = materials.effects() && backdrop(materials, c, hwnd, root).is_ok();
+    let blur = materials.live() && backdrop(materials, c, hwnd, root).is_ok();
     let panel = c.CreateSpriteVisual()?;
     panel.SetRelativeSizeAdjustment(windows_numerics::Vector2::new(1., 1.))?;
     panel.SetBrush(&c.CreateColorBrushWithColor(tint(light, blur))?)?;

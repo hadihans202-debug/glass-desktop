@@ -34,4 +34,10 @@ fn main() {
             "failed to compile ModePicker {stage}"
         );
     }
+    println!("cargo::rerun-if-changed=../glass/glass.ico");
+    winresource::WindowsResource::new()
+        .set_icon("../glass/glass.ico")
+        .set("FileDescription", "ModePicker")
+        .compile()
+        .expect("icon");
 }

@@ -6,11 +6,18 @@
 //! Model space is in millimetres: x to the right, y up, z towards the person typing. The hinge axis is the x axis
 //! and the deck is the plane y = 0.
 #![forbid(unsafe_code)]
+pub mod lid;
 mod mesh;
+pub mod pixels;
+pub mod slash;
 #[cfg(test)]
 mod tests;
 
-pub use mesh::{Body, Face, Mesh, mesh};
+pub use mesh::{
+    Body, Face, Mesh,
+    apart::{Apart, Piece, apart},
+    mesh,
+};
 
 pub type Rgb = [u8; 3];
 type V3 = [f32; 3];
@@ -121,9 +128,17 @@ pub struct Frame {
     pub polys: Vec<Poly>,
     points: Vec<[f32; 2]>,
     anchors: [[f32; 2]; Part::ALL.len()],
+    screen: [[f32; 2]; 4],
 }
 
 impl Frame {
+    /// Where the screen is drawn: its polygon's place in `polys`, and the four corners of the
+    /// picture it shows (top left, top right, bottom right, bottom left). None from behind.
+    pub fn screen(&self) -> Option<(usize, [[f32; 2]; 4])> {
+        let at = self.polys.iter().position(|p| p.part == Part::Screen)?;
+        Some((at, self.screen))
+    }
+
     pub fn points(&self, poly: &Poly) -> &[[f32; 2]] {
         &self.points[poly.start as usize..poly.end as usize]
     }
@@ -141,11 +156,14 @@ impl Frame {
 
     /// The part under a point.
     fn top(&self, point: [f32; 2]) -> Option<Part> {
+        self.at(point).map(|i| self.polys[i].part)
+    }
+
+    /// The polygon under a point.
+    fn at(&self, point: [f32; 2]) -> Option<usize> {
         self.polys
             .iter()
-            .rev()
-            .find(|poly| inside(self.points(poly), point))
-            .map(|poly| poly.part)
+            .rposition(|poly| inside(self.points(poly), point))
     }
 }
 
@@ -233,9 +251,13 @@ impl Camera {
     /// Each pair has a plane between it: z = GAP (base, hinge), the same plane turned with the lid (lid, hinge), and
     /// the plane halfway into the lid's opening (base, lid). Of two bodies, the one on the eye's side is nearer. The
     /// halfway plane mirrors the other two onto each other, so the three answers can never form a circle.
-    fn order(&self) -> [Body; 3] {
+    ///
+    /// The model apart: the base is `down` lower and the lid with its hinge `up` higher. The halfway plane still holds.
+    /// (With that, the answers can form a circle only once the hinge is clear above the base: then the base is first.)
+    fn order(&self, down: f32, up: f32) -> [Body; 3] {
         let [_, y, z] = self.eye;
-        let lid_z = z * self.lid.1 + y * self.lid.0;
+        let lid_z = z * self.lid.1 + (y - up) * self.lid.0;
+        let y = y + down;
         let (first, last) = if y * self.half_lid.1 > z * self.half_lid.0 {
             (Body::Base, Body::Lid)
         } else {
@@ -244,8 +266,51 @@ impl Camera {
         match (z > mesh::GAP, lid_z > mesh::GAP) {
             (true, true) => [Body::Hinge, first, last],
             (false, false) => [first, last, Body::Hinge],
+            (true, false) if first == Body::Base => [first, last, Body::Hinge],
             _ => [first, Body::Hinge, last],
         }
+    }
+
+    /// Where something of the closed laptop is with the lid as it stands.
+    fn placed(&self, body: Body, v: V3) -> V3 {
+        match body {
+            Body::Lid => open(v, self.lid),
+            _ => v,
+        }
+    }
+
+    /// Adds a face, `lift` higher than its place, unless it looks away.
+    fn draw(
+        &self,
+        mesh: &Mesh,
+        face: &Face,
+        lift: f32,
+        points: &mut Vec<[f32; 2]>,
+        polys: &mut Vec<Poly>,
+    ) {
+        let outline = &mesh.points[face.points.clone()];
+        let at = |p| {
+            let [x, y, z] = self.placed(face.body, p);
+            [x, y + lift, z]
+        };
+        let normal = self.placed(face.body, face.normal);
+        let to_eye = sub(self.eye, at(outline[0]));
+        if dot(normal, to_eye) <= 0.0 {
+            return;
+        }
+        let start = points.len() as u32;
+        points.extend(outline.iter().map(|&p| self.project(at(p))));
+        polys.push(Poly {
+            start,
+            end: points.len() as u32,
+            colour: if face.glow {
+                face.colour
+            } else {
+                self.shade(face.colour, normal, to_eye)
+            },
+            part: face.part,
+            glow: face.glow,
+        });
     }
 
     /// One light from the viewer's upper left, a soft shine, and a brighter rim on faces that turn away.
@@ -268,47 +333,26 @@ impl Camera {
 pub fn frame(view: &View) -> Frame {
     let mesh = mesh();
     let camera = Camera::new(view);
-    let placed = |body, v| match body {
-        Body::Lid => open(v, camera.lid),
-        _ => v,
-    };
     let mut points = Vec::with_capacity(mesh.points.len());
     let mut polys = Vec::with_capacity(mesh.faces.len());
     let closed = camera.lid.0 == 0.0;
-    for body in camera.order() {
+    for body in camera.order(0.0, 0.0) {
         // Within one body the faces that look at the eye never cover each other, and what lies on a face comes after
         // the body in the mesh.
         for face in mesh.faces.iter().filter(|face| face.body == body) {
             if closed && face.shut {
                 continue;
             }
-            let outline = &mesh.points[face.points.clone()];
-            let normal = placed(body, face.normal);
-            let to_eye = sub(camera.eye, placed(body, outline[0]));
-            if dot(normal, to_eye) <= 0.0 {
-                continue;
-            }
-            let start = points.len() as u32;
-            points.extend(outline.iter().map(|&p| camera.project(placed(body, p))));
-            polys.push(Poly {
-                start,
-                end: points.len() as u32,
-                colour: if face.glow {
-                    face.colour
-                } else {
-                    camera.shade(face.colour, normal, to_eye)
-                },
-                part: face.part,
-                glow: face.glow,
-            });
+            camera.draw(mesh, face, 0.0, &mut points, &mut polys);
         }
     }
     Frame {
         polys,
         points,
+        screen: mesh::SCREEN.map(|p| camera.project(camera.placed(Body::Lid, p))),
         anchors: mesh
             .anchors
-            .map(|(body, p)| camera.project(placed(body, p))),
+            .map(|(body, p)| camera.project(camera.placed(body, p))),
     }
 }
 

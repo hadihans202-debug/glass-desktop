@@ -13,6 +13,9 @@ pub fn set_game(on: bool) {
 /// Motion for one area, re-read on every call: Windows' animation setting (one cheap
 /// SystemParametersInfo), the power source and the loop's game state (H-B2-1).
 pub fn resolve(s: &Settings, d: &Data, preset: Preset, id: &str) -> Motion {
+    resolve_on(s, preset, id, d.on_battery)
+}
+fn resolve_on(s: &Settings, preset: Preset, id: &str, on_battery: bool) -> Motion {
     Motion::resolve(
         preset,
         id,
@@ -22,7 +25,7 @@ pub fn resolve(s: &Settings, d: &Data, preset: Preset, id: &str) -> Motion {
             _ => s.options.get(key).map(String::as_str),
         },
         glass_ui::windows_motion().unwrap_or(true),
-        d.on_battery,
+        on_battery,
         GAME.get(),
     )
 }
@@ -36,37 +39,104 @@ pub(crate) fn lively(s: &Settings, d: &Data, preset: Preset, id: &str) -> Option
     let m = resolve(s, d, preset, id);
     alive(m, glass_sys::screen::off(), d.ac, d.battery).then_some(m)
 }
+/// How much of the sides' and the island's black sheets shows (OLED care). What he uses, and
+/// what says something, is never dimmed.
+pub(crate) fn sheet(level: glass_sys::rest::Level, lifted: bool) -> [f32; 2] {
+    use glass_sys::rest::Level::*;
+    match level {
+        _ if lifted => [0., 0.],
+        Awake => [0., 0.],
+        Still => [0.35, 0.],
+        Idle => [0.55, 0.40],
+    }
+}
+/// Sets the sheets of a tree just drawn (`ms` 0) or eases them to a new level.
+pub(crate) fn rest(host: &Host, [sides, island]: [f32; 2], ms: f32) -> Result<()> {
+    let curve = if ms > 500. {
+        glass_ui::Curve::Standard
+    } else {
+        glass_ui::Curve::Out
+    };
+    let motion = Motion::resolve(Preset::Default, "island", |_| None, true, false, false);
+    for (i, alpha) in [sides, sides, island].into_iter().enumerate() {
+        let id = draw::REST + i;
+        if host.layer(id).is_ok() {
+            host.ease(id, "Opacity", alpha, ms, curve, motion)?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn the_bar_rests_only_when_left_alone() {
+    use glass_sys::rest::Level::*;
+    assert_eq!(sheet(Awake, false), [0., 0.]);
+    assert_eq!(sheet(Still, false), [0.35, 0.]);
+    assert_eq!(sheet(Idle, false), [0.55, 0.40]);
+    for level in [Awake, Still, Idle] {
+        assert_eq!(sheet(level, true), [0., 0.]);
+    }
+}
+/// The rim's light is one fade, not a loop: "Simple animations on battery" does not stop it, so
+/// unplugging, a mode change and a new device light it there too (not on a low battery).
+pub(crate) fn edge_light(s: &Settings, d: &Data) -> Option<Motion> {
+    let m = resolve_on(s, Preset::Default, "island", false);
+    alive(m, glass_sys::screen::off(), d.ac, d.battery).then_some(m)
+}
+/// The longest wait of the pill's three words (`Host::held`): one line of text, they come as one.
+pub(crate) fn words_hold(host: &Host) -> f32 {
+    let held = [611, 612, 613].map(|id| host.held(id));
+    held.into_iter().fold(0., f32::max)
+}
 /// Alive 14: the new words come in from one side as the old leave by the other, on the island
-/// pill or the music card (whichever keys `host` has).
-pub(crate) fn slide(host: &Host, forward: bool, motion: Motion) -> Result<()> {
-    let side = if forward { 16. } else { -16. };
+/// pill or the music card (whichever keys `host` has). `worded`: the pill showed the old words.
+pub(crate) fn slide(host: &Host, forward: bool, worded: bool, motion: Motion) -> Result<()> {
+    let held = words_hold(host);
     for (id, out) in [
         (611, false),
         (612, false),
+        (613, false),
         (617, true),
         (619, true),
+        (620, true),
         (851, false),
         (852, false),
         (1190, true),
         (1191, true),
     ] {
         if host.layer(id).is_ok() {
-            let (ms, x, curve) = if out {
-                (150., -side, glass_ui::Curve::Leave)
-            } else {
-                (220., side, glass_ui::Curve::Out)
-            };
-            let from = glass_ui::Appear {
-                ms,
-                delay: 0.,
-                offset: [x, 0.],
-                scale: 1.,
-                curve,
-            };
-            host.transition(id, from, out, motion)?;
+            // The pill's words (keys below 800) have only a few DIP beside them.
+            let reach = if id < 800 { 4. } else { 16. };
+            let side = if forward { reach } else { -reach };
+            let mut words = song_words(id, out, side);
+            if !worded && (611..=613).contains(&id) {
+                // Nothing to leave: the new words wait out of sight for their room. The
+                // layer's own opacity holds them, so a repainted sprite cannot pop up (B104).
+                host.seed(id, 1., 0.)?;
+                // One line of text: what holds one word holds all (`transition` adds its own).
+                (words.ms, words.delay) = (120., 280. + held - host.held(id));
+            }
+            host.transition(id, words, out, motion)?;
         }
     }
     Ok(())
+}
+/// Old words are gone before the new ones can be read.
+fn song_words(id: usize, out: bool, side: f32) -> glass_ui::Appear {
+    let (ms, delay, x, curve) = if !out {
+        (220., 90., side, glass_ui::Curve::Out)
+    } else if id < 800 {
+        // The pill's own old words go at once, as its words do in `draw::music` (B103).
+        (60., 0., -side, glass_ui::Curve::Out)
+    } else {
+        (110., 0., -side, glass_ui::Curve::Leave)
+    };
+    glass_ui::Appear {
+        ms,
+        delay,
+        offset: [x, 0.],
+        scale: 1.,
+        curve,
+    }
 }
 /// Alive 19: after an unlock the bar's items rise in once, left to right.
 pub(crate) fn rise(host: &Host, p: &Placement, s: &Settings, motion: Motion) -> Result<()> {
@@ -453,7 +523,9 @@ fn speaker_level_drives_existing_layers() -> Result<()> {
 }
 /// Owner's music-bar periods (s): five bars that never fall into step.
 pub const BAR_PERIODS: [f32; 5] = [0.45, 0.53, 0.61, 0.68, 0.74];
-/// Start or stop (ease to rest) bar `i` of an equaliser on its own period.
+/// A colour grows up over the bar and sinks again, never see-through: half faded it would show
+/// a mix of two hues that the cover does not have.
+const FLOW: Loop = Loop::Grow;
 /// Bar `i`'s two colour layers: key, phase, period (s).
 fn flow(i: usize) -> [(usize, f32, f32); 2] {
     let step = -0.2 * i as f32;
@@ -462,6 +534,7 @@ fn flow(i: usize) -> [(usize, f32, f32); 2] {
         (draw::EQ_FLOW + 10 + i, step + 0.5, 3.4),
     ]
 }
+/// Start or stop (ease to rest) bar `i` of an equaliser on its own period.
 pub fn bar(host: &Host, id: usize, i: usize, fps: u32, on: bool) -> Result<()> {
     host.cycle(
         id,
@@ -478,9 +551,12 @@ pub fn bar(host: &Host, id: usize, i: usize, fps: u32, on: bool) -> Result<()> {
                 continue;
             }
             if on {
-                host.cycle(key, Loop::Pulse, phase, period, fps, true)?;
+                // (Shown again after a rest.)
+                host.seed(key, 1., 1.)?;
+                host.cycle(key, FLOW, phase, period, fps, true)?;
             } else {
-                // At rest the bar shows its own colour of the three.
+                // At rest the bar shows its own colour of the three, and no loop runs.
+                host.cycle(key, FLOW, phase, period, fps, false)?;
                 host.seed(key, 1., 0.)?;
             }
         }
@@ -509,7 +585,8 @@ pub struct Effects {
     grow: Grow,
     tray_open: bool,
     on_battery: Option<bool>,
-    pressed: Option<(Route, Transform)>,
+    /// (The island's glow presses with it.)
+    pressed: Option<(Route, Vec<Transform>)>,
     lit: Option<(usize, u8)>,
     loops: Option<(bool, Charge, u32, bool, bool, bool)>,
     attention: Option<activities::Kind>,
@@ -519,6 +596,8 @@ pub struct Effects {
     /// The voice levels of an assistant at the door, newest first; the bars grow out from it.
     voice: [f32; 4],
     done: Option<activities::Kind>,
+    /// The AI helper's mark: its pill's or bubble's base, its glyph and whether its ring turns.
+    helper: Option<(usize, char, bool)>,
     /// A file tool with no known end works: its glyph pulses (and on battery).
     working: (bool, bool),
     /// The Wi-Fi and Bluetooth glyphs breathing.
@@ -532,15 +611,93 @@ pub struct Effects {
     pub(crate) moments: Vec<Moment>,
 }
 /// What the island's front shows now against before: another activity, or new words of the same
-/// one (a file tool's or the shelf's; a clock's digits only tick).
+/// one (a file tool's, an AI helper's or the shelf's, or another phase of her pill; a clock's
+/// digits only tick, but a timer that rings says new words).
 fn island_swap(was: Option<&activities::Item>, now: Option<&activities::Item>) -> [bool; 2] {
-    use activities::Kind::{Job, Shelf};
+    use activities::Kind::{Ai, Job, Shelf, Timer};
     let Some(now) = now else {
         return [false; 2];
     };
     let other = was.is_none_or(|w| w.kind != now.kind);
-    let said = matches!(now.kind, Job | Shelf) && was.is_some_and(|w| w.label != now.label);
+    // A timer that just rang (or got more time) says new words, a tick does not.
+    let rang = |i: &activities::Item| i.kind == Timer && i.countdown == Some(0);
+    let said = was.is_some_and(|w| {
+        let new =
+            matches!(now.kind, Job | Shelf | Ai) || rang(w) != rang(now) || w.friday != now.friday;
+        w.label != now.label && new
+    });
     [other, said && !other]
+}
+#[test]
+fn a_timer_that_rings_says_new_words_and_a_tick_does_not() {
+    let d = Data::default();
+    let mut deck = activities::Deck::default();
+    deck.request(glass_sys::live::Request::Timer(2), 0);
+    let live = Settings::default().live;
+    let at = |deck: &activities::Deck, now| {
+        let mut items = deck.ordered(&live, &d, now).into_iter();
+        items.find(|i| i.kind == activities::Kind::Timer)
+    };
+    let (early, tick, late) = (at(&deck, 500), at(&deck, 1000), at(&deck, 1500));
+    assert!(deck.timer_rang(2000));
+    let done = at(&deck, 2000);
+    assert_eq!(island_swap(late.as_ref(), done.as_ref()), [false, true]);
+    assert_eq!(island_swap(early.as_ref(), tick.as_ref()), [false; 2]);
+    deck.add_minute(2000);
+    let more = at(&deck, 2000);
+    assert_eq!(island_swap(done.as_ref(), more.as_ref()), [false, true]);
+}
+/// Letting the speak key go says new words; words heard in one phase only cross.
+#[test]
+fn a_new_phase_says_new_words_and_heard_words_do_not() {
+    use crate::friday::Phase::{Listening, Thinking};
+    let live = Settings::default().live;
+    let at = |phase, words: &str| {
+        let mut deck = activities::Deck::default();
+        deck.speaking(Some((phase, words.into())));
+        let mut items = deck.ordered(&live, &Data::default(), 0).into_iter();
+        items.find(|i| i.kind == activities::Kind::Speak)
+    };
+    let listening = at(Listening, "Listening...");
+    let thinking = at(Thinking, "One moment");
+    assert_eq!(
+        island_swap(listening.as_ref(), thinking.as_ref()),
+        [false, true]
+    );
+    let (buy, milk) = (at(Listening, "buy"), at(Listening, "buy milk"));
+    assert_eq!(island_swap(buy.as_ref(), milk.as_ref()), [false; 2]);
+}
+/// "Timer done" waits for its room: it is never drawn into a pill still too short for it.
+#[test]
+fn timer_done_waits_for_the_pill_to_grow() -> Result<()> {
+    let ui = glass_ui::Ui::new_proof()?;
+    let (s, d) = (Settings::default(), Data::fixture(false));
+    let mut h = Interaction::default();
+    h.activities.request(glass_sys::live::Request::Timer(2), 0);
+    let (was, tree) = draw::render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 0)?;
+    let mut host = ui.host(glass_ui::Kind::Bar, &tree, 100, false)?;
+    let mut fx = Effects::default();
+    fx.apply(&mut host, None, &was, &s, &d, &h)?;
+    assert!(fx.grow.unseen.is_none() && h.activities.timer_rang(2000));
+    let (done, tree) = draw::render(&ui, 1280, &s, &d, Time::SAMPLE, &h, 2000)?;
+    host.animate_tree(tree, redraw_motion(&s, &d, false, true))?;
+    fx.apply(&mut host, Some(&was), &done, &s, &d, &h)?;
+    let swap = resolve(&s, &d, Preset::Default, "live_bubbles");
+    assert_eq!(fx.grow.unseen.is_some(), !swap.fade && !swap.instant);
+    Ok(())
+}
+#[test]
+fn old_and_new_song_words_are_never_both_readable() {
+    // The card's words, and the pill's.
+    for (old, new, both) in [(1190, 851, 0.25), (617, 611, 0.05)] {
+        let (old, new) = (song_words(old, true, 16.), song_words(new, false, 16.));
+        for t in 0..400 {
+            let t = t as f32;
+            let was = 1. - old.curve.at((t / old.ms).min(1.));
+            let is = new.curve.at(((t - new.delay) / new.ms).clamp(0., 1.));
+            assert!(was.min(is) <= both, "{t} ms: {was} {is}");
+        }
+    }
 }
 /// The island's width on its way, and whether its newest words were seen yet.
 #[derive(Clone, Copy, Default)]
@@ -640,7 +797,7 @@ fn friday_loops(
                 run(id + 3, Loop::Sweep, 0.)?
             }
             if !bubble && look.think_sweep {
-                run(id + 14, Loop::Pulse, 0.)?
+                run(id + draw::WASH, Loop::Pulse, 0.)?
             }
         }
         Speaking => {
@@ -779,6 +936,56 @@ impl Effects {
         self.friday = state;
         self.speak(host, s, d)
     }
+    /// The AI helper's mark, in the pill or in a bubble: an arc turns while it works; when it
+    /// needs the owner or is done the arc closes to a full ring, runs its turn to the end, and
+    /// the new symbol swells in where the old one fades. (`Moment` adds the bounce.)
+    fn helper(&mut self, host: &mut Host, new: &Placement, s: &Settings, d: &Data) -> Result<()> {
+        let shown = new.items.iter().take(1 + new.spread).enumerate();
+        let now = shown
+            .filter(|(_, i)| i.kind == activities::Kind::Ai)
+            .map(|(at, item)| {
+                let base = match at {
+                    0 => draw::island_base(),
+                    at => draw::ring_key(Route::SIDE[at - 1]) - 1,
+                };
+                let turns =
+                    item.thinks() && lively(s, d, Preset::Default, "live_bubbles").is_some();
+                (base, item.glyph, turns)
+            })
+            .next();
+        if now == self.helper {
+            return Ok(());
+        }
+        let motion = resolve(s, d, Preset::Default, "live_bubbles");
+        let was = self.helper;
+        let same = was.filter(|w| now.is_some_and(|n| n.0 == w.0));
+        // (The ring's layer stays for whatever takes the pill next.)
+        if let Some((base, _, true)) = was
+            && !(same.is_some() && now.is_some_and(|n| n.2))
+            && host.layer(base + 1).is_ok()
+        {
+            let round = std::f32::consts::TAU;
+            host.ease(
+                base + 1,
+                "RotationAngle",
+                round,
+                350.,
+                glass_ui::Curve::Out,
+                motion,
+            )?;
+        }
+        if let Some((base, glyph, turns)) = now {
+            if turns && same.is_none_or(|w| !w.2) && host.layer(base + 1).is_ok() {
+                host.widget_turn(base + 1, 0., 1.2)?;
+            }
+            if same.is_some_and(|w| w.1 != glyph) && host.layer(base + 2).is_ok() {
+                host.reveal(base + 2, false, motion)?;
+                host.pop(base + 2, 0.6, Preset::Bouncy, motion)?;
+            }
+        }
+        self.helper = now;
+        Ok(())
+    }
     /// Play `moment` on the pill or bubble at `base`, or with no motion leave everything at
     /// rest. The page never stays: at rest it is hidden.
     fn moment(
@@ -833,15 +1040,23 @@ impl Effects {
             pressed = None
         }
         if self.pressed.as_ref().map(|p| p.0) != pressed {
-            if let Some((r, mut body)) = self.pressed.take()
+            if let Some((r, bodies)) = self.pressed.take()
                 && new.rect(r).is_some()
             {
-                body.press(1., direct)?;
+                for mut body in bodies {
+                    body.press(1., direct)?;
+                }
             }
             if let Some(r) = pressed {
-                let mut body = host.anchored(r.key(), [0.5, 0.5])?;
-                body.press(0.96, direct)?;
-                self.pressed = Some((r, body))
+                let glow = draw::halo_key(r.key());
+                let glow = (r == Route::Song && host.layer(glow).is_ok()).then_some(glow);
+                let mut bodies = Vec::new();
+                for key in std::iter::once(r.key()).chain(glow) {
+                    let mut body = host.anchored(key, [0.5, 0.5])?;
+                    body.press(0.96, direct)?;
+                    bodies.push(body);
+                }
+                self.pressed = Some((r, bodies))
             }
         }
         let light = h.pressed.or(h.hover).map(|route| {
@@ -870,13 +1085,21 @@ impl Effects {
         }
         // Stack siblings at the first bubble so keyed FLIP can reverse a fan mid-flight.
         let motion = resolve(s, d, Preset::Snappy, "live_bubbles");
-        if !new.bubbles.is_empty() && old.is_none_or(|p| p.bubbles.is_empty()) {
-            let join = old.is_some_and(|p| p.music.w > 0) && !motion.fade && !motion.instant;
-            host.seed(1797, 1., if join { 1. } else { 0. })?;
-            if join {
-                host.anchored(1797, [0.5, 0.5])?;
-                host.ease(1797, "Scale.Y", 0.05, 170., glass_ui::Curve::Out, motion)?;
-                host.ease(1797, "Opacity", 0., 150., glass_ui::Curve::Leave, motion)?;
+        // The neck shows nothing until it is bound to the drop, and is bound again after every
+        // new tree. While the last drop leaves, the binding from before it went stays.
+        let drops = !motion.fade && !motion.instant;
+        if host.layer(draw::JOIN).is_ok() {
+            if !new.bubbles.is_empty() {
+                host.seed(draw::JOIN, 1., 0.)?;
+                if drops {
+                    // The island pill and its first drop, by the gap between them as shown.
+                    let (island, drop) = (Route::Song.key(), Route::SIDE[0].key());
+                    let frames = draw::FILM_FRAMES as usize;
+                    let gaps = draw::FILM_GAPS;
+                    host.film(draw::JOIN, island, drop, frames, gaps, 100.)?;
+                }
+            } else if old.is_none_or(|p| p.bubbles.is_empty()) {
+                host.seed(draw::JOIN, 1., 0.)?;
             }
         }
         for (i, route) in Route::SIDE.iter().enumerate().take(new.bubbles.len()) {
@@ -889,6 +1112,13 @@ impl Effects {
                 }
                 let mut body = host.anchored(key, [-0.35, 0.5])?;
                 if fresh && shown {
+                    // The drop that parts from the island goes a hair too far and settles.
+                    let drop = i == 0 && old.is_some_and(|p| p.music.w > 0);
+                    let motion = if drop {
+                        resolve(s, d, Preset::Bouncy, "live_bubbles")
+                    } else {
+                        motion
+                    };
                     body.press(1., motion)?;
                 }
                 body.opacity(if shown { 1. } else { 0. }, motion)?;
@@ -897,10 +1127,14 @@ impl Effects {
         if new.toast.is_some() && old.is_none_or(|p| p.toast.is_none()) {
             let notice = resolve(s, d, Preset::Snappy, "live_toast");
             if !notice.instant {
-                let mut body = host.anchored(139, [0.5, 0.5])?;
-                host.seed(139, if notice.fade { 1. } else { 0.91 }, 0.)?;
-                body.press(1., notice)?;
-                body.opacity(1., notice)?;
+                for key in [139, draw::halo_key(139)] {
+                    if host.layer(key).is_ok() {
+                        let mut body = host.anchored(key, [0.5, 0.5])?;
+                        host.seed(key, if notice.fade { 1. } else { draw::TOAST }, 0.)?;
+                        body.press(1., notice)?;
+                        body.opacity(1., notice)?;
+                    }
+                }
             }
         }
         let moment = lively(s, d, Preset::Bouncy, "island_moments");
@@ -914,7 +1148,8 @@ impl Effects {
         if let (Some(old), Some((_, toast))) = (old, &new.toast)
             && let Some(m) = Moment::of_toast(old.toast.as_ref().map(|t| &t.1), toast)
         {
-            self.moment(host, draw::toast_glyph() - 2, m, may(m))?;
+            let done = self.moment(host, draw::toast_glyph() - 2, m, may(m));
+            crate::preview::adorn("skipped: toast moment", done);
         }
         let mut front_moves = false;
         for (i, item) in new.items.iter().enumerate().take(1 + new.spread) {
@@ -926,7 +1161,8 @@ impl Effects {
                     i => draw::ring_key(Route::SIDE[i - 1]) - 1,
                 };
                 front_moves |= i == 0 && may(m).is_some();
-                self.moment(host, base, m, may(m))?;
+                let done = self.moment(host, base, m, may(m));
+                crate::preview::adorn("skipped: arrival moment", done);
             }
         }
         let trash = new.alternate().filter(|i| draw::trashed(i));
@@ -935,7 +1171,8 @@ impl Effects {
         // Another message plays; a page mounted again under the same one only has to be hidden.
         if page && self.fell != (trash.clone(), true) {
             let told = self.fell.0 == trash;
-            self.moment(host, island, Moment::Drop, moment.filter(|_| !told))?;
+            let done = self.moment(host, island, Moment::Drop, moment.filter(|_| !told));
+            crate::preview::adorn("skipped: page drop", done);
         }
         self.fell = (trash, page);
         let ticks = resolve(s, d, Preset::Default, "clock");
@@ -1113,18 +1350,25 @@ impl Effects {
                 now + std::time::Duration::from_secs_f32((hold + 60.) / wait.speed / 1000.)
             });
         }
-        // The glow is a picture and cannot stretch with its pill: after a big change of width
-        // it comes back once the pill is nearly there.
-        let glow = draw::halo_key(Route::Song.key());
-        if old.is_some_and(|p| p.music.w > 0 && new.music.w.abs_diff(p.music.w) > 24)
-            && host.layer(glow).is_ok()
-        {
-            let late = glass_ui::Appear {
-                delay: 160.,
-                scale: 1.,
-                ..glass_ui::Appear::ENTER
+        // The ends of the island's glow change colour as its lines do (the engine fades those):
+        // the new one comes, the last one goes, both on the pill's edge.
+        for slot in 0..2 {
+            let on = new.glow.lit(slot);
+            let turned = match old {
+                Some(old) => old.glow.lit(slot) != on,
+                None => new.glow.leaving(slot),
             };
-            host.transition(glow, late, false, redraw_motion(s, d, false, true))?;
+            for key in draw::halo_ends(Route::Song.key(), slot) {
+                if turned && host.layer(key).is_ok() {
+                    let fade = glass_ui::Appear {
+                        scale: 1.,
+                        ..glass_ui::Appear::ENTER
+                    };
+                    let mut motion = island;
+                    motion.instant |= old.is_none();
+                    host.transition(key, fade, !on, motion)?;
+                }
+            }
         }
         self.alternate = alternate;
         // The tray chevron turns over while its menu is open (L245).
@@ -1249,6 +1493,7 @@ impl Effects {
                 host.ring(key, ring, ring_motion(s, d, new, key))?;
             }
         }
+        self.helper(host, new, s, d)?;
         // A finished transfer pops its glyph (download look: tick pop).
         let done = new
             .alternate()
@@ -1266,7 +1511,8 @@ impl Effects {
                 let ring = ring_motion(s, d, new, draw::ring_key(Route::Song));
                 host.pop(key, 0.6, Preset::Bouncy, ring)?;
                 let base = draw::island_base();
-                self.moment(host, base, Moment::Tick, moment.filter(|_| !ring.instant))?;
+                let done = self.moment(host, base, Moment::Tick, moment.filter(|_| !ring.instant));
+                crate::preview::adorn("skipped: tick moment", done);
             }
         }
         self.done = done;

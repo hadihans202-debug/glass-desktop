@@ -32,6 +32,8 @@ struct Model {
     page: usize,
     selected: Option<usize>,
     close_hint: Option<usize>,
+    /// The desktop strip button under the pointer.
+    hover: Option<usize>,
     size: [u32; 2],
     motion: Motion,
     fixture: bool,
@@ -52,6 +54,7 @@ impl Model {
             page: 0,
             selected: None,
             close_hint: None,
+            hover: None,
             size,
             motion,
             fixture,
@@ -90,7 +93,9 @@ impl Model {
         let hint = next
             .filter(|&i| id == self.id(i) + 1 && !self.sources[i].interactive)
             .map(|_| id);
-        let changed = self.selected != next || self.close_hint != hint;
+        let hover = desktops::Ribbon::is_button(id).then_some(id);
+        let changed = self.selected != next || self.close_hint != hint || self.hover != hover;
+        self.hover = hover;
         self.selected = next;
         self.close_hint = hint;
         changed
@@ -171,9 +176,17 @@ struct Pane<'a> {
     /// The close fade's end (the compositor decides, not a timer).
     closing: Option<glass_ui::Done>,
     action: Option<(Source, [i32; 4])>,
+    /// The desktop to switch to once this is hidden.
+    desktop: Option<(sys::desktops::Strip, usize)>,
     open: bool,
     /// The tile whose hover parts are lit.
     lit: Option<usize>,
+    /// The shelf tiles whose picture covers their big icon.
+    covered: std::collections::HashSet<usize>,
+    /// When the closing overview begins to fade: a picked minimised window takes off then.
+    fades: Option<Instant>,
+    /// Hidden, its tree not yet made ready for the next opening.
+    stale: bool,
 }
 /// The close: the last part of the pictures' flight home, so no window is seen twice.
 const LEAVE: Appear = Appear {
@@ -218,8 +231,12 @@ impl<'a> Pane<'a> {
             model,
             closing: None,
             action: None,
+            desktop: None,
             open: false,
             lit: None,
+            covered: Default::default(),
+            fades: None,
+            stale: false,
         };
         pane.light(&|_| true)?;
         Ok(pane)
@@ -233,21 +250,56 @@ impl<'a> Pane<'a> {
         self.glides
             .target(&self.host, &frame, &self.model, opening)?;
         let old = std::mem::replace(&mut self.frame, frame);
+        self.cover(&|id| old.tree.rect_of(id + layout::STAND_IN).is_none())?;
         self.light(&|id| !old.keys.contains(&id))
+    }
+    /// A shelf cell's big icon stands in for a missing picture. Under one it is clear, or it
+    /// shows as the picture moves or fades. `fresh`: the tile's icon is new to this update.
+    fn cover(&mut self, fresh: &dyn Fn(usize) -> bool) -> Result<()> {
+        let mut covered = std::collections::HashSet::new();
+        for slot in self.frame.slots.iter().filter(|s| s.shelf) {
+            let id = self.model.id(slot.index);
+            let on = self.glides.covers(&self.model.sources[slot.index].app);
+            if on != self.covered.contains(&id) {
+                let icon = id + layout::STAND_IN;
+                if on && fresh(id) {
+                    // A new icon under a picture starts clear, not with the engine's entrance.
+                    self.host.seed(icon, 1., 0.)?;
+                } else {
+                    let to = if on { 0. } else { 1. };
+                    let m = self.model.motion;
+                    self.host.ease(icon, "Opacity", to, 100., Curve::Out, m)?;
+                }
+            }
+            if on {
+                covered.insert(id);
+            }
+        }
+        self.covered = covered;
+        Ok(())
     }
     /// Fade the hover parts: in 100 ms on the hovered tile, out 200 ms on the one it
     /// left. Tiles `fresh` to this update start clear (or lit, if hovered).
     fn light(&mut self, fresh: &dyn Fn(usize) -> bool) -> Result<()> {
         let m = self.model.motion;
-        let now = self.model.selected.map(|i| self.model.id(i));
-        for slot in &self.frame.slots {
-            let id = self.model.id(slot.index);
+        let ribbon = &self.model.ribbon;
+        // Never on the current desktop: it has its ring.
+        let now = (self.model.selected.map(|i| self.model.id(i)))
+            .or_else(|| self.model.hover.filter(|&id| !ribbon.is_current(id)))
+            // Closing: the lit parts go at the click, not with the overview.
+            .filter(|_| self.closing.is_none());
+        let tiles =
+            (self.frame.slots.iter()).map(|slot| (self.model.id(slot.index), &layout::LIT[..]));
+        let strip = (self.frame.keys.iter().copied())
+            .filter(|&id| desktops::Ribbon::is_button(id))
+            .map(|id| (id, &[desktops::LIGHT][..]));
+        for (id, parts) in tiles.chain(strip) {
             let (on, new) = (now == Some(id), fresh(id));
             if !new && on == (self.lit == Some(id)) {
                 continue;
             }
             let (to, ms) = if on { (1., 100.) } else { (0., 200.) };
-            for part in layout::LIT {
+            for &part in parts {
                 if new {
                     self.host.seed(id + part, 1., to)?
                 } else {
@@ -264,9 +316,10 @@ impl<'a> Pane<'a> {
         for slot in &frame.slots {
             let id = self.model.id(slot.index);
             if opening || !self.frame.keys.contains(&id) {
-                // Live windows ride their DWM thumbnail; the minimized shelf has
-                // none, so it rises 14 px like the fixtures do (36). A relative
-                // shift: `arrive` would spring the tile's own offset to the top.
+                // Live windows ride their DWM thumbnail from their place on the screen; a
+                // minimised one has none, so its cell rises 14 px (its picture with it, see
+                // glide.rs), like the fixtures do (36). A relative shift: `arrive` would
+                // spring the tile's own offset to the top.
                 if opening && (self.model.fixture || slot.shelf) {
                     let rise = Appear {
                         ms: 350.,
@@ -286,13 +339,20 @@ impl<'a> Pane<'a> {
     }
     /// The frame as it stands, with nothing moving: before a show and after a close.
     fn settle(&mut self, ui: &Ui) -> Result<()> {
+        self.stale = false;
         self.frame = layout::frame(ui, &self.model, None)?;
         self.host.set_tree(self.frame.tree.clone())?;
         self.light(&|_| true)
     }
     fn show(&mut self, ui: &Ui) -> Result<()> {
+        // An opening whose list did not come in time, right after a flight.
+        if self.stale {
+            self.settle(ui)?;
+        }
         self.action = None;
+        self.desktop = None;
         self.closing = None;
+        self.fades = None;
         self.input = Input::default();
         self.input.search_keys();
         if self.open {
@@ -304,6 +364,7 @@ impl<'a> Pane<'a> {
             self.animate(&self.frame, true)?;
             self.glides
                 .target(&self.host, &self.frame, &self.model, true)?;
+            self.cover(&|_| true)?;
         }
         self.glides.tick(self.model.motion);
         // Full screen: the pictures fly for 350 ms on `enter`; the dim is ahead of them, so no
@@ -313,13 +374,18 @@ impl<'a> Pane<'a> {
         }
         let m = self.model.motion;
         self.host.ease(ROOT, "Opacity", 1., DIM, Curve::Enter, m)?;
-        if !self.open {
+        // A reopen after a picked window took the front takes it back.
+        if !self.open || self.focus.as_ref().is_some_and(MenuFocus::lost) {
             if self.model.origin == [0, 0] {
                 self.before = if self.model.fixture {
                     None
                 } else {
                     sys::front_app()
                 };
+                // (the old loan goes first: its drop would cancel the new activation)
+                self.focus = None;
+                // Without the keyboard Escape and typing are lost: ask once more if need be.
+                self.host.insist_front();
                 self.focus = Some(self.host.show_menu()?);
             } else {
                 self.host.show_inactive()?;
@@ -330,18 +396,34 @@ impl<'a> Pane<'a> {
     }
     fn close(&mut self) -> Result<()> {
         let m = self.model.motion;
-        self.glides.home(m);
+        let picked = self.action.as_ref().map(|(s, _)| &s.app);
+        self.glides.home(picked, m);
         self.closing = Some(self.host.batched(|h| h.transition(ROOT, LEAVE, true, m))?);
-        Ok(())
+        // (scaled like `glass_ui::effects::time`)
+        let wait = LEAVE.delay / m.speed.clamp(0.5, 2.);
+        self.fades = Some(Instant::now() + Duration::from_secs_f32(wait / 1000.));
+        self.light(&|_| false)
     }
     fn hide(&mut self, ui: &Ui) -> Result<()> {
+        self.vanish();
+        self.settle(ui)
+    }
+    /// Off the screen at once, with no tree work: a flight may be in the air. `settle` is owed.
+    fn vanish(&mut self) {
         // Closed without a pick: the app that was in front gets it back, not whatever window
         // Windows would pick next (MenuFocus alone restored a Glass menu that opened it).
         if let Some(app) = self.before.take()
             && self.action.is_none()
+            // A window of the desktop being left must not get the front as it is left.
+            && self.desktop.is_none()
             && self.focus.is_some()
         {
             sys::refront(self.host.hwnd().0 as isize, app);
+        }
+        // A desktop was picked: Glass keeps the front until the keys are out. Given back to an
+        // administrator's window, Windows would drop them.
+        if self.desktop.is_some() {
+            std::mem::forget(self.focus.take());
         }
         self.focus = None;
         self.host.park();
@@ -352,12 +434,33 @@ impl<'a> Pane<'a> {
             self.model.ribbon.sync(None);
         }
         self.model.selected = None;
+        self.model.hover = None;
         self.model.query.clear();
         self.model.page = 0;
         self.open = false;
         self.closing = None;
         self.model.close_hint = None;
-        self.settle(ui)
+        self.fades = None;
+        self.stale = true;
+    }
+    /// The picked minimised window and where its picture stands on the screen, once the
+    /// overview begins to fade: its flight starts over it.
+    fn take_off(&mut self) -> Option<(AppWindow, [i32; 4])> {
+        self.fades.filter(|at| Instant::now() >= *at)?;
+        let (s, [x, y, w, h]) = self.action.take_if(|(s, _)| s.app.minimized)?;
+        self.before = None;
+        let [left, top] = self.model.origin;
+        Some((s.app, [x + left, y + top, w, h]))
+    }
+    /// The picked window, to bring forward as the close starts: the overview (topmost) fades
+    /// over the new order. A minimised one that flies up from its picture waits for `take_off`.
+    fn raise(&mut self) -> Option<Source> {
+        let m = self.model.motion;
+        let (s, _) = self
+            .action
+            .take_if(|(s, _)| !s.app.minimized || m.instant || m.fade)?;
+        self.before = None;
+        Some(s)
     }
     fn key_event(&mut self, key: u16) -> Option<Event> {
         match key {
@@ -401,6 +504,7 @@ impl<'a> Pane<'a> {
                 }
             }
             Event::Hover(None) => {
+                model.hover = None;
                 model.selected = None;
                 model.close_hint = None;
             }
@@ -420,7 +524,8 @@ impl<'a> Pane<'a> {
             }
             Event::Wheel(id, d) if desktops::Ribbon::is_button(id) => model.ribbon.scroll(d),
             Event::Activate(id) if desktops::Ribbon::is_button(id) => {
-                if model.ribbon.choose(&self.host, id, model.fixture) {
+                if model.ribbon.choose(id, model.fixture) {
+                    self.desktop = model.ribbon.picked(id);
                     return self.close();
                 }
             }
@@ -463,10 +568,10 @@ impl<'a> Pane<'a> {
                     if !model.fixture
                         && let Some(slot) = self.frame.slots.iter().find(|s| s.index == index)
                     {
-                        self.action = Some((
-                            source.clone(),
-                            glide::physical(slot.bounds, self.host.scale()),
-                        ));
+                        // A minimised window flies up from its picture, not from the cell.
+                        let at = (self.glides.place(&source.app))
+                            .unwrap_or_else(|| glide::physical(slot.bounds, self.host.scale()));
+                        self.action = Some((source.clone(), at));
                     }
                     return self.close();
                 }

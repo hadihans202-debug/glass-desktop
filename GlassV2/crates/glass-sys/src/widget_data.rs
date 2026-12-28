@@ -440,7 +440,8 @@ fn usage(settings: &str, local: SYSTEMTIME) -> Vec<String> {
     lines
 }
 
-fn cpu_ticks() -> Option<(u64, u64)> {
+/// (idle, total) processor time since start; two reads give the load in between.
+pub fn cpu_ticks() -> Option<(u64, u64)> {
     let (mut idle, mut kernel, mut user) = Default::default();
     // SAFETY: GetSystemTimes writes three local FILETIME values.
     unsafe {
@@ -887,6 +888,98 @@ fn forecast_path(lat: &str, lon: &str) -> Option<String> {
         "/v1/forecast?latitude={lat:.2}&longitude={lon:.2}&current=temperature_2m,weather_code,apparent_temperature,cloud_cover,is_day&hourly=temperature_2m,weather_code&daily=sunrise,sunset,weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=5&timeformat=unixtime"
     ))
 }
+/// (code, mm x 100, unix time low, unix time high) of the last report, for the processes that
+/// do not read the weather themselves.
+static REPORT: std::sync::OnceLock<Option<crate::rest::Board>> = std::sync::OnceLock::new();
+fn sky_board() -> Option<&'static crate::rest::Board> {
+    crate::rest::Board::shared(&REPORT, "Sky")
+}
+/// A report older than this says nothing about now.
+const STALE: i64 = 45 * 60;
+pub(crate) fn keep_sky(code: i32, mm: f64, at: i64, temp_c: i32) {
+    if let Some(b) = sky_board() {
+        let mut values = [0; crate::rest::CELLS];
+        values[..5].copy_from_slice(&[
+            code,
+            (mm * 100.) as i32,
+            at as i32,
+            (at >> 32) as i32,
+            temp_c,
+        ]);
+        b.write(values);
+    }
+}
+fn sky_recent(values: [i32; crate::rest::CELLS], now: i64) -> Option<(i32, f64)> {
+    let [code, mm, low, high, ..] = values;
+    let at = i64::from(high) << 32 | i64::from(low as u32);
+    (at > 0 && now.saturating_sub(at) < STALE).then(|| (code, f64::from(mm) / 100.))
+}
+pub(crate) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+/// The weather in the first weather city as last read: (WMO code, rain in mm now). None without
+/// a report from the last 45 minutes (no city, weather not wanted, or no island running).
+pub fn sky_now() -> Option<(i32, f64)> {
+    sky_recent(sky_board()?.read(), unix_now())
+}
+#[test]
+fn the_report_is_told_for_45_minutes() {
+    let mut values = [0; crate::rest::CELLS];
+    values[..4].copy_from_slice(&[61, 80, 1000, 0]);
+    assert_eq!(sky_recent(values, 1000 + STALE - 1), Some((61, 0.8)));
+    assert_eq!(sky_recent(values, 1000 + STALE), None);
+    assert_eq!(sky_recent([0; crate::rest::CELLS], 100), None);
+    assert!(!fog_in(values, 1000 + STALE), "an old report is no weather");
+    assert!(fog_in(values, 1000), "rain");
+    values[0] = 0;
+    values[4] = 12;
+    assert!(!fog_in(values, 1000));
+    assert!(!fog_in([0; crate::rest::CELLS], 100), "no report, no fog");
+    keep_sky(73, 0.3, unix_now(), -2);
+    assert_eq!(sky_now(), Some((73, 0.3)));
+    assert!(fog_now());
+}
+/// Weather that fogs a window: rain or snow, fog, or 5 °C and colder.
+pub fn foggy(code: i32, temp_c: f64) -> bool {
+    wet(code) != 0 || matches!(code, 45 | 48) || temp_c <= 5.
+}
+fn fog_in(values: [i32; crate::rest::CELLS], now: i64) -> bool {
+    sky_recent(values, now).is_some_and(|(code, _)| foggy(code, f64::from(values[4])))
+}
+/// [`foggy`] for the last weather report; false without one from the last 45 minutes.
+pub fn fog_now() -> bool {
+    sky_board().is_some_and(|b| fog_in(b.read(), unix_now()))
+}
+#[test]
+fn fog_on_wet_misty_or_cold_days() {
+    for (code, temp, fog) in [
+        (0, 20., false),
+        (3, 6., false),
+        (3, 5., true),
+        (0, -10., true),
+        (45, 18., true),
+        (48, 18., true),
+        (61, 18., true),
+        (73, 1., true),
+        (95, 25., true),
+    ] {
+        assert_eq!(foggy(code, temp), fog, "{code} {temp}");
+    }
+}
+/// What falls in a WMO weather code: 0 nothing, 1 rain, 2 snow.
+pub fn wet(code: i32) -> u8 {
+    match code {
+        71..=77 | 85 | 86 => 2,
+        51..=67 | 80..=82 | 95..=99 => 1,
+        _ => 0,
+    }
+}
+#[test]
+fn rain_and_snow_codes() {
+    assert_eq!([3, 61, 73, 85, 95].map(wet), [0, 1, 2, 2, 1]);
+}
 pub fn weather_condition(code: i32) -> &'static str {
     match code {
         0 => "Clear",
@@ -1023,6 +1116,13 @@ pub fn local_date(stamp: i64) -> Option<(i32, u32, u32)> {
     Some((local.wYear.into(), local.wMonth.into(), local.wDay.into()))
 }
 pub fn local_time(stamp: i64) -> String {
+    hour_minute(stamp).map_or(String::new(), |(h, m)| format!("{h:02}:{m:02}"))
+}
+/// `local_time` in the user's 24 or 12 hour style (empty on failure).
+pub fn local_clock(stamp: i64, h24: bool) -> String {
+    hour_minute(stamp).map_or(String::new(), |(h, m)| clock_text(h, m, h24))
+}
+fn hour_minute(stamp: i64) -> Option<(u16, u16)> {
     let utc = FILETIME {
         dwLowDateTime: stamp as u32,
         dwHighDateTime: (stamp >> 32) as u32,
@@ -1031,13 +1131,20 @@ pub fn local_time(stamp: i64) -> String {
     let mut local = SYSTEMTIME::default();
     // SAFETY: conversion writes only the two stack values. Use DST for the event date.
     unsafe {
-        if FileTimeToSystemTime(&utc, &mut time).is_err()
-            || SystemTimeToTzSpecificLocalTimeEx(None, &time, &mut local).is_err()
-        {
-            return String::new();
-        }
+        FileTimeToSystemTime(&utc, &mut time).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(None, &time, &mut local).ok()?;
     }
-    format!("{:02}:{:02}", local.wHour, local.wMinute)
+    Some((local.wHour, local.wMinute))
+}
+#[test]
+fn a_stamp_is_written_in_the_users_clock_style() {
+    // 2026-12-28 12:00 UTC.
+    let stamp = 134_429_760_000_000_000;
+    let (h, m) = hour_minute(stamp).expect("a time");
+    assert_eq!(local_clock(stamp, true), local_time(stamp));
+    assert_eq!(local_clock(stamp, false), clock_text(h, m, false));
+    assert!(local_clock(stamp, false).ends_with('M'));
+    assert_eq!(local_clock(i64::MIN, false), "");
 }
 /// A time of day as the user's clock setting writes it (`preview::clock_24h`).
 pub fn clock_text(hour: u16, minute: u16, h24: bool) -> String {

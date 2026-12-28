@@ -164,7 +164,8 @@ if (-not $Apply -and -not $Rollback) {
             # Refresh the Settings recovery entry point when updating from the checkout.
             $dest = Join-Path $Ctx.V2Dir 'install'
             if ($PSScriptRoot -ne $dest -and (Test-Path -LiteralPath $dest)) {
-                Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $dest 'update-v2.ps1') -Force
+                # Both files together: update-v2.ps1 calls functions of the common.ps1 beside it.
+                Copy-Item -LiteralPath $PSCommandPath, (Join-Path $PSScriptRoot 'common.ps1') -Destination $dest -Force
             }
         }
         [IO.File]::WriteAllLines($stageList, [string[]]$staged)
@@ -241,7 +242,8 @@ Invoke-Change "Swap $(@($moves | ForEach-Object { Split-Path $_.File -Leaf }) -j
         $script:done = @()
     }
 }
-foreach ($name in $V2Glass, $V2Picker) { Set-TaskNormal $name }   # before the restart, so the new processes get it
+# Before the restart, so the new processes get it. An older common.ps1 beside this file does not have the function.
+if (Get-Command Set-TaskNormal -ErrorAction SilentlyContinue) { foreach ($name in $V2Glass, $V2Picker) { Set-TaskNormal $name } }
 Write-Host 'Starting V2 again'
 if (-not $done) {
     Start-V2 $was

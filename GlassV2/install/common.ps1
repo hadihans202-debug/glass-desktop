@@ -173,6 +173,20 @@ function Grant-GlassTaskToggle {
     }
 }
 
+# Starts Glass's task again 15 s after Windows records a crash of GlassV2.exe (its "Application Error" record):
+# by then the crashed shell is gone. A second shell beside a running one just leaves (Shell::claim), so a crash
+# of a helper process with the same name changes nothing, and a Glass that was quit on purpose stays quit.
+# (Task Scheduler's own "restart if the task fails" does not fire for a program that ends with an error.)
+function New-CrashTrigger {
+    $t = New-CimInstance -CimClass (Get-CimClass -Namespace root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger) -ClientOnly
+    $t.Enabled = $true
+    $t.Delay = 'PT15S'
+    $t.Subscription = '<QueryList><Query Id="0" Path="Application"><Select Path="Application">' +
+        "*[System[Provider[@Name='Application Error'] and EventID=1000]] and *[EventData[Data='GlassV2.exe']]" +
+        '</Select></Query></QueryList>'
+    $t
+}
+
 # Creates or updates a sign-in task for this user. A new task starts disabled; an existing one keeps its on/off state.
 function Set-Task([string]$Name, [string]$Exe, [string]$Arguments, [string]$RunLevel, [string]$WorkDir) {
     $old = Get-Task $Name
@@ -190,22 +204,29 @@ function Set-Task([string]$Name, [string]$Exe, [string]$Arguments, [string]$RunL
             -Priority $(if ($RunLevel -eq 'Limited') { 4 } else { 7 })
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $RunLevel
         $n = Split-Task $Name
-        Register-ScheduledTask @n -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
+        $triggers = @(New-ScheduledTaskTrigger -AtLogOn -User $user)
+        if ($Name -eq $V2Glass) { $triggers += New-CrashTrigger }
+        Register-ScheduledTask @n -Action $action -Trigger $triggers `
             -Principal $principal -Settings $settings -Force | Out-Null
         if (-not $on) { Disable-ScheduledTask @n | Out-Null }
     }
 }
 
 # An install from before the priority fix has its on-screen tasks at Task Scheduler's default (7, below normal).
-# Sets an existing task to normal priority (4) and changes nothing else. Takes effect at the task's next start.
+# Sets an existing task to normal priority (4), and Glass's to start again after a crash; nothing else changes.
+# The priority takes effect at the task's next start.
 function Set-TaskNormal([string]$Name) {
     if ($Ctx.Fake) { return }
     $n = Split-Task $Name
     $t = Get-ScheduledTask @n -ErrorAction SilentlyContinue
-    if (-not $t -or $t.Settings.Priority -eq 4) { return }
+    if (-not $t) { return }
+    # as Set-Task: Glass is started again after a crash
+    $again = $Name -eq $V2Glass -and -not ($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskEventTrigger' })
+    if ($t.Settings.Priority -eq 4 -and -not $again) { return }
     try {
-        Invoke-Change "Run task '$Name' at normal priority" {
+        Invoke-Change "Run task '$Name' at normal priority$(if ($again) { ', and again after a crash' })" {
             $t.Settings.Priority = 4
+            if ($again) { $t.Triggers = @($t.Triggers) + (New-CrashTrigger) }
             Set-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null
         }
     } catch {

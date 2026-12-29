@@ -481,8 +481,10 @@ fn run(
                 next.internet = Some((n, online));
             }
         }
-        if (bits & BLUETOOTH != 0 || buds.due().is_some_and(|t| t <= now))
-            && let Some((earbuds, connected)) = buds.read(bits & BLUETOOTH != 0, now)
+        // An audio device coming or going needs no Bluetooth watcher to be heard.
+        let bell = bits & (BLUETOOTH | CALL_DEVICES) != 0;
+        if (bell || buds.due().is_some_and(|t| t <= now))
+            && let Some((earbuds, connected)) = buds.read(bell, now)
         {
             next.earbuds = earbuds;
             next.connected = next.connected.wrapping_add(connected);
